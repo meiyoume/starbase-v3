@@ -1,0 +1,269 @@
+/**
+ * **IPC 注册**：把 `IpcMap` 里每个通道都注册成 handler。
+ *
+ * 关键设计：`assertHandlers()` 在启动时检查"契约表里的每个通道是否都有 handler"，
+ * 缺一个就**直接报错退出**。这样"界面调了没注册的方法"在启动期就爆，
+ * 而不是等用户点下去才 `No handler registered`（旧项目的典型症状）。
+ */
+import { BrowserWindow, dialog, ipcMain, app } from 'electron';
+import { existsSync } from 'node:fs';
+import { basename } from 'node:path';
+import { IPC_CHANNELS, type IpcChannel, type HudSnapshot } from '../shared/ipc-contract';
+import type { DipRect, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
+import { appError, fail, ok, volume as mkVolume } from '../shared/types';
+import { MpvEngine } from './stage/mpv-engine';
+import { StageCoordinator } from './stage/stage-coordinator';
+import type { HudWindow } from './stage/hud-window';
+import { nativeStatus } from './win32/native-window';
+
+export interface IpcContext {
+  readonly mainWindow: BrowserWindow;
+  readonly mpv: MpvEngine;
+  readonly stage: StageCoordinator;
+  readonly hud: HudWindow;
+  readonly mpvExePath: string;
+  readonly version: string;
+  readonly log: (msg: string) => void;
+}
+
+/** 事件名（内联字符串常量，preload 也内联了一份，测试会比对） */
+function evtName(k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error'): string {
+  return 'evt:' + k;
+}
+
+/** 已注册通道集合（`assertHandlers` 用） */
+const registered = new Set<IpcChannel>();
+
+function handle<C extends IpcChannel>(
+  channel: C,
+  fn: (...args: import('../shared/ipc-contract').IpcArgs<C>) => Promise<import('../shared/ipc-contract').IpcRet<C>> | import('../shared/ipc-contract').IpcRet<C>,
+): void {
+  if (registered.has(channel)) throw new Error(`重复注册 IPC 通道：${channel}`);
+  registered.add(channel);
+  ipcMain.handle(channel, (_e, ...args) => fn(...(args as import('../shared/ipc-contract').IpcArgs<C>)));
+}
+
+/**
+ * 启动后必须调用：确认契约表里的每个通道都注册了。
+ * 少一个就抛 —— 宁可起不来，也不要带着断桥跑到用户面前。
+ */
+export function assertHandlers(): void {
+  const missing = IPC_CHANNELS.filter((c) => !registered.has(c));
+  if (missing.length) {
+    throw new Error(`IPC 契约不完整，缺少 handler：${missing.join(', ')}`);
+  }
+}
+
+export function registerIpc(ctx: IpcContext): void {
+  const { mainWindow, mpv, stage, mpvExePath, version, log } = ctx;
+
+  /* ---------------- 应用 ---------------- */
+  handle('app:info', () => {
+    const st = nativeStatus();
+    return {
+      version,
+      electron: process.versions.electron ?? '',
+      platform: process.platform,
+      mpv: {
+        ok: existsSync(mpvExePath),
+        exe: mpvExePath,
+        version: mpv.isReady() ? '' : '',
+        ...(st.ok ? {} : { reason: st.reason ?? '' }),
+      },
+    };
+  });
+
+  handle('app:theme', (mode: ThemeMode) => {
+    try { mainWindow.webContents.send('evt:theme', mode); } catch { /* */ }
+  });
+
+  /* ---------------- 显示器 ---------------- */
+  handle('display:list', () => stage.listDisplays());
+
+  /* ---------------- stage ---------------- */
+  handle('stage:geometry', () => stage.getGeometry());
+
+  handle('stage:setVideoRect', (rect: DipRect) => {
+    // 防呆：宽高必须为正，否则 mpv 会被摆成 0x0 不可见
+    if (!rect || rect.width < 2 || rect.height < 2) {
+      return fail(appError('BAD_INPUT', '视频区尺寸无效（宽高必须大于 2px）'));
+    }
+    return stage.setVideoRect(rect).then((r) => (r ? ok(r) : fail(appError('NATIVE', '摆放视频窗口失败'))));
+  });
+
+  handle('stage:setFullscreen', (on: boolean) => {
+    try {
+      const g = stage.setFullscreen(!!on);
+      return g.then(ok);
+    } catch (e) {
+      return fail(appError('NATIVE', `全屏切换失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  });
+
+  handle('stage:setEngine', async (kind) => {
+    try {
+      const got = await stage.setEngine(kind);
+      if (kind === 'mpv' && got !== 'mpv') {
+        return fail(appError('ENGINE', '播放内核没起来（mpv 启动失败）'));
+      }
+      return ok(got);
+    } catch (e) {
+      return fail(appError('ENGINE', `切换引擎失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  });
+
+  /* ---------------- mpv ---------------- */
+  handle('mpv:available', async () => {
+    if (!existsSync(mpvExePath)) {
+      return { ok: false, exe: mpvExePath, version: '', reason: `找不到 mpv.exe：${mpvExePath}` };
+    }
+    const r = await mpv.start();
+    return { ok: r.ok, exe: mpvExePath, version: r.version, ...(r.reason ? { reason: r.reason } : {}) };
+  });
+
+  handle('mpv:load', async (opts) => {
+    const r = await stage.play(opts);
+    if (r.ok) {
+      // 起播后立刻把层级/尺寸摆好
+      await stage.setVideoRect(stage.getGeometry().videoDip);
+    }
+    return r;
+  });
+
+  handle('mpv:stop', async () => { await mpv.stop(); });
+  handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); });
+  handle('mpv:togglePause', () => mpv.togglePause());
+  handle('mpv:seek', async (s: number) => { await mpv.seek(s); });
+  handle('mpv:setVolume', (v: Volume) => mpv.setVolume(mkVolume(Number(v))));
+  handle('mpv:setMuted', (m: boolean) => mpv.setMuted(!!m));
+  handle('mpv:setSpeed', (r: number) => mpv.setSpeed(Number(r)));
+  handle('mpv:state', () => mpv.getState());
+  handle('mpv:tracks', () => mpv.getTracks());
+  handle('mpv:setTrack', async (type: TrackType, id: number) => {
+    try { return ok(await mpv.setTrack(type, Number(id))); }
+    catch (e) { return fail(appError('ENGINE', `切换轨道失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
+  handle('mpv:addSubtitle', async (filePath: string) => {
+    try { await mpv.addSubtitle(filePath); return ok(undefined); }
+    catch (e) { return fail(appError('ENGINE', `加载字幕失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
+
+  /* ---------------- 主界面控制 ---------------- */
+  handle('ui:pickLocalVideo', async () => {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      title: '选择本地视频',
+      properties: ['openFile'],
+      filters: [
+        { name: '视频', extensions: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'm2ts', 'flv', 'wmv', 'm4v'] },
+        { name: '全部文件', extensions: ['*'] },
+      ],
+    });
+    if (r.canceled || !r.filePaths.length) return { canceled: true };
+    const p = r.filePaths[0] as string;
+    return { canceled: false, path: p, name: basename(p) };
+  });
+
+  handle('ui:openHudMenu', (req) => {
+    /**
+     * 菜单**永远画在 HUD 上**，不能画在主窗口里：
+     * mpv 是原生窗口，按 Airspace 规则永远盖在 HTML 之上，
+     * 主窗口里弹的 HTML 菜单会被视频画面整块盖住、点都点不到。
+     * 所以这里先把 HUD 浮出来（窗口态贴合视频区 / 全屏态整块屏），再把菜单请求转给它。
+     */
+    stage.setMenuOpen(true);
+    ctx.hud.send(evtName('openMenu'), req);
+    // 状态要同步过去（HUD 才刚显示，可能还没有最新进度）
+    ctx.hud.send(evtName('state'), mpv.getState());
+    void snapshotHud().then((snap) => ctx.hud.send(evtName('snapshot'), snap)).catch(() => { /* */ });
+  });
+
+  handle('ui:closeMenus', () => {
+    stage.setMenuOpen(false);
+    ctx.hud.send(evtName('closeMenu'), null);
+  });
+
+  handle('ui:fullscreenState', () => stage.getFullscreenState());
+
+  /* ---------------- HUD ---------------- */
+  handle('hud:attach', () => snapshot());
+  handle('hud:state', () => snapshot());
+  handle('hud:menuChanged', (open: boolean) => { stage.setMenuOpen(!!open); });
+
+  function snapshot(): HudSnapshot {
+    const g = stage.getGeometry();
+    const st = mpv.getState();
+    return {
+      state: st,
+      tracks: [],
+      title: mpv.getTitle(),
+      fullscreen: g.fullscreen,
+      menuOpen: stage.getFullscreenState().menuOpen,
+      rect: g.displayPhysical,
+      engine: st.ready ? 'mpv' : null,
+    };
+  }
+
+  function snapshotHud(): Promise<HudSnapshot> {
+    return mpv.getTracks().then((tracks) => ({ ...snapshot(), tracks })).catch(() => snapshot());
+  }
+
+  void snapshotHud;
+  void log;
+  void app;
+}
+
+/* ---------------- 事件推送（节流） ---------------- */
+
+/**
+ * 状态推送：4Hz。mpv 的 time-pos 事件密度很高（每帧都可能来），
+ * 直接透传会把渲染进程淹掉。
+ */
+export function startStatePump(ctx: IpcContext): () => void {
+  let last = 0;
+  const unsub = ctx.mpv.onEvent(() => {
+    const now = Date.now();
+    if (now - last < 250) return;
+    last = now;
+    pushState(ctx);
+  });
+  // 兜底：即使没有事件也每 500ms 推一次（暂停时 mpv 不发 time-pos）
+  const timer = setInterval(() => pushState(ctx), 500);
+  timer.unref?.();
+  return () => { unsub(); clearInterval(timer); };
+}
+
+/**
+ * 广播给主窗口与 HUD。
+ *
+ * HUD 是独立渲染进程，必须同时收到 —— 否则全屏时 HUD 上的进度/时间全是 0。
+ */
+function both(ctx: IpcContext, evt: string, payload: unknown): void {
+  try { ctx.mainWindow.webContents.send(evt, payload); } catch { /* 窗口关了 */ }
+  try { ctx.hud.send(evt, payload); } catch { /* */ }
+}
+
+export function pushState(ctx: IpcContext): void {
+  let s: PlaybackState;
+  try { s = ctx.mpv.getState(); } catch { return; }
+  both(ctx, evtName('state'), s);
+}
+
+export function pushFullscreen(ctx: IpcContext, hudVisible: boolean): void {
+  const st = ctx.stage.getFullscreenState();
+  both(ctx, evtName('fullscreen'), {
+    fullscreen: st.fullscreen,
+    hudVisible,
+    menuOpen: st.menuOpen,
+  });
+}
+
+export function pushHudVisible(ctx: IpcContext, visible: boolean): void {
+  both(ctx, evtName('hudVisible'), visible);
+}
+
+/** 给渲染层用的错误推送 */
+export function pushError(ctx: IpcContext, message: string): void {
+  both(ctx, evtName('error'), message);
+}
+
+void ((): Result<void> | null => null);

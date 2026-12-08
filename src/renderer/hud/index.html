@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HUD</title>
+    <style>
+      /* 透明窗口：html/body 必须完全透明，否则会有一层不透明底 */
+      html, body, #root { margin: 0; padding: 0; height: 100%; background: transparent; overflow: hidden; }
+      body { -webkit-user-select: none; user-select: none; cursor: default; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

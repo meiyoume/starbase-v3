@@ -1,0 +1,80 @@
+/**
+ * HUD 的 preload：最小权限（只给 HUD 真正要用的通道）。
+ *
+ * 同 `index.ts`：sandbox preload **不能 require 任何本地模块**（只能用 electron），
+ * 所以白名单内联成字面量。
+ */
+import { contextBridge, ipcRenderer } from 'electron';
+import type { FullscreenState, HudSnapshot } from '../shared/ipc-contract';
+import type { PlaybackState, Result, Volume } from '../shared/types';
+
+/** HUD 的最小权限白名单（内联：sandbox preload 不能 require 本地模块） */
+const ALLOWED = new Set<string>([
+  'hud:state', 'ui:fullscreenState', 'ui:closeMenus', 'ui:openHudMenu', 'hud:menuChanged',
+  'stage:setFullscreen', 'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
+  'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
+]);
+
+const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
+  if (!ALLOWED.has(channel)) return Promise.reject(new Error(`HUD 不允许调用 ${channel}`));
+  return ipcRenderer.invoke(channel, ...args) as Promise<T>;
+};
+
+const bridge = {
+  snapshot: () => call<HudSnapshot>('hud:state'),
+  fullscreen: () => call<FullscreenState>('ui:fullscreenState'),
+  setPaused: async (p: boolean) => { await call<void>('mpv:setPaused', p); },
+  togglePause: () => call<boolean>('mpv:togglePause'),
+  seek: async (s: number) => { await call<void>('mpv:seek', s); },
+  seekBy: async (d: number) => {
+    const snap = await call<HudSnapshot>('hud:state');
+    const target = Math.max(0, snap.state.positionSec + d);
+    await call<void>('mpv:seek', target);
+  },
+  setVolume: (v: Volume) => call<Volume>('mpv:setVolume', v),
+  setMuted: (m: boolean) => call<boolean>('mpv:setMuted', m),
+  setSpeed: (r: number) => call<number>('mpv:setSpeed', r),
+  setTrack: (type: 'video' | 'audio' | 'sub', id: number) => call<Result<number>>('mpv:setTrack', type, id),
+  exitFullscreen: async () => {
+    await call<unknown>('stage:setFullscreen', false);
+    return call<FullscreenState>('ui:fullscreenState');
+  },
+  openMenu: async (kind: 'speed' | 'quality' | 'audio' | 'subtitle') => {
+    await call<void>('ui:openHudMenu', { kind, anchorDip: { left: 0, top: 0, width: 0, height: 0 } });
+  },
+  closeMenus: async () => { await call<void>('ui:closeMenus'); },
+  menuChanged: async (open: boolean) => { await call<void>('hud:menuChanged', open); },
+  onState: (cb: (s: PlaybackState) => void) => {
+    const h = (_e: unknown, s: PlaybackState): void => cb(s);
+    ipcRenderer.on('evt:state', h as never);
+    return () => ipcRenderer.removeListener('evt:state', h as never);
+  },
+  onFullscreen: (cb: (f: FullscreenState) => void) => {
+    const h = (_e: unknown, f: FullscreenState): void => cb(f);
+    ipcRenderer.on('evt:fullscreen', h as never);
+    return () => ipcRenderer.removeListener('evt:fullscreen', h as never);
+  },
+  onHudVisible: (cb: (v: boolean) => void) => {
+    const h = (_e: unknown, v: boolean): void => cb(v);
+    ipcRenderer.on('evt:hudVisible', h as never);
+    return () => ipcRenderer.removeListener('evt:hudVisible', h as never);
+  },
+  /** 主窗口控制条点了菜单按钮 → HUD 在这里弹菜单 */
+  onOpenMenu: (cb: (r: { kind: 'speed' | 'quality' | 'audio' | 'subtitle' }) => void) => {
+    const h = (_e: unknown, r: { kind: 'speed' | 'quality' | 'audio' | 'subtitle' }): void => cb(r);
+    ipcRenderer.on('evt:openMenu', h as never);
+    return () => ipcRenderer.removeListener('evt:openMenu', h as never);
+  },
+  onCloseMenu: (cb: () => void) => {
+    const h = (): void => cb();
+    ipcRenderer.on('evt:closeMenu', h as never);
+    return () => ipcRenderer.removeListener('evt:closeMenu', h as never);
+  },
+  onSnapshot: (cb: (s: HudSnapshot) => void) => {
+    const h = (_e: unknown, s: HudSnapshot): void => cb(s);
+    ipcRenderer.on('evt:snapshot', h as never);
+    return () => ipcRenderer.removeListener('evt:snapshot', h as never);
+  },
+};
+
+contextBridge.exposeInMainWorld('hud', bridge);

@@ -1,0 +1,652 @@
+/**
+ * **原生 Win32 窗口控制（koffi 直调，零 PowerShell）**。
+ *
+ * 为什么不再用 PowerShell：
+ * 旧项目为了 `SetWindowPos` / 读窗口方块，起了一个**常驻 powershell.exe** 客户端。
+ * 代价是：每次定位 7~51ms（进程间 IPC + 字符串协议）、启动期进程风暴、
+ * 打包后还要保证 .ps1 能读到（asar 里读不到，得内联成模板串）。
+ * `koffi` 是预编译好的 FFI（不需要 node-gyp / VS 编译），直接在同一进程里调 Win32，
+ * 单次定位 < 1ms，且**不产生任何子进程**（验收会断言 powershell.exe 新增数量 = 0）。
+ *
+ * ⚠ **严禁 HWND_TOPMOST(-1)**：置顶会让我们的窗口盖住用户所有其他程序。
+ * 三层窗口栈靠**属主链（owner chain）**排序，不靠 topmost。
+ * 源码里有静态守卫（单测会扫源码），出现 `HWND_TOPMOST` / `-1` 常量就红。
+ */
+import type { PhysicalRect } from '../../shared/types';
+import { physicalRect } from '../../shared/types';
+
+/* ============================================================
+   Win32 常量
+   ============================================================ */
+
+export const SW_HIDE = 0;
+export const SW_SHOWNOACTIVATE = 4;
+export const SW_SHOW = 5;
+export const SW_SHOWNA = 8;
+
+export const GWL_EXSTYLE = -20;
+export const GWLP_HWNDPARENT = -8;
+export const GWL_STYLE = -16;
+
+export const WS_EX_TOOLWINDOW = 0x00000080;
+export const WS_EX_NOACTIVATE = 0x08000000;
+export const WS_EX_TOPMOST = 0x00000008;
+export const WS_EX_APPWINDOW = 0x00040000;
+
+export const WS_VISIBLE = 0x10000000;
+export const WS_CHILD = 0x40000000;
+export const WS_POPUP = 0x80000000;
+
+export const SWP_NOZORDER = 0x0004;
+export const SWP_NOACTIVATE = 0x0010;
+export const SWP_SHOWWINDOW = 0x0040;
+export const SWP_FRAMECHANGED = 0x0020;
+
+/** 放置窗口时的 z-order 锚点：只是"插在某窗口之后"，**不是置顶** */
+export const HWND_TOP: bigint = 0n;
+export const HWND_BOTTOM: bigint = 1n;
+
+export const DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+/** Win11 圆角偏好：2 = DWMWCP_DONOTROUND */
+export const DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+export const DWMWCP_DONOTROUND = 2;
+
+const GA_ROOT = 2;
+const GA_ROOTOWNER = 3;
+
+/* ============================================================
+   形状（koffi 的 struct 定义）
+   ============================================================ */
+
+/**
+ * Win32 RECT 的**真实布局是 `{left, top, right, bottom}`**（右下是坐标，不是宽高）。
+ *
+ * ⚠ 这里曾经把它声明成 `{left, top, width, height}` —— koffi 只是按 4 个 int32
+ * 顺序填，于是 `r.width` 实际读到的是 `right`、`r.height` 读到的是 `bottom`。
+ * 实测证据：主窗口在 (260,39)，"width" 报 2300（= right），
+ * 真实宽度 2300-260=2040 = 1360 DIP × 1.5 —— 完全对得上。
+ * 这个错误被"用同一把坏尺子来回比较"掩盖过（越比越偏却看不出）。
+ */
+interface WinRect { left: number; top: number; right: number; bottom: number }
+/** 归一化后的矩形（宽高已算好） */
+interface Rect32 { left: number; top: number; width: number; height: number }
+interface Point32 { x: number; y: number }
+
+/* ============================================================
+   koffi 绑定（延迟加载：让单测能在没有 koffi 的环境里跑纯逻辑）
+   ============================================================ */
+
+type KoffiLib = {
+  func: (name: string, ret: string, args: string[]) => (...a: unknown[]) => unknown;
+  struct: (name: string, def: Record<string, string>) => unknown;
+  types: Record<string, unknown>;
+  pointer: (target: unknown) => string;
+  /** 回调原型声明：`koffi.proto('bool Fn(void* hwnd, intptr lp)')` */
+  proto: (decl: string) => unknown;
+  /** 注册 JS 回调为原生函数指针（koffi.register 是**模块**静态方法） */
+  register: (fn: (...a: unknown[]) => unknown, protoPtr: string | unknown) => unknown;
+  unregister: (ptr: unknown) => void;
+  load: (name: string) => unknown;
+};
+
+interface NativeBindings {
+  /** koffi 模块本身（register/pointer/proto 是它的静态方法，不是库对象上的） */
+  koffi: KoffiLib;
+  user32: KoffiLib;
+  dwmapi: KoffiLib;
+  Rect: unknown;
+  Point: unknown;
+  /** EnumWindows 的回调原型（注册时要用） */
+  enumProcProto: unknown;
+  fns: {
+    /**
+     * EnumWindows 收的是**函数指针**，不能直接传 JS 函数
+     * （实测会抛 `TypeError: Cannot pass function to type void *`）。
+     * 正确姿势：`koffi.proto` 声明原型 → `koffi.register(fn, proto)` → 传给这个函数。
+     */
+    EnumWindows: (cbPtr: unknown, lparam: bigint) => boolean;
+    /** 标量出参用**单元素数组**承载（koffi 规则：struct 用对象、标量用数组） */
+    GetWindowThreadProcessId: (hwnd: bigint, out: number[]) => number;
+    IsWindowVisible: (hwnd: bigint) => boolean;
+    IsWindow: (hwnd: bigint) => boolean;
+    GetWindowLongPtrW: (hwnd: bigint, idx: number) => bigint;
+    SetWindowLongPtrW: (hwnd: bigint, idx: number, val: bigint) => bigint;
+    SetWindowPos: (hwnd: bigint, after: bigint, x: number, y: number, cx: number, cy: number, flags: number) => boolean;
+    ShowWindow: (hwnd: bigint, cmd: number) => boolean;
+    GetWindowRect: (hwnd: bigint, out: WinRect) => boolean;
+    GetClientRect: (hwnd: bigint, out: WinRect) => boolean;
+    DwmGetWindowAttribute: (hwnd: bigint, attr: number, out: unknown, size: number) => number;
+    DwmSetWindowAttribute: (hwnd: bigint, attr: number, valPtr: unknown, size: number) => number;
+    GetCursorPos: (out: Point32) => boolean;
+    GetForegroundWindow: () => bigint;
+    GetAncestor: (hwnd: bigint, flags: number) => bigint;
+    ClientToScreen: (hwnd: bigint, out: Point32) => boolean;
+    /** 入参是 POINT 结构（按值传），所以调用时传 `{ x, y }` 对象 */
+    WindowFromPoint: (pt: Point32) => bigint;
+    SetProcessDpiAwarenessContext: (ctx: number) => boolean;
+    PostMessageW: (hwnd: bigint, msg: number, w: number, l: number) => boolean;
+  };
+}
+
+let cached: NativeBindings | null = null;
+let initError: string | null = null;
+
+/** koffi 已注册类型缓存（同进程内 struct/proto 名字只能注册一次） */
+interface KoffiRegistry {
+  Rect?: unknown;
+  Point?: unknown;
+  EnumProc?: unknown;
+}
+const REGISTRY_KEY = Symbol.for('starbase.v3.koffi.registry');
+function koffiRegistry(): KoffiRegistry {
+  const g = globalThis as unknown as Record<symbol, KoffiRegistry | undefined>;
+  let r = g[REGISTRY_KEY];
+  if (!r) { r = {}; g[REGISTRY_KEY] = r; }
+  return r;
+}
+
+/**
+ * 初始化 koffi 绑定 + 开启 Per-Monitor V2 DPI 感知。
+ *
+ * `SetProcessDpiAwarenessContext(-4)` 必须在**创建任何窗口之前**调用，
+ * 否则 Windows 会按 96 DPI 缩放我们的窗口，物理像素换算全错。
+ * 返回值：成功 true；失败会记下原因（`nativeStatus()` 可读）。
+ */
+export function initNative(): boolean {
+  if (cached) return true;
+  /* eslint-disable @typescript-eslint/no-var-requires */
+  let koffi: KoffiLib;
+  try {
+    // koffi 是原生模块：打包时已 asarUnpack，asar 内 require 会自动解析到 unpacked
+    koffi = require('koffi') as KoffiLib;
+  } catch (e) {
+    initError = `加载 koffi 失败：${e instanceof Error ? e.message : String(e)}`;
+    return false;
+  }
+
+  try {
+    /**
+     * **struct / proto 名字在同进程内只能注册一次**。
+     * 实测：`initNative()` 被调两次（模块被 require 两次、或先失败重试）
+     * 会抛 `Duplicate type name 'SBX_RECT'`，而且**整条原生链路就废了**
+     * （表现为 `[main] 原生模块不可用`，HUD 拿不到 HWND）。
+     * koffi 没有"查重/复用"的 API，所以自己缓存一份已注册的表。
+     */
+    const registry = koffiRegistry();
+    /**
+     * ⚠ **`SBX_RECT` 按 Win32 的 RECT 布局声明 `{left, top, right, bottom}`**。
+     * 早期版本写成 `{left, top, width, height}` —— koffi 不管字段名，只按顺序塞 4 个 int32，
+     * 结果 `width` 字段里装的是 `right`、`height` 里装的是 `bottom`，
+     * 所有几何虚胖一圈（主窗口 260..2300 被读成 width=2300 而不是 2040）。
+     * 更糟的是"自己和自己比"永远自洽，看不出错。
+     */
+    const Rect = registry.Rect ?? (registry.Rect = koffi.struct('SBX_RECT', {
+      left: 'int32', top: 'int32', right: 'int32', bottom: 'int32',
+    }));
+    const Point = registry.Point ?? (registry.Point = koffi.struct('SBX_POINT', {
+      x: 'int32', y: 'int32',
+    }));
+    /**
+     * ⚠ **不能写 `String(koffi.types['intptr'])`** —— 它返回的是一个**类型对象**
+     * （{name:'intptr_t', primitive:'Int64', size:8,...}），String() 会得到
+     * "[object Object]"，koffi.func() 解析参数数组时抛 `Invalid array length`，
+     * 而 initNative() 的 catch 把整条原生链路标成不可用 —— 看起来像"koffi 坏了"。
+     * 直接用字符串 'intptr'（koffi 认这个内建名）。
+     */
+    const intPtr: string = 'intptr';
+
+    const user32 = koffi.load('user32.dll') as KoffiLib;
+    const dwmapi = koffi.load('dwmapi.dll') as KoffiLib;
+
+    /**
+     * ⚠ **koffi 输出参数必须用 `'_Out_ X*'` 声明**。
+     *
+     * 实测对照（tools/_smoke-outparam.cjs）：
+     *   · `koffi.pointer(Point)`  → {"x":0,"y":0}  ← 未初始化，静默错
+     *   · `'P2*'` 裸指针          → {"x":0,"y":0}  ← 同上
+     *   · `'_Out_ P2*'`           → {"x":939,"y":505} ✓ 正确回填
+     * 这条错了 `GetCursorPos()` 永远返回左上角 → HUD 的"鼠标移动唤醒"彻底不工作，
+     * 而且**没有任何报错**。所有带 struct 输出的 Win32 调用都必须用 `_Out_`。
+     */
+    /**
+     * EnumWindows 需要 `koffi.proto` + `koffi.register`（见下方 findWindowsByPid）。
+     * 直接传 JS 函数会 `TypeError: Cannot pass function to type void *`。
+     */
+    const EnumProc = registry.EnumProc ?? (registry.EnumProc = koffi.proto('bool SBX_EnumProc(void* hwnd, intptr lparam)'));
+
+    const fns: NativeBindings['fns'] = {
+      EnumWindows: user32.func('EnumWindows', 'bool', [koffi.pointer(EnumProc), 'intptr']) as unknown as NativeBindings['fns']['EnumWindows'],
+      GetWindowThreadProcessId: user32.func('GetWindowThreadProcessId', 'uint32', ['void*', '_Out_ uint32*']) as unknown as NativeBindings['fns']['GetWindowThreadProcessId'],
+      IsWindowVisible: user32.func('IsWindowVisible', 'bool', ['void*']) as unknown as NativeBindings['fns']['IsWindowVisible'],
+      IsWindow: user32.func('IsWindow', 'bool', ['void*']) as unknown as NativeBindings['fns']['IsWindow'],
+      GetWindowLongPtrW: user32.func('GetWindowLongPtrW', intPtr, ['void*', 'int']) as unknown as NativeBindings['fns']['GetWindowLongPtrW'],
+      SetWindowLongPtrW: user32.func('SetWindowLongPtrW', intPtr, ['void*', 'int', 'intptr']) as unknown as NativeBindings['fns']['SetWindowLongPtrW'],
+      SetWindowPos: user32.func('SetWindowPos', 'bool', ['void*', 'void*', 'int', 'int', 'int', 'int', 'uint32']) as unknown as NativeBindings['fns']['SetWindowPos'],
+      ShowWindow: user32.func('ShowWindow', 'bool', ['void*', 'int']) as unknown as NativeBindings['fns']['ShowWindow'],
+      GetWindowRect: user32.func('GetWindowRect', 'bool', ['void*', '_Out_ SBX_RECT*']) as unknown as NativeBindings['fns']['GetWindowRect'],
+      GetClientRect: user32.func('GetClientRect', 'bool', ['void*', '_Out_ SBX_RECT*']) as unknown as NativeBindings['fns']['GetClientRect'],
+      DwmGetWindowAttribute: dwmapi.func('DwmGetWindowAttribute', 'int32', ['void*', 'uint32', '_Out_ SBX_RECT*', 'uint32']) as unknown as NativeBindings['fns']['DwmGetWindowAttribute'],
+      DwmSetWindowAttribute: dwmapi.func('DwmSetWindowAttribute', 'int32', ['void*', 'uint32', 'void*', 'uint32']) as unknown as NativeBindings['fns']['DwmSetWindowAttribute'],
+      GetCursorPos: user32.func('GetCursorPos', 'bool', ['_Out_ SBX_POINT*']) as unknown as NativeBindings['fns']['GetCursorPos'],
+      GetForegroundWindow: user32.func('GetForegroundWindow', 'void*', []) as unknown as NativeBindings['fns']['GetForegroundWindow'],
+      GetAncestor: user32.func('GetAncestor', 'void*', ['void*', 'uint32']) as unknown as NativeBindings['fns']['GetAncestor'],
+      ClientToScreen: user32.func('ClientToScreen', 'bool', ['void*', '_Out_ SBX_POINT*']) as unknown as NativeBindings['fns']['ClientToScreen'],
+      // WindowFromPoint(POINT) —— POINT 是 8 字节结构按值传；用 SBX_POINT 声明
+      WindowFromPoint: user32.func('WindowFromPoint', 'void*', ['SBX_POINT']) as unknown as NativeBindings['fns']['WindowFromPoint'],
+      SetProcessDpiAwarenessContext: user32.func('SetProcessDpiAwarenessContext', 'bool', ['intptr']) as unknown as NativeBindings['fns']['SetProcessDpiAwarenessContext'],
+      PostMessageW: user32.func('PostMessageW', 'bool', ['void*', 'uint32', 'intptr', 'intptr']) as unknown as NativeBindings['fns']['PostMessageW'],
+    };
+
+    // Per-Monitor V2 = -4。必须在建窗口前调用。
+    try { fns.SetProcessDpiAwarenessContext(-4); } catch { /* 已设置过会失败，忽略 */ }
+
+    /**
+     * ⚠ `koffi.register` / `koffi.pointer` / `koffi.proto` 是**koffi 模块的静态方法**，
+     * `koffi.load()` 返回的库对象上**没有**它们。
+     * 之前写成 `n.user32.register(...)` → 抛 TypeError → 被 catch 静默吞掉
+     * → `findWindowsByPid` 永远返回空 → mpv 窗口永远找不到（而日志里什么都没有）。
+     * 正确做法：把 koffi 模块本身也存进 cached。
+     */
+    cached = { koffi, user32, dwmapi, Rect, Point, enumProcProto: EnumProc, fns };
+    initError = null;
+    return true;
+  } catch (e) {
+    initError = `绑定 Win32 失败：${e instanceof Error ? e.message : String(e)}`;
+    return false;
+  }
+}
+
+export function nativeStatus(): { ok: boolean; reason?: string } {
+  if (cached) return { ok: true };
+  return initError ? { ok: false, reason: initError } : { ok: false, reason: '未初始化' };
+}
+
+function need(): NativeBindings {
+  if (!cached) {
+    if (!initNative()) throw new Error(initError ?? '原生模块不可用');
+  }
+  return cached as NativeBindings;
+}
+
+/* ============================================================
+   HWND 包装
+   ============================================================ */
+
+const HWND_TYPE = 'void*';
+
+function asHwnd(v: unknown): bigint {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') return BigInt(Math.trunc(v));
+  if (v === null || v === undefined) return 0n;
+  return BigInt(v as never);
+}
+
+/* ============================================================
+   查询
+   ============================================================ */
+
+/**
+ * 枚举 pid 的顶层窗口。
+ *
+ * `visibleOnly`（默认 true）：只要可见的 —— 找 mpv 视频窗口用这个口径，
+ * 因为隐藏的窗口不该被当成画面。
+ *
+ * 但 **HUD 刚创建时是 `show:false`（隐藏）**，必须用 `visibleOnly=false`
+ * 才能枚举到它并提前配好样式/属主；否则会一直找不到 HUD 的 HWND
+ * （实测：默认口径下只拿到 1 个窗口，HUD 那个被 IsWindowVisible 滤掉了）。
+ */
+export function findWindowsByPid(pid: number, opts: { visibleOnly?: boolean } = {}): bigint[] {
+  const visibleOnly = opts.visibleOnly !== false;
+  const n = need();
+  const out: bigint[] = [];
+  let hwnds: bigint[] = [];
+
+  // koffi.register 的回调：返回值会被当 BOOL 用
+  const cb = (hwnd: unknown): boolean => {
+    try {
+      // koffi 给 void* 是 null 或外部指针对象；能 stringify 出数值就用
+      const h = toBigInt(hwnd);
+      if (h !== 0n) hwnds.push(h);
+    } catch { /* 单个窗口出错不影响枚举 */ }
+    return true;
+  };
+
+  let ptr: unknown = null;
+  try {
+    ptr = n.koffi.register(cb, n.koffi.pointer(n.enumProcProto));
+    const ok = n.fns.EnumWindows(ptr, 0n);
+    if (!ok) {
+      // EnumWindows 返回 false 通常是回调中途出错；已收集到的仍然可用
+    }
+  } catch (e) {
+    initError = `EnumWindows 失败：${e instanceof Error ? e.message : String(e)}`;
+  } finally {
+    if (ptr) { try { n.koffi.unregister(ptr); } catch { /* */ } }
+  }
+
+  for (const h of hwnds) {
+    try {
+      if (visibleOnly && !n.fns.IsWindowVisible(h)) continue;
+      // **标量出参必须传数组**（实测：传 {value:0} 抛
+      // `Unexpected Object value, expected uint32_t *`，
+      // 导致 findWindowsByPid 永远返回空 → mpv 窗口永远找不到）
+      const holder: number[] = [0];
+      n.fns.GetWindowThreadProcessId(h, holder);
+      if (holder[0] === pid) out.push(h);
+    } catch { /* */ }
+  }
+  return out;
+}
+
+/** void* 句柄 → bigint（koffi 可能给 null / number / bigint / 外部指针对象） */
+function toBigInt(v: unknown): bigint {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') return BigInt(Math.trunc(v));
+  if (v === null || v === undefined) return 0n;
+  if (typeof v === 'string') { try { return BigInt(v); } catch { return 0n; } }
+  const anyV = v as { address?: unknown };
+  if (anyV.address !== undefined) return toBigInt(anyV.address);
+  return 0n;
+}
+
+/** 在 pid 的窗口里挑最像视频窗口的那个（面积最大 + 可见） */
+export function findWindowByPid(pid: number): bigint | null {
+  const list = findWindowsByPid(pid);
+  if (!list.length) return null;
+  let best: bigint | null = null;
+  let bestArea = -1;
+  for (const h of list) {
+    const r = getWindowRectRaw(h);
+    const area = r ? Math.abs(r.width * r.height) : 0;
+    if (area > bestArea) { bestArea = area; best = h; }
+  }
+  return best;
+}
+
+export function isWindow(hwnd: bigint): boolean {
+  try { return !!need().fns.IsWindow(hwnd); } catch { return false; }
+}
+
+export function isWindowVisible(hwnd: bigint): boolean {
+  try { return !!need().fns.IsWindowVisible(hwnd); } catch { return false; }
+}
+
+export function getExStyle(hwnd: bigint): number {
+  try { return Number(need().fns.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)); } catch { return 0; }
+}
+
+export function getOwner(hwnd: bigint): bigint {
+  try { return asHwnd(need().fns.GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT)); } catch { return 0n; }
+}
+
+export function getRootOwner(hwnd: bigint): bigint {
+  try { return asHwnd(need().fns.GetAncestor(hwnd, GA_ROOTOWNER)); } catch { return 0n; }
+}
+
+export function getRoot(hwnd: bigint): bigint {
+  try { return asHwnd(need().fns.GetAncestor(hwnd, GA_ROOT)); } catch { return 0n; }
+}
+
+export function getForegroundWindow(): bigint {
+  try { return asHwnd(need().fns.GetForegroundWindow()); } catch { return 0n; }
+}
+
+export function getCursorPos(): { x: number; y: number } {
+  try {
+    const p: Point32 = { x: 0, y: 0 };
+    need().fns.GetCursorPos(p);
+    return { x: Number(p.x) || 0, y: Number(p.y) || 0 };
+  } catch { return { x: 0, y: 0 }; }
+}
+
+/**
+ * 读窗口矩形（`GetWindowRect` → 归一化成 left/top/width/height）。
+ *
+ * ⚠ **必须按 `{left,top,right,bottom}` 收**，Win32 的 RECT 没有 width/height 字段。
+ * 曾经按 `{left,top,width,height}` 声明，结果 width 里装的是 right、height 里装的是 bottom，
+ * 于是所有几何都虚胖一圈，而"自己和自己比"却看不出问题。
+ */
+function getWindowRectRaw(hwnd: bigint): Rect32 | null {
+  try {
+    const r: WinRect = { left: 0, top: 0, right: 0, bottom: 0 };
+    if (!need().fns.GetWindowRect(hwnd, r)) return null;
+    return { left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top };
+  } catch { return null; }
+}
+
+/** 读客户区矩形（`GetClientRect` 的 left/top 恒为 0，只有宽高有意义） */
+function getClientRectRaw(hwnd: bigint): Rect32 | null {
+  try {
+    const r: WinRect = { left: 0, top: 0, right: 0, bottom: 0 };
+    if (!need().fns.GetClientRect(hwnd, r)) return null;
+    return { left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top };
+  } catch { return null; }
+}
+
+/**
+ * 读窗口的**可见边界**。
+ *
+ * 口径说明（实测很重要）：返回值是 **`GetWindowRect`（窗口矩形，屏幕物理坐标）**，
+ * 也就是"这个窗口在屏幕上占的那块"。
+ *
+ * ⚠ **不要拿它去和 `SetWindowPos` 的入参直接比大小** —— 在 Electron 的
+ * `frame:false` 窗口上实测：`SetWindowPos(40,40,520,320)` 之后
+ * `GetWindowRect = 560x360`、`GetClientRect = 520x320`。
+ * 也就是说 Chromium 会把 `SetWindowPos` 的尺寸当**客户区**处理，
+ * 外面再加一圈不可见的 resize border，于是窗口矩形比你请求的大。
+ * （`tools/_diag-thickframe.cjs` 有完整对照；去掉 WS_THICKFRAME 也改不了。）
+ *
+ * 所以：
+ *  · **mpv / 第三方窗口**：`SetWindowPos` 设的就是窗口矩形，这里读到的和入参一致。
+ *  · **Electron 自己的窗口**：想对齐"窗口矩形"就要用 `placeWindow(..., { asClientArea: false })`
+ *    走两轮差值补偿；想对齐"可绘制内容区"就用 `{ asClientArea: true }`（一轮就够）。
+ */
+export function getVisibleBounds(hwnd: bigint): PhysicalRect | null {
+  /**
+   * **以 `GetWindowRect` 为准**。实测（1240x760 无边框窗 @1.5x）：
+   *   GetWindowRect → 2040 x 1290（= 1360x860 DIP × 1.5，真正的窗口占位）
+   * DWM extended frame bounds 在无边框窗上会多算一圈阴影，不能用。
+   * 只有 GetWindowRect 和 SetWindowPos 是同一把尺子。
+   */
+  const raw = getWindowRectRaw(hwnd);
+  if (raw) return physicalRect(raw.left, raw.top, raw.width, raw.height);
+  try {
+    const n = need();
+    const r: WinRect = { left: 0, top: 0, right: 0, bottom: 0 };
+    const hr = n.fns.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, r as unknown, 16);
+    if (hr === 0 && (r.right || r.bottom)) {
+      return physicalRect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+  } catch { /* 忽略 */ }
+  return null;
+}
+
+/**
+ * 读窗口的**客户区**矩形（屏幕上可绘制区域）。
+ *
+ * 位置 = 客户区原点转屏幕坐标（`ClientToScreen(0,0)`），不是窗口左上角：
+ * 有边框的窗口两者差一圈标题栏/边框。无边框 Electron 窗口两者重合。
+ */
+export function getClientBounds(hwnd: bigint): PhysicalRect | null {
+  const n = need();
+  const cli = getClientRectRaw(hwnd);
+  if (!cli) {
+    const win = getWindowRectRaw(hwnd);
+    return win ? physicalRect(win.left, win.top, win.width, win.height) : null;
+  }
+  // 客户区原点 → 屏幕坐标
+  let ox = 0, oy = 0;
+  try {
+    const pt: Point32 = { x: 0, y: 0 };
+    if (n.fns.ClientToScreen(hwnd, pt)) { ox = pt.x; oy = pt.y; }
+    else {
+      const win = getWindowRectRaw(hwnd);
+      if (win) { ox = win.left; oy = win.top; }
+    }
+  } catch {
+    const win = getWindowRectRaw(hwnd);
+    if (win) { ox = win.left; oy = win.top; }
+  }
+  return physicalRect(ox, oy, cli.width, cli.height);
+}
+
+/* ============================================================
+   修改
+   ============================================================ */
+
+/**
+ * 把窗口变成"视频层"：不进任务栏/Alt+Tab、不抢焦点、Win11 不要圆角。
+ * `WS_EX_TOOLWINDOW` 从任务栏移除，`WS_EX_NOACTIVATE` 保证点击不夺焦点。
+ */
+export function configureVideoWindow(hwnd: bigint): boolean {
+  const n = need();
+  try {
+    const cur = getExStyle(hwnd);
+    const next = (cur | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW;
+    if (next !== cur) n.fns.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, BigInt(next));
+    // Win11 圆角：2 = 不要圆角
+    try {
+      const pref = Buffer.alloc(4);
+      pref.writeInt32LE(DWMWCP_DONOTROUND, 0);
+      n.fns.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, pref, 4);
+    } catch { /* 老系统没有这个属性 */ }
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * 绑定属主链：`SetWindowLongPtrW(child, GWLP_HWNDPARENT, owner)`。
+ *
+ * 效果：owned window 永远浮在 owner 之上、随 owner 一起最小化/沉底、
+ * 并且**不出现在 Alt+Tab**（配合 TOOLWINDOW）。
+ * 这是三层窗口栈排序的**唯一**手段 —— 绝不用 `HWND_TOPMOST`。
+ */
+export function setOwner(childHwnd: bigint, ownerHwnd: bigint): boolean {
+  try {
+    need().fns.SetWindowLongPtrW(childHwnd, GWLP_HWNDPARENT, ownerHwnd);
+    return true;
+  } catch { return false; }
+}
+
+export function showWindow(hwnd: bigint, cmd: number): boolean {
+  try { return !!need().fns.ShowWindow(hwnd, cmd); } catch { return false; }
+}
+
+export function setWindowVisible(hwnd: bigint, visible: boolean): boolean {
+  return showWindow(hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+}
+
+export interface PlaceOptions {
+  /**
+   * 把 rect 当成**客户区（可绘制区域）**来对齐。
+   *
+   * - `true`（Electron 自己的窗口用）：`SetWindowPos` 的尺寸会被 Chromium 当客户区，
+   *   外面自动加一圈不可见边框，所以**一轮就 0px 命中**（实测 GetClientRect == 请求值）。
+   * - `false`（默认，mpv 等第三方窗口用）：`SetWindowPos` 设的就是窗口矩形，
+   *   需要两轮差值补偿把 DWM/边框偏移修平。
+   */
+  readonly asClientArea?: boolean;
+}
+
+/**
+ * 把窗口摆到指定**物理像素**矩形，做到 0px 误差。
+ *
+ * 两种口径（实测依据见 `getVisibleBounds` 的注释与 tools/_diag-thickframe.cjs）：
+ *  · `asClientArea: true` —— 对齐"能画的区域"。Electron frame:false 窗口上
+ *    `SetWindowPos(520x320)` 之后 `GetClientRect` 正好 520x320，**一轮精确命中**。
+ *  · `asClientArea: false`（默认）—— 对齐"窗口在屏幕上的占位"。用两轮差值补偿。
+ *
+ * 绝不做"N 轮迭代逼近"：差值恒定会让迭代变成正反馈（实测把窗口越拉越大）。
+ */
+export function placeWindow(
+  hwnd: bigint,
+  rect: PhysicalRect,
+  insertAfterHwnd?: bigint,
+  opts: PlaceOptions = {},
+): PhysicalRect | null {
+  const n = need();
+  const flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+  const after: bigint = insertAfterHwnd ?? HWND_TOP;
+  const measure = opts.asClientArea === true
+    ? (h: bigint) => getClientBounds(h)
+    : (h: bigint) => getVisibleBounds(h);
+
+  // 第一轮：按目标直接设
+  if (!n.fns.SetWindowPos(hwnd, after, rect.x, rect.y, rect.width, rect.height, flags)) return null;
+  const first = measure(hwnd);
+  if (!first) return null;
+
+  // 精确命中就收工
+  const dx = rect.x - first.x;
+  const dy = rect.y - first.y;
+  const dw = rect.width - first.width;
+  const dh = rect.height - first.height;
+  if (dx === 0 && dy === 0 && dw === 0 && dh === 0) return first;
+
+  // 一轮差值补偿（以"当前窗口矩形"为基准，避免累加）
+  const cur = getWindowRectRaw(hwnd);
+  if (!cur) return first;
+  const tx = cur.left + dx;
+  const ty = cur.top + dy;
+  const tw = cur.width + dw;
+  const th = cur.height + dh;
+
+  if (!n.fns.SetWindowPos(hwnd, after, tx, ty, tw, th, flags)) return first;
+  const second = measure(hwnd);
+  return second ?? first;
+}
+
+/** 窗口是否"在 Alt+Tab 里"（用于验收：视频层应该在 TOOLWINDOW 且不在任务栏） */
+export function hasExStyle(hwnd: bigint, flag: number): boolean {
+  return (getExStyle(hwnd) & flag) !== 0;
+}
+
+/**
+ * 某个**屏幕坐标**上的像素属于哪个窗口（顶层的）。
+ *
+ * 验收用：截屏前必须核对"这块像素真是本应用的"，否则会截到旁边的浏览器
+ * 还判通过（v2.2.1 就这样假绿过一次）。
+ *
+ * 注意用 `GetAncestor(GA_ROOT)`：`WindowFromPoint` 可能返回子窗口，
+ * 我们要的是顶层（属主链判断都基于顶层）。
+ */
+export function windowFromPointRoot(x: number, y: number): { hwnd: bigint; pid: number } | null {
+  const n = need();
+  try {
+    const h = n.fns.WindowFromPoint({ x: Math.round(x), y: Math.round(y) });
+    if (!h || h === 0n) return null;
+    const root = n.fns.GetAncestor(h, GA_ROOT) || h;
+    const holder: number[] = [0];
+    n.fns.GetWindowThreadProcessId(root, holder);
+    return { hwnd: root, pid: holder[0] ?? -1 };
+  } catch {
+    return null;
+  }
+}
+
+/** 便捷：给一个 hwnd 打描述（诊断/验收输出用） */
+export function describeWindow(hwnd: bigint): {
+  hwnd: string;
+  visible: boolean;
+  exStyle: number;
+  topmost: boolean;
+  toolwindow: boolean;
+  noactivate: boolean;
+  owner: string;
+  bounds: PhysicalRect | null;
+} {
+  const ex = getExStyle(hwnd);
+  return {
+    hwnd: String(hwnd),
+    visible: isWindowVisible(hwnd),
+    exStyle: ex,
+    topmost: (ex & WS_EX_TOPMOST) !== 0,
+    toolwindow: (ex & WS_EX_TOOLWINDOW) !== 0,
+    noactivate: (ex & WS_EX_NOACTIVATE) !== 0,
+    owner: String(getOwner(hwnd)),
+    bounds: getVisibleBounds(hwnd),
+  };
+}
+
+/** 内部：给单测/验收暴露 HWND 类型串（避免重复声明） */
+export const __hwndType = HWND_TYPE;

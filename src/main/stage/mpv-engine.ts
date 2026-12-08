@@ -1,0 +1,730 @@
+/**
+ * **mpv 播放内核**（命名管道 JSON IPC）。
+ *
+ * 关键技术点（都来自旧项目真机实测）：
+ *  · **不用 `--wid` 内嵌**：mpv 内嵌到 Electron 窗口里会与 Chromium 合成器抢渲染，
+ *    全屏/缩放时必然撕裂或黑屏。做法是让 mpv 开**自己的顶层窗口**，
+ *    再用 koffi 把它摆到视频区上、并把 owner 绑到主窗口（见 stage-coordinator）。
+ *  · **NDJSON 半包/粘包**：mpv 一次性可能吐多行、也可能吐半行。必须有行缓冲。
+ *  · **`observe_property` 必须用整数 id**：mpv 允许字符串属性名，但回复里
+ *    `data` 字段只带 id，用字符串就没法把事件对回属性名。
+ *  · **每次起播强制重设 referrer / user-agent / http-header-fields**：
+ *    mpv 进程长驻，上一部片的头会留到下一部 → 莫名其妙的 403。
+ *  · **音量/静音每次起播都重设**：上一台被静音过，`mute=true` 会一直留着。
+ *  · **IPC 方向必须是 "mpv 当服务端、我们连过去"**（实测决定，见 createPipeServer 注释）：
+ *    反过来（我们 listen、mpv 连）会 `[ipc] Couldn't create first pipe instance:
+ *    拒绝访问 (0x80070005)` —— Node 建的管道默认只给创建者完全控制权，
+ *    mpv 作为客户端拿不到写权限，直接连不上，表现为"mpv 起了但 IPC 超时"。
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createConnection, type Socket } from 'node:net';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type {
+  LoadOptions, LoadResult, MediaTrack, PlaybackState, TrackType, Volume,
+} from '../../shared/types';
+import { volume as mkVolume } from '../../shared/types';
+
+/* ============================================================
+   类型
+   ============================================================ */
+
+export interface MpvEngineOptions {
+  /** mpv.exe 绝对路径 */
+  readonly exePath: string;
+  /** 工作目录（放 input.conf / 日志），默认 exe 同级 */
+  readonly workDir?: string;
+  /** 轮询/命令超时 */
+  readonly commandTimeoutMs?: number;
+  readonly log?: (msg: string) => void;
+}
+
+interface Pending {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer: NodeJS.Timeout;
+  /** 期望的 request_id → mpv 回复里带回来 */
+  requestId: number;
+}
+
+export type MpvEvent =
+  | { kind: 'property'; name: string; value: unknown }
+  | { kind: 'playback-restart' }
+  | { kind: 'file-loaded' }
+  | { kind: 'end-file'; reason: string }
+  | { kind: 'script-message'; args: string[] }
+  | { kind: 'shutdown' };
+
+export type MpvEventListener = (e: MpvEvent) => void;
+
+/** observe_property 的属性名（整数 id 的映射表） */
+const OBSERVED_PROPS = [
+  'pause',
+  'time-pos',
+  'duration',
+  'volume',
+  'mute',
+  'speed',
+  'width',
+  'height',
+  'idle-active',
+  'path',
+] as const;
+
+type ObservedProp = typeof OBSERVED_PROPS[number];
+
+/* ============================================================
+   NDJSON 行缓冲（纯函数，单测直接覆盖）
+   ============================================================ */
+
+/**
+ * 把陆续到达的 chunk 切成完整行。
+ *
+ * mpv 的输出既可能**一次给好几行**（粘包），也可能**一行分两次到**（半包），
+ * 还可能一行超长。这个类只负责切行，解析交给调用方。
+ */
+export class NdjsonLineBuffer {
+  private buf = '';
+
+  /** 喂一段数据，返回本次切出的完整行（不含换行符，已 trim） */
+  push(chunk: string): string[] {
+    this.buf += chunk;
+    const out: string[] = [];
+    let idx = this.buf.indexOf('\n');
+    while (idx >= 0) {
+      const line = this.buf.slice(0, idx).replace(/\r$/, '');
+      this.buf = this.buf.slice(idx + 1);
+      if (line.trim()) out.push(line);
+      idx = this.buf.indexOf('\n');
+    }
+    // 防御：万一对端不给换行，缓冲别无限涨
+    if (this.buf.length > 4 * 1024 * 1024) this.buf = '';
+    return out;
+  }
+
+  /** 还剩多少没成行（诊断用） */
+  pending(): string {
+    return this.buf;
+  }
+
+  reset(): void {
+    this.buf = '';
+  }
+}
+
+/* ============================================================
+   请求头清洗（纯函数，单测覆盖）
+   ============================================================ */
+
+/**
+ * 拆 mpv 的请求头：
+ *  · `referrer` / `user-agent` 走**原生属性**（本机 mpv winbuild 上
+ *    `http-header-fields` 里的 Referer 不生效，实测 curl 403）
+ *  · 其余走 `http-header-fields`（**字符串数组**形态，数组不按逗号切，
+ *    所以 `Cookie: a=1,b=2` 能原样发出去）
+ *  · 含 `\r` / `\n` / `\0` 的头一律丢弃（防注入把一条命令拆成两条）
+ */
+export function splitHeaders(input: Readonly<Record<string, string>> | undefined): {
+  referrer: string;
+  userAgent: string;
+  headerFields: string[];
+  dropped: string[];
+} {
+  const referrer = '';
+  const userAgent = '';
+  const headerFields: string[] = [];
+  const dropped: string[] = [];
+  let ref = referrer;
+  let ua = userAgent;
+  if (!input) return { referrer: ref, userAgent: ua, headerFields, dropped };
+
+  for (const [rawK, rawV] of Object.entries(input)) {
+    const k = String(rawK ?? '');
+    const v = String(rawV ?? '');
+    if (!k) { dropped.push(`${k}: ${v}`); continue; }
+    if (/[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) { dropped.push(`${k}: ${v}`); continue; }
+    const lk = k.toLowerCase();
+    if (lk === 'referer' || lk === 'referrer') { ref = v; continue; }
+    if (lk === 'user-agent') { ua = v; continue; }
+    headerFields.push(`${k}: ${v}`);
+  }
+  return { referrer: ref, userAgent: ua, headerFields, dropped };
+}
+
+/** 音量 0~100（整数）→ mpv 的 0~100。**唯一的单位转换点在图外**。 */
+export function toMpvVolume(v: Volume | number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 100;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+/* ============================================================
+   引擎
+   ============================================================ */
+
+export class MpvEngine {
+  /**
+   * **必须显式声明 `kind`**。
+   *
+   * `MediaEngine` 接口要求 `readonly kind: EngineKind`，而 StageCoordinator 用
+   * `this.active?.kind ?? null` 判断"引擎切成功没有"。
+   * 少这个字段 → `kind` 是 undefined → setEngine 返回 null → 上层判定"启动失败"，
+   * 但 mpv 进程实际上好着呢（状态机与真实进程脱节，排查时极具误导性）。
+   */
+  readonly kind = 'mpv' as const;
+
+  private proc: ChildProcess | null = null;
+  private sock: Socket | null = null;
+  private pipePath = '';
+  private readonly lines = new NdjsonLineBuffer();
+  private readonly pendingById = new Map<number, Pending>();
+  private readonly propNames = new Map<number, ObservedProp>();
+  private readonly listeners = new Set<MpvEventListener>();
+  private nextRequestId = 1;
+  private nextPropId = 1;
+  private disposed = false;
+  private ready = false;
+  private readonly opts: MpvEngineOptions;
+  private readonly log: (msg: string) => void;
+
+  /** 当前播放状态（由 mpv 事件增量维护，供 UI 高频读） */
+  private state: PlaybackState = {
+    playing: false,
+    paused: false,
+    positionSec: 0,
+    durationSec: 0,
+    volume: mkVolume(100),
+    muted: false,
+    speed: 1,
+    width: 0,
+    height: 0,
+    ready: false,
+  };
+
+  private tracksCache: MediaTrack[] = [];
+  private titleCache = '';
+
+  constructor(opts: MpvEngineOptions) {
+    this.opts = opts;
+    this.log = opts.log ?? (() => { /* silent */ });
+  }
+
+  getState(): PlaybackState {
+    return { ...this.state };
+  }
+
+  getTitle(): string {
+    return this.titleCache;
+  }
+
+  isReady(): boolean {
+    return this.ready && !!this.sock && !this.sock.destroyed;
+  }
+
+  /** mpv 主窗口 HWND（由上层用 findWindowByPid 拿，这里只给 pid） */
+  getPid(): number | null {
+    return this.proc?.pid ?? null;
+  }
+
+  onEvent(fn: MpvEventListener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  /* ---------------- 生命周期 ---------------- */
+
+  async start(): Promise<{ ok: boolean; version: string; reason?: string }> {
+    if (this.isReady()) return { ok: true, version: await this.version() };
+    if (!existsSync(this.opts.exePath)) {
+      return { ok: false, version: '', reason: `找不到 mpv.exe：${this.opts.exePath}` };
+    }
+
+    const workDir = this.opts.workDir ?? join(this.opts.exePath, '..');
+    try { mkdirSync(workDir, { recursive: true }); } catch { /* 已存在 */ }
+
+    // ---- input.conf：把窗口上的鼠标动作发回主进程 ----
+    // 单击 = 暂停/播放，双击 = 全屏，滚轮 = 音量。
+    // `script-message` 会以 `script-message` 事件回到我们的 IPC 里。
+    const inputConf = [
+      'MBTN_LEFT script-message sbx-left-click',
+      'MBTN_LEFT_DBL script-message sbx-dbl-click',
+      'WHEEL_UP script-message sbx-wheel-up',
+      'WHEEL_DOWN script-message sbx-wheel-down',
+    ].join('\n');
+    const inputPath = join(workDir, 'input.conf');
+    try { writeFileSync(inputPath, inputConf, 'utf8'); } catch { /* 只读目录也别炸 */ }
+
+    // ---- 命名管道 ----
+    /**
+     * **方向：mpv 当服务端，我们当客户端。**
+     *
+     * 反过来的做法（我们 `net.createServer().listen(pipe)`，让 mpv 去连）
+     * 在这台机器上实测必然失败：
+     *   mpv 报 `[ipc] Couldn't create first pipe instance: 拒绝访问 (0x80070005)`
+     * 因为 Node 创建的命名管道默认只给创建者（我们的进程/用户 SID）完全控制权，
+     * mpv 客户端打开时缺少 `FILE_GENERIC_WRITE`。
+     * 而 `--input-ipc-server` 让 mpv 自己建管道、我们 `createConnection` 连过去，
+     * 实测一次性成功（能收发命令和 property 事件）。
+     */
+    this.pipePath = `\\\\.\\pipe\\starbase-v3-mpv-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    // ---- 启动参数（不传 --wid）----
+    const args = [
+      '--idle=yes',
+      '--no-border',
+      '--no-window-dragging',
+      '--no-osd-bar',
+      '--osc=no',
+      '--hwdec=auto-safe',
+      '--cache=yes',
+      '--demuxer-max-bytes=64MiB',
+      '--keep-open=yes',
+      '--input-conf=' + inputPath,
+      '--input-ipc-server=' + this.pipePath,
+      '--no-config',
+      '--force-window=yes',
+      '--title=星幕影院 V3',
+    ];
+
+    const proc = spawn(this.opts.exePath, args, {
+      cwd: workDir,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: false,
+    });
+    this.proc = proc;
+    this.disposed = false;
+
+    proc.stderr?.on('data', (b: Buffer) => {
+      const s = b.toString('utf8').trim();
+      if (s) this.log('[mpv] ' + s.split('\n').slice(-1)[0]);
+    });
+    proc.on('exit', () => {
+      this.ready = false;
+      this.sock?.destroy();
+      this.sock = null;
+      this.emit({ kind: 'shutdown' });
+    });
+
+    // ---- 连上 mpv 建的管道（它建好需要一小会儿）----
+    const connected = await this.connectWithRetry(6000);
+    if (!connected) {
+      await this.killHard();
+      return { ok: false, version: '', reason: 'mpv 起了但 IPC 管道没连上（超时 6 秒）' };
+    }
+
+    await this.observeAll();
+    await this.setVolume(mkVolume(100));
+    await this.setMuted(false);
+    this.ready = true;
+    const v = await this.version();
+    return { ok: true, version: v };
+  }
+
+  /** 不再需要自建管道服务（方向反转的原因见 start() 里那段注释） */
+  private createPipeServer(_path: string): boolean {
+    void _path;
+    return false;
+  }
+
+  /**
+   * 反复尝试连到 mpv 的命名管道，直到超时。
+   * mpv 从 spawn 到把管道建好有几十毫秒到几百毫秒的延迟，必须重试。
+   */
+  private async connectWithRetry(totalMs: number): Promise<boolean> {
+    const deadline = Date.now() + totalMs;
+    let lastErr = '';
+    while (Date.now() < deadline) {
+      const ok = await new Promise<boolean>((resolve) => {
+        const s = createConnection(this.pipePath);
+        s.setEncoding('utf8');
+        s.once('connect', () => {
+          this.sock = s;
+          s.on('data', (c: string) => this.onData(c));
+          s.on('error', () => { /* 对端断开 */ });
+          s.on('close', () => { this.ready = false; });
+          resolve(true);
+        });
+        s.once('error', (e) => { lastErr = e.message; try { s.destroy(); } catch { /* */ } resolve(false); });
+      });
+      if (ok) return true;
+      await sleep(60);
+    }
+    if (lastErr) this.log('[mpv pipe] 最后错误: ' + lastErr);
+    return false;
+  }
+
+  /** 备用路径：某些 mpv 构建要求我们当客户端去连 */
+  async connectAsClient(path: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      const s = createConnection(path);
+      s.setEncoding('utf8');
+      s.on('connect', () => {
+        this.sock = s;
+        s.on('data', (c: string) => this.onData(c));
+        resolve(true);
+      });
+      s.on('error', () => resolve(false));
+    });
+  }
+
+  /* ---------------- IPC 协议 ---------------- */
+
+  private onData(chunk: string): void {
+    for (const line of this.lines.push(chunk)) {
+      let msg: Record<string, unknown>;
+      try { msg = JSON.parse(line) as Record<string, unknown>; }
+      catch { this.log('[mpv] 非法 JSON 行: ' + line.slice(0, 120)); continue; }
+      this.dispatch(msg);
+    }
+  }
+
+  private dispatch(msg: Record<string, unknown>): void {
+    const event = typeof msg.event === 'string' ? msg.event : '';
+
+    // ---- 命令回复（带 request_id）----
+    if (typeof msg.request_id === 'number') {
+      const id = msg.request_id;
+      const p = this.pendingById.get(id);
+      if (p) {
+        this.pendingById.delete(id);
+        clearTimeout(p.timer);
+        const err = typeof msg.error === 'string' ? msg.error : 'success';
+        if (err && err !== 'success') p.reject(new Error(err));
+        else p.resolve(msg.data);
+      }
+      // reply 也可能同时是事件（不会），这里直接返回
+      if (!event) return;
+    }
+
+    switch (event) {
+      case 'property-change': {
+        const id = Number(msg.id);
+        const name = this.propNames.get(id);
+        if (!name) return;
+        const value = msg.data;
+        this.applyProperty(name, value);
+        this.emit({ kind: 'property', name, value });
+        return;
+      }
+      case 'playback-restart':
+        this.state = { ...this.state, playing: true };
+        this.emit({ kind: 'playback-restart' });
+        return;
+      case 'file-loaded':
+        void this.refreshTracks();
+        this.emit({ kind: 'file-loaded' });
+        return;
+      case 'end-file':
+        this.state = { ...this.state, playing: false, paused: false };
+        this.emit({ kind: 'end-file', reason: String(msg.reason ?? '') });
+        return;
+      case 'client-message':
+      case 'script-message': {
+        const args = Array.isArray(msg.args) ? msg.args.map((x) => String(x)) : [];
+        this.emit({ kind: 'script-message', args });
+        return;
+      }
+      case 'shutdown':
+        this.emit({ kind: 'shutdown' });
+        return;
+      default:
+        return;
+    }
+  }
+
+  private applyProperty(name: ObservedProp, value: unknown): void {
+    switch (name) {
+      case 'pause': this.state = { ...this.state, paused: value === true }; break;
+      case 'time-pos': this.state = { ...this.state, positionSec: num(value) }; break;
+      case 'duration': this.state = { ...this.state, durationSec: num(value) }; break;
+      case 'volume': this.state = { ...this.state, volume: mkVolume(num(value)) }; break;
+      case 'mute': this.state = { ...this.state, muted: value === true }; break;
+      case 'speed': this.state = { ...this.state, speed: num(value) || 1 }; break;
+      case 'width': this.state = { ...this.state, width: num(value) }; break;
+      case 'height': this.state = { ...this.state, height: num(value) }; break;
+      case 'idle-active': this.state = { ...this.state, ready: value !== true }; break;
+      case 'path': this.titleCache = String(value ?? ''); break;
+      default: break;
+    }
+  }
+
+  private async observeAll(): Promise<void> {
+    for (const name of OBSERVED_PROPS) {
+      const id = this.nextPropId++;
+      this.propNames.set(id, name);
+      try {
+        await this.command(['observe_property', id, name]);
+      } catch (e) {
+        this.log(`[mpv] observe ${name} 失败: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** 发一条命令并等 reply */
+  private command(cmd: unknown[]): Promise<unknown> {
+    if (!this.sock || this.sock.destroyed) return Promise.reject(new Error('mpv IPC 未连接'));
+    const requestId = this.nextRequestId++;
+    const payload = JSON.stringify({ command: cmd, request_id: requestId }) + '\n';
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingById.delete(requestId);
+        reject(new Error(`mpv 命令超时：${String(cmd[0])}`));
+      }, this.opts.commandTimeoutMs ?? 8000);
+      this.pendingById.set(requestId, { resolve, reject, timer, requestId });
+      try {
+        this.sock?.write(payload);
+      } catch (e) {
+        clearTimeout(timer);
+        this.pendingById.delete(requestId);
+        reject(e as Error);
+      }
+    });
+  }
+
+  private setProp(name: string, value: unknown): Promise<unknown> {
+    return this.command(['set_property', name, value]);
+  }
+
+  private getProp(name: string): Promise<unknown> {
+    return this.command(['get_property', name]);
+  }
+
+  async version(): Promise<string> {
+    try { return String(await this.getProp('mpv-version') ?? ''); } catch { return ''; }
+  }
+
+  /* ---------------- 播放控制 ---------------- */
+
+  /**
+   * 起播。
+   *
+   * **每次都必须重设** referrer / user-agent / http-header-fields / volume / mute ——
+   * mpv 是长驻进程，上一部片的请求头与静音状态会污染这一部。
+   */
+  async load(opts: LoadOptions): Promise<LoadResult> {
+    if (!this.isReady()) {
+      const s = await this.start();
+      if (!s.ok) return { ok: false, error: s.reason ?? 'mpv 起不来' };
+    }
+    const url = String(opts.url ?? '').trim();
+    if (!url) return { ok: false, error: '没有播放地址' };
+    if (!/^(https?:|file:)\/\//i.test(url)) return { ok: false, error: `不支持的地址：${url.slice(0, 60)}` };
+
+    const { referrer, userAgent, headerFields, dropped } = splitHeaders(opts.headers);
+    if (dropped.length) this.log(`[mpv] 丢弃 ${dropped.length} 个非法请求头`);
+
+    try {
+      // 先清空再设，避免上一部片的头残留
+      await this.setProp('http-header-fields', headerFields);
+      await this.setProp('referrer', opts.referrer ?? referrer ?? '');
+      await this.setProp('user-agent', opts.userAgent ?? userAgent ?? '');
+
+      // 缓存策略
+      if (opts.isLive) {
+        await this.setProp('cache-pause', 'yes');
+        await this.setProp('demuxer-readahead-secs', 20);
+      } else {
+        await this.setProp('cache-pause', 'no');
+      }
+
+      // **音量/静音重置**（volume 是 0~100，mpv 原生单位）
+      await this.setProp('volume', toMpvVolume(this.state.volume));
+      await this.setProp('mute', this.state.muted);
+
+      const cmd: unknown[] = ['loadfile', url, 'replace'];
+      await this.command(cmd);
+
+      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0 };
+      this.titleCache = url;
+
+      if (opts.startSec && opts.startSec > 0) {
+        await sleep(220);
+        try { await this.seek(opts.startSec); } catch { /* 直播不支持 seek */ }
+      }
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: `mpv 起播失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0 };
+    try { await this.command(['stop']); } catch { /* 已停 */ }
+  }
+
+  async setPaused(paused: boolean): Promise<void> {
+    await this.setProp('pause', !!paused);
+    this.state = { ...this.state, paused: !!paused };
+  }
+
+  async togglePause(): Promise<boolean> {
+    const next = !this.state.paused;
+    await this.setPaused(next);
+    return next;
+  }
+
+  async seek(sec: number): Promise<void> {
+    const n = Number(sec);
+    if (!Number.isFinite(n)) return;
+    await this.command(['seek', n, 'absolute']);
+    this.state = { ...this.state, positionSec: Math.max(0, n) };
+  }
+
+  async seekBy(deltaSec: number): Promise<void> {
+    const d = Number(deltaSec);
+    if (!Number.isFinite(d)) return;
+    const target = Math.max(0, this.state.positionSec + d);
+    await this.seek(target);
+  }
+
+  /** 音量：入参/出参都是 0~100 整数（品牌类型 Volume） */
+  async setVolume(v: Volume): Promise<Volume> {
+    const n = toMpvVolume(v);
+    await this.setProp('volume', n);
+    this.state = { ...this.state, volume: mkVolume(n) };
+    return mkVolume(n);
+  }
+
+  async setMuted(muted: boolean): Promise<boolean> {
+    await this.setProp('mute', !!muted);
+    this.state = { ...this.state, muted: !!muted };
+    return !!muted;
+  }
+
+  async setSpeed(rate: number): Promise<number> {
+    const r = Math.max(0.1, Math.min(5, Number(rate) || 1));
+    await this.setProp('speed', r);
+    this.state = { ...this.state, speed: r };
+    return r;
+  }
+
+  /* ---------------- 轨道 ---------------- */
+
+  async getTracks(): Promise<MediaTrack[]> {
+    await this.refreshTracks();
+    return this.tracksCache.slice();
+  }
+
+  private async refreshTracks(): Promise<void> {
+    try {
+      const raw = await this.getProp('track-list');
+      const list = Array.isArray(raw) ? raw : [];
+      const out: MediaTrack[] = [];
+      for (const t of list) {
+        const o = t as Record<string, unknown>;
+        const type = String(o.type ?? '') as TrackType | '';
+        if (type !== 'video' && type !== 'audio' && type !== 'sub') continue;
+        const h = num(o['demux-h']);
+        const w = num(o['demux-w']);
+        out.push({
+          id: num(o.id),
+          type,
+          title: String(o.title ?? ''),
+          lang: String(o.lang ?? ''),
+          width: w,
+          height: h,
+          bitrate: num(o['demux-bitrate']),
+          codec: String(o.codec ?? ''),
+          selected: o.selected === true,
+          external: o.external === true,
+        });
+      }
+      // 视频轨按分辨率降序（画质菜单直接按顺序列，最高的在最前）
+      const order: Record<TrackType, number> = { video: 0, audio: 1, sub: 2 };
+      out.sort((a, b) => {
+        if (order[a.type] !== order[b.type]) return order[a.type] - order[b.type];
+        if (a.type === 'video') return b.height - a.height;
+        return a.id - b.id;
+      });
+      this.tracksCache = out;
+    } catch {
+      this.tracksCache = [];
+    }
+  }
+
+  /**
+   * 切换轨道。
+   * `type='sub'` 且 `id=0` 表示关闭字幕；`-1` 也是"关"。
+   */
+  async setTrack(type: TrackType, id: number): Promise<number> {
+    const key = type === 'video' ? 'vid' : type === 'audio' ? 'aid' : 'sid';
+    const target = Number.isFinite(id) ? Math.trunc(id) : 0;
+    await this.setProp(key, target);
+    await this.refreshTracks();
+    return target;
+  }
+
+  async addSubtitle(filePath: string): Promise<void> {
+    const p = String(filePath ?? '');
+    if (!p) throw new Error('没有字幕文件路径');
+    await this.command(['sub-add', p, 'select']);
+    await this.refreshTracks();
+  }
+
+  /* ---------------- 关闭 ---------------- */
+
+  /**
+   * 关闭：`quit` → 等 600ms → `kill` → `taskkill /F /T`。
+   * 目标是**退出后 mpv.exe 残留数 = 0**（验收会数进程表）。
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    const proc = this.proc;
+    const pid = proc?.pid ?? null;
+    this.proc = null;
+    this.ready = false;
+
+    if (this.sock) {
+      try { this.sock.write(JSON.stringify({ command: ['quit'] }) + '\n'); } catch { /* */ }
+    }
+    await sleep(600);
+
+    if (proc && !proc.killed) {
+      try { proc.kill(); } catch { /* */ }
+    }
+    if (pid !== null) {
+      // Windows 上再兜一层（子进程树）
+      await new Promise<void>((resolve) => {
+        try {
+          const ps = spawn('taskkill', ['/F', '/T', '/PID', String(pid)], { windowsHide: true });
+          ps.on('exit', () => resolve());
+          ps.on('error', () => resolve());
+          setTimeout(resolve, 1500);
+        } catch { resolve(); }
+      });
+    }
+
+    try { this.sock?.destroy(); } catch { /* */ }
+    this.sock = null;
+    this.lines.reset();
+    for (const [, p] of this.pendingById) { clearTimeout(p.timer); p.reject(new Error('mpv 已关闭')); }
+    this.pendingById.clear();
+  }
+
+  private async killHard(): Promise<void> {
+    try { this.proc?.kill(); } catch { /* */ }
+    try { this.sock?.destroy(); } catch { /* */ }
+    this.sock = null;
+    await sleep(150);
+  }
+
+  private emit(e: MpvEvent): void {
+    for (const fn of this.listeners) {
+      try { fn(e); } catch { /* 监听者出错不影响引擎 */ }
+    }
+  }
+}
+
+/* ============================================================
+   工具
+   ============================================================ */
+
+function num(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}

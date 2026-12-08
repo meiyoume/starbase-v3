@@ -1,0 +1,114 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   基础
+   ============================================================ */
+:root {
+  color-scheme: light;
+  --bg: #f6f7fa;
+  --surface: #ffffff;
+  --line: #e6e9f0;
+  --ink: #141922;
+  --ink-soft: #5a6473;
+  --ink-mute: #8b95a5;
+  --brand: #2563eb;
+  --brand-soft: #dbe6ff;
+  --shadow-1: 0 1px 2px rgba(20, 25, 34, .06), 0 8px 24px rgba(20, 25, 34, .06);
+}
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0e1116;
+  --surface: #171b22;
+  --line: #262c37;
+  --ink: #e8ecf3;
+  --ink-soft: #a3adbd;
+  --ink-mute: #6f7a8a;
+  --brand: #5b8cff;
+  --brand-soft: #1e2a44;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .4), 0 8px 24px rgba(0, 0, 0, .3);
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root { height: 100%; margin: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 滚动条（浅色细条，不抢眼） */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: rgba(120, 130, 145, .35); border-radius: 99px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: rgba(120, 130, 145, .55); background-clip: padding-box; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ============================================================
+   组件类
+   ============================================================ */
+@layer components {
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow-1);
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, transform 90ms ease;
+  }
+  .btn:hover { background: color-mix(in srgb, var(--surface) 88%, var(--ink) 12%); }
+  .btn:active { transform: scale(.985); }
+
+  .btn-primary {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: #fff;
+  }
+  .btn-primary:hover { background: color-mix(in srgb, var(--brand) 88%, #000 12%); }
+
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: 10px;
+    color: var(--ink-soft);
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .nav-item:hover { background: rgba(120, 130, 145, .1); color: var(--ink); }
+  .nav-item[data-active='true'] { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+
+  .muted { color: var(--ink-mute); }
+}
+
+/* 视频舞台：mpv 是独立原生窗口，这里只留一块**黑色占位区** */
+.stage-surface {
+  position: relative;
+  background: #000;
+  border-radius: 0;
+  overflow: hidden;
+}
+
+/* 全屏时主窗口的所有常驻栏一律隐藏（真 100% 画面） */
+body[data-fullscreen='1'] .app-chrome { display: none !important; }

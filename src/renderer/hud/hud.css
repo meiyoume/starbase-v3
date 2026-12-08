@@ -1,0 +1,156 @@
+/* HUD = 透明浮层：只能有局部半透明条，绝不能铺满不透明底色 */
+html, body, #root {
+  margin: 0; padding: 0; height: 100%; width: 100%;
+  background: transparent !important;
+  overflow: hidden;
+}
+
+body {
+  font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, 'Segoe UI', sans-serif;
+  color: #eef2f8;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 顶部片名条 + 底部控制条：都是"局部"半透明，其余区域完全透明 */
+.hud-top,
+.hud-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.hud-top {
+  top: 0;
+  padding: 14px 22px 26px;
+  background: linear-gradient(to bottom, rgba(8, 10, 14, .78), rgba(8, 10, 14, 0));
+}
+
+.hud-bottom {
+  bottom: 0;
+  padding: 22px 18px 10px;
+  background: linear-gradient(to top, rgba(8, 10, 14, .86), rgba(8, 10, 14, .55) 60%, rgba(8, 10, 14, 0));
+}
+
+/* 底部控制条本体：磨砂暗色 */
+.hud-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 8px;
+  border-radius: 12px;
+  background: rgba(18, 21, 27, .72);
+  border: 1px solid rgba(255, 255, 255, .09);
+  backdrop-filter: blur(14px) saturate(1.2);
+}
+
+.hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #dbe2ec;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
+}
+.hud-btn:hover { background: rgba(255, 255, 255, .1); color: #fff; }
+.hud-btn:active { transform: scale(.97); }
+.hud-btn[data-on='true'] { background: rgba(255, 255, 255, .16); color: #fff; }
+
+/* 细进度条 */
+.hud-progress {
+  position: relative;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, .2);
+  cursor: pointer;
+  transition: height 140ms ease;
+}
+.hud-progress:hover { height: 5px; }
+.hud-progress__fill {
+  position: absolute; inset: 0 auto 0 0;
+  border-radius: 99px;
+  background: #6f9bff;
+}
+.hud-progress__dot {
+  position: absolute; top: 50%;
+  width: 10px; height: 10px; margin-left: -5px;
+  border-radius: 50%;
+  background: #fff;
+  transform: translateY(-50%);
+  box-shadow: 0 0 0 3px rgba(111, 155, 255, .35);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.hud-progress:hover .hud-progress__dot { opacity: 1; }
+
+.hud-time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #a9b4c4;
+  min-width: 96px;
+  text-align: center;
+}
+
+.hud-vol {
+  width: 88px;
+  accent-color: #6f9bff;
+}
+
+/* 菜单：贴在按钮上方浮出，绝不铺满整屏 */
+.hud-menu {
+  position: absolute;
+  bottom: 84px;
+  min-width: 168px;
+  padding: 6px;
+  border-radius: 12px;
+  background: rgba(20, 24, 31, .92);
+  border: 1px solid rgba(255, 255, 255, .1);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+}
+
+.hud-menu__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #dfe6f0;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.hud-menu__item:hover { background: rgba(255, 255, 255, .1); }
+.hud-menu__item[data-checked='true'] { color: #9dbcff; }
+.hud-menu__item:disabled { color: #6b7484; cursor: default; }
+
+.hud-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #eef2f8;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .6);
+}
+.hud-sub { font-size: 12px; color: #97a3b4; }
+.hud-tag {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .12);
+  font-size: 11px;
+  line-height: 20px;
+  color: #c8d3e2;
+}

@@ -1,0 +1,29 @@
+# ---- 构建产物 / 依赖 ----
+node_modules/
+dist/
+release/
+dist-*/
+out/
+
+# ---- 运行时二进制（只存在于构建机，绝不进 git）----
+assets/mpv/
+# 验收/测试用的 ffmpeg（77MB，从旧工程的 tools/_ff 只读复制而来）
+tools/_ff/
+
+# ---- 凭证（DPAPI 加密后落在 userData，这里再兜一层）----
+*.cookie.enc
+credentials*.json
+quark-temp-manifest.json
+
+# ---- 截图与日志 ----
+shots/
+*.log
+_tmp/
+.tmp/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tsbuildinfo

@@ -1,0 +1,86 @@
+/**
+ * **强类型 preload 桥**。
+ *
+ * ⚠⚠ **sandbox: true 的 preload 里只能 `require('electron')`**。
+ * 实测（本轮真机启动）：
+ *   · `require('../shared/ipc-contract')` → `module not found: ../shared/ipc-contract`
+ *   · `require('./contract-copy')`（**同目录**）→ `module not found: ./contract-copy`
+ * 也就是说**除了 electron 内置模块，任何 require 都会失败**，而且失败得很安静
+ * （preload 整个不生效 → 渲染层 `window.star` undefined → 界面报"IPC 桥未注入"）。
+ *
+ * 所以白名单必须**内联成字面量**。一致性由单测保证：
+ * tests/ipc-contract.test.ts 会把这里的数组与 src/shared/ipc-contract.ts 逐项比对。
+ */
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { IpcArgs, IpcChannel, IpcEventName, IpcEvents, IpcRet } from '../shared/ipc-contract';
+
+/* eslint-disable @typescript-eslint/no-unused-vars */
+
+/** 与 src/shared/ipc-contract.ts 的 IPC_CHANNELS **逐项一致**（单测校验） */
+const CHANNELS: readonly string[] = [
+  'app:info',
+  'app:theme',
+  'display:list',
+  'stage:geometry',
+  'stage:setVideoRect',
+  'stage:setFullscreen',
+  'stage:setEngine',
+  'mpv:available',
+  'mpv:load',
+  'mpv:stop',
+  'mpv:setPaused',
+  'mpv:togglePause',
+  'mpv:seek',
+  'mpv:setVolume',
+  'mpv:setMuted',
+  'mpv:setSpeed',
+  'mpv:state',
+  'mpv:tracks',
+  'mpv:setTrack',
+  'mpv:addSubtitle',
+  'ui:pickLocalVideo',
+  'ui:openHudMenu',
+  'ui:closeMenus',
+  'ui:fullscreenState',
+  'hud:attach',
+  'hud:state',
+  'hud:menuChanged',
+];
+
+/** 与 IPC_EVENTS 逐项一致（单测校验） */
+const EVENTS: readonly string[] = [
+  'evt:state', 'evt:fullscreen', 'evt:hudVisible',
+  'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error',
+];
+
+const CHANNEL_SET = new Set(CHANNELS);
+const EVENT_SET = new Set(EVENTS);
+
+const bridge = {
+  invoke<C extends IpcChannel>(channel: C, ...args: IpcArgs<C>): Promise<IpcRet<C>> {
+    if (!CHANNEL_SET.has(channel)) {
+      return Promise.reject(new Error(`未知 IPC 通道：${String(channel)}`));
+    }
+    return ipcRenderer.invoke(channel, ...args) as Promise<IpcRet<C>>;
+  },
+
+  on<E extends IpcEventName>(event: E, cb: (payload: IpcEvents[E]) => void): () => void {
+    if (!EVENT_SET.has(event)) return () => { /* 无操作 */ };
+    const handler = (_e: unknown, payload: IpcEvents[E]): void => cb(payload);
+    ipcRenderer.on(event, handler as never);
+    return () => ipcRenderer.removeListener(event, handler as never);
+  },
+
+  /**
+   * 拖入文件的**真实磁盘路径**。
+   *
+   * Electron 32+ 移除了 `File.path`（实测 `'path' in new File()` === false），
+   * 必须走 `webUtils.getPathForFile(file)`。渲染进程拿不到 webUtils（它只在 preload 里），
+   * 所以在这里转一道 —— 少了这一步，拖拽播放会永远提示"拿不到路径"。
+   */
+  pathForFile(file: File): string {
+    try { return webUtils.getPathForFile(file) || ''; } catch { return ''; }
+  },
+};
+
+contextBridge.exposeInMainWorld('star', bridge);
