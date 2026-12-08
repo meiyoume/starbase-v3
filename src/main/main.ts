@@ -17,6 +17,8 @@ import { OFFLINE_ENV_KEY } from '../shared/constants';
 import { MpvEngine } from './stage/mpv-engine';
 import { HudWindow, readHwndFromBuffer } from './stage/hud-window';
 import { StageCoordinator } from './stage/stage-coordinator';
+import { EmbedEngine } from './cctv/embed-engine';
+import { LiveService } from './cctv/live-service';
 import { initNative, nativeStatus } from './win32/native-window';
 import { RateLimitedHttpClient, isLoopback } from './net/http-client';
 import { QuarkService } from './quark/service';
@@ -130,6 +132,39 @@ function testLoginUrl(): { loginUrl?: string } {
   }
 }
 
+/**
+ * **仅离线验收用**：央视登录页 / 频道页指向本地 mock。
+ *
+ * 同样的两道锁（`STARBASE_OFFLINE=1` + 回环地址），生产永远走 `tv.cctv.com`。
+ *
+ * · `STARBASE_CCTV_LOGIN_URL`：登录窗加载的页面
+ * · `STARBASE_CCTV_LIVE_URL`：频道页模板，必须含 `{slug}`
+ */
+function testCctvUrls(): { loginUrl?: string; liveTemplate?: string } {
+  if (process.env[OFFLINE_ENV_KEY] !== '1') return {};
+  const out: { loginUrl?: string; liveTemplate?: string } = {};
+  for (const [key, env] of [
+    ['loginUrl', 'STARBASE_CCTV_LOGIN_URL'],
+    ['liveTemplate', 'STARBASE_CCTV_LIVE_URL'],
+  ] as const) {
+    const raw = process.env[env];
+    if (!raw) continue;
+    try {
+      // 模板里有 `{slug}`，换成占位值再解析
+      const u = new URL(raw.replace('{slug}', 'cctv1'));
+      if (!isLoopback(u.hostname)) {
+        console.error(`[main] 忽略非回环的央视测试地址（${env}）：` + u.hostname);
+        continue;
+      }
+      out[key] = raw;
+      console.log(`[main] 央视 ${key} 已指向本地测试页：${raw}`);
+    } catch {
+      console.error(`[main] 央视 ${env} 格式不对，已忽略`);
+    }
+  }
+  return out;
+}
+
 /* ============================================================
    窗口与协调器
    ============================================================ */
@@ -137,6 +172,7 @@ let mainWindow: BrowserWindow | null = null;
 let stage: StageCoordinator | null = null;
 let ctx: IpcContext | null = null;
 let quark: QuarkService | null = null;
+let live: LiveService | null = null;
 const hud = new HudWindow({ rendererDir: RENDERER_DIR, log: logLine });
 const mpv = new MpvEngine({
   exePath: MPV_EXE,
@@ -152,6 +188,14 @@ function logLine(msg: string): void {
    */
   if (IS_DEV || process.env['STARBASE_LOG'] === '1') console.log(msg);
 }
+
+/**
+ * **仅自动化验收用**：全程不显示任何窗口（`STARBASE_HIDE_WINDOWS=1`）。
+ *
+ * 验收红线要求"零弹窗、零抢焦点"，所以主窗口 / HUD / 央视登录窗都不许 show。
+ * 渲染照样跑（`webContents.capturePage()` 仍能拿到画面），只是不上屏、不抢焦点。
+ */
+const HIDE_WINDOWS = process.env['STARBASE_HIDE_WINDOWS'] === '1';
 
 async function createMainWindow(): Promise<BrowserWindow> {
   const win = new BrowserWindow({
@@ -173,7 +217,7 @@ async function createMainWindow(): Promise<BrowserWindow> {
     },
   });
 
-  win.once('ready-to-show', () => win.show());
+  if (!HIDE_WINDOWS) win.once('ready-to-show', () => win.show());
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) void shell.openExternal(url);
@@ -230,6 +274,27 @@ app.whenReady().then(async () => {
     mainWindow,
     mpv,
     hud,
+    /**
+     * **央视内嵌引擎**（阶段 3）。
+     *
+     * 它是主窗口的子 `WebContentsView` —— 没有独立 HWND，所以：
+     *  · 天然在 HUD 之下（HUD 是 mainHwnd 的 owned window）；
+     *  · 全屏时铺满主窗口内容区就是铺满整屏。
+     *
+     * `isolatorScriptPath` 必须在打包后也能找到：`dist/main/../cctv/page-isolator.js`
+     * = `dist/cctv/page-isolator.js`（tsconfig.isolator.json 的输出位置）。
+     */
+    embed: new EmbedEngine({
+      mainWindow,
+      log: logLine,
+      onKey: (input) => { stage?.handleKey(input); },
+      /** 隔离统计回填给 LiveService（诊断/验收用） */
+      onReady: (info) => {
+        live?.noteIsolateStats({
+          hiddenSiblings: 0, hiddenOverlays: info.hiddenOverlays, hasVideo: info.hasVideo,
+        });
+      },
+    }),
     log: logLine,
     onState: () => { /* 由 startStatePump 统一节流推送 */ },
     onFullscreen: (f, hudVisible) => {
@@ -263,12 +328,42 @@ app.whenReady().then(async () => {
     console.error('[main] 夸克服务初始化失败: ' + (e instanceof Error ? e.message : String(e)));
   }
 
+  /**
+   * 直播服务（阶段 3）：**必须在 registerIpc 之前建好**。
+   *
+   * 它内部会装上 `persist:cctv-auth` 的网络层拦截，并重解析用户的自定义源。
+   * 内嵌引擎从 stage 里取（同实例），保证"互斥"这件事只有一份状态机。
+   */
+  const embedEngine = stage.embedEngine() as EmbedEngine | undefined;
+  if (embedEngine) {
+    try {
+      const cctvUrls = testCctvUrls();
+      live = new LiveService({
+        userDataDir: app.getPath('userData'),
+        stage,
+        mpv,
+        embed: embedEngine,
+        mainWindow,
+        ...(cctvUrls.loginUrl ? { loginUrl: cctvUrls.loginUrl } : {}),
+        ...(cctvUrls.liveTemplate
+          ? { liveUrlFor: (slug: string) => cctvUrls.liveTemplate!.replace('{slug}', slug) }
+          : {}),
+        ...(HIDE_WINDOWS ? { hideWindows: true } : {}),
+        log: logLine,
+      });
+      live.start();
+    } catch (e) {
+      console.error('[main] 直播服务初始化失败: ' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
   const ipcCtx: IpcContext = {
     mainWindow,
     mpv,
     stage,
     hud,
     ...(quark ? { quark } : {}),
+    ...(live ? { live } : {}),
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,

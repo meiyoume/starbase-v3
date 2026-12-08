@@ -1050,6 +1050,17 @@ let appProc = null;
       ok('手动清理云端返回成功', !!(cr && cr.ok), cr ? JSON.stringify(cr.data || cr).slice(0, 140) : '');
     }
 
+    /**
+     * 失败时把**为什么**打到报告里（只说"超时"没法定位）。
+     * 顺手把上游状态打出来：如果 inflight > 0，说明清理请求是被 mpv 的预读
+     * 占着并发槽给堵住的 —— 那才是真正的原因。
+     */
+    if (!cr || !cr.ok || (cr.data && cr.data.deleted === 0)) {
+      const diag = await cli.eval("window.star.invoke('quark:cacheStats')", true, 15000).catch(() => null);
+      const logTail = logAll().split('\n').filter((l) => /\[cloud\]/.test(l)).slice(-4).join(' ‖ ');
+      console.log('    诊断：upstream=' + JSON.stringify(diag) + '\n    云日志：' + logTail);
+    }
+
     const deleted = api.deletedFids.slice();
     ok('云端确实发生了删除（不是空跑）', deleted.length > 0, `${deleted.length} 个 fid`);
     const foreign = deleted.filter((f) => !f.startsWith('cf-'));

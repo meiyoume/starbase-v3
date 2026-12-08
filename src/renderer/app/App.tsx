@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DipRect, PlaybackState, ThemeMode } from '../../shared/types';
 import { dipRect, volume as mkVolume } from '../../shared/types';
-import type { ShareEpisode } from '../../shared/ipc-contract';
+import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge, unwrap } from './bridge';
 import { Sidebar, type NavKey } from './Sidebar';
 import { PlayerStage } from './PlayerStage';
 import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
 import { QuarkPage } from './QuarkPage';
+import { LivePage } from './LivePage';
 
 export interface Toast {
   readonly id: number;
@@ -35,6 +36,8 @@ export function App(): JSX.Element {
   /** 当前播放的夸克剧集列表（本地视频时为空） */
   const [episodes, setEpisodes] = useState<readonly ShareEpisode[]>([]);
   const [epIndex, setEpIndex] = useState(0);
+  /** 当前直播（央视/卫视/自定义）；点播时 null */
+  const [liveMeta, setLiveMeta] = useState<LivePlayMeta | null>(null);
   /** 顶部全局粘贴框（任意页面可用） */
   const [globalPaste, setGlobalPaste] = useState('');
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -178,6 +181,7 @@ export function App(): JSX.Element {
     setTitle(r.title);
     setEpisodes(r.episodes);
     setEpIndex(r.index);
+    setLiveMeta(null);
     setTimeout(() => { void reportVideoRect(); }, 260);
     setTimeout(() => { void reportVideoRect(); }, 700);
   }, [reportVideoRect]);
@@ -215,14 +219,35 @@ export function App(): JSX.Element {
     }
   }, [onQuarkPlayed, pushToast]);
 
+  /**
+   * 直播起播后的回调（LivePage 调）。
+   *
+   * 与夸克的区别：直播**没有进度/时长/选集**，所以清空 `episodes`，
+   * 片名用频道名。真正的起播已经在主进程做完（`live:playChannel`）。
+   */
+  const onLivePlayed = useCallback((meta: LivePlayMeta) => {
+    setPlaying(true);
+    setLiveMeta(meta);
+    setTitle(meta.channelName);
+    setEpisodes([]);
+    setEpIndex(0);
+    setTimeout(() => { void reportVideoRect(); }, 260);
+    setTimeout(() => { void reportVideoRect(); }, 700);
+  }, [reportVideoRect]);
+
   /** 停止播放（切集/退出播放页时清本地缓存 + 云端入队） */
   const stopQuark = useCallback(async () => {
     try { await bridge().invoke('mpv:stop'); } catch { /* */ }
     try { await bridge().invoke('quark:cleanLocal'); } catch { /* */ }
+    if (liveMeta) {
+      // 直播要真的 destroy 掉内嵌视图（只 stop 会留声音和一个核的 CPU）
+      try { await bridge().invoke('live:stop'); } catch { /* */ }
+    }
     setPlaying(false);
     setEpisodes([]);
     setEpIndex(0);
-  }, []);
+    setLiveMeta(null);
+  }, [liveMeta]);
 
   /* ---------------- 拖拽视频 ---------------- */
   useEffect(() => {
@@ -336,16 +361,20 @@ export function App(): JSX.Element {
                 onToggleRight={() => setRightRailOpen((v) => !v)}
                 onExitFullscreen={() => void exitFullscreen()}
                 onToast={pushToast}
+                live={liveMeta}
+                onLiveChange={setLiveMeta}
               />
             ) : nav === 'quark' ? (
               <QuarkPage onPlayed={onQuarkPlayed} onToast={pushToast} />
+            ) : nav === 'live' ? (
+              <LivePage onPlayed={onLivePlayed} onToast={pushToast} />
             ) : (
               <Placeholder nav={nav} onOpenLocal={() => void openLocalVideo()} />
             )}
           </section>
 
-          {/* 右侧栏（选集/列表）：播放时可一键收起铺满 */}
-          {playing && rightRailOpen ? (
+          {/* 右侧栏（选集/列表）：播放时可一键收起铺满。直播没有选集，不占位 */}
+          {playing && rightRailOpen && !liveMeta ? (
             <aside className="app-chrome flex w-[300px] shrink-0 flex-col border-l p-4"
               style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
               <div className="mb-2 flex items-center justify-between">

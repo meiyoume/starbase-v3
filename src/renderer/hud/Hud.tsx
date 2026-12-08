@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
-import type { HudSnapshot, FullscreenState } from '../../shared/ipc-contract';
+import type { FullscreenState, HudSnapshot, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
 import type { MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 
@@ -17,6 +17,14 @@ interface HudBridge {
   setTrack(type: 'video' | 'audio' | 'sub', id: number): Promise<{ ok: boolean }>;
   /** 切夸克画质档（原画 / 官方转码） */
   setQuality(id: string): Promise<{ ok: boolean; error?: { message: string } }>;
+  /** 直播态（频道名/上下台/音量/画质/登录） */
+  live(): Promise<LivePlayMeta | null>;
+  stepLive(delta: number): Promise<{ ok: boolean; data?: LivePlayMeta; error?: { message: string } }>;
+  liveVolume(v: number): Promise<number>;
+  liveStop(): Promise<{ ok: boolean }>;
+  cctvLogin(): Promise<{ ok: boolean; data?: { loggedIn: boolean; nickname: string }; error?: { message: string } }>;
+  cctvQuality(id: string): Promise<{ ok: boolean; label: string; error?: string }>;
+  cctvQualities(): Promise<readonly LiveQuality[]>;
   exitFullscreen(): Promise<FullscreenState>;
   openMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void>;
   closeMenus(): Promise<void>;
@@ -45,6 +53,8 @@ export function Hud(): JSX.Element {
   const [visible, setVisible] = useState(true);
   /** 切画质失败时的白话提示（画在菜单里，不弹系统框） */
   const [qualityError, setQualityError] = useState('');
+  /** 直播态（全屏控制条用；点播时为 null） */
+  const [live, setLive] = useState<LivePlayMeta | null>(null);
   const menuAnchor = useRef<HTMLDivElement | null>(null);
 
   /* ---------------- 初始化 ---------------- */
@@ -57,6 +67,7 @@ export function Hud(): JSX.Element {
         setSnap(s);
         setState(s.state);
         setTracks(s.tracks);
+        setLive(s.live ?? null);
       } catch { /* 主进程还没就绪 */ }
     })();
     return () => { alive = false; };
@@ -78,9 +89,33 @@ export function Hud(): JSX.Element {
       setSnap(s);
       setState(s.state);
       setTracks(s.tracks);
+      setLive(s.live ?? null);
     });
     return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); };
   }, []);
+
+  /* ---------------- 直播态轮询（HUD 可见时 1.5s 一次） ----------------
+   * 为什么 HUD 自己要轮询：全屏时主窗口的 React 没有被节流但仍会渲染，
+   * 可 HUD 是**独立渲染进程**，snapshot 只在刚显示时补一次；
+   * 频道名/画质/登录态在播过程中会变（自动升档、登录成功），所以要持续取。
+   */
+  useEffect(() => {
+    if (!visible) return;
+    if (!snap?.live && live === null) {
+      // 不是直播：不需要轮询（快照里没有 live 就说明是点播/本地视频）
+      return;
+    }
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      try {
+        const m = await window.hud.live();
+        if (alive) setLive(m);
+      } catch { /* */ }
+    };
+    void tick();
+    const timer = window.setInterval(() => { void tick(); }, 1500);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [visible, snap?.live, live === null]);
 
   /* ---------------- 菜单开关要通知主进程（阻止自动隐藏） ---------------- */
   useEffect(() => {
@@ -123,6 +158,49 @@ export function Hud(): JSX.Element {
     await window.hud.setVolume(mkVolume(cur + delta));
   }, [state]);
 
+  /* ---------------- 直播动作 ---------------- */
+  const stepLive = useCallback(async (delta: number) => {
+    try {
+      const r = await window.hud.stepLive(delta);
+      if (r.ok && r.data) setLive(r.data);
+      else if (r.error) setQualityError(r.error.message);
+    } catch { /* */ }
+  }, []);
+
+  /**
+   * 登录央视。
+   *
+   * 登录成功后主进程会自动重载当前频道并升档；HUD 这边只要重新拉一次 playMeta
+   * 就能看到新档位（否则用户会觉得"登录了但界面没变"）。
+   */
+  const doCctvLogin = useCallback(async () => {
+    try {
+      const r = await window.hud.cctvLogin();
+      if (!r.ok) { setQualityError(r.error?.message ?? '登录没有完成'); return; }
+      setQualityError('');
+      const m = await window.hud.live();
+      if (m) setLive(m);
+    } catch (e) {
+      setQualityError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const pickLiveQuality = useCallback(async (q: LiveQuality) => {
+    if (q.requiresLogin && !live?.loggedIn) {
+      setMenu(null);
+      await doCctvLogin();
+      return;
+    }
+    const r = await window.hud.cctvQuality(q.id);
+    if (!r.ok) { setQualityError(r.error ?? '这一档切不了'); return; }
+    setQualityError('');
+    setMenu(null);
+    try {
+      const m = await window.hud.live();
+      if (m) setLive(m);
+    } catch { /* */ }
+  }, [doCctvLogin, live]);
+
   const pos = state?.positionSec ?? 0;
   const dur = state?.durationSec ?? 0;
   const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
@@ -147,7 +225,127 @@ export function Hud(): JSX.Element {
     setMenu((cur) => (cur === kind ? null : kind));
   };
 
+  /** 直播的当前档（`qualityId` 优先，退化为 selected 那一档） */
+  const liveQuality = live
+    ? (live.qualities.find((q) => q.id === live.qualityId) ?? live.qualities.find((q) => q.selected))
+    : undefined;
+
   if (!visible) return <></>;
+
+  /* ============================================================
+     直播全屏：100% 纯画面 + 直播专用控制条
+     ------------------------------------------------------------
+     直播**没有**进度/时长/暂停/倍速/音轨/字幕 —— 这些按钮画出来只会
+     让用户点了没反应（旧项目就有一排假控件）。所以整条换成直播那一套。
+     ============================================================ */
+  if (isFullscreen && live) {
+    return (
+      <div style={{ position: 'absolute', inset: 0, background: 'transparent' }}>
+        {/* 顶部：频道名 + 真实分辨率 + 退出 */}
+        <div className="hud-top" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div className="hud-title">{live.channelName}</div>
+          <span className="hud-tag">{live.index + 1}/{live.total}</span>
+          {live.videoWidth > 0 ? (
+            <span className="hud-tag">{live.videoWidth}×{live.videoHeight}</span>
+          ) : null}
+          {liveQuality ? <span className="hud-tag">{liveQuality.label}</span> : null}
+          {live.muted ? <span className="hud-tag" style={{ color: '#ffb4a2' }}>已静音</span> : null}
+          <div style={{ flex: 1 }} />
+          <button className="hud-btn" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">
+            退出全屏
+          </button>
+        </div>
+
+        {/* 底部：频道切换 / 音量 / 画质 / 登录 / 退出 */}
+        <div className="hud-bottom" data-open={menu !== null}>
+          <div className="hud-bar" ref={menuAnchor}>
+            <button className="hud-btn" onClick={() => void stepLive(-1)} title="上一台">◀ 上一台</button>
+            <button className="hud-btn" onClick={() => void stepLive(1)} title="下一台">下一台 ▶</button>
+
+            <span className="hud-time">{live.kind === 'cctv' ? '央视直播' : live.kind === 'satellite' ? '精选卫视' : '自定义源'}</span>
+
+            <div style={{ flex: 1 }} />
+
+            {/* 音量（0~100 直接传，主进程负责转成 0~1） */}
+            <button className="hud-btn" disabled title="直播静音由音量拉到 0 实现">
+              {live.volume === 0 ? '🔇' : '🔊'}
+            </button>
+            <input
+              className="hud-vol"
+              type="range" min={0} max={100} step={1}
+              value={live.volume}
+              onChange={(e) => void window.hud.liveVolume(Number(e.target.value))}
+              aria-label="音量"
+            />
+
+            {/* 画质（央视才有档位） */}
+            {live.kind === 'cctv' ? (
+              <button
+                className="hud-btn"
+                data-on={menu === 'quality'}
+                onClick={() => setMenu((cur) => (cur === 'quality' ? null : 'quality'))}
+                title="画质"
+              >
+                画质{liveQuality ? ` · ${liveQuality.label}` : ''}
+              </button>
+            ) : null}
+
+            {/* 登录入口（未登录时一直摆在条上，别让用户去翻菜单） */}
+            {live.kind === 'cctv' && !live.loggedIn ? (
+              <button
+                className="hud-btn"
+                style={{ color: '#ffd08a' }}
+                onClick={() => void doCctvLogin()}
+                title="登录央视解锁 1080P / 蓝光"
+              >
+                🔒 登录解锁 1080P
+              </button>
+            ) : null}
+
+            <button className="hud-btn" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">
+              退出
+            </button>
+          </div>
+        </div>
+
+        {/* 画质菜单（直播版：带锁标记 + 登录解锁入口） */}
+        {menu === 'quality' ? (
+          <div className="hud-menu" data-fs={isFullscreen} style={{ right: 18 }}>
+            {live.qualities.length === 0 ? (
+              <button className="hud-menu__item" disabled>播放器还没给出清晰度列表</button>
+            ) : (
+              live.qualities.map((q) => {
+                const locked = q.requiresLogin && !live.loggedIn;
+                const checked = q.id === live.qualityId || q.selected;
+                return (
+                  <button
+                    key={q.id}
+                    className="hud-menu__item"
+                    data-checked={checked}
+                    onClick={() => void pickLiveQuality(q)}
+                  >
+                    <span>{q.label}</span>
+                    {locked ? <span style={{ color: '#ffd08a' }}>🔒 登录解锁</span> : checked ? <span>✓</span> : null}
+                  </button>
+                );
+              })
+            )}
+            {qualityError ? <div className="hud-menu__note">⚠ {qualityError}</div> : null}
+            {!live.loggedIn ? (
+              <button
+                className="hud-menu__item"
+                style={{ color: '#ffd08a' }}
+                onClick={() => { setMenu(null); void doCctvLogin(); }}
+              >
+                <span>登录央视解锁 1080P / 蓝光</span>
+                <span>→</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div style={{ position: 'absolute', inset: 0, background: 'transparent' }}>

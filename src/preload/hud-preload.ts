@@ -14,6 +14,9 @@ const ALLOWED = new Set<string>([
   'stage:setFullscreen', 'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
   'quark:setQuality',
+  /* ---- 直播（全屏时控制条要能切台/调音量/切画质/登录）---- */
+  'live:playMeta', 'live:stepChannel', 'live:setVolume', 'live:stop',
+  'cctv:login', 'cctv:status', 'cctv:qualities', 'cctv:setQuality',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -38,6 +41,18 @@ const bridge = {
   setTrack: (type: 'video' | 'audio' | 'sub', id: number) => call<Result<number>>('mpv:setTrack', type, id),
   /** 切夸克画质档（只换源，不重新转存） */
   setQuality: (id: string) => call<Result<{ quality: string; positionSec: number }>>('quark:setQuality', id),
+
+  /* ---- 直播（全屏控制条）---- */
+  /** 直播态：频道名 / 上下台 / 音量 / 画质 / 登录态 */
+  live: () => call<import('../shared/ipc-contract').LivePlayMeta | null>('live:playMeta'),
+  stepLive: (delta: number) => call<Result<import('../shared/ipc-contract').LivePlayMeta>>('live:stepChannel', delta),
+  liveVolume: (v: number) => call<number>('live:setVolume', v),
+  liveStop: () => call<Result<void>>('live:stop'),
+  cctvLogin: () => call<Result<import('../shared/ipc-contract').CctvAccountStatus>>('cctv:login'),
+  cctvStatus: () => call<import('../shared/ipc-contract').CctvAccountStatus>('cctv:status'),
+  cctvQuality: (id: string) =>
+    call<import('../shared/ipc-contract').LiveQualitySwitchResult>('cctv:setQuality', id),
+  cctvQualities: () => call<readonly import('../shared/ipc-contract').LiveQuality[]>('cctv:qualities'),
   exitFullscreen: async () => {
     await call<unknown>('stage:setFullscreen', false);
     return call<FullscreenState>('ui:fullscreenState');

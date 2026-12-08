@@ -7,16 +7,18 @@
   "type": "commonjs",
   "scripts": {
     "dev": "node tools/dev.mjs",
+    "build:isolator": "tsc -p tsconfig.isolator.json && node tools/_check-isolator-build.cjs",
     "build:main": "tsc -p tsconfig.main.json",
     "build:renderer": "vite build",
-    "build": "npm run build:main && npm run build:renderer",
+    "build": "npm run build:isolator && npm run build:main && npm run build:renderer",
     "start": "electron .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.isolator.json --noEmit",
     "audit:offline": "node tools/audit-offline-runtime.mjs",
     "verify:stage1": "node tools/verify-stage1.cjs",
     "verify:stage2": "node tools/verify-stage2.cjs",
+    "verify:stage3": "node tools/verify-stage3.cjs",
     "dist": "npm run build && electron-builder --win"
   },
   "dependencies": {

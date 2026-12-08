@@ -15,6 +15,7 @@ import { MpvEngine } from './stage/mpv-engine';
 import { StageCoordinator } from './stage/stage-coordinator';
 import type { HudWindow } from './stage/hud-window';
 import type { QuarkService } from './quark/service';
+import type { LiveService } from './cctv/live-service';
 import { nativeStatus } from './win32/native-window';
 
 export interface IpcContext {
@@ -24,6 +25,8 @@ export interface IpcContext {
   readonly hud: HudWindow;
   /** 夸克服务（阶段 2）。未注入时夸克通道返回白话错误而不是崩。 */
   readonly quark?: QuarkService;
+  /** 直播服务（阶段 3）：央视 18 台 + 精选卫视 + 自定义源 */
+  readonly live?: LiveService;
   readonly mpvExePath: string;
   readonly version: string;
   readonly log: (msg: string) => void;
@@ -348,6 +351,103 @@ export function registerIpc(ctx: IpcContext): void {
     return ok(prep);
   }
 
+  /* ---------------- 直播（阶段 3） ---------------- */
+  /**
+   * 央视 18 台 + 精选卫视 + 自定义源。
+   *
+   * 三条链路在这里汇合：
+   *   · `live:catalog` / `live:sources` —— 清单（自定义源 → 央视 → 卫视）；
+   *   · `live:playChannel` / `live:stepChannel` —— 起播分流（央视→内嵌，其它→mpv）；
+   *   · `cctv:*` —— 登录 / 画质（登录成功后 Service 会自动重载并升档）。
+   */
+  const live = ctx.live;
+  const noLive = () => fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
+
+  handle('live:catalog', () => (live ? live.catalog() : []));
+  handle('live:playMeta', async () => (live ? live.playMeta() : null));
+
+  handle('live:playChannel', async (id: string) => {
+    if (!live) return noLive();
+    const r = await live.playChannel(String(id || ''));
+    if (r.ok) await afterLiveStarted();
+    return r;
+  });
+
+  handle('live:stepChannel', async (delta: number) => {
+    if (!live) return noLive();
+    const r = await live.stepChannel(Number(delta) || 1);
+    if (r.ok) await afterLiveStarted();
+    return r;
+  });
+
+  handle('live:stop', async () => {
+    if (!live) return noLive();
+    const r = await live.stop();
+    try { await mpv.stop(); } catch { /* */ }
+    return r;
+  });
+
+  /** 直播音量（0~100；央视内嵌与 mpv 统一入口） */
+  handle('live:setVolume', (v: number) => {
+    const n = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+    if (live) return live.setVolume(n);
+    return Number(mpv.setVolume(mkVolume(n)));
+  });
+
+  /**
+   * 起播后把视频区重报一次。
+   *
+   * 央视内嵌是 `WebContentsView`，它的尺寸由主进程按 `videoDip` 直接设 ——
+   * 但 `videoDip` 可能还是上一次的（用户刚切到直播页还没量过）。
+   * 这里重报一次，保证窗口态画面贴合视频区、不留黑边。
+   */
+  async function afterLiveStarted(): Promise<void> {
+    try { await stage.setVideoRect(stage.getGeometry().videoDip); } catch { /* */ }
+  }
+
+  handle('cctv:login', async () => {
+    if (!live) return noLive();
+    const r = await live.login();
+    if (r.ok) await afterLiveStarted();
+    return r;
+  });
+  handle('cctv:status', async () => (live ? live.status() : { loggedIn: false, nickname: '', reason: '直播模块没启动' }));
+  handle('cctv:logout', async () => {
+    if (live) {
+      await live.logout();
+      await afterLiveStarted();
+    }
+  });
+  handle('cctv:qualities', async () => (live ? live.qualities() : []));
+  handle('cctv:setQuality', async (id: string) => {
+    if (!live) return { ok: false, qualityId: String(id || ''), label: '', error: '直播模块没启动' };
+    return live.setQuality(String(id || ''));
+  });
+
+  handle('live:sources', () => (live ? live.sources() : []));
+  handle('live:addSource', async (input) => (live ? live.addSource(input) : noLive()));
+  handle('live:removeSource', (id: string) => (live ? live.removeSource(String(id || '')) : noLive()));
+  handle('live:pickSourceFile', async () => {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      title: '选择直播源文件',
+      properties: ['openFile'],
+      filters: [
+        { name: '直播源', extensions: ['m3u', 'm3u8', 'txt'] },
+        { name: '全部文件', extensions: ['*'] },
+      ],
+    });
+    if (r.canceled || !r.filePaths.length) return { canceled: true };
+    const p = r.filePaths[0] as string;
+    return { canceled: false, path: p, name: basename(p) };
+  });
+
+  /* ---------------- 诊断（仅自动化验收用）---------------- */
+  handle('live:captureFrame', async () => (live ? live.captureFrame() : noLive()));
+  handle('live:embedDiag', () => (live
+    ? live.embedDiag()
+    : { mounted: false, pageUrl: '', engineKind: null, isolatorLoaded: false,
+      hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, currentChannel: '' }));
+
   function snapshot(): HudSnapshot {
     const g = stage.getGeometry();
     const st = mpv.getState();
@@ -359,20 +459,32 @@ export function registerIpc(ctx: IpcContext): void {
       fullscreen: g.fullscreen,
       menuOpen: stage.getFullscreenState().menuOpen,
       rect: g.displayPhysical,
-      engine: st.ready ? 'mpv' : null,
+      engine: stage.activeKind() ?? (st.ready ? 'mpv' : null),
       ...(meta ? { quark: meta } : {}),
     };
   }
 
+  /**
+   * 带完整轨道的快照。
+   *
+   * 直播态（`engine === 'embed'`）要**额外**带上 `live` 元信息，
+   * 否则 HUD 全屏时不知道频道名、上下台、画质档和登录态 —— 只能画一个空条。
+   */
   function snapshotHud(): Promise<HudSnapshot> {
-    return mpv.getTracks().then((tracks) => ({ ...snapshot(), tracks })).catch(() => snapshot());
+    return Promise.all([
+      mpv.getTracks().catch(() => []),
+      live ? live.playMeta().catch(() => null) : Promise.resolve(null),
+    ]).then(([tracks, liveMeta]) => ({
+      ...snapshot(),
+      tracks,
+      ...(liveMeta ? { live: liveMeta } : {}),
+    })).catch(() => snapshot());
   }
 
   void snapshotHud;
   void log;
   void app;
 }
-
 /* ---------------- 事件推送（节流） ---------------- */
 
 /**

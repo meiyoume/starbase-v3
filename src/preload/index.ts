@@ -64,6 +64,25 @@ const CHANNELS: readonly string[] = [
   'quark:setCacheConfig',
   'quark:cleanLocal',
   'quark:cleanCloud',
+  /* ---- 直播：央视 18 台 / 精选卫视 / 自定义源（阶段 3）---- */
+  'live:catalog',
+  'live:playMeta',
+  'live:playChannel',
+  'live:stepChannel',
+  'live:stop',
+  'live:setVolume',
+  'cctv:login',
+  'cctv:status',
+  'cctv:logout',
+  'cctv:qualities',
+  'cctv:setQuality',
+  'live:sources',
+  'live:addSource',
+  'live:removeSource',
+  'live:pickSourceFile',
+  /* ---- 诊断（仅自动化验收用）---- */
+  'live:captureFrame',
+  'live:embedDiag',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

@@ -27,5 +27,9 @@
     "src/main/**/*.ts",
     "src/preload/**/*.ts",
     "src/shared/**/*.ts"
+  ],
+  "//exclude": "page-isolator 是页面里跑的脚本，需要 DOM 库；主进程不能有 DOM（没有 document）。它由 tsconfig.isolator.json 单独编译成纯脚本。",
+  "exclude": [
+    "src/main/cctv/page-isolator.ts"
   ]
 }

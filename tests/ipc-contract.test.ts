@@ -18,8 +18,8 @@ describe('IPC 契约', () => {
     expect(set.size).toBe(IPC_CHANNELS.length);
   });
 
-  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:）', () => {
-    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark):[a-zA-Z]+$/.test(c));
+  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:/live:/cctv:）', () => {
+    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv):[a-zA-Z]+$/.test(c));
     expect(bad).toEqual([]);
   });
 
@@ -121,5 +121,84 @@ describe('IPC 契约', () => {
     expect(src).toMatch(/\{isFullscreen \? \(\s*<div className="hud-bottom"/);
     // 菜单本身不受 fullscreen 门禁（窗口态也要能弹）
     expect(src).toMatch(/\{menu \? \(\s*<div className="hud-menu"/);
+  });
+
+  /* ============================================================
+     阶段 3：直播 / 央视
+     ============================================================ */
+
+  it('preload 的内联白名单与 IPC_CHANNELS 逐项一致（阶段 3 新增通道不能漏桥）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'preload', 'index.ts'), 'utf8');
+    // 取出 CHANNELS 数组里的所有 'xxx:yyy' 字面量
+    const at = src.indexOf('const CHANNELS');
+    expect(at).toBeGreaterThan(-1);
+    const end = src.indexOf('];', at);
+    const block = src.slice(at, end);
+    const inlined = [...block.matchAll(/'([a-z]+:[a-zA-Z]+)'/g)].map((m) => m[1] as string);
+    expect(inlined.length).toBeGreaterThan(0);
+    expect(new Set(inlined).size).toBe(inlined.length);
+    // 双向比对：白名单不能多、不能少
+    const missing = IPC_CHANNELS.filter((c) => !inlined.includes(c));
+    const extra = inlined.filter((c) => !(IPC_CHANNELS as readonly string[]).includes(c));
+    expect(missing).toEqual([]);
+    expect(extra).toEqual([]);
+  });
+
+  it('HUD preload 也把直播通道放进了白名单（全屏控制条要能切台/切画质/登录）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'preload', 'hud-preload.ts'), 'utf8');
+    for (const ch of ['live:playMeta', 'live:stepChannel', 'live:setVolume', 'cctv:login', 'cctv:setQuality']) {
+      expect(src).toContain(`'${ch}'`);
+    }
+  });
+
+  it('直播通道全部有 handler（assertHandlers 覆不到的空洞会被这条挡住）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
+    const liveChannels = IPC_CHANNELS.filter((c) => c.startsWith('live:') || c.startsWith('cctv:'));
+    expect(liveChannels.length).toBeGreaterThanOrEqual(15);
+    const missing = liveChannels.filter((c) => !src.includes(`handle('${c}'`));
+    expect(missing).toEqual([]);
+  });
+
+  it('HUD 快照带 live 元信息（否则全屏只显示空控制条）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
+    const at = src.indexOf('function snapshotHud');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 900);
+    expect(body).toMatch(/live\.playMeta|liveMeta/);
+    expect(body).toMatch(/live: liveMeta/);
+  });
+
+  it('stage-coordinator 暴露 handleKey（全屏时焦点在内嵌视图，Esc 必须能出去）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'stage', 'stage-coordinator.ts'), 'utf8');
+    expect(src).toMatch(/handleKey\(input: \{ key: string; type: string \}\)/);
+    const at = src.indexOf('handleKey(');
+    const body = src.slice(at, at + 1600);
+    expect(body).toMatch(/type !== 'keyDown'/);
+    expect(body).toMatch(/k === 'Escape'/);
+    expect(body).toMatch(/setFullscreen\(false\)/);
+  });
+
+  it('main.ts 把 EmbedEngine 注入 StageCoordinator，并把 keys 转给 handleKey', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'main.ts'), 'utf8');
+    expect(src).toMatch(/new EmbedEngine\(/);
+    expect(src).toMatch(/onKey:[\s\S]{0,120}handleKey/);
+    expect(src).toMatch(/embed: new EmbedEngine/);
+  });
+
+  it('main.ts 建了 LiveService 并注入 IPC（否则直播通道全是白话拒错）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'main.ts'), 'utf8');
+    expect(src).toMatch(/new LiveService\(/);
+    expect(src).toMatch(/live\.start\(\)/);
+    expect(src).toMatch(/\.\.\.\(live \? \{ live \} : \{\}\)/);
+  });
+
+  it('离线验收地址只在 STARBASE_OFFLINE=1 + 回环地址时生效（央视两层）', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'main.ts'), 'utf8');
+    const at = src.indexOf('function testCctvUrls');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 1200);
+    expect(body).toMatch(/OFFLINE_ENV_KEY\] !== '1'/);
+    expect(body).toMatch(/isLoopback\(/);
+    expect(body).toMatch(/忽略非回环的央视测试地址/);
   });
 });

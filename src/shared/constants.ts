@@ -143,3 +143,53 @@ export const STREAM_BIND_HOST = '127.0.0.1';
 export const OFFLINE_ENV_KEY = 'STARBASE_OFFLINE';
 
 export const LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', 'localhost', '::1', '0.0.0.0'];
+
+/* ============================================================
+   央视直播（阶段 3）
+   ============================================================ */
+
+/**
+ * 央视登录与直播内嵌**共用的持久化分区**。
+ *
+ * 必须是同一个分区：登录窗拿到的 Cookie 要能直接被直播页的 WebContentsView 用上，
+ * 否则"登录了却还是 720P"这种问题会非常难查。
+ * 同时它和 `persist:quark-auth`、主界面默认分区**完全隔离**。
+ */
+export const CCTV_PARTITION = 'persist:cctv-auth';
+
+/** 央视登录页（官方） */
+export const CCTV_LOGIN_URL = 'https://tv.cctv.com/';
+
+/** 央视某个频道的直播页地址模板（`{slug}` 由 channels.ts 提供） */
+export const CCTV_LIVE_URL_TEMPLATE = 'https://tv.cctv.com/live/{slug}/';
+
+/** 央视登录成功后自动切到最高清时的等待上限（ms） */
+export const CCTV_QUALITY_SWITCH_TIMEOUT_MS = 12_000;
+
+/** 开播后盯防官网把 `video.muted` 改回 true 的时长（ms） */
+export const CCTV_UNMUTE_GUARD_MS = 8000;
+
+/** 盯防轮询间隔（ms） */
+export const CCTV_UNMUTE_GUARD_POLL_MS = 250;
+
+/** 隔离脚本的最大重试次数（页面导航/播放器重建时） */
+export const CCTV_ISOLATE_MAX_ATTEMPTS = 12;
+
+/** 隔离脚本每轮重试间隔（ms） */
+export const CCTV_ISOLATE_RETRY_MS = 700;
+
+/** 全屏下 HUD 鼠标静止多久彻底隐藏（沿用阶段 1 的语义，这里显式给直播用） */
+export const HUD_LIVE_IDLE_HIDE_MS = 2500;
+
+/* ============================================================
+   自定义直播源
+   ============================================================ */
+
+/** 自定义源的本地文件扩展名白名单 */
+export const LIVE_LOCAL_EXTS: readonly string[] = ['.m3u', '.m3u8', '.txt'];
+
+/** 自定义源本地文件大小上限：64MB */
+export const LIVE_LOCAL_MAX_BYTES = 64 * 1024 * 1024;
+
+/** 自定义源的存储文件名（userData 下，纯偏好，不含凭据） */
+export const LIVE_SOURCES_FILE = 'live-sources.json';

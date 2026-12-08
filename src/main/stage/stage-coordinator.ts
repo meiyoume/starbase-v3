@@ -23,7 +23,7 @@ import { MpvEngine } from './mpv-engine';
 import {
   configureVideoWindow,
   findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getRoot,
-  isWindowVisible, placeWindow, setOwner,
+  isWindowVisible, placeWindow, setOwner, setWindowVisible,
 } from '../win32/native-window';
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
 
@@ -43,16 +43,37 @@ export interface StageCoordinatorOptions {
   readonly mainWindow: BW;
   readonly mpv: MpvEngine;
   readonly hud: HudWindow;
+  /**
+   * **央视内嵌引擎**（可选）。给了就能 `setEngine('embed')`；
+   * 它是主窗口的子 `WebContentsView`，没有独立原生窗口 ——
+   * 这也是"为什么它天然在 HUD 之下、且能整块铺满"的原因。
+   */
+  readonly embed?: EmbedLike;
   readonly log?: (msg: string) => void;
   readonly onState?: (s: PlaybackState) => void;
   readonly onFullscreen?: (fullscreen: boolean, hudVisible: boolean) => void;
   readonly onHudVisible?: (visible: boolean) => void;
+  /** 键位透传（来自内嵌视图的 before-input-event） */
+  readonly onKey?: (input: { key: string; type: string }) => void;
+}
+
+/**
+ * 内嵌引擎需要 StageCoordinator 用到的能力（结构化类型，避免循环依赖）。
+ *
+ * 刻意**不**把 `EmbedEngine` 类直接 import 进来：这样单测可以用一个
+ * 20 行的假对象验证互斥状态机，不需要真的起 Electron。
+ */
+export interface EmbedLike extends MediaEngine {
+  setBounds(rect: DipRect): void;
+  setVolume(v100: number): number;
+  isMounted?(): boolean;
 }
 
 export class StageCoordinator {
   private readonly main: BW;
   private readonly mpv: MpvEngine;
   private readonly hud: HudWindow;
+  private readonly embed?: EmbedLike;
   private readonly log: (m: string) => void;
   private readonly onState?: (s: PlaybackState) => void;
   private readonly onFullscreen?: (f: boolean, h: boolean) => void;
@@ -76,10 +97,14 @@ export class StageCoordinator {
   /** 窗口态视频区（DIP，主窗口内容区坐标） */
   private videoDip: DipRect = dipRect(0, 0, 1280, 720);
 
+  /** 内嵌引擎音量（0~100；全工程统一单位） */
+  private embedVolume100 = 100;
+
   constructor(opts: StageCoordinatorOptions) {
     this.main = opts.mainWindow;
     this.mpv = opts.mpv;
     this.hud = opts.hud;
+    this.embed = opts.embed;
     this.log = opts.log ?? (() => { /* silent */ });
     this.onState = opts.onState;
     this.onFullscreen = opts.onFullscreen;
@@ -177,12 +202,20 @@ export class StageCoordinator {
    */
   async setEngine(kind: EngineKind | null): Promise<EngineKind | null> {
     if (kind === (this.active?.kind ?? null)) return this.active?.kind ?? null;
+    /**
+     * **切换前先把旧引擎彻底停掉并 dispose**。
+     * 两个原生显示栈同时可见必然穿帮：
+     *   · mpv 是独立顶层窗口（Layer 1），embed 是主窗子视图；
+     *   · 如果只 stop 不 dispose，mpv 窗口还在（`--keep-open` 会留一个黑窗压在上面）。
+     * 这里的顺序（stop → dispose → 清 hwnd）就是阶段 1 验过的那条。
+     */
     if (this.active) {
       try { await this.active.stop(); } catch { /* */ }
       try { await this.active.dispose(); } catch { /* */ }
       this.active = null;
     }
     this.mpvHwnd = null;
+
     if (kind === 'mpv') {
       const r = await this.mpv.start();
       if (!r.ok) {
@@ -191,9 +224,33 @@ export class StageCoordinator {
       }
       this.active = this.mpv as unknown as MediaEngine;
       await this.applyLayerOrder();
+      return this.active.kind;
     }
-    return this.active?.kind ?? null;
+
+    if (kind === 'embed') {
+      if (!this.embed) {
+        this.log('[stage] 没有内嵌引擎（未注入 embed），无法切到央视内嵌');
+        return null;
+      }
+      const r = await this.embed.start();
+      if (!r.ok) {
+        this.log('[stage] 内嵌引擎起不来: ' + (r.reason ?? ''));
+        return null;
+      }
+      this.active = this.embed;
+      // 视图刚创建 → 立刻按当前模式摆好（窗口态=视频区 / 全屏=整屏）
+      this.applyEmbedBounds();
+      await this.applyLayerOrder();
+      return this.active.kind;
+    }
+    return null;
   }
+
+  /** 当前活跃引擎种类（诊断/互斥断言用） */
+  activeKind(): EngineKind | null { return this.active?.kind ?? null; }
+
+  /** 内嵌引擎（直播页用；没注入就是 undefined） */
+  embedEngine(): EmbedLike | undefined { return this.embed; }
 
   /** 起播（同时保证引擎就绪 + 层级正确） */
   async play(opts: import('../../shared/types').LoadOptions): Promise<import('../../shared/types').LoadResult> {
@@ -204,6 +261,49 @@ export class StageCoordinator {
     const r = await this.mpv.load(opts);
     if (r.ok) await this.applyLayerOrder();
     return r;
+  }
+
+  /**
+   * **内嵌引擎起播**（央视频道）。
+   *
+   * 与 `play()` 分开：内嵌要是的"整个视图铺到视频区/整屏"，
+   * 不需要 mpv 那套 Win32 摆窗口；而且它必须**在 load 之前**先摆好尺寸，
+   * 否则播放器会按默认尺寸初始化，之后再 resize 容易锁死。
+   */
+  async playEmbed(opts: import('../../shared/types').LoadOptions): Promise<import('../../shared/types').LoadResult> {
+    if (!this.embed) return { ok: false, error: '没有内嵌引擎' };
+    if (this.active?.kind !== 'embed') {
+      const k = await this.setEngine('embed');
+      if (k !== 'embed') return { ok: false, error: '内嵌播放器启动失败' };
+    }
+    // 先摆好尺寸再 load（让播放器一开始就是正确大小）
+    this.applyEmbedBounds();
+    const r = await this.embed.load(opts);
+    if (r.ok) {
+      this.applyEmbedBounds();
+      await this.applyLayerOrder();
+    }
+    return r;
+  }
+
+  /**
+   * 把内嵌视图摆到当前模式该在的位置。
+   *
+   * 窗口态：视频区（DIP，主窗口内容区坐标）。
+   * 全屏：**整块主窗口内容区**（`0,0,winW,winH`）——主窗口本身已被铺到整屏，
+   *       所以"内容区 = 整屏"，不需要再算物理坐标。
+   */
+  private applyEmbedBounds(): void {
+    if (!this.embed) return;
+    if (this.active?.kind !== 'embed') return;
+    if (this.fullscreen) {
+      const size = this.main.getContentSize();
+      const w = size[0] ?? 1280;
+      const h = size[1] ?? 720;
+      this.embed.setBounds(dipRect(0, 0, w, h));
+    } else {
+      this.embed.setBounds(this.videoDip);
+    }
   }
 
   /* ============================================================
@@ -217,28 +317,52 @@ export class StageCoordinator {
    * 所以 owner 链 = "谁压在谁上面"的声明式表达，不需要任何 topmost。
    */
   async applyLayerOrder(): Promise<void> {
-    // 1) mpv 窗口：找到、配置样式、绑属主
-    const pid = this.mpv.getPid();
-    if (pid !== null) {
-      // mpv 刚起来时窗口要等一会儿才有
-      for (let i = 0; i < 12 && !this.mpvHwnd; i++) {
-        this.mpvHwnd = findWindowByPid(pid);
-        if (!this.mpvHwnd) await sleep(120);
+    /**
+     * 1) mpv 窗口：**只在 mpv 是活跃引擎时才找它**。
+     *
+     * 内嵌（央视）模式下 mpv 是停掉的，它的窗口可能还残留一小会儿（`--keep-open`）。
+     * 这时如果还去 `configureVideoWindow` + `setOwner`，会得到一个**压在央视画面上方的
+     * 黑窗口**（实测就是这样："切到央视后整块黑的，但音频在响"）。
+     * 所以这里按引擎类型分支：不是 mpv 就把 hwnd 清掉并跳过。
+     */
+    if (this.active?.kind === 'mpv') {
+      const pid = this.mpv.getPid();
+      if (pid !== null) {
+        // mpv 刚起来时窗口要等一会儿才有
+        for (let i = 0; i < 12 && !this.mpvHwnd; i++) {
+          this.mpvHwnd = findWindowByPid(pid);
+          if (!this.mpvHwnd) await sleep(120);
+        }
       }
-    }
-    if (this.mpvHwnd) {
-      /**
-       * **必须每次重排都配一遍样式**：mpv 在某些情况下会重建自己的窗口
-       * （起播切换 vo、`--keep-open` 重置等），重建后 exStyle 回到默认，
-       * TOOLWINDOW/NOACTIVATE 就丢了 —— 表现为"全屏一次之后 mpv 跑进 Alt+Tab 了"。
-       * `configureVideoWindow` 是幂等的（按位或再清 APPWINDOW），重复调用无害。
-       */
-      configureVideoWindow(this.mpvHwnd);
-      if (this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
+      if (this.mpvHwnd) {
+        /**
+         * **必须每次重排都配一遍样式**：mpv 在某些情况下会重建自己的窗口
+         * （起播切换 vo、`--keep-open` 重置等），重建后 exStyle 回到默认，
+         * TOOLWINDOW/NOACTIVATE 就丢了 —— 表现为"全屏一次之后 mpv 跑进 Alt+Tab 了"。
+         * `configureVideoWindow` 是幂等的（按位或再清 APPWINDOW），重复调用无害。
+         */
+        configureVideoWindow(this.mpvHwnd);
+        if (this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
+      }
+    } else if (this.mpvHwnd) {
+      // 非 mpv 模式：把残留的 mpv 窗口藏起来并解绑（不 hide 的话它会压住内嵌画面）
+      try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ }
+      this.mpvHwnd = null;
     }
 
-    // 2) HUD 的 owner：mpv 活跃且可见 → mpv；否则 → 主窗口
-    const hudOwner = this.mpvHwnd && this.mpvVisible() ? this.mpvHwnd : this.mainHwnd;
+    /**
+     * 2) HUD 的 owner。
+     *
+     * 三种情况，规则不同但语义一致（"HUD 要浮在画面上方"）：
+     *   · **mpv 活跃且可见** → owner = mpvHwnd（mpv 是独立顶层窗口，HUD 必须压在它上面）；
+     *   · **央视内嵌活跃** → owner = **mainHwnd**（内嵌是主窗的子视图，天生在 mainHwnd 之内，
+     *     HUD 作为 mainHwnd 的 owned window 自然浮在视图之上；**绝不能 topmost**）；
+     *   · 其它（无播放）→ owner = mainHwnd。
+     */
+    const embedActive = this.active?.kind === 'embed';
+    const hudOwner = (!embedActive && this.mpvHwnd && this.mpvVisible())
+      ? this.mpvHwnd
+      : this.mainHwnd;
     if (hudOwner) this.hud.setOwnerTo(hudOwner);
 
     // 3) HUD 尺寸/位置跟随当前模式
@@ -257,6 +381,16 @@ export class StageCoordinator {
   /** 主窗口报告视频区变化（窗口态） */
   async setVideoRect(rect: DipRect): Promise<PhysicalRect | null> {
     this.videoDip = rect;
+    /**
+     * 内嵌模式：只改 `view.setBounds`（DIP），**绝不做物理换算**。
+     * mpv 模式：走 `placeWindow`（物理像素，koffi）。
+     * 两条路分开，就是为了不让"物理 vs DIP"混进同一个函数（旧项目那个 bug 的根因）。
+     */
+    if (this.active?.kind === 'embed') {
+      this.applyEmbedBounds();
+      this.layoutHud();
+      return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+    }
     const target = this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
     if (this.mpvHwnd) {
       const got = placeWindow(this.mpvHwnd, target);
@@ -294,8 +428,19 @@ export class StageCoordinator {
     // 等 Electron 把窗口尺寸真正切过去（全屏是异步的）
     await sleep(on ? 320 : 220);
 
-    const target = on ? this.fullscreenPhysical() : this.videoPhysical();
-    if (this.mpvHwnd) placeWindow(this.mpvHwnd, target);
+    /**
+     * 两种引擎分别摆位：
+     *   · 内嵌（央视）：视图铺满**主窗口内容区**（全屏时内容区=整屏）——纯 DIP，不换算；
+     *   · mpv：铺满当前显示器的整块物理矩形。
+     * 另外**全屏时也要重排一次层级**（HUD 属主/尺寸都变了）。
+     */
+    if (this.active?.kind === 'embed') {
+      this.applyEmbedBounds();
+    } else {
+      const target = on ? this.fullscreenPhysical() : this.videoPhysical();
+      if (this.mpvHwnd) placeWindow(this.mpvHwnd, target);
+    }
+    await this.applyLayerOrder();
     this.layoutHud();
 
     if (on) {
@@ -308,6 +453,57 @@ export class StageCoordinator {
 
     this.onFullscreen?.(this.fullscreen, this.hud.isVisible());
     return this.getGeometry();
+  }
+
+  /* ============================================================
+     键位（来自内嵌视图的 before-input-event）
+     ============================================================ */
+
+  /**
+   * 统一热键入口。
+   *
+   * **为什么必须在这里做**：全屏时焦点落在央视 `WebContentsView` 里，
+   * 主窗口的 `window.addEventListener('keydown')` 收不到事件 ——
+   * 不接管就会"按 Esc 退不出全屏"（旧项目真机上就是这样，只能 Alt+F4）。
+   *
+   * 只处理 `keyDown`：keyUp 也处理会导致一次按键执行两遍。
+   */
+  handleKey(input: { key: string; type: string }): void {
+    if (input.type !== 'keyDown') return;
+    const k = input.key;
+    if (k === 'Escape') {
+      if (this.menuOpen) { this.setMenuOpen(false); return; }
+      if (this.fullscreen) void this.setFullscreen(false);
+      return;
+    }
+    if (k === 'f' || k === 'F') { void this.setFullscreen(!this.fullscreen); return; }
+    if (this.active?.kind === 'mpv') {
+      if (k === ' ') { void this.mpv.togglePause(); return; }
+      if (k === 'm' || k === 'M') {
+        void this.mpv.setMuted(!this.mpv.getState().muted);
+        return;
+      }
+      if (k === 'ArrowUp') { void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, 5)); return; }
+      if (k === 'ArrowDown') { void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, -5)); return; }
+    }
+    // 内嵌（央视）：音量交给 EmbedEngine（它自己持 0~100）
+    if (this.active?.kind === 'embed' && this.embed) {
+      if (k === 'ArrowUp') { this.embed.setVolume(this.embedVolume() + 5); return; }
+      if (k === 'ArrowDown') { this.embed.setVolume(this.embedVolume() - 5); return; }
+    }
+    // Space 在内嵌态交给页面（官网播放器自己会暂停/继续）
+    if (this.fullscreen && (k === ' ')) this.showHud();
+  }
+
+  private embedVolume(): number {
+    return this.embedVolume100;
+  }
+
+  /** 记住内嵌音量（`setVolume` 的返回值就是钳过的值） */
+  setEmbedVolume(v100: number): number {
+    const got = this.embed ? this.embed.setVolume(v100) : v100;
+    this.embedVolume100 = got;
+    return got;
   }
 
   /* ============================================================

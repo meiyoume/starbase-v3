@@ -1,0 +1,21 @@
+{
+  "//": "只为 cctv/page-isolator.ts 单独编译：它要 DOM 库，而主进程不能有 DOM（主进程没有 document）。",
+  "//2": "编译产物是**纯脚本**（无 exports 外壳），主进程读文本直接注入页面。",
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "none",
+    "moduleResolution": "node",
+    "lib": ["ES2020", "DOM"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": false,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "removeComments": false,
+    "sourceMap": false,
+    "outDir": "dist/cctv",
+    "rootDir": "src/main/cctv"
+  },
+  "include": ["src/main/cctv/page-isolator.ts"]
+}

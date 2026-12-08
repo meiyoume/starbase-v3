@@ -97,6 +97,65 @@ export interface IpcMap {
   'quark:setCacheConfig': { args: [Partial<QuarkCacheConfig>]; ret: Promise<QuarkCacheConfig> };
   'quark:cleanLocal': { args: []; ret: Result<{ freedBytes: number }> };
   'quark:cleanCloud': { args: []; ret: Result<{ deleted: number; failed: number }> };
+
+  /* ---- 直播：频道清单 ---- */
+  /** 全部可播频道（自定义源 → 央视 18 台 → 精选卫视） */
+  'live:catalog': { args: []; ret: LiveChannel[] };
+  /** 当前播放态（HUD/界面显示） */
+  'live:playMeta': { args: []; ret: LivePlayMeta | null };
+
+  /* ---- 直播：起播 / 切台 / 停止 ---- */
+  /** 播放一个频道（央视走内嵌引擎，卫视/自定义走 mpv） */
+  'live:playChannel': { args: [string]; ret: Result<LivePlayMeta> };
+  /** 上/下一台（delta = ±1） */
+  'live:stepChannel': { args: [number]; ret: Result<LivePlayMeta> };
+  /** 停止直播（音频静音 → stop → 移除视图 → destroy） */
+  'live:stop': { args: []; ret: Result<void> };
+  /**
+   * 直播音量（0~100）。央视内嵌与 mpv 都走这里 ——
+   * 界面/HUD 不需要知道当前是哪种引擎，少一条分支就少一个"调音量没反应"的坑。
+   */
+  'live:setVolume': { args: [number]; ret: number };
+
+  /* ---- 直播：央视登录 / 画质 ---- */
+  'cctv:login': { args: []; ret: Result<CctvAccountStatus> };
+  'cctv:status': { args: []; ret: CctvAccountStatus };
+  'cctv:logout': { args: []; ret: void };
+  /** 当前频道的清晰度列表（央视；其它源为空） */
+  'cctv:qualities': { args: []; ret: LiveQuality[] };
+  /** 切清晰度（需要登录的档位未登录时返回白话错误） */
+  'cctv:setQuality': { args: [string]; ret: LiveQualitySwitchResult };
+
+  /* ---- 直播：自定义源管理 ---- */
+  'live:sources': { args: []; ret: LiveSourceRecord[] };
+  'live:addSource': { args: [AddLiveSourceInput]; ret: Result<LiveSourceRecord> };
+  'live:removeSource': { args: [string]; ret: Result<void> };
+  'live:pickSourceFile': { args: []; ret: PickResult };
+
+  /* ---- 诊断（仅自动化验收用）---- */
+  /**
+   * 把央视内嵌视图的画面截成 PNG base64。
+   *
+   * 走 `webContents.capturePage()` —— 它截的是 Chromium **自己合成的结果**，
+   * 窗口 `show:false` 也能拿到，**完全不碰桌面**（不是 CopyFromScreen/BitBlt）。
+   * 验收红线要求"零桌面截屏"，这是唯一合规的视觉证据来源。
+   */
+  'live:captureFrame': { args: []; ret: Result<{ pngBase64: string; width: number; height: number }> };
+  /** 诊断：内嵌视图的诊断态（有没有挂载 / 页面 URL / 隔离脚本是否注入） */
+  'live:embedDiag': { args: []; ret: LiveEmbedDiag };
+}
+
+/** 内嵌视图诊断信息（验收 + 真机排障共用） */
+export interface LiveEmbedDiag {
+  readonly mounted: boolean;
+  readonly pageUrl: string;
+  readonly engineKind: string | null;
+  readonly isolatorLoaded: boolean;
+  readonly hiddenSiblings: number;
+  readonly hiddenOverlays: number;
+  readonly hasVideo: boolean;
+  /** 当前频道 id（没在播就是空串） */
+  readonly currentChannel: string;
 }
 
 /** 由 Map 派生的合法通道名联合类型 */
@@ -149,6 +208,23 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'quark:setCacheConfig',
   'quark:cleanLocal',
   'quark:cleanCloud',
+  'live:catalog',
+  'live:playMeta',
+  'live:playChannel',
+  'live:stepChannel',
+  'live:stop',
+  'live:setVolume',
+  'cctv:login',
+  'cctv:status',
+  'cctv:logout',
+  'cctv:qualities',
+  'cctv:setQuality',
+  'live:sources',
+  'live:addSource',
+  'live:removeSource',
+  'live:pickSourceFile',
+  'live:captureFrame',
+  'live:embedDiag',
 ] as const;
 
 /* ============================================================
@@ -246,6 +322,115 @@ export interface HudSnapshot {
   readonly engine: EngineKind | null;
   /** 夸克播放时的额外信息（本地视频为 undefined） */
   readonly quark?: QuarkPlayMeta;
+  /** 直播播放时的额外信息（点播为 undefined） */
+  readonly live?: LivePlayMeta;
+}
+
+/* ============================================================
+   直播（阶段 3）：央视 18 台 + 精选卫视 + 自定义源
+   ============================================================ */
+
+/** 源类型：央视内嵌 / 精选卫视（走 mpv）/ 自定义（走 mpv） */
+export type LiveSourceKind = 'cctv' | 'satellite' | 'custom';
+
+/** 一档清晰度（央视播放器给的档位） */
+export interface LiveQuality {
+  /** 档位 id（播放器内部标识，切档时原样传回） */
+  readonly id: string;
+  /** 展示名：原画 / 蓝光 / 1080P / 超清 / 高清 / 标清 … */
+  readonly label: string;
+  /** 标称高度（1080 / 720 / 0=未知） */
+  readonly height: number;
+  /** 是否需要登录才可看（未登录时这一档不可选） */
+  readonly requiresLogin: boolean;
+  /** 是否是当前选中的档 */
+  readonly selected: boolean;
+}
+
+/** 一个可播的直播频道 */
+export interface LiveChannel {
+  /** 全局唯一 id（源内唯一即可，界面用它做 key） */
+  readonly id: string;
+  readonly name: string;
+  readonly kind: LiveSourceKind;
+  /** 央视频道的官网 slug（如 `cctv1` / `cctvjilu`）；非央视留空 */
+  readonly slug?: string;
+  /** mpv 要播的地址（卫视/自定义）；央视留空（走内嵌页） */
+  readonly url?: string;
+  /** 分组（`#genre#` 里的名字 / 「央视」「卫视」/ 自定义源名） */
+  readonly group: string;
+  /** 台标文字（界面画圆形占位用，取名字前 2 字） */
+  readonly short: string;
+  /** 是否可用（解析失败/失效的源标 false，界面置灰） */
+  readonly available: boolean;
+}
+
+/** 自定义源的持久化记录 */
+export interface LiveSourceRecord {
+  readonly id: string;
+  /** 用户给这条源起的名字 */
+  readonly name: string;
+  /** 网络地址或本地绝对路径 */
+  readonly target: string;
+  /** 来源类型 */
+  readonly origin: 'url' | 'file';
+  /** 解析出的频道数 */
+  readonly channelCount: number;
+  /** 添加时间（epoch ms） */
+  readonly addedAt: number;
+  /** 解析失败时的白话原因（可用但 0 频道时为 undefined） */
+  readonly error?: string;
+}
+
+/** 添加源的入参 */
+export interface AddLiveSourceInput {
+  /** 网络地址（http/https），与 filePath 二选一 */
+  readonly url?: string;
+  /** 本地文件绝对路径（.m3u/.m3u8/.txt） */
+  readonly filePath?: string;
+  /** 可选显示名 */
+  readonly name?: string;
+}
+
+/** 直播播放态（HUD/界面显示） */
+export interface LivePlayMeta {
+  readonly channelId: string;
+  readonly channelName: string;
+  readonly kind: LiveSourceKind;
+  /** 频道总数 / 当前下标（HUD 上/下一台用） */
+  readonly index: number;
+  readonly total: number;
+  /** 央视：播放器给的档位列表（卫视/自定义为空） */
+  readonly qualities: readonly LiveQuality[];
+  /** 当前档 id（非央视为空串） */
+  readonly qualityId: string;
+  /** 央视登录态 */
+  readonly loggedIn: boolean;
+  /** 真实画面尺寸（来自 `<video>.videoWidth/Height`；未知为 0） */
+  readonly videoWidth: number;
+  readonly videoHeight: number;
+  /** 音频是否被官网静音（正常应为 false） */
+  readonly muted: boolean;
+  /** 音量（0~100，全工程统一单位） */
+  readonly volume: number;
+}
+
+/** 央视账号状态 */
+export interface CctvAccountStatus {
+  readonly loggedIn: boolean;
+  /** 昵称/账号标识（拿不到就空串，绝不显示手机号全号） */
+  readonly nickname: string;
+  /** 白话原因（未登录/检测中） */
+  readonly reason?: string;
+}
+
+/** 切换清晰度的结果 */
+export interface LiveQualitySwitchResult {
+  readonly ok: boolean;
+  readonly qualityId: string;
+  readonly label: string;
+  /** 白话失败原因 */
+  readonly error?: string;
 }
 
 export type HudMenuKind = 'speed' | 'quality' | 'audio' | 'subtitle';

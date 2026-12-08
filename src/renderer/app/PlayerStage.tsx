@@ -1,4 +1,5 @@
-import type { JSX } from 'react';
+import { useState, type JSX } from 'react';
+import type { LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
 import type { PlaybackState } from '../../shared/types';
 import type { NavKey } from './Sidebar';
 
@@ -11,6 +12,10 @@ export interface PlayerStageProps {
   readonly onToggleRight: () => void;
   readonly onExitFullscreen: () => void;
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
+  /** 直播态元信息（央视/卫视/自定义）；点播时 undefined */
+  readonly live?: LivePlayMeta | null;
+  /** 直播切台/登录后回传新元信息（App 更新片名与状态） */
+  readonly onLiveChange?: (meta: LivePlayMeta) => void;
 }
 
 /**
@@ -24,9 +29,69 @@ export interface PlayerStageProps {
  */
 export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const { state } = props;
+  const live = props.live ?? null;
+  const isLive = !!live;
   const pos = state?.positionSec ?? 0;
   const dur = state?.durationSec ?? 0;
   const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
+
+  const curQuality = live?.qualities.find((q) => q.id === live.qualityId)
+    ?? live?.qualities.find((q) => q.selected);
+
+  if (isLive) {
+    return (
+      <div className="relative flex h-full w-full flex-col">
+        {/* 直播视频区（央视内嵌视图 / mpv 原生窗口都会盖住这块） */}
+        <div ref={props.stageRef} className="stage-surface min-h-0 flex-1 relative" />
+
+        {/* 直播的窗口态控制条：频道名 / 上下台 / 音量 / 画质 / 全屏 */}
+        <div
+          className="app-chrome shrink-0 border-t px-4 py-2"
+          style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="rounded px-1.5 py-0.5 text-[11px]"
+              style={{ background: 'var(--brand-soft, #eef2ff)', color: 'var(--brand, #4f46e5)' }}>
+              {live.kind === 'cctv' ? '央视内嵌' : live.kind === 'satellite' ? '精选卫视' : '自定义源'}
+            </span>
+            <span className="text-[13px] font-semibold">{live.channelName}</span>
+            <span className="muted text-[11.5px] tabular-nums">
+              {live.index + 1}/{live.total}
+              {live.videoWidth > 0 ? ` · ${live.videoWidth}×${live.videoHeight}` : ''}
+              {live.muted ? ' · 已静音' : ''}
+            </span>
+            <button className="btn h-8 px-2" title="上一台" onClick={() => void bridgeStepLive(-1)}>上一台</button>
+            <button className="btn h-8 px-2" title="下一台" onClick={() => void bridgeStepLive(1)}>下一台</button>
+
+            <div className="flex-1" />
+
+            <input
+              type="range" min={0} max={100} step={1}
+              value={live.volume}
+              className="w-24 accent-[var(--brand)]"
+              onChange={(e) => void bridgeLiveVolume(Number(e.target.value))}
+              aria-label="音量"
+            />
+            <span className="muted text-[11.5px] tabular-nums">{live.volume}</span>
+
+            {live.kind === 'cctv' ? (
+              <>
+                {!live.loggedIn ? (
+                  <button className="btn h-8 px-2" style={{ color: '#ad6800' }}
+                    onClick={() => void bridgeCctvLogin()}>
+                    🔒 登录解锁 1080P
+                  </button>
+                ) : null}
+                <LiveQualityMenu live={live} current={curQuality} onToast={props.onToast} />
+              </>
+            ) : null}
+
+            <button className="btn btn-primary h-8 px-3" onClick={() => void bridgeFullscreen(true)}>全屏</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="relative flex h-full w-full flex-col">
@@ -106,11 +171,98 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   );
 }
 
+/* ---------------- 直播控制条 ---------------- */
+
+/**
+ * 画质菜单。
+ *
+ * 需要登录的档位（1080P/蓝光）在未登录时**标锁并点它直接唤起登录** ——
+ * 这是"画质菜单里对需登录档位清晰标出小锁/登录解锁"的落地。
+ */
+function LiveQualityMenu(props: {
+  live: LivePlayMeta;
+  current?: LiveQuality | undefined;
+  onToast: (text: string, kind?: 'info' | 'error') => void;
+}): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const [err, setErr] = useState('');
+  const qs = props.live.qualities;
+
+  const pick = async (q: LiveQuality): Promise<void> => {
+    if (q.requiresLogin && !props.live.loggedIn) {
+      setOpen(false);
+      setErr('');
+      await bridgeCctvLogin();
+      return;
+    }
+    setErr('');
+    const r = await bridgeCctvSetQuality(q.id);
+    if (!r.ok) { setErr(r.error ?? '这一档切不了'); return; }
+    setOpen(false);
+    props.onToast(`已切到 ${r.label || q.label}`);
+  };
+
+  return (
+    <div className="relative">
+      <button className="btn h-8 px-2" onClick={() => setOpen((v) => !v)} title="画质">
+        画质{props.current ? ` · ${props.current.label}` : ''}
+      </button>
+      {open ? (
+        <div className="card absolute right-0 z-30 mb-1 w-60 p-1"
+          style={{ bottom: '100%', background: 'var(--surface)' }}>
+          {qs.length === 0 ? (
+            <div className="muted px-2 py-1.5 text-[12px]">播放器还没给出清晰度列表</div>
+          ) : qs.map((q) => {
+            const locked = q.requiresLogin && !props.live.loggedIn;
+            const checked = q.id === props.live.qualityId || q.selected;
+            return (
+              <button key={q.id}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12.5px]"
+                style={{ background: checked ? 'var(--brand-soft, #eef2ff)' : 'transparent' }}
+                onClick={() => void pick(q)}>
+                <span className="min-w-0 flex-1 truncate">{q.label}</span>
+                {locked ? <span className="shrink-0 text-[11px]" style={{ color: '#ad6800' }}>🔒 登录解锁</span> : null}
+                {checked && !locked ? <span className="shrink-0">✓</span> : null}
+              </button>
+            );
+          })}
+          {err ? <div className="px-2 py-1 text-[11.5px]" style={{ color: '#b42318' }}>⚠ {err}</div> : null}
+          {!props.live.loggedIn ? (
+            <button className="mt-1 w-full rounded px-2 py-1.5 text-left text-[12px]"
+              style={{ background: '#fff7e6', color: '#ad6800' }}
+              onClick={() => { setOpen(false); void bridgeCctvLogin(); }}>
+              登录央视解锁 1080P / 蓝光 →
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /* ---------------- 小工具（直接调桥，不引全局状态） ---------------- */
 
 async function b() {
   const { bridge } = await import('./bridge');
   return bridge();
+}
+
+async function bridgeStepLive(delta: number): Promise<void> {
+  const br = await b();
+  // 直播切台后主进程已经把新频道播起来了；界面靠轮询拿到新元信息
+  await br.invoke('live:stepChannel', delta);
+}
+async function bridgeLiveVolume(v: number): Promise<void> {
+  const br = await b();
+  await br.invoke('live:setVolume', v);
+}
+async function bridgeCctvLogin(): Promise<void> {
+  const br = await b();
+  await br.invoke('cctv:login');
+}
+async function bridgeCctvSetQuality(id: string): Promise<{ ok: boolean; label?: string; error?: string }> {
+  const br = await b();
+  return br.invoke('cctv:setQuality', id);
 }
 
 async function bridgeTogglePause(): Promise<void> {
