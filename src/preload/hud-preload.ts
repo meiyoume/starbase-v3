@@ -13,6 +13,7 @@ const ALLOWED = new Set<string>([
   'hud:state', 'ui:fullscreenState', 'ui:closeMenus', 'ui:openHudMenu', 'hud:menuChanged',
   'stage:setFullscreen', 'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
+  'quark:setQuality',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -35,6 +36,8 @@ const bridge = {
   setMuted: (m: boolean) => call<boolean>('mpv:setMuted', m),
   setSpeed: (r: number) => call<number>('mpv:setSpeed', r),
   setTrack: (type: 'video' | 'audio' | 'sub', id: number) => call<Result<number>>('mpv:setTrack', type, id),
+  /** 切夸克画质档（只换源，不重新转存） */
+  setQuality: (id: string) => call<Result<{ quality: string; positionSec: number }>>('quark:setQuality', id),
   exitFullscreen: async () => {
     await call<unknown>('stage:setFullscreen', false);
     return call<FullscreenState>('ui:fullscreenState');

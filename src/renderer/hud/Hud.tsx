@@ -15,6 +15,8 @@ interface HudBridge {
   setMuted(m: boolean): Promise<boolean>;
   setSpeed(r: number): Promise<number>;
   setTrack(type: 'video' | 'audio' | 'sub', id: number): Promise<{ ok: boolean }>;
+  /** 切夸克画质档（原画 / 官方转码） */
+  setQuality(id: string): Promise<{ ok: boolean; error?: { message: string } }>;
   exitFullscreen(): Promise<FullscreenState>;
   openMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void>;
   closeMenus(): Promise<void>;
@@ -41,6 +43,8 @@ export function Hud(): JSX.Element {
   const [tracks, setTracks] = useState<readonly MediaTrack[]>([]);
   const [menu, setMenu] = useState<MenuKind | null>(null);
   const [visible, setVisible] = useState(true);
+  /** 切画质失败时的白话提示（画在菜单里，不弹系统框） */
+  const [qualityError, setQualityError] = useState('');
   const menuAnchor = useRef<HTMLDivElement | null>(null);
 
   /* ---------------- 初始化 ---------------- */
@@ -126,6 +130,18 @@ export function Hud(): JSX.Element {
   const videoTracks = tracks.filter((t) => t.type === 'video');
   const audioTracks = tracks.filter((t) => t.type === 'audio');
   const subTracks = tracks.filter((t) => t.type === 'sub');
+
+  /** 夸克画质档（只有通过夸克播放时才有；本地视频为空 → 退回 mpv 内部视频轨） */
+  const quarkQualityList = snap?.quark?.qualities ?? [];
+  /** 画质菜单底部那行缓存/缓冲说明 */
+  const quarkNote = (() => {
+    const q = snap?.quark;
+    if (!q) return '';
+    const cap = q.cacheMaxBytes > 0 ? fmtBytes(q.cacheMaxBytes) : '—';
+    const speed = q.speedBps > 0 ? `${fmtBytes(q.speedBps)}/s` : '—';
+    const hit = q.servedBytes > 0 ? `${Math.round((q.hitBytes / q.servedBytes) * 100)}%` : '—';
+    return `本地缓存 ${fmtBytes(q.cacheBytes)} / ${cap} · 速度 ${speed} · 缓存命中 ${hit} · 上游 ${q.inflight} 路`;
+  })();
 
   const openMenu = (kind: MenuKind): void => {
     setMenu((cur) => (cur === kind ? null : kind));
@@ -228,19 +244,42 @@ export function Hud(): JSX.Element {
               </button>
             ))
             : menu === 'quality'
-              ? videoTracks.length
-                ? videoTracks.map((t) => (
-                  <button
-                    key={t.id}
-                    className="hud-menu__item"
-                    data-checked={t.selected}
-                    onClick={() => { void window.hud.setTrack('video', t.id); setMenu(null); }}
-                  >
-                    <span>{trackLabel(t)}</span>
-                    {t.selected ? <span>✓</span> : null}
-                  </button>
-                ))
-                : <button className="hud-menu__item" disabled>这条线路只有一档清晰度</button>
+              ? quarkQualityList.length
+                ? [
+                  ...quarkQualityList.map((q) => (
+                    <button
+                      key={q.id}
+                      className="hud-menu__item"
+                      data-checked={q.id === (snap?.quark?.selectedQuality ?? 'original')}
+                      onClick={() => {
+                        setMenu(null);
+                        void window.hud.setQuality(q.id).then((r) => {
+                          if (r && r.ok === false) setQualityError(r.error?.message ?? '这一档暂时切不了');
+                          else setQualityError('');
+                        });
+                      }}
+                    >
+                      <span>{q.label}</span>
+                      {q.id === (snap?.quark?.selectedQuality ?? 'original') ? <span>✓</span> : null}
+                    </button>
+                  )),
+                  <div key="__cache" className="hud-menu__note">
+                    {qualityError ? `⚠ ${qualityError}` : quarkNote}
+                  </div>,
+                ]
+                : videoTracks.length
+                  ? videoTracks.map((t) => (
+                    <button
+                      key={t.id}
+                      className="hud-menu__item"
+                      data-checked={t.selected}
+                      onClick={() => { void window.hud.setTrack('video', t.id); setMenu(null); }}
+                    >
+                      <span>{trackLabel(t)}</span>
+                      {t.selected ? <span>✓</span> : null}
+                    </button>
+                  ))
+                  : <button className="hud-menu__item" disabled>这条线路只有一档清晰度</button>
               : menu === 'audio'
                 ? audioTracks.length
                   ? audioTracks.map((t) => (
@@ -298,6 +337,15 @@ function fmt(sec: number): string {
 
 function fmtSpeed(r: number): string {
   return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`;
+}
+
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u[i]}`;
 }
 
 function trackLabel(t: MediaTrack): string {

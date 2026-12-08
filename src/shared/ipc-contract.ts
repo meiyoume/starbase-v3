@@ -32,7 +32,6 @@ export interface IpcMap {
   /* ---- 应用 / 环境 ---- */
   'app:info': { args: []; ret: AppInfo };
   'app:theme': { args: [ThemeMode]; ret: void };
-
   /* ---- 显示器 ---- */
   'display:list': { args: []; ret: DisplayInfo[] };
 
@@ -69,6 +68,35 @@ export interface IpcMap {
   'hud:attach': { args: []; ret: HudSnapshot };
   'hud:state': { args: []; ret: HudSnapshot };
   'hud:menuChanged': { args: [boolean]; ret: void };
+
+  /* ---- 夸克网盘：账号 ---- */
+  'quark:login': { args: []; ret: Result<QuarkAccountStatus> };
+  'quark:status': { args: []; ret: QuarkAccountStatus };
+  'quark:logout': { args: []; ret: void };
+
+  /* ---- 夸克网盘：浏览 / 搜索 ---- */
+  'quark:list': { args: [string]; ret: Result<QuarkListing> };
+  'quark:search': { args: [string]; ret: Result<QuarkEntry[]> };
+  'quark:mkdir': { args: [string, string]; ret: Result<QuarkEntry> };
+
+  /* ---- 夸克网盘：粘贴即播 ---- */
+  'quark:resolveShare': { args: [string]; ret: Result<ShareResolution> };
+  'quark:playShare': { args: [SharePlayRequest]; ret: Result<SharePlayResult> };
+  'quark:playFile': { args: [string]; ret: Result<SharePlayResult> };
+  'quark:selectEpisode': { args: [number]; ret: Result<SharePlayResult> };
+
+  /* ---- 夸克网盘：缓存 / 清理 ---- */
+  'quark:cacheStats': { args: []; ret: QuarkCacheStats };
+  /** 当前播放的夸克元信息（缓存/速度/画质）；没在播夸克时 null */
+  'quark:playMeta': { args: []; ret: QuarkPlayMeta | null };
+  /** 诊断：当前会话的本地流地址（只给真机验收用；本机回环 + 高熵 token） */
+  'quark:streamUrl': { args: []; ret: string | null };
+  /** 切画质（不重新转存，只换源） */
+  'quark:setQuality': { args: [string]; ret: Result<{ quality: string; positionSec: number }> };
+  'quark:cacheConfig': { args: []; ret: QuarkCacheConfig };
+  'quark:setCacheConfig': { args: [Partial<QuarkCacheConfig>]; ret: Promise<QuarkCacheConfig> };
+  'quark:cleanLocal': { args: []; ret: Result<{ freedBytes: number }> };
+  'quark:cleanCloud': { args: []; ret: Result<{ deleted: number; failed: number }> };
 }
 
 /** 由 Map 派生的合法通道名联合类型 */
@@ -103,6 +131,24 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'hud:attach',
   'hud:state',
   'hud:menuChanged',
+  'quark:login',
+  'quark:status',
+  'quark:logout',
+  'quark:list',
+  'quark:search',
+  'quark:mkdir',
+  'quark:resolveShare',
+  'quark:playShare',
+  'quark:playFile',
+  'quark:selectEpisode',
+  'quark:cacheStats',
+  'quark:playMeta',
+  'quark:streamUrl',
+  'quark:setQuality',
+  'quark:cacheConfig',
+  'quark:setCacheConfig',
+  'quark:cleanLocal',
+  'quark:cleanCloud',
 ] as const;
 
 /* ============================================================
@@ -164,6 +210,30 @@ export interface FullscreenState {
   readonly menuOpen: boolean;
 }
 
+/** 夸克播放的实时态（给 HUD 画质菜单 + 缓存/缓冲显示用） */
+export interface QuarkPlayMeta {
+  /** 片名里的分享 id（诊断用，不含凭据） */
+  readonly shareId?: string;
+  /** 当前集下标（0-based） */
+  readonly index: number;
+  readonly total: number;
+  /** 画质档位（第一档永远是「原画（会员直链）」） */
+  readonly qualities: readonly { readonly id: string; readonly label: string }[];
+  /** 当前选中的画质 id（原画就是 'original'） */
+  readonly selectedQuality: string;
+  /** 本地滚动缓存：会话已缓存字节 */
+  readonly cacheBytes: number;
+  /** 缓存上限 */
+  readonly cacheMaxBytes: number;
+  /** 缓存命中字节 / 已吐出字节（界面算命中率） */
+  readonly hitBytes: number;
+  readonly servedBytes: number;
+  /** 正在飞的上游连接数（必须 ≤ QUARK_MAX_CONCURRENCY） */
+  readonly inflight: number;
+  /** 下载速度（字节/秒，由主进程两次采样算） */
+  readonly speedBps: number;
+}
+
 /** HUD 一次性拿到的全部渲染数据 */
 export interface HudSnapshot {
   readonly state: PlaybackState;
@@ -174,9 +244,148 @@ export interface HudSnapshot {
   /** HUD 在屏幕上的可见矩形（物理像素），HUD 自己按它排版 */
   readonly rect: PhysicalRect;
   readonly engine: EngineKind | null;
+  /** 夸克播放时的额外信息（本地视频为 undefined） */
+  readonly quark?: QuarkPlayMeta;
 }
 
 export type HudMenuKind = 'speed' | 'quality' | 'audio' | 'subtitle';
+
+/* ============================================================
+   夸克网盘（阶段 2）
+   ============================================================ */
+
+/** 账号状态（每次都从主进程现算，不缓存过期值） */
+export interface QuarkAccountStatus {
+  readonly loggedIn: boolean;
+  readonly nickname: string;
+  readonly vip: boolean;
+  /** 已用容量（字节）；未知为 -1 */
+  readonly usedBytes: number;
+  /** 总容量（字节）；未知为 -1 */
+  readonly totalBytes: number;
+  /** 不可用时的白话原因（未登录 / 凭证失效 / 风控中） */
+  readonly reason?: string;
+}
+
+/** 网盘里的一个条目 */
+export interface QuarkEntry {
+  /** 文件 id（fid）；目录也有 fid */
+  readonly fid: string;
+  readonly name: string;
+  readonly isDir: boolean;
+  readonly sizeBytes: number;
+  /** 修改时间（epoch ms）；未知为 0 */
+  readonly modifiedAt: number;
+  /** 是否视频（按扩展名判定） */
+  readonly isVideo: boolean;
+  /** 是否字幕 */
+  readonly isSubtitle: boolean;
+  /**
+   * 分享条目的 `share_fid_token`（**只在分享列表里有**）。
+   *
+   * 转存接口必须原样带回这个 token，少了它夸克会返回 400/转存失败。
+   * 之前 `toEntry` 没映射它 → `fid_token_list` 全是空串，是一个只在真机上炸的 bug。
+   */
+  readonly shareFidToken?: string;
+}
+
+/** 目录列表 */
+export interface QuarkListing {
+  /** 当前目录 fid（「我的网盘」根为 '0'） */
+  readonly fid: string;
+  /** 面包屑（从根到当前），用于界面导航 */
+  readonly crumbs: readonly { readonly fid: string; readonly name: string }[];
+  readonly entries: readonly QuarkEntry[];
+}
+
+/** 一个可播项（分享解析或网盘浏览的结果） */
+export interface ShareEpisode {
+  /** 在分享/网盘里的原始 fid */
+  readonly fid: string;
+  readonly name: string;
+  readonly sizeBytes: number;
+  /** 自然集数（解析不出来为 0） */
+  readonly episode: number;
+  /** 同目录匹配到的字幕（文件名，可能为空） */
+  readonly subtitleName?: string;
+  readonly subtitleFid?: string;
+}
+
+/**
+ * 分享解析结果。
+ *
+ * `kind` 决定「零多余点击」的分流：
+ *  · `single` —— 只有一部正片：直接转存→拉直链→进播放页，**不弹确认框**
+ *  · `series` —— 多集：全集列表进右侧选集栏，只转存并起播第 1 集
+ *  · `empty`  —— 没解析出可播项（附白话原因）
+ */
+export interface ShareResolution {
+  readonly kind: 'single' | 'series' | 'empty';
+  /** 解析出的分享 id（pwd_id） */
+  readonly shareId: string;
+  /** 提取码（没有则空串） */
+  readonly passcode: string;
+  /** 分享标题（用于 HUD 片名） */
+  readonly title: string;
+  readonly episodes: readonly ShareEpisode[];
+  /** kind==='empty' 时的白话原因 */
+  readonly reason?: string;
+  /** 解析过程中被过滤掉的广告/垃圾文件名（界面可折叠显示，便于用户知情） */
+  readonly filtered: readonly string[];
+}
+
+/** 起播请求：可以不传 episodes（由主进程用上次解析结果） */
+export interface SharePlayRequest {
+  readonly rawText: string;
+}
+
+export interface SharePlayResult {
+  readonly ok: boolean;
+  /** 实际起播的那一集在列表里的下标 */
+  readonly index: number;
+  readonly total: number;
+  readonly title: string;
+  readonly episodes: readonly ShareEpisode[];
+  /** 本地流代理地址（给 mpv 的 URL，含会话 token） */
+  readonly streamUrl?: string;
+  /** 原画尺寸/码率（已知则填） */
+  readonly width?: number;
+  readonly height?: number;
+  /** 画质选项（原画 + 转码档） */
+  readonly qualities?: readonly { readonly id: string; readonly label: string }[];
+  /** 白话失败原因 */
+  readonly error?: string;
+}
+
+/** 缓存运行时统计（播放页/HUD 显示） */
+export interface QuarkCacheStats {
+  /** 当前会话占用（字节） */
+  readonly sessionBytes: number;
+  /** 全部会话占用（字节） */
+  readonly totalBytes: number;
+  /** 上限（字节） */
+  readonly maxBytes: number;
+  /** 已缓存的块数 */
+  readonly chunks: number;
+  /** 被锁定的块数（首尾 + 引用锁） */
+  readonly pinnedChunks: number;
+  /** 当前下载速度（字节/秒） */
+  readonly speedBps: number;
+  /** 正在进行的上游连接数（并发，应 ≤ QUARK_MAX_CONCURRENCY） */
+  readonly inflight: number;
+  /** 命中的本地字节数 / 总吐出字节数，用于界面上显示"缓存命中率" */
+  readonly hitBytes: number;
+  readonly servedBytes: number;
+}
+
+export interface QuarkCacheConfig {
+  /** 缓存根目录（可改到 D 盘） */
+  readonly dir: string;
+  /** 上限（字节）：512MB ~ 4GB */
+  readonly maxBytes: number;
+  /** 退播后自动清理云端 `/星幕缓存/` */
+  readonly autoCleanCloud: boolean;
+}
 
 export interface HudMenuRequest {
   readonly kind: HudMenuKind;

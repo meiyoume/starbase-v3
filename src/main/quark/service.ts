@@ -1,0 +1,920 @@
+/**
+ * **夸克服务层**：把 auth / api / resolver / proxy / cache / cleaner 组装成
+ * IPC 可直接调用的一个对象。
+ *
+ * 「粘贴即播」的完整链路（`playShare`）：
+ *
+ *   ① 解析文案 → resolveShare（换 stoken + 递归展开 + 清洗 + 排序 + 分流）
+ *   ② 若 60 秒内复用命中 → 直接拿现成 fid，**跳过转存**（省一次写风控）
+ *   ③ 否则：确保 `/星幕缓存/` → 只转存**目标那一集**（多集也只要一集）→ 记账
+ *   ④ 拉原画直链 → 建流代理会话 → 返回本地 URL 给 mpv
+ *   ⑤ 上一集的临时 fid 入清理队列（60s 防抖）
+ *
+ * 所有对外方法都返回 `Result<T>`：主进程不抛异常穿过 IPC。
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+import type {
+  QuarkAccountStatus, QuarkCacheConfig, QuarkCacheStats, QuarkEntry, QuarkListing,
+  QuarkPlayMeta, SharePlayResult, ShareResolution,
+} from '../../shared/ipc-contract';
+import type { Result } from '../../shared/types';
+import { appError, fail, ok } from '../../shared/types';
+import {
+  CACHE_CHUNK_BYTES,
+  LOCAL_CACHE_DEFAULT_MAX_BYTES,
+  LOCAL_CACHE_MAX_BYTES,
+  LOCAL_CACHE_MIN_BYTES,
+  OFFLINE_ENV_KEY,
+  QUARK_CACHE_DIR_NAME,
+} from '../../shared/constants';
+import { QuarkApi, friendlyRateLimit, type QuarkEndpoint } from './api';
+import { QuarkAuth } from './auth';
+import { CloudCleaner } from './cloud-cleaner';
+import { resolveShare, pickFidsToSave } from './share-resolver';
+import { parseShareText } from './share-parser';
+import { StreamProxy } from './stream-proxy';
+import { sweepOrphanSessions, sessionDirName } from './cache-manager';
+import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
+
+export interface QuarkServiceOptions {
+  readonly userDataDir: string;
+  readonly client: RateLimitedHttpClient;
+  readonly endpoint?: QuarkEndpoint;
+  /** 缓存根目录（默认 userData/cache） */
+  readonly cacheRoot?: string;
+  readonly log?: (msg: string) => void;
+  /** 缓存上限（默认 1.5GB，可被设置页覆盖） */
+  readonly maxCacheBytes?: number;
+  /** 注入 sleep（测试） */
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** **仅离线验收**：登录窗口加载本地测试页（见 main.ts 的 testLoginUrl） */
+  readonly loginUrl?: string;
+}
+
+/**
+ * 设置页里那几项缓存配置（落盘在 `userData/quark-cache-config.json`）。
+ *
+ * **不含任何凭据**，就是三个普通偏好项；读坏了就当默认值，绝不影响启动。
+ */
+export interface QuarkPersistedConfig {
+  /** 缓存根目录（可以指到 D 盘） */
+  readonly cacheDir?: string;
+  /** 上限字节（512MB ~ 4GB） */
+  readonly maxCacheBytes?: number;
+  /** 退播后是否自动清理云端 `/星幕缓存/`（默认开） */
+  readonly autoCleanCloud?: boolean;
+}
+
+export interface MyPlayState {
+  /** 当前分享 id */
+  readonly pwdId: string;
+  /** 当前集下标 */
+  readonly index: number;
+  /** 当前集在云端的 fid（转存后的） */
+  readonly cloudFid: string;
+  readonly title: string;
+  readonly episodes: ShareResolution['episodes'];
+  /** 流代理 token（销毁时要它） */
+  readonly streamToken: string;
+  /** 直链（续签时用） */
+  readonly directUrl: string;
+  /** 该 fid 的 originKey（复用判断） */
+  readonly originKey: string;
+  /** 画质档位 + 当前档（'original' = 会员直链原画） */
+  readonly qualities: readonly { readonly id: string; readonly label: string }[];
+  readonly selectedQuality: string;
+  /** 转码档的直链（id → url），切档时用 */
+  readonly transcodeUrls: ReadonlyMap<string, string>;
+}
+
+export class QuarkService {
+  readonly auth: QuarkAuth;
+  readonly api: QuarkApi;
+  readonly proxy: StreamProxy;
+  readonly cleaner: CloudCleaner;
+  private readonly opts: QuarkServiceOptions;
+  private readonly log: (m: string) => void;
+  /** 缓存根目录（可被设置页改；改完重启生效） */
+  private cacheRoot: string;
+  private maxCacheBytes: number;
+  /** 退播自动清理云端 `/星幕缓存/`（默认开） */
+  private autoCleanCloud = true;
+  private current: MyPlayState | null = null;
+  /** 最近一次解析结果（切集时复用，避免重复解析） */
+  private lastResolution: { pwdId: string; stoken: string; res: ShareResolution; fidTokens: Map<string, string> } | null = null;
+  private sweepDone = false;
+  /** 速度采样点（两次调用之差算 B/s） */
+  private speedSample: { token: string; at: number; served: number } | null = null;
+  /**
+   * `/星幕缓存/` 的 fid 缓存。
+   *
+   * `ensureCacheDir()` 每次都要先 listDir 根目录找一遍 —— 这一次请求
+   * 在限速客户端下要等 1.5s（同域间隔）。起播链路上已经有 4~5 次请求，
+   * 少这一跳就少 1.5 秒。目录被用户手动删掉时，转存会失败 → 这里清掉缓存重试一次。
+   */
+  private cacheDirFid: string | null = null;
+  /**
+   * **直链缓存（fid → 当前有效 URL）**。
+   *
+   * 为什么不能只存在 `current.directUrl` 里：
+   * 续签路径是 `流代理发现 403 → 调 refreshUrl(fid) → 拿新 URL → 用**同一个 fid** 重试`。
+   * 如果新 URL 只写进 `current`，而那一刻 `current` 正好被摘掉/换成了别的集
+   * （切集、停播、`current=null` 的竞态窗口），重试就会读到空 URL →
+   * 返回 404 → 代理熔断 → 画面卡在 0.00s。
+   * **实测就是这么翻车的**（`上游 404：没有当前播放会话` 之后反复重试）。
+   * 所以续签结果必须按 fid 存住，重试时按 fid 命中。
+   */
+  private readonly directUrls = new Map<string, string>();
+  /**
+   * **起播操作序号**（防并发重入）。
+   *
+   * 用户连续点选集时，两次 `playResolved` 会并发跑：各自转存、各自拉直链、
+   * 各自销毁/创建流会话，最后 `current` 被**后完成的那次**覆盖 ——
+   * 但先完成的那次已经把 mpv 的 URL 换成自己那一集，
+   * 于是出现"点了第 2 集，画面播的却是第 1 集"，而且第 2 集的转存结果
+   * 可能永远没人清理（真机实测踩过：日志里 转存E02 → 起播第1集）。
+   *
+   * 每次起播领一个序号；任何 await 之后发现自己已经不是最新，
+   * 就立刻放弃（已转存的文件有账本兜底，会被 60s 防抖清掉）。
+   */
+  private playSeq = 0;
+
+  constructor(opts: QuarkServiceOptions) {
+    this.opts = opts;
+    this.log = opts.log ?? (() => { /* silent */ });
+    const saved = loadCacheConfig(opts.userDataDir, this.log);
+    this.cacheRoot = opts.cacheRoot ?? (saved.cacheDir && saved.cacheDir.trim() ? saved.dirAbs : join(opts.userDataDir, 'cache'));
+    this.maxCacheBytes = clampCache(opts.maxCacheBytes ?? saved.maxCacheBytes ?? LOCAL_CACHE_DEFAULT_MAX_BYTES);
+    this.autoCleanCloud = saved.autoCleanCloud ?? true;
+
+    this.auth = new QuarkAuth({
+      credPath: join(opts.userDataDir, 'quark-credentials.enc'),
+      verify: async (cookie, ua) => {
+        // 用 api 打一次账号信息接口（这是"先验证再保存"的落地）
+        return this.api.fetchAccountStatus({ cookie, userAgent: ua });
+      },
+      log: this.log,
+      ...(opts.loginUrl ? { loginUrl: opts.loginUrl } : {}),
+    });
+
+    this.api = new QuarkApi({
+      client: opts.client,
+      ...(opts.endpoint ? { endpoint: opts.endpoint } : {}),
+      log: this.log,
+      ...(opts.sleep ? { sleep: opts.sleep } : {}),
+    });
+
+    this.proxy = new StreamProxy({
+      fetchUpstream: (a) => this.fetchUpstream(a),
+      refreshUrl: (fid) => this.refreshDirectUrl(fid),
+      cacheRoot: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+      log: this.log,
+    });
+
+    this.cleaner = new CloudCleaner({
+      ledgerPath: join(opts.userDataDir, 'quark-temp-manifest.json'),
+      deleter: async (fids) => this.api.deleteFiles(fids),
+      log: this.log,
+    });
+  }
+
+  /* ============================================================
+     启动 / 关闭
+     ============================================================ */
+
+  /** 启动：加载凭证 + 清扫本地残留 + 静默清理云端残留 + 起流代理 */
+  async start(): Promise<void> {
+    this.auth.loadSaved();
+    const s = this.auth.current();
+    if (s) this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
+
+    // 本地残留清扫（兜底断电/强杀）
+    if (!this.sweepDone) {
+      this.sweepDone = true;
+      try {
+        mkdirSync(this.cacheRoot, { recursive: true });
+        const n = await sweepOrphanSessions(this.cacheRoot, this.log);
+        if (n > 0) this.log(`[quark] 启动清扫删掉 ${n} 个历史会话目录`);
+      } catch (e) {
+        this.log('[quark] 清扫失败: ' + (e instanceof Error ? e.message : String(e)));
+      }
+    }
+
+    await this.proxy.start();
+
+    // 云端残留：只在已登录时静默清一次（不阻塞启动）
+    if (this.auth.current()) {
+      void this.cleaner.flushNow('startup').catch(() => { /* */ });
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.cleaner.dispose();
+    if (this.current) await this.stopPlayback();
+    await this.proxy.stop();
+  }
+
+  /* ============================================================
+     账号
+     ============================================================ */
+
+  async login(parent: import('electron').BrowserWindow | null): Promise<Result<QuarkAccountStatus>> {
+    const st = await this.auth.login(parent);
+    if (!st) return fail(appError('AUTH', '登录没有完成（窗口被关闭或超时），请重试'));
+    const s = this.auth.current();
+    if (s) this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
+    // 登录后立刻清一次历史云端残留
+    void this.cleaner.flushNow('startup').catch(() => { /* */ });
+    return ok(st);
+  }
+
+  async status(): Promise<QuarkAccountStatus> {
+    const s = this.auth.current();
+    if (!s) {
+      // 没凭证也返回结构化状态（界面据此显示"扫码登录"引导）
+      return await this.auth.status();
+    }
+    this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
+    return await this.auth.status();
+  }
+
+  async logout(): Promise<void> {
+    await this.stopPlayback();
+    await this.auth.logout();
+    this.api.setSession(null);
+    this.lastResolution = null;
+  }
+
+  /* ============================================================
+     浏览
+     ============================================================ */
+
+  async list(fid: string): Promise<Result<QuarkListing>> {
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const r = await this.api.listDir(fid);
+    if (!r.ok) return r;
+    // 面包屑：根目录按下标组装（真实实现需要路径栈；这里做成"回到根 + 当前"两段，
+    // 因为界面主要是"进目录 / 返回上一级"两个动作）
+    const crumbs = (fid && fid !== '0')
+      ? [{ fid: '0', name: '我的网盘' }, { fid, name: '当前目录' }]
+      : [{ fid: '0', name: '我的网盘' }];
+    return ok({ fid: fid || '0', crumbs, entries: r.data });
+  }
+
+  async search(kw: string): Promise<Result<QuarkEntry[]>> {
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    return this.api.search(kw);
+  }
+
+  /**
+   * 确保 `/星幕缓存/` 存在（**带 fid 缓存**）。
+   *
+   * 每次起播都现查一遍目录要多吃一次同域间隔（1.5s）；
+   * 缓存住之后只有"目录被手动删了"才会重建（转存失败时清缓存重试一次）。
+   */
+  private async ensureCacheDirCached(): Promise<Result<string>> {
+    if (this.cacheDirFid) return ok(this.cacheDirFid);
+    const r = await this.api.ensureCacheDir();
+    if (!r.ok) return r;
+    this.cacheDirFid = r.data;
+    return r;
+  }
+
+  /* ============================================================
+     粘贴即播
+     ============================================================ */
+
+  /** 只解析，不起播（界面上"先看看这个链接里有什么"用） */
+  async resolve(rawText: string): Promise<Result<ShareResolution>> {
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const r = await resolveShare(rawText, this.api, { log: this.log });
+    if (!r.ok) return r;
+    this.lastResolution = {
+      pwdId: r.data.pwdId,
+      stoken: r.data.stoken,
+      res: r.data.resolution,
+      fidTokens: new Map(r.data.fidTokens),
+    };
+    return ok(r.data.resolution);
+  }
+
+  /**
+   * 粘贴即播：解析 → (复用 or 转存) → 直链 → 流代理 → 准备给 mpv 的 URL。
+   *
+   * **注意：本方法不自己起播**（不碰 mpv），只把 URL 与元信息返回给上层
+   * （上层 = ipc handler → stage.play）。这样"解析/转存"与"播放器"解耦，
+   * 单测与真机验收都能分别验证。
+   *
+   * **同一条分享第二次粘贴不会重新展开**：实测"换 stoken + 递归列目录"
+   * 是两次请求，在限速客户端下要等 3 秒（1.5s/次同域间隔）；
+   * 而重复展开超大分享（600 条上限）还会白烧几十次请求 —— 风控最敏感的地方。
+   * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
+   */
+  async playShare(rawText: string): Promise<Result<SharePlayResult>> {
+    const parsed = parseShareText(rawText);
+    const lr = this.lastResolution;
+    if (parsed && lr && parsed.shareId === lr.pwdId) {
+      this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
+      return this.playResolved(lr.res, 0);
+    }
+    const res = await this.resolve(rawText);
+    if (!res.ok) return res;
+    return this.playResolved(res.data, 0);
+  }
+
+  /** 切集（用最近一次解析结果；没有就报错让界面重新粘贴） */
+  async selectEpisode(index: number): Promise<Result<SharePlayResult>> {
+    if (!this.lastResolution) {
+      return fail(appError('BAD_INPUT', '还没有解析过分享链接，请先粘贴一条夸克分享'));
+    }
+    return this.playResolved(this.lastResolution.res, index);
+  }
+  /** 播放自己网盘里的一个文件（不涉及分享/转存） */
+  async playOwnFile(fid: string): Promise<Result<SharePlayResult>> {
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const dl = await this.api.getDownloadUrl(fid);
+    if (!dl.ok) return dl;
+    this.directUrls.set(fid, dl.data.url);
+    const fileName = dl.data.fileName || 'video.mp4';
+    const { url, token } = this.proxy.createSession({
+      fid,
+      fileName,
+      totalBytes: dl.data.sizeBytes,
+      cacheDir: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+    });
+    const qualities = buildQualities(dl.data.transcode);
+    this.current = {
+      pwdId: '', index: 0, cloudFid: fid, title: fileName,
+      episodes: [], streamToken: token, directUrl: dl.data.url, originKey: 'own:' + fid,
+      qualities, selectedQuality: 'original',
+      transcodeUrls: new Map(dl.data.transcode.map((t) => [t.id, t.url])),
+    };
+    return ok({
+      ok: true, index: 0, total: 1, title: fileName,
+      episodes: [{ fid, name: fileName, sizeBytes: dl.data.sizeBytes, episode: 0 }],
+      streamUrl: url,
+      qualities,
+    });
+  }
+
+  /** 核心：给定已解析结果 + 集下标，走完"转存/复用 → 直链 → 流代理" */
+  private async playResolved(res: ShareResolution, index: number): Promise<Result<SharePlayResult>> {
+    if (res.kind === 'empty' || !res.episodes.length) {
+      return fail(appError('BAD_INPUT', res.reason || '这个分享里没有能播的视频'));
+    }
+    const i = Math.max(0, Math.min(index, res.episodes.length - 1));
+    const ep = res.episodes[i];
+    if (!ep) return fail(appError('BAD_INPUT', '选集下标越界'));
+
+    const lr = this.lastResolution;
+    if (!lr) return fail(appError('BAD_INPUT', '解析结果丢失，请重新粘贴分享'));
+    const originKey = `${res.shareId}:${ep.fid}`;
+
+    /**
+     * 领一个序号，并在每个 await 之后核对"我还是最新的吗"。
+     * 不是最新的就直接放弃 —— 避免两次点击交错把 `current` 写成错乱组合
+     * （实测：转存了第 2 集，播的却是第 1 集）。
+     */
+    const mySeq = ++this.playSeq;
+    const stale = (): boolean => mySeq !== this.playSeq;
+    const STALE = (): Result<SharePlayResult> => {
+      this.log('[quark] 这次起播已被更晚的选择取代，放弃（已转存的文件交给清理账本）');
+      return fail(appError('BAD_INPUT', '已经切到别的集了'));
+    };
+
+    // ---- ① 60 秒内复用：直接拿现成 fid，不转存 ----
+    const reused = this.cleaner.tryReuse(originKey);
+    let cloudFid = reused?.fid ?? '';
+
+    if (!cloudFid) {
+      // ---- ② 只转存**这一集** ----
+      const pick = pickFidsToSave(res, i);
+      if (!pick.fids.length) return fail(appError('BAD_INPUT', pick.reason));
+      this.log(`[quark] ${pick.reason}`);
+
+      const fidTokens = pick.fids.map((f) => ({ fid: f, share_fid_token: lr.fidTokens.get(f) ?? '' }));
+      const saveOnce = async (toDir: string) => this.api.saveShare({
+        pwdId: lr.pwdId,
+        stoken: lr.stoken,
+        fids: pick.fids,
+        toPdirFid: toDir,
+        fidTokenList: fidTokens,
+      });
+
+      let dir = await this.ensureCacheDirCached();
+      if (!dir.ok) return dir;
+      let saved = await saveOnce(dir.data);
+      /**
+       * 目录被用户在网盘里手动删掉了 → 转存会报"目录不存在"。
+       * 这时清掉 fid 缓存、重建目录，**只重试一次**（不循环）。
+       */
+      if (!saved.ok && /目录|dir|not.?exist/i.test(saved.error.message)) {
+        this.cacheDirFid = null;
+        const dir2 = await this.ensureCacheDirCached();
+        if (!dir2.ok) return dir2;
+        dir = dir2;
+        saved = await saveOnce(dir2.data);
+      }
+      if (!saved.ok) return saved;
+      const first = saved.data[0];
+      if (!first || !first.fid) {
+        return fail(appError('NETWORK', '转存似乎成功了，但没拿到文件 id，请再点一次试播'));
+      }
+      cloudFid = first.fid;
+      // ---- ③ 记账（白名单的唯一来源）----
+      // **先记账再做任何 await**：即使这次起播被后来的点击取代，
+      // 这个云端文件也一定有人负责清理（否则会在 /星幕缓存/ 里越积越多）。
+      this.cleaner.recordSaved({
+        fid: cloudFid,
+        name: first.name || ep.name,
+        dirFid: dir.data,
+        originKey,
+      });
+    } else {
+      this.log('[quark] 复用 60 秒内已转存的文件，跳过转存');
+    }
+    if (stale()) return STALE();
+
+    // ---- ④ 直链 ----
+    const dl = await this.api.getDownloadUrl(cloudFid);
+    if (!dl.ok) return dl;
+    this.directUrls.set(cloudFid, dl.data.url);   // 续签/重试时按 fid 命中
+    if (stale()) return STALE();
+
+    // ---- ⑤ 上一集入清理队列（切集时）----
+    await this.enqueuePrevious(cloudFid);
+
+    // ---- ⑥ 销毁旧流会话，建新的 ----
+    /**
+     * **先把 `current` 摘掉，再销毁旧会话。**
+     *
+     * 顺序反了会有一个真实的竞态窗口：`destroySession` 是异步的（要等
+     * 上游 abort 完成 + 递归删缓存目录，Windows 上可能几百毫秒），
+     * 这段时间里旧会话的在飞请求还会打到 `fetchUpstream`，
+     * 而 `this.current` 仍指向**旧的一集** —— 如果此时 fid 已被换成新的，
+     * 那些旧请求就会拿到"fid 不匹配 → 404"，日志里表现为
+     * `上游 404：没有当前播放会话`（实测就是这么来的，画面卡在 0.00s）。
+     */
+    const prev = this.current;
+    this.current = null;
+    if (prev) {
+      try { await this.proxy.destroySession(prev.streamToken); } catch { /* */ }
+    }
+    const fileName = ep.name || dl.data.fileName || 'video.mp4';
+    const { url, token } = this.proxy.createSession({
+      fid: cloudFid,
+      fileName,
+      totalBytes: dl.data.sizeBytes,
+      cacheDir: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+    });
+
+    const qualities = buildQualities(dl.data.transcode);
+    this.current = {
+      pwdId: lr.pwdId, index: i, cloudFid,
+      title: res.title, episodes: res.episodes,
+      streamToken: token, directUrl: dl.data.url, originKey,
+      qualities, selectedQuality: 'original',
+      transcodeUrls: new Map(dl.data.transcode.map((t) => [t.id, t.url])),
+    };
+
+    // 外挂字幕：下载到会话临时目录（由上层调 mpv.addSubtitle）
+    return ok({
+      ok: true, index: i, total: res.episodes.length, title: res.title,
+      episodes: res.episodes,
+      streamUrl: url,
+      qualities,
+    });
+  }
+
+  /** 切集/退播时把上一集放进清理队列（60s 防抖） */
+  private async enqueuePrevious(newFid: string): Promise<void> {    const cur = this.current;
+    if (!cur || !cur.cloudFid || cur.cloudFid === newFid) return;
+    if (!cur.pwdId) return;              // 自己网盘的文件不删
+    if (!this.autoCleanCloud) return;    // 用户关了自动清理就不入队（账本仍留着）
+    this.cleaner.schedule([cur.cloudFid]);
+    this.log(`[cloud] 上一集入队待清（60s 防抖）：${cur.cloudFid.slice(0, 8)}…`);
+  }
+
+  /**
+   * 停止播放：abort 流、删本地会话缓存、把云端 fid 入队。
+   * **本地是"秒删"**（强保证零残留）。
+   */
+  async stopPlayback(): Promise<void> {
+    const cur = this.current;
+    this.current = null;
+    if (!cur) return;
+    try { await this.proxy.destroySession(cur.streamToken); } catch { /* */ }
+    /**
+     * 清掉这一集的直链缓存。
+     *
+     * 注意**要放在 destroySession 之后**：销毁过程中旧连接可能还在拉，
+     * 那时还需要这张表里的直链；提前清会让它 404（画面最后的尾巴断掉）。
+     */
+    this.directUrls.delete(cur.cloudFid);
+    if (this.autoCleanCloud && cur.pwdId && cur.cloudFid) {
+      this.cleaner.schedule([cur.cloudFid]);
+    }
+  }
+
+  /** 退出时清理：先删本地，再限时清云端 */
+  async disposeForExit(): Promise<void> {
+    if (this.current) {
+      try { await this.proxy.destroySession(this.current.streamToken); } catch { /* */ }
+      this.current = null;
+    }
+    this.cleaner.dispose();
+    try { await this.cleaner.flushForExit(); } catch { /* */ }
+    await this.proxy.stop();
+  }
+
+  /* ============================================================
+     上游取数（流代理回调）
+     ============================================================ */
+
+  /**
+   * 流代理要数据 → 这里带着 Cookie/UA/Referer 去 CDN 拉。
+   *
+   * 注意：**并发由 StreamProxy 的信号量统一管**，这里不加自己的并发控制
+   * （否则两处限流会互相干扰，实际并发数变得不可预测）。
+   */
+  private async fetchUpstream(a: {
+    fid: string; start: number; end: number; signal: AbortSignal; refreshAttempt: number;
+  }): Promise<{ body: Buffer; status: number; totalBytes: number; start: number; end: number }> {
+    const cur = this.current;
+    /**
+     * 先按 fid 查续签缓存（**这一步是 403 续签能真正生效的关键**），
+     * 再退回当前会话的直链。
+     */
+    const cached = this.directUrls.get(a.fid);
+    const url = cached || (cur && cur.cloudFid === a.fid ? cur.directUrl : '');
+    if (!url) {
+      /**
+       * **这条日志是排障的关键**：它区分三种完全不同的故障
+       *   ① 没有当前会话（cur=null）—— 说明播放态被清掉了（停播/退出/切集竞态）
+       *   ② fid 对不上 —— 说明**旧会话还在向代理要数据**（切集后没被 abort 干净）
+       *   ③ 有会话但 directUrl 为空 —— 说明直链没拿到
+       * 没有它就只能看到"画面黑着"，无从下手（实测踩过）。
+       */
+      this.log(`[quark] 上游 404：${cur ? `fid 不匹配（会话 ${a.fid.slice(0, 8)}… vs 当前 ${cur.cloudFid.slice(0, 8)}…）` : '没有当前播放会话'}（offset ${a.start}）`);
+      return { body: Buffer.alloc(0), status: 404, totalBytes: 0, start: a.start, end: a.start };
+    }
+
+    const s = this.auth.current();
+    if (!s) return { body: Buffer.alloc(0), status: 401, totalBytes: 0, start: a.start, end: a.start };
+
+    /**
+     * **离线硬闸也罩住直链拉流**。
+     *
+     * `RateLimitedHttpClient` 只管 API 请求；CDN 直链走的是这里的裸 `fetch`。
+     * 验收期（`STARBASE_OFFLINE=1`）一旦直链指到真实域名，这里必须直接挡掉 ——
+     * 否则"零外网"就只覆盖了一半链路，审计结论是假的。
+     */
+    if (process.env[OFFLINE_ENV_KEY] === '1') {
+      try {
+        const u = new URL(url);
+        if (!isLoopback(u.hostname)) {
+          this.log('[quark] 离线模式拒绝拉取非回环直链：' + u.hostname);
+          return { body: Buffer.alloc(0), status: 403, totalBytes: 0, start: a.start, end: a.start };
+        }
+      } catch {
+        return { body: Buffer.alloc(0), status: 400, totalBytes: 0, start: a.start, end: a.start };
+      }
+    }
+
+    // 直接 fetch：CDN 不走限速客户端的域配额（它有自己的并发信号量在管）
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Cookie: s.cookie,
+          'User-Agent': s.userAgent,
+          Referer: 'https://pan.quark.cn/',
+          Range: `bytes=${a.start}-${a.end - 1}`,
+        },
+        signal: a.signal,
+      });
+      const buf = Buffer.from(await res.arrayBuffer());
+      let total = 0;
+      const cr = res.headers.get('content-range');
+      if (cr) {
+        const m = /\/(\d+)\s*$/.exec(cr);
+        if (m && m[1]) total = parseInt(m[1], 10) || 0;
+      }
+      return { body: buf, status: res.status, totalBytes: total, start: a.start, end: a.start + buf.length };
+    } catch (e) {
+      if (a.signal.aborted) throw e;
+      this.log('[quark] 上游拉取失败: ' + (e instanceof Error ? e.message : String(e)));
+      return { body: Buffer.alloc(0), status: 502, totalBytes: 0, start: a.start, end: a.start };
+    }
+  }
+
+  /** 直链续签（CDN 401/403 时流代理会调一次） */
+  private async refreshDirectUrl(fid: string): Promise<string | null> {
+    const r = await this.api.getDownloadUrl(fid);
+    if (!r.ok) {
+      this.log('[quark] 直链续签失败：' + r.error.message);
+      return null;
+    }
+    /**
+     * **必须写进 `directUrls`**（按 fid），不能只写 `current.directUrl`：
+     * 续签之后流代理会拿**同一个 fid** 重试，它读的就是这张表。
+     * 只写 current 的话，一旦 current 恰好被摘掉（切集/停播竞态），
+     * 重试就读到空 → 404 → 熔断 → 画面卡住（真机实测踩过）。
+     */
+    this.directUrls.set(fid, r.data.url);
+    if (this.current && this.current.cloudFid === fid) {
+      this.current = { ...this.current, directUrl: r.data.url };
+    }
+    this.log('[quark] 直链已续签（按 fid 记住）');
+    return r.data.url;
+  }
+
+  /* ============================================================
+     缓存配置 / 统计 / 清理
+     ============================================================ */
+
+  cacheStats(): QuarkCacheStats {
+    const p = this.proxy.status();
+    const cur = this.current;
+    const st = cur ? this.proxy.sessionStats(cur.streamToken) : null;
+    const disk = dirBytes(this.cacheRoot);
+    return {
+      sessionBytes: st ? st.cache.sessionBytes : 0,
+      totalBytes: disk,
+      maxBytes: this.maxCacheBytes,
+      chunks: st ? st.cache.chunks : 0,
+      pinnedChunks: st ? st.cache.pinnedChunks : 0,
+      speedBps: 0,   // 速度由界面自己用两次采样算，主进程不额外维护计时器
+      inflight: p.inflight,
+      hitBytes: st ? st.hitBytes : 0,
+      servedBytes: st ? st.servedBytes : 0,
+    };
+  }
+
+  cacheConfig(_dir?: string): QuarkCacheConfig {
+    return {
+      dir: this.cacheRoot,
+      maxBytes: this.maxCacheBytes,
+      autoCleanCloud: this.autoCleanCloud,
+    };
+  }
+
+  /**
+   * 改缓存配置。
+   *
+   *  · `maxBytes` —— **立刻生效**（下一次写块就按新上限淘汰）；
+   *  · `dir` —— 立刻生效：先把**旧目录**里的会话全部销毁并清空（本地硬零残留），
+   *     再切到新目录。绝不把旧目录的残渣留在硬盘上；
+   *  · `autoCleanCloud` —— 关掉后 `stopPlayback` 不再往队列里塞 fid，
+   *     但**账本不删**：下次打开开关仍能清掉历史残留。
+   */
+  async setCacheConfig(patch: Partial<QuarkCacheConfig>): Promise<QuarkCacheConfig> {
+    if (patch.maxBytes !== undefined) this.maxCacheBytes = clampCache(patch.maxBytes);
+    if (patch.autoCleanCloud !== undefined) this.autoCleanCloud = !!patch.autoCleanCloud;
+
+    const nextDir = typeof patch.dir === 'string' ? patch.dir.trim() : '';
+    if (nextDir && nextDir !== this.cacheRoot) {
+      const old = this.cacheRoot;
+      // 旧目录：销毁当前会话 + 清扫全部 sess-*（本地硬零残留，不把残渣留在旧盘）
+      if (this.current) {
+        try { await this.proxy.destroySession(this.current.streamToken); } catch { /* */ }
+        this.current = null;
+      }
+      try { await sweepOrphanSessions(old, this.log); } catch { /* */ }
+      this.cacheRoot = nextDir;
+      this.proxy.setCacheRoot(nextDir);
+      try { mkdirSync(this.cacheRoot, { recursive: true }); } catch { /* */ }
+      this.log('[quark] 缓存目录已切换：' + this.cacheRoot);
+    }
+
+    saveCacheConfig(this.opts.userDataDir, {
+      cacheDir: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+      autoCleanCloud: this.autoCleanCloud,
+    }, this.log);
+    return this.cacheConfig();
+  }
+
+  /** 一键清空本地缓存（销毁当前会话 + 清扫全部 sess-*） */
+  async cleanLocal(): Promise<Result<{ freedBytes: number }>> {
+    const before = dirBytes(this.cacheRoot);
+    if (this.current) {
+      try { await this.proxy.destroySession(this.current.streamToken); } catch { /* */ }
+      this.current = null;
+    }
+    await sweepOrphanSessions(this.cacheRoot, this.log);
+    const after = dirBytes(this.cacheRoot);
+    return ok({ freedBytes: Math.max(0, before - after) });
+  }
+
+  /** 一键清空云端 `/星幕缓存/`（只删账本里的） */
+  async cleanCloud(): Promise<Result<{ deleted: number; failed: number }>> {
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const r = await this.cleaner.flushNow('manual');
+    return ok({ deleted: r.deleted, failed: r.failed });
+  }
+
+  /** 当前播放状态（给界面/HUD 用） */
+  playState(): { title: string; index: number; total: number } | null {
+    const c = this.current;
+    if (!c) return null;
+    return { title: c.title, index: c.index, total: Math.max(1, c.episodes.length) };
+  }
+
+  /** 当前夸克播放元信息（界面显示缓存/速度用；HUD 走 snapshot 里的 quark） */
+  playMeta(): QuarkPlayMeta | null {
+    const c = this.current;
+    if (!c) {
+      this.speedSample = null;
+      return null;
+    }
+    const st = this.proxy.sessionStats(c.streamToken);
+    const now = Date.now();
+    let speedBps = 0;
+    if (st && this.speedSample && this.speedSample.token === c.streamToken) {
+      const dt = now - this.speedSample.at;
+      const db = st.servedBytes - this.speedSample.served;
+      if (dt > 250 && db >= 0) speedBps = Math.round((db * 1000) / dt);
+    }
+    if (st) this.speedSample = { token: c.streamToken, at: now, served: st.servedBytes };
+    return {
+      index: c.index,
+      total: Math.max(1, c.episodes.length),
+      qualities: c.qualities,
+      selectedQuality: c.selectedQuality,
+      cacheBytes: st ? st.cache.sessionBytes : 0,
+      cacheMaxBytes: this.maxCacheBytes,
+      hitBytes: st ? st.hitBytes : 0,
+      servedBytes: st ? st.servedBytes : 0,
+      inflight: this.proxy.status().inflight,
+      speedBps,
+    };
+  }
+
+  /**
+   * 切换画质（原画 / 官方转码档）。
+   *
+   * 转码档是***另一条直链***，所以必须换流会话 —— 但**不重新转存**
+   * （同一个云端 fid，只是换源 URL）。这样切画质不会多一次云盘写操作，
+   * 也不会在 `/星幕缓存/` 里多出一个文件，旧档的待删项不会被误触发。
+   *
+   * 返回新的本地流地址（上层拿去 `mpv:load`），不需要重启播放器进程。
+   */
+  setQuality(id: string): Result<{ streamUrl: string; quality: string }> {
+    const c = this.current;
+    if (!c) return fail(appError('BAD_INPUT', '当前没有正在播放的夸克视频'));
+    const next = String(id || 'original');
+    if (!c.qualities.some((q) => q.id === next)) {
+      return fail(appError('BAD_INPUT', '没有这一档画质'));
+    }
+    if (next === c.selectedQuality) {
+      return ok({ streamUrl: this.streamUrlOf(c.streamToken, c.title), quality: next });
+    }
+
+    const url = next === 'original' ? c.directUrl : c.transcodeUrls.get(next);
+    if (!url) return fail(appError('BAD_INPUT', '这一档画质没有可用地址'));
+
+    // 换会话（旧会话立刻销毁：abort 上游 + 删本地块），令牌换新
+    void this.proxy.destroySession(c.streamToken).catch(() => { /* */ });
+
+    const s = this.proxy.createSession({
+      fid: c.cloudFid,
+      fileName: c.title,
+      totalBytes: 0,     // 让上游 Content-Range 告诉我们
+      cacheDir: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+    });
+    this.directUrls.set(c.cloudFid, url);
+    this.current = { ...c, streamToken: s.token, directUrl: url, selectedQuality: next };
+    this.speedSample = null;
+    this.log(`[quark] 画质切到 ${next}`);
+    return ok({ streamUrl: s.url, quality: next });
+  }
+
+  /** 会话 token → 可播 URL（切档时同档直接复用） */
+  private streamUrlOf(token: string, fileName: string): string {
+    return `http://127.0.0.1:${this.proxy.basePort}/s/${token}/${encodeURIComponent(fileName)}`;
+  }
+
+  /** 诊断：当前会话的目录名（验收里断言"目录已删"用） */
+  currentSessionDirName(): string | null {
+    const c = this.current;
+    return c ? sessionDirName(c.streamToken) : null;
+  }
+
+  /**
+   * 诊断：当前会话的可播本地 URL（**只给验收/自检用**，不进界面）。
+   *
+   * 界面上用不到它（mpv 已经在放），但真机验收需要"像 mpv 那样"直接打代理
+   * 来验证 403 续签、并发上限这些**只在上游路径上**才有的行为。
+   * 它带的是本机回环地址 + 高熵 token，不出本机，不构成凭据泄漏。
+   */
+  currentStreamUrl(): string | null {
+    const c = this.current;
+    return c ? this.streamUrlOf(c.streamToken, c.title) : null;
+  }
+
+  cacheRootDir(): string { return this.cacheRoot; }
+  currentMaxBytes(): number { return this.maxCacheBytes; }
+  cacheDirFidName(): string { return QUARK_CACHE_DIR_NAME; }
+}
+
+/* ============================================================
+   工具
+   ============================================================ */
+
+function clampCache(n: number): number {
+  if (!Number.isFinite(n)) return LOCAL_CACHE_DEFAULT_MAX_BYTES;
+  return Math.max(LOCAL_CACHE_MIN_BYTES, Math.min(LOCAL_CACHE_MAX_BYTES, Math.trunc(n)));
+}
+
+/** 统一画质档位：**第一档永远是「原画（会员直链）」** */
+export function buildQualities(
+  transcode: readonly { readonly id: string; readonly label: string }[],
+): readonly { readonly id: string; readonly label: string }[] {
+  return [
+    { id: 'original', label: '原画（会员直链）' },
+    ...transcode.map((t) => ({ id: t.id, label: t.label })),
+  ];
+}
+
+/** 设置文件路径（在 userData 下，纯偏好，不含凭据） */
+export function cacheConfigPath(userDataDir: string): string {
+  return join(userDataDir, 'quark-cache-config.json');
+}
+
+interface LoadedCacheConfig extends QuarkPersistedConfig {
+  /** 绝对化的缓存目录（给内部用） */
+  readonly dirAbs: string;
+}
+
+/**
+ * 读设置。
+ *
+ * 三条防御：
+ *  ① 文件不存在/坏 JSON → 全部走默认；
+ *  ② `cacheDir` 必须是**存在的目录或可创建的绝对路径**，否则忽略（防止用户手改成 `C:\` 根把盘写满）；
+ *  ③ `maxBytes` 一律再 clamp 一次（防止手改成 5TB）。
+ */
+export function loadCacheConfig(userDataDir: string, log?: (m: string) => void): LoadedCacheConfig {
+  const p = cacheConfigPath(userDataDir);
+  const fallbackDir = join(userDataDir, 'cache');
+  if (!existsSync(p)) return { dirAbs: fallbackDir };
+  try {
+    const j = JSON.parse(readFileSync(p, 'utf8')) as QuarkPersistedConfig;
+    let dir = typeof j.cacheDir === 'string' ? j.cacheDir.trim() : '';
+    if (dir) {
+      // 只接受绝对路径，且不能是盘根（盘根会被我们当缓存目录乱清）
+      const abs = isAbsolute(dir) ? dir : '';
+      if (!abs || /^[a-zA-Z]:[\\/]?$/.test(abs)) {
+        log?.('[quark] 缓存目录设置非法，已忽略：' + dir);
+        dir = '';
+      }
+    }
+    const out: LoadedCacheConfig = {
+      dirAbs: dir || fallbackDir,
+      ...(dir ? { cacheDir: dir } : {}),
+      ...(typeof j.maxCacheBytes === 'number' ? { maxCacheBytes: clampCache(j.maxCacheBytes) } : {}),
+      ...(typeof j.autoCleanCloud === 'boolean' ? { autoCleanCloud: j.autoCleanCloud } : {}),
+    };
+    return out;
+  } catch (e) {
+    log?.('[quark] 读缓存设置失败，走默认：' + (e instanceof Error ? e.message : String(e)));
+    return { dirAbs: fallbackDir };
+  }
+}
+
+function saveCacheConfig(userDataDir: string, cfg: QuarkPersistedConfig, log?: (m: string) => void): void {
+  try {
+    const p = cacheConfigPath(userDataDir);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify(cfg, null, 2), 'utf8');
+  } catch (e) {
+    log?.('[quark] 写缓存设置失败：' + (e instanceof Error ? e.message : String(e)));
+  }
+}
+
+/** 递归统计目录字节数（不存在返回 0） */
+export function dirBytes(dir: string): number {
+  if (!existsSync(dir)) return 0;
+  let total = 0;
+  const stack: string[] = [dir];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    let names: string[] = [];
+    try { names = readdirSync(cur); } catch { continue; }
+    for (const n of names) {
+      const p = join(cur, n);
+      try {
+        const st = statSync(p);
+        if (st.isDirectory()) stack.push(p);
+        else total += st.size;
+      } catch { /* */ }
+    }
+  }
+  return total;
+}

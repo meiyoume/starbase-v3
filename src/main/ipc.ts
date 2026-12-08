@@ -8,12 +8,13 @@
 import { BrowserWindow, dialog, ipcMain, app } from 'electron';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
-import { IPC_CHANNELS, type IpcChannel, type HudSnapshot } from '../shared/ipc-contract';
+import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult } from '../shared/ipc-contract';
 import type { DipRect, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
 import { appError, fail, ok, volume as mkVolume } from '../shared/types';
 import { MpvEngine } from './stage/mpv-engine';
 import { StageCoordinator } from './stage/stage-coordinator';
 import type { HudWindow } from './stage/hud-window';
+import type { QuarkService } from './quark/service';
 import { nativeStatus } from './win32/native-window';
 
 export interface IpcContext {
@@ -21,6 +22,8 @@ export interface IpcContext {
   readonly mpv: MpvEngine;
   readonly stage: StageCoordinator;
   readonly hud: HudWindow;
+  /** 夸克服务（阶段 2）。未注入时夸克通道返回白话错误而不是崩。 */
+  readonly quark?: QuarkService;
   readonly mpvExePath: string;
   readonly version: string;
   readonly log: (msg: string) => void;
@@ -130,7 +133,18 @@ export function registerIpc(ctx: IpcContext): void {
     return r;
   });
 
-  handle('mpv:stop', async () => { await mpv.stop(); });
+  /**
+   * 停止播放。
+   *
+   * 顺序很重要：先停 mpv（它会关掉到本地流代理的 HTTP 连接），
+   * **再通知夸克服务销毁会话**（abort 上游 + 删本地缓存 + 云端入队）。
+   * 少了后面那半句，`mpv:stop` 只会让画面消失，本地缓存目录和云端转存
+   * 都会留在原地 —— 实测就是这么漏的。
+   */
+  handle('mpv:stop', async () => {
+    await mpv.stop();
+    if (quark) await quark.stopPlayback();
+  });
   handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); });
   handle('mpv:togglePause', () => mpv.togglePause());
   handle('mpv:seek', async (s: number) => { await mpv.seek(s); });
@@ -189,9 +203,155 @@ export function registerIpc(ctx: IpcContext): void {
   handle('hud:state', () => snapshot());
   handle('hud:menuChanged', (open: boolean) => { stage.setMenuOpen(!!open); });
 
+  /* ---------------- 夸克网盘（阶段 2） ---------------- */
+  /**
+   * 所有夸克通道都拿 `ctx.quark`（QuarkService）。
+   * 若服务没注入（理论上不该发生），给出白话错误而不是崩。
+   */
+  const quark = ctx.quark;
+  const noQuark = () => fail(appError('UNKNOWN', '夸克模块没启动，请重启软件'));
+
+  handle('quark:login', async () => {
+    if (!quark) return noQuark();
+    return quark.login(mainWindow);
+  });
+
+  handle('quark:status', async () => {
+    if (!quark) return { loggedIn: false, nickname: '', vip: false, usedBytes: -1, totalBytes: -1, reason: '夸克模块没启动' };
+    return quark.status();
+  });
+
+  handle('quark:logout', async () => { if (quark) await quark.logout(); });
+
+  handle('quark:list', async (fid: string) => {
+    if (!quark) return noQuark();
+    return quark.list(fid);
+  });
+
+  handle('quark:search', async (kw: string) => {
+    if (!quark) return noQuark();
+    return quark.search(kw);
+  });
+
+  handle('quark:mkdir', async (parentFid: string, name: string) => {
+    if (!quark) return noQuark();
+    return quark.api.mkdir(parentFid, name);
+  });
+
+  handle('quark:resolveShare', async (rawText: string) => {
+    if (!quark) return noQuark();
+    return quark.resolve(rawText);
+  });
+
+  /**
+   * 「粘贴即播」主入口：解析 + 转存 + 直链 + 流代理，然后**真的起播**。
+   *
+   * 注意：这里把"准备 URL"（quark.playShare）与"起播"（stage.play）串起来，
+   * 但两者都在各自的模块里 —— ipc 只是接线，不掺业务逻辑。
+   */
+  handle('quark:playShare', async (req) => {
+    if (!quark) return noQuark();
+    const prep = await quark.playShare(req.rawText);
+    if (!prep.ok) return prep;
+    return playPrepared(prep.data);
+  });
+
+  handle('quark:playFile', async (fid: string) => {
+    if (!quark) return noQuark();
+    const prep = await quark.playOwnFile(fid);
+    if (!prep.ok) return prep;
+    return playPrepared(prep.data);
+  });
+
+  handle('quark:selectEpisode', async (index: number) => {
+    if (!quark) return noQuark();
+    log(`[play] 请求切集 → index=${index}`);
+    const prep = await quark.selectEpisode(Number(index) || 0);
+    if (!prep.ok) {
+      log(`[play] 切集失败：${prep.error.message}`);
+      return prep;
+    }
+    log(`[play] 切集解析完成 → 实际 index=${prep.data.index}/${prep.data.total}`);
+    return playPrepared(prep.data);
+  });
+
+  handle('quark:cacheStats', () => {
+    if (!quark) {
+      return { sessionBytes: 0, totalBytes: 0, maxBytes: 0, chunks: 0, pinnedChunks: 0, speedBps: 0, inflight: 0, hitBytes: 0, servedBytes: 0 };
+    }
+    return quark.cacheStats();
+  });
+
+  handle('quark:cacheConfig', () => {
+    if (!quark) return { dir: '', maxBytes: 0, autoCleanCloud: true };
+    return quark.cacheConfig();
+  });
+
+  handle('quark:setCacheConfig', async (patch) => {
+    if (!quark) return { dir: '', maxBytes: 0, autoCleanCloud: true };
+    return quark.setCacheConfig(patch);
+  });
+
+  handle('quark:cleanLocal', async () => {
+    if (!quark) return noQuark();
+    return quark.cleanLocal();
+  });
+
+  handle('quark:cleanCloud', async () => {
+    if (!quark) return noQuark();
+    return quark.cleanCloud();
+  });
+
+  /**
+   * 切画质（原画 / 官方转码档）。
+   *
+   * 内部只换流会话的源 URL，**不重新转存**（不多一次云盘写，也不会多个云端文件）；
+   * 返回新地址后这里直接让 mpv 重载同一个位置继续放。
+   */
+  handle('quark:setQuality', async (id: string) => {
+    if (!quark) return noQuark();
+    const pos = mpv.getState().positionSec;
+    const r = quark.setQuality(id);
+    if (!r.ok) return r;
+    const loaded = await stage.play({ url: r.data.streamUrl, ...(pos > 0.5 ? { startSec: pos } : {}) });
+    if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
+    await stage.setVideoRect(stage.getGeometry().videoDip);
+    return ok({ quality: r.data.quality, positionSec: pos });
+  });
+
+  /** 当前夸克播放元信息（界面显示缓存/速度用；HUD 走 snapshot 里的 quark） */
+  handle('quark:playMeta', () => (quark ? quark.playMeta() : null));
+
+  /**
+   * 诊断：当前会话的本地流地址（**只给真机验收用**）。
+   *
+   * 验收要"像 mpv 那样"直接打代理来验证 403 续签 / 并发上限；
+   * 这些行为只在上游路径上体现，靠 mpv 自己撞不可控。
+   * 地址是 127.0.0.1 + 高熵 token，本机外拿不到，不是凭据。
+   */
+  handle('quark:streamUrl', () => (quark ? quark.currentStreamUrl() : null));
+
+  /** 把"准备好 URL"的结果送给播放器，并返回带 streamUrl 的结果 */
+  async function playPrepared(prep: SharePlayResult): Promise<Result<SharePlayResult>> {
+    if (!prep.streamUrl) {
+      return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
+    }
+    const t0 = Date.now();
+    log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）`);
+    const r = await stage.play({ url: prep.streamUrl });
+    log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
+    if (!r.ok) {
+      return fail(appError('ENGINE', r.error ?? '播放器起不来'));
+    }
+    await stage.setVideoRect(stage.getGeometry().videoDip);
+    // 片名交给 mpv（HUD 顶部显示）
+    return ok(prep);
+  }
+
   function snapshot(): HudSnapshot {
     const g = stage.getGeometry();
     const st = mpv.getState();
+    const meta = quark ? quark.playMeta() : null;
     return {
       state: st,
       tracks: [],
@@ -200,6 +360,7 @@ export function registerIpc(ctx: IpcContext): void {
       menuOpen: stage.getFullscreenState().menuOpen,
       rect: g.displayPhysical,
       engine: st.ready ? 'mpv' : null,
+      ...(meta ? { quark: meta } : {}),
     };
   }
 

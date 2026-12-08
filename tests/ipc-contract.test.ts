@@ -18,8 +18,8 @@ describe('IPC 契约', () => {
     expect(set.size).toBe(IPC_CHANNELS.length);
   });
 
-  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:）', () => {
-    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud):[a-zA-Z]+$/.test(c));
+  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:）', () => {
+    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark):[a-zA-Z]+$/.test(c));
     expect(bad).toEqual([]);
   });
 

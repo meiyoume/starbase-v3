@@ -13,10 +13,13 @@ import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 import { APP_SCHEME, IS_DEV } from '../shared/app-paths';
+import { OFFLINE_ENV_KEY } from '../shared/constants';
 import { MpvEngine } from './stage/mpv-engine';
 import { HudWindow, readHwndFromBuffer } from './stage/hud-window';
 import { StageCoordinator } from './stage/stage-coordinator';
 import { initNative, nativeStatus } from './win32/native-window';
+import { RateLimitedHttpClient, isLoopback } from './net/http-client';
+import { QuarkService } from './quark/service';
 import { assertHandlers, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
 
 /* ============================================================
@@ -60,12 +63,80 @@ function resolveMpvExe(): string {
 
 const MPV_EXE = resolveMpvExe();
 
+/**
+ * **仅离线验收用**：把夸克接口端点指向本地 mock 服务。
+ *
+ * 两道锁，任何一道不满足都不会生效：
+ *  ① 必须 `STARBASE_OFFLINE=1`（离线硬闸已开）；
+ *  ② `STARBASE_QUARK_ENDPOINT` 必须指向**回环地址**。
+ *
+ * 这样"验收期零外网"是代码保证的：即使有人设了这个环境变量指到真实域名，
+ * 也会因为不是回环而被忽略。生产（不带 STARBASE_OFFLINE）永远走官方域。
+ */
+function testEndpoint(): { endpoint?: { apiBase: string; shareBase: string } } {
+  if (process.env[OFFLINE_ENV_KEY] !== '1') return {};
+  const raw = process.env['STARBASE_QUARK_ENDPOINT'];
+  if (!raw) return {};
+  try {
+    const u = new URL(raw);
+    if (!isLoopback(u.hostname)) {
+      console.error('[main] 忽略非回环的夸克测试端点：' + u.hostname);
+      return {};
+    }
+    /**
+     * **用两个不同的回环主机名**（`127.0.0.1` 与 `localhost`）分别当
+     * api 域与 share 域。
+     *
+     * 真实夸克就是两个域（`drive-pc` / `drive-h`），限速客户端按域独立限速；
+     * 如果 mock 把两个域压成同一个 host，所有请求会串在同一个 1.5s 闸门后面，
+     * 验收看到的"开播要 9 秒"其实是 mock 造出来的假象（真机会快一截）。
+     * 两个名字都是回环，离线硬闸依然放行。
+     */
+    const apiHost = u.hostname;
+    const shareHost = apiHost === 'localhost' ? '127.0.0.1' : 'localhost';
+    const port = u.port ? `:${u.port}` : '';
+    const apiBase = `${u.protocol}//${apiHost}${port}`;
+    const shareBase = `${u.protocol}//${shareHost}${port}`;
+    console.log('[main] 夸克端点已指向本地 mock：' + apiBase + '  /  ' + shareBase);
+    return { endpoint: { apiBase, shareBase } };
+  } catch {
+    console.error('[main] 夸克测试端点格式不对，已忽略');
+    return {};
+  }
+}
+
+/**
+ * **仅离线验收用**：登录窗口加载本地测试页而不是夸克官网。
+ *
+ * 同样的两道锁（`STARBASE_OFFLINE=1` + 回环地址），生产永远走官方登录页。
+ * 这样"自动化验收零外网"覆盖到登录窗口这一层 ——
+ * 否则一开登录窗口就会去访问 pan.quark.cn，审计结论站不住。
+ */
+function testLoginUrl(): { loginUrl?: string } {
+  if (process.env[OFFLINE_ENV_KEY] !== '1') return {};
+  const raw = process.env['STARBASE_QUARK_LOGIN_URL'];
+  if (!raw) return {};
+  try {
+    const u = new URL(raw);
+    if (!isLoopback(u.hostname)) {
+      console.error('[main] 忽略非回环的夸克登录测试页：' + u.hostname);
+      return {};
+    }
+    console.log('[main] 夸克登录页已指向本地测试页：' + u.toString());
+    return { loginUrl: u.toString() };
+  } catch {
+    console.error('[main] 夸克登录测试页格式不对，已忽略');
+    return {};
+  }
+}
+
 /* ============================================================
    窗口与协调器
    ============================================================ */
 let mainWindow: BrowserWindow | null = null;
 let stage: StageCoordinator | null = null;
 let ctx: IpcContext | null = null;
+let quark: QuarkService | null = null;
 const hud = new HudWindow({ rendererDir: RENDERER_DIR, log: logLine });
 const mpv = new MpvEngine({
   exePath: MPV_EXE,
@@ -74,8 +145,12 @@ const mpv = new MpvEngine({
 });
 
 function logLine(msg: string): void {
-  // 开发期打到终端；打包后写文件（这里只保留终端，避免额外 IO）
-  if (IS_DEV) console.log(msg);
+  /**
+   * 开发期打到终端；打包后不打（避免无意义 IO）。
+   * `STARBASE_LOG=1` 时**任何构建都打** —— 真机验收要能看到主进程内部
+   * 到底走到哪一步（否则出问题只有"画面黑着"，什么线索都没有）。
+   */
+  if (IS_DEV || process.env['STARBASE_LOG'] === '1') console.log(msg);
 }
 
 async function createMainWindow(): Promise<BrowserWindow> {
@@ -166,11 +241,34 @@ app.whenReady().then(async () => {
     onHudVisible: (v) => { if (ctx) pushHudVisible(ctx, v); },
   });
 
+  /**
+   * 夸克服务：**必须在 registerIpc 之前建好**（IPC handler 里要引用它）。
+   *
+   * 启动是异步的（要起本地流代理 + 清扫残留 + 静默清云端），
+   * 但**不能阻塞窗口显示** —— 所以 `void start()`，失败只记日志。
+   */
+  try {
+    const client = new RateLimitedHttpClient();
+    quark = new QuarkService({
+      userDataDir: app.getPath('userData'),
+      client,
+      log: logLine,
+      ...testEndpoint(),
+      ...testLoginUrl(),
+    });
+    void quark.start().catch((e) => {
+      console.error('[main] 夸克服务启动失败: ' + (e instanceof Error ? e.message : String(e)));
+    });
+  } catch (e) {
+    console.error('[main] 夸克服务初始化失败: ' + (e instanceof Error ? e.message : String(e)));
+  }
+
   const ipcCtx: IpcContext = {
     mainWindow,
     mpv,
     stage,
     hud,
+    ...(quark ? { quark } : {}),
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,
@@ -218,6 +316,18 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   void mpv.dispose();
   hunCleanup();
+  /**
+   * 夸克退出清理：**限时（默认 3 秒）不卡退出**。
+   *
+   * `disposeForExit()` 内部会先删本地会话缓存（秒级、强保证），
+   * 再限时清云端 `/星幕缓存/`（只删账本里的 fid）。
+   * 超时留下的项会在下次启动时静默清理。
+   */
+  if (quark) {
+    void quark.disposeForExit().catch((e) => {
+      if (IS_DEV) console.log('[main] 夸克退出清理异常: ' + (e instanceof Error ? e.message : String(e)));
+    });
+  }
 });
 
 function hunCleanup(): void {

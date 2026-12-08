@@ -83,13 +83,13 @@ class Cdp {
   }
 
   /** 在页面里跑表达式，返回 JSON 值 */
-  async eval(expression, awaitPromise = false) {
+  async eval(expression, awaitPromise = false, timeoutMs = 20000) {
     const r = await this.send('Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise,
       userGesture: true,
-    });
+    }, timeoutMs);
     if (r.exceptionDetails) {
       throw new Error('页面表达式抛错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
     }

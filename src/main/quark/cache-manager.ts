@@ -1,0 +1,459 @@
+/**
+ * **滚动磁盘缓存管理器**（大文件边下边看的地基）。
+ *
+ * 设计目标：支持 15GB~50GB 的片子在 1.5GB 本地缓存里"任意拖进度条"而不报错。
+ *
+ * 核心机制：
+ *  ① **4 MiB 分块**：每个块一个独立文件 `chunk-<index>.bin`。
+ *     用独立文件而不是单个稀疏文件，是为了能精确删除中间块、能按块加锁、
+ *     且 Windows 上删除已关闭句柄的小文件比 ftruncate 单文件更可控。
+ *
+ *  ② **首尾永久锁定**：文件最前 8 MiB 与最后 8 MiB（MP4 `moov`、MKV cues）
+ *     **绝不参与淘汰**。否则 seek 到片尾会触发整段重下甚至播不出来。
+ *
+ *  ③ **引用锁 + 只淘汰"播放点之前"**：
+ *     - 正在被 `read()` 消费的块加读锁；
+ *     - 当前播放点前方 CACHE_READAHEAD_BYTES 内的块也算锁定（马上要用）；
+ *     - 缓存逼近上限时，**只从"当前读取偏移之前"的未锁定块里挑最老的淘汰**。
+ *       这样绝不会把用户正要读的块删掉。
+ *
+ *  ④ **往回 seek 透明重拉**：旧块被淘汰后用户又倒回去，
+ *     `ensureRange()` 发现缺块就重新向上游要 —— 上层完全无感。
+ *
+ * ⑤ **峰值占用受限**：`evictIfNeeded()` 在每次写入新块**之前**先腾空间，
+ *     所以磁盘峰值 ≤ maxBytes + 单块 + 一点余量（验收断言用 CACHE_OVERSHOOT_TOLERANCE_BYTES）。
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, openSync, closeSync, fsyncSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  CACHE_CHUNK_BYTES,
+  CACHE_DELETE_RETRIES,
+  CACHE_DELETE_RETRY_GAP_MS,
+  CACHE_OVERSHOOT_TOLERANCE_BYTES,
+  CACHE_PINNED_HEAD_BYTES,
+  CACHE_PINNED_TAIL_BYTES,
+  CACHE_READAHEAD_BYTES,
+} from '../../shared/constants';
+
+export interface ChunkState {
+  readonly index: number;
+  readonly start: number;
+  readonly end: number;       // exclusive
+  /** 已落盘字节数（末尾块可能不足 4MiB） */
+  bytes: number;
+  /** 引用计数：正在被读 / 在前方预读窗口内 / 首尾锁定 */
+  refs: number;
+  /** 永久锁定（首尾索引块） */
+  pinned: boolean;
+  /** 最后访问时间（淘汰排序用） */
+  lastUsedAt: number;
+}
+
+export interface CacheManagerOptions {
+  /** 本次会话的缓存目录（会被递归创建） */
+  readonly dir: string;
+  /** 缓存上限（字节） */
+  readonly maxBytes: number;
+  /** 该文件的**总字节数**（0 表示未知，按需从 Content-Range 学） */
+  readonly totalBytes: number;
+  readonly log?: (msg: string) => void;
+}
+
+export interface CacheStatsSnapshot {
+  readonly sessionBytes: number;
+  readonly chunks: number;
+  readonly pinnedChunks: number;
+  readonly hitBytes: number;
+  readonly servedBytes: number;
+  readonly evictedChunks: number;
+  readonly refetchedChunks: number;
+}
+
+/**
+ * 一个"会话"= 一次播放（一个文件）。切集/停止时整个目录删掉。
+ */
+export class RollingCache {
+  private readonly dir: string;
+  private readonly maxBytes: number;
+  private total: number;
+  private readonly log: (m: string) => void;
+
+  /** index → 状态 */
+  private readonly chunks = new Map<number, ChunkState>();
+  /** 当前"读取/播放点"的字节偏移（决定淘汰方向与预读窗口） */
+  private playhead = 0;
+  private hitBytes = 0;
+  private servedBytes = 0;
+  private evictedChunks = 0;
+  private refetchedChunks = 0;
+  /** 曾被淘汰过（已从 map 删掉）的块索引 —— 再次写入就算"重拉" */
+  private readonly everEvicted = new Set<number>();
+  private closed = false;
+
+  constructor(opts: CacheManagerOptions) {
+    this.dir = opts.dir;
+    this.maxBytes = Math.max(CACHE_CHUNK_BYTES * 2, opts.maxBytes);
+    this.total = Math.max(0, opts.totalBytes);
+    this.log = opts.log ?? (() => { /* silent */ });
+    mkdirSync(this.dir, { recursive: true });
+  }
+
+  get directory(): string { return this.dir; }
+  get totalBytes(): number { return this.total; }
+
+  /** 学到真实总长度（上游返回 Content-Range: bytes 0-…/12345 时调用） */
+  setTotalBytes(n: number): void {
+    if (Number.isFinite(n) && n > 0) {
+      this.total = Math.trunc(n);
+      // 总长度变了 → 尾部块的界定要重算：清掉索引，让 ensure 重新按新长度分块
+      this.reindexFromDisk();
+    }
+  }
+
+  /** 设置播放点（mpv 的 Range 起始位置），影响淘汰方向与预读锁 */
+  setPlayhead(byteOffset: number): void {
+    const p = Math.max(0, Math.trunc(byteOffset));
+    this.playhead = p;
+    this.refreshReadaheadLocks();
+  }
+
+  /* ============================================================
+     块索引维护
+     ============================================================ */
+
+  /** 若 total 已知，某偏移属于哪一块 */
+  private chunkIndexAt(offset: number): number {
+    return Math.floor(Math.max(0, offset) / CACHE_CHUNK_BYTES);
+  }
+
+  /**
+   * 这个块的理想 [start, end)。
+   * 注意 **末尾块**：如果该块是最后一个块，end 应等于 total（而不是 start+4MiB）。
+   */
+  private chunkRange(index: number): { start: number; end: number } {
+    const start = index * CACHE_CHUNK_BYTES;
+    let end = start + CACHE_CHUNK_BYTES;
+    if (this.total > 0 && end > this.total) end = this.total;
+    return { start, end };
+  }
+
+  /** 该块是否属于首/尾永久锁定区 */
+  private isPinnedIndex(index: number): boolean {
+    const { start, end } = this.chunkRange(index);
+    // 头部锁定区：块起点落在 [0, PINNED_HEAD)
+    if (start < CACHE_PINNED_HEAD_BYTES) return true;
+    // 尾部锁定区：块与 [total-PINNED_TAIL, total) 有交集
+    if (this.total > 0) {
+      const tailStart = Math.max(0, this.total - CACHE_PINNED_TAIL_BYTES);
+      if (end > tailStart) return true;
+    }
+    return false;
+  }
+
+  private chunkPath(index: number): string {
+    return join(this.dir, `chunk-${String(index).padStart(6, '0')}.bin`);
+  }
+
+  /** 从磁盘现状重建索引（进程重启 / 学到 total 之后） */
+  private reindexFromDisk(): void {
+    this.chunks.clear();
+    let files: string[];
+    try { files = readdirSync(this.dir); } catch { return; }
+    for (const f of files) {
+      const m = /^chunk-(\d{6})\.bin$/.exec(f);
+      if (!m || !m[1]) continue;
+      const index = parseInt(m[1], 10);
+      let bytes = 0;
+      try { bytes = statSync(join(this.dir, f)).size; } catch { continue; }
+      const { start, end } = this.chunkRange(index);
+      this.chunks.set(index, {
+        index, start, end, bytes,
+        refs: 0,
+        pinned: this.isPinnedIndex(index),
+        lastUsedAt: Date.now(),
+      });
+    }
+    this.refreshReadaheadLocks();
+  }
+
+  /** 按当前 playhead 给"前方预读窗口"内的块加软锁（不累加，每次重算） */
+  private refreshReadaheadLocks(): void {
+    for (const c of this.chunks.values()) {
+      // 只保留"永久的"引用（pinned 之外，refs 由 refresh 决定 0/1）
+      if (!c.pinned) c.refs = 0;
+    }
+    const from = this.chunkIndexAt(this.playhead);
+    const to = this.chunkIndexAt(this.playhead + CACHE_READAHEAD_BYTES);
+    for (let i = from; i <= to; i++) {
+      const c = this.chunks.get(i);
+      if (c && !c.pinned) c.refs = 1;
+    }
+  }
+
+  /* ============================================================
+     查询
+     ============================================================ */
+
+  /** 这个块是否已完整落盘 */
+  private isComplete(c: ChunkState): boolean {
+    const want = c.end - c.start;
+    return c.bytes >= want && want > 0;
+  }
+
+  /** 已有多少字节可用于 [start, end) 这段（从 start 起连续命中的字节数） */
+  availableFrom(offset: number): number {
+    let pos = Math.max(0, Math.trunc(offset));
+    const limit = this.total > 0 ? this.total : Number.MAX_SAFE_INTEGER;
+    let got = 0;
+    while (pos < limit) {
+      const idx = this.chunkIndexAt(pos);
+      const c = this.chunks.get(idx);
+      if (!c) break;
+      const rel = pos - c.start;
+      if (rel >= c.bytes) break;             // 该块在 pos 处还没数据
+      const avail = c.bytes - rel;
+      got += avail;
+      pos += avail;
+      if (!this.isComplete(c)) break;        // 半块到此为止
+    }
+    return got;
+  }
+
+  /** 读取 [offset, offset+len) 的本地字节（可能短于 len），不负责补拉 */
+  readLocal(offset: number, len: number): Buffer {
+    const out: Buffer[] = [];
+    let pos = Math.max(0, Math.trunc(offset));
+    let remain = Math.max(0, Math.trunc(len));
+    while (remain > 0) {
+      const idx = this.chunkIndexAt(pos);
+      const c = this.chunks.get(idx);
+      if (!c) break;
+      const rel = pos - c.start;
+      if (rel >= c.bytes) break;
+      const canRead = Math.min(c.bytes - rel, remain);
+      const p = this.chunkPath(idx);
+      try {
+        const fd = openSync(p, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(canRead);
+          const n = require('node:fs').readSync(fd, buf, 0, canRead, rel);
+          if (n <= 0) break;
+          out.push(buf.subarray(0, n));
+          pos += n;
+          remain -= n;
+          c.lastUsedAt = Date.now();
+          this.hitBytes += n;
+          if (c.refs > 0 || c.pinned) { /* 已在锁内，不动 */ }
+          if (n < canRead) break;
+        } finally { closeSync(fd); }
+      } catch { break; }
+    }
+    const buf = Buffer.concat(out);
+    this.servedBytes += buf.length;
+    return buf;
+  }
+
+  /* ============================================================
+     写入（带淘汰）
+     ============================================================ */
+
+  /**
+   * 把某一块的完整字节写入缓存。
+   * 调用方保证 `data` 是这一块从 `start` 起的连续字节（最后一块可短）。
+   *
+   * 写之前**先腾空间**，保证峰值不超过上限。
+   */
+  writeChunk(index: number, data: Buffer): void {
+    if (this.closed || !data.length) return;
+    const { start, end } = this.chunkRange(index);
+    const expect = end - start;
+
+    this.evictIfNeeded(data.length);
+
+    const p = this.chunkPath(index);
+    const tmp = p + '.tmp';
+    try {
+      const fd = openSync(tmp, 'w');
+      try {
+        require('node:fs').writeSync(fd, data);
+        try { fsyncSync(fd); } catch { /* 某些文件系统不支持 */ }
+      } finally { closeSync(fd); }
+      // 原子替换（Windows 上 rename 覆盖已存在文件要 unlink）
+      if (existsSync(p)) { try { rmSync(p, { force: true }); } catch { /* */ } }
+      require('node:fs').renameSync(tmp, p);
+    } catch (e) {
+      this.log('[cache] 写块失败 ' + index + ': ' + (e instanceof Error ? e.message : String(e)));
+      try { rmSync(tmp, { force: true }); } catch { /* */ }
+      return;
+    }
+
+    const prev = this.chunks.get(index);
+    /**
+     * "重拉"的判据：这一块**曾经被淘汰过**，现在又被写回来。
+     * 不能用 `prev !== undefined` 来判断 —— 淘汰时已经从 map 删掉了，
+     * 重拉时 prev 一定是 undefined（实测踩过：refetched 永远 0）。
+     */
+    if (prev || this.everEvicted.has(index)) this.refetchedChunks++;
+    this.everEvicted.delete(index);
+    this.chunks.set(index, {
+      index, start, end,
+      bytes: Math.min(data.length, expect > 0 ? expect : data.length),
+      refs: prev ? prev.refs : (this.isPinnedIndex(index) ? 1 : 0),
+      pinned: this.isPinnedIndex(index),
+      lastUsedAt: Date.now(),
+    });
+  }
+
+  /** 当前会话磁盘占用（字节） */
+  sessionBytes(): number {
+    let n = 0;
+    for (const c of this.chunks.values()) n += c.bytes;
+    return n;
+  }
+
+  /**
+   * 腾空间：只要"当前占用 + 即将写入"会超上限，就淘汰一块。
+   *
+   * 淘汰规则（**这是防丢数据的关键**）：
+   *   1. 跳过 pinned（首尾索引）；
+   *   2. 跳过 refs > 0（正在读 / 在前方预读窗口内）；
+   *   3. **只考虑 start < playhead 的块**（播放点之前的旧块）——
+   *      播放点之后的块马上要用，删了立刻又要重下；
+   *   4. 在候选里挑 lastUsedAt 最老的（LRU）。
+   *
+   * ⚠ **判据必须是 `> maxBytes`，不能带容差**。
+   * 把容差加进判据等于偷偷放宽上限：实测 12MB 上限 + 8MB(2 块) 容差时，
+   * 磁盘涨到 20MB 都一块不淘汰，配置完全失效。
+   * 容差的正确用法是**验收断言**（允许写入过程中的一瞬踩线），
+   * 不是淘汰的截止线。
+   *
+   * 如果找不到候选（全都锁定 / 全在播放点之后），**宁可短暂超限也不删**：
+   * 超限是性能问题，删错是"播不出来"的正确性问题。
+   */
+  private evictIfNeeded(incoming: number): void {
+    let guard = 0;
+    while (this.sessionBytes() + incoming > this.maxBytes && guard++ < 10000) {
+      const victim = this.pickVictim();
+      if (!victim) break;
+      this.dropChunk(victim.index);
+    }
+  }
+
+  private pickVictim(): ChunkState | null {
+    let best: ChunkState | null = null;
+    for (const c of this.chunks.values()) {
+      if (c.pinned || c.refs > 0) continue;
+      if (c.start >= this.playhead) continue;   // 只淘汰播放点之前的
+      if (!best || c.lastUsedAt < best.lastUsedAt) best = c;
+    }
+    return best;
+  }
+
+  private dropChunk(index: number): void {
+    const c = this.chunks.get(index);
+    if (!c || c.pinned) return;
+    try { rmSync(this.chunkPath(index), { force: true }); } catch { /* */ }
+    this.chunks.delete(index);
+    this.everEvicted.add(index);
+    this.evictedChunks++;
+  }
+
+  /* ============================================================
+     统计 / 生命周期
+     ============================================================ */
+
+  stats(): CacheStatsSnapshot {
+    let pinnedCount = 0;
+    for (const c of this.chunks.values()) if (c.pinned || c.refs > 0) pinnedCount++;
+    return {
+      sessionBytes: this.sessionBytes(),
+      chunks: this.chunks.size,
+      pinnedChunks: pinnedCount,
+      hitBytes: this.hitBytes,
+      servedBytes: this.servedBytes,
+      evictedChunks: this.evictedChunks,
+      refetchedChunks: this.refetchedChunks,
+    };
+  }
+
+  /** 当前所有块的快照（单测/诊断用，按 index 升序） */
+  snapshot(): ChunkState[] {
+    return [...this.chunks.values()].sort((a, b) => a.index - b.index);
+  }
+
+  /**
+   * 关闭并**递归删除整个会话目录**（强保证零残留）。
+   * Windows 上句柄释放有延迟，EBUSY/EPERM 做短退避重试。
+   */
+  async dispose(): Promise<boolean> {
+    this.closed = true;
+    this.chunks.clear();
+    return removeDirForce(this.dir, this.log);
+  }
+}
+
+/**
+ * 递归删除目录，带 EBUSY/EPERM 退避重试。
+ *
+ * 为什么要重试：Windows 上 `rmSync` 可能因为刚 close 的句柄还没被 GC
+ * 而报 `EBUSY`/`EPERM`。实测重试 6 次 ×120ms 能覆盖绝大多数情况。
+ */
+export async function removeDirForce(dir: string, log?: (m: string) => void): Promise<boolean> {
+  let lastErr: string = '';
+  for (let i = 0; i < CACHE_DELETE_RETRIES; i++) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 0 });
+      if (!existsSync(dir)) return true;
+    } catch (e) {
+      lastErr = e instanceof Error ? e.message : String(e);
+    }
+    await new Promise((r) => setTimeout(r, CACHE_DELETE_RETRY_GAP_MS));
+  }
+  const ok = !existsSync(dir);
+  if (!ok && log) log('[cache] 删除目录失败 ' + dir + ': ' + lastErr);
+  return ok;
+}
+
+/**
+ * 启动时清扫缓存根目录下的**历史残留会话**（兜底意外断电/强杀）。
+ *
+ * 只删「看起来是我们自己创建的会话目录」：名字匹配 `sess-<hex>`（见 sessionDirName）。
+ * 别的目录一律不碰 —— 用户如果把缓存目录设成 D:\ 也不会误删东西。
+ */
+export async function sweepOrphanSessions(root: string, log?: (m: string) => void): Promise<number> {
+  if (!existsSync(root)) return 0;
+  let removed = 0;
+  let names: string[];
+  try { names = readdirSync(root); } catch { return 0; }
+  for (const name of names) {
+    if (!/^sess-[0-9a-f]{8,}$/i.test(name)) continue;   // 只认自己建的
+    const p = join(root, name);
+    try {
+      const st = statSync(p);
+      if (!st.isDirectory()) continue;
+    } catch { continue; }
+    if (await removeDirForce(p, log)) removed++;
+  }
+  return removed;
+}
+
+/** 会话目录名：`sess-<随机hex>`（sweepOrphanSessions 只认这个前缀） */
+export function sessionDirName(token: string): string {
+  return 'sess-' + token.replace(/[^0-9a-f]/gi, '').toLowerCase().slice(0, 16);
+}
+
+/** 内容哈希（单测校验字节一致性用） */
+export function sha256(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+/** 写一个文件（供外部构造假数据 / 测试用） */
+export function writeWholeFile(p: string, buf: Buffer): void {
+  writeFileSync(p, buf);
+}
+
+/** 读整个文件（测试用） */
+export function readWholeFile(p: string): Buffer {
+  return readFileSync(p);
+}

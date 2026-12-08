@@ -186,6 +186,12 @@ export interface AppError {
     | 'ENGINE'
     | 'NATIVE'
     | 'BAD_INPUT'
+    /** 未登录 / 登录态失效（夸克：需要重新扫码） */
+    | 'AUTH'
+    /** 上游明确说"请求太频繁"（业务码级别，区别于 HTTP 层的 RATE_LIMITED） */
+    | 'RATE_LIMIT'
+    /** 缓存 / 磁盘相关（磁盘满、目录不可写） */
+    | 'CACHE'
     | 'UNKNOWN';
   readonly message: string;
   readonly detail?: string;

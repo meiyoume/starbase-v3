@@ -138,6 +138,18 @@ body {
 .hud-menu__item[data-checked='true'] { color: #9dbcff; }
 .hud-menu__item:disabled { color: #6b7484; cursor: default; }
 
+/* 画质菜单底部那行缓存/速度说明（不可点） */
+.hud-menu__note {
+  margin-top: 6px;
+  padding: 6px 10px 0;
+  border-top: 1px solid rgba(255, 255, 255, .12);
+  color: #98a2b3;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: normal;
+  max-width: 260px;
+}
+
 .hud-title {
   font-size: 14px;
   font-weight: 600;

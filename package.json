@@ -16,6 +16,7 @@
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "audit:offline": "node tools/audit-offline-runtime.mjs",
     "verify:stage1": "node tools/verify-stage1.cjs",
+    "verify:stage2": "node tools/verify-stage2.cjs",
     "dist": "npm run build && electron-builder --win"
   },
   "dependencies": {

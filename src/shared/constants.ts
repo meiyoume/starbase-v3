@@ -44,21 +44,96 @@ export const HTTP_TIMEOUT_MS = 15_000;
    夸克网盘（阶段 2 用，这里先固化）
    ============================================================ */
 
-/** 夸克接口低并发防风控 */
+/**
+ * 夸克 CDN 的**流媒体并发上限**：1 路当前播放 + 最多 1 路顺序预读。
+ *
+ * 为什么锁死 2：夸克按账号+IP 做频控，4~6 路多线程扒流是最容易吃
+ * 429/风控封号的行为。这条不是"建议"，`StreamProxy` 里用信号量强制。
+ */
 export const QUARK_MAX_CONCURRENCY = 2;
 
-/** 夸克云盘写入（转存/移动）之间的间隔（ms） */
+/** 夸克云盘**写操作**（建目录/转存/删除）之间的强制间隔（ms） */
 export const QUARK_CLOUD_WRITE_GAP_MS = 2000;
 
-/** 夸克云盘清理动作的防抖窗口（ms） */
+/** 云端 `/星幕缓存/` 清理的防抖窗口（ms）：这段时间内切回同一集就复用，不重复转存 */
 export const QUARK_CLOUD_CLEAN_DEBOUNCE_MS = 60_000;
 
+/** 软件退出时给云端清理的最长等待（ms）—— 超时就不等了，留给下次启动 */
+export const QUARK_EXIT_CLEAN_BUDGET_MS = 3000;
+
+/** 分享解析的目录递归深度上限（防死循环 / 炸请求数），夸克分享极少超过 3 层 */
+export const QUARK_SHARE_MAX_DEPTH = 6;
+
+/** 分享解析里最多展开多少个条目（含文件夹内的），防止超大分享把接口打满 */
+export const QUARK_SHARE_MAX_ENTRIES = 600;
+
+/** 广告/宣传小文件判定阈值：小于这个体积且同目录有更大正片时过滤掉 */
+export const QUARK_AD_JUNK_MAX_BYTES = 20 * 1024 * 1024;
+
+/** 只认这些扩展名是"正片视频"（其它一律不当可播项） */
+export const QUARK_VIDEO_EXTS: readonly string[] = [
+  '.mp4', '.mkv', '.avi', '.mov', '.webm', '.ts', '.m2ts', '.flv', '.wmv', '.m4v', '.rmvb', '.mpg', '.mpeg',
+];
+
+/** 外挂字幕扩展名 */
+export const QUARK_SUBTITLE_EXTS: readonly string[] = ['.srt', '.ass', '.ssa', '.vtt'];
+
+/** 本软件在夸克网盘里创建专属目录（转存目标 + 清理白名单的作用域） */
+export const QUARK_CACHE_DIR_NAME = '星幕缓存';
+
 /* ============================================================
-   本地缓存
+   本地滚动缓存（文件分块）
    ============================================================ */
+
+/** 本地缓存分块大小：4 MiB（对齐 CDN Range 常见粒度，便于精确淘汰） */
+export const CACHE_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 首尾索引块的**永久锁定区**：各 8 MiB。
+ *
+ * MP4 的 `moov` 常在头部或尾部、MKV 的 cues 在尾部。
+ * 一旦被滚动淘汰，seek 到文件末尾就会触发整段重下甚至"文件损坏"。
+ * 这两块**永不参与淘汰**。
+ */
+export const CACHE_PINNED_HEAD_BYTES = 8 * 1024 * 1024;
+export const CACHE_PINNED_TAIL_BYTES = 8 * 1024 * 1024;
+
+/** 播放点前方的顺序预读窗口（给"前方块"加引用锁，别急着淘汰） */
+export const CACHE_READAHEAD_BYTES = 24 * 1024 * 1024;
+
+/** 本地缓存上限的可调范围（设置页用） */
+export const LOCAL_CACHE_MIN_BYTES = 512 * 1024 * 1024;
+export const LOCAL_CACHE_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 
 /** 本地缓存默认上限：1.5 GiB */
 export const LOCAL_CACHE_DEFAULT_MAX_BYTES = 1.5 * 1024 * 1024 * 1024;
+
+/**
+ * 淘汰时磁盘占用允许的超出量：**恰好一块**。
+ *
+ * 语义是"写入这一块的过程中允许短暂踩线"（先腾空间再写，腾到
+ * `maxBytes` 之下，写完刚好可能回到 `maxBytes + chunk` 以内）。
+ * ⚠ 别设成 2 块甚至更多：那等于把上限偷偷放宽 30%~60%，
+ * 实测 12MB 上限配 2 块容差 → 20MB 都不淘汰，配置形同虚设。
+ */
+export const CACHE_OVERSHOOT_TOLERANCE_BYTES = CACHE_CHUNK_BYTES;
+
+/** 删除文件遇到 EBUSY/EPERM 时的退避重试次数与间隔（Windows 句柄释放有延迟） */
+export const CACHE_DELETE_RETRIES = 6;
+export const CACHE_DELETE_RETRY_GAP_MS = 120;
+
+/* ============================================================
+   流代理
+   ============================================================ */
+
+/** 流代理 URL 里会话 Token 的字节长度（hex 后 2 倍），防本机其它进程盗链 */
+export const STREAM_TOKEN_BYTES = 24;
+
+/** 直链签名过期（401/403）时的**静默续签次数上限**：只续 1 次，再失败就熔断 */
+export const STREAM_REFRESH_LIMIT = 1;
+
+/** 绑定地址：只允许回环，绝不 0.0.0.0 */
+export const STREAM_BIND_HOST = '127.0.0.1';
 
 /* ============================================================
    离线硬闸

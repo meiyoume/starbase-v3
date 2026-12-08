@@ -45,6 +45,25 @@ const CHANNELS: readonly string[] = [
   'hud:attach',
   'hud:state',
   'hud:menuChanged',
+  /* ---- 夸克网盘（阶段 2）---- */
+  'quark:login',
+  'quark:status',
+  'quark:logout',
+  'quark:list',
+  'quark:search',
+  'quark:mkdir',
+  'quark:resolveShare',
+  'quark:playShare',
+  'quark:playFile',
+  'quark:selectEpisode',
+  'quark:cacheStats',
+  'quark:playMeta',
+  'quark:streamUrl',
+  'quark:setQuality',
+  'quark:cacheConfig',
+  'quark:setCacheConfig',
+  'quark:cleanLocal',
+  'quark:cleanCloud',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DipRect, PlaybackState, ThemeMode } from '../../shared/types';
 import { dipRect, volume as mkVolume } from '../../shared/types';
+import type { ShareEpisode } from '../../shared/ipc-contract';
 import { bridge, unwrap } from './bridge';
 import { Sidebar, type NavKey } from './Sidebar';
 import { PlayerStage } from './PlayerStage';
 import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
+import { QuarkPage } from './QuarkPage';
 
 export interface Toast {
   readonly id: number;
@@ -30,6 +32,11 @@ export function App(): JSX.Element {
   const [railOpen, setRailOpen] = useState(true);
   const [rightRailOpen, setRightRailOpen] = useState(true);
   const [mpvState, setMpvState] = useState<PlaybackState | null>(null);
+  /** 当前播放的夸克剧集列表（本地视频时为空） */
+  const [episodes, setEpisodes] = useState<readonly ShareEpisode[]>([]);
+  const [epIndex, setEpIndex] = useState(0);
+  /** 顶部全局粘贴框（任意页面可用） */
+  const [globalPaste, setGlobalPaste] = useState('');
   const stageRef = useRef<HTMLDivElement | null>(null);
   const toastSeq = useRef(1);
 
@@ -143,6 +150,8 @@ export function App(): JSX.Element {
     try {
       setPlaying(true);
       setTitle(name);
+      setEpisodes([]);
+      setEpIndex(0);
       // 文件路径要转成 file:// URL（mpv 认 file 协议）
       const url = filePath.startsWith('file://') ? filePath : 'file:///' + filePath.replace(/\\/g, '/');
       const r = await bridge().invoke('mpv:load', { url });
@@ -155,6 +164,65 @@ export function App(): JSX.Element {
       pushToast(`打不开这个视频：${e instanceof Error ? e.message : String(e)}`, 'error');
     }
   }, [pushToast, reportVideoRect]);
+
+  /**
+   * 夸克起播后的回调（QuarkPage 调）。
+   *
+   * 注意：**mpv 已经在主进程里起播了**（quark:playShare 内部串了 stage.play），
+   * 这里只负责把界面切到播放页 + 填选集栏 + 重报视频区。
+   */
+  const onQuarkPlayed = useCallback((r: {
+    title: string; episodes: readonly ShareEpisode[]; index: number; total: number;
+  }) => {
+    setPlaying(true);
+    setTitle(r.title);
+    setEpisodes(r.episodes);
+    setEpIndex(r.index);
+    setTimeout(() => { void reportVideoRect(); }, 260);
+    setTimeout(() => { void reportVideoRect(); }, 700);
+  }, [reportVideoRect]);
+
+  /** 切集（选集栏点击） */
+  const selectEpisode = useCallback(async (i: number) => {
+    try {
+      const r = await bridge().invoke('quark:selectEpisode', i);
+      if (!r.ok) { pushToast(r.error.message, 'error'); return; }
+      setEpIndex(r.data.index);
+      setTitle(r.data.title);
+      setEpisodes(r.data.episodes);
+      pushToast(`第 ${r.data.index + 1} 集`);
+      setTimeout(() => { void reportVideoRect(); }, 300);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e), 'error');
+    }
+  }, [pushToast, reportVideoRect]);
+
+  /** 顶部全局粘贴「粘贴即看」 */
+  const playGlobalPaste = useCallback(async (text: string) => {
+    const raw = text.trim();
+    if (!raw) return;
+    try {
+      const r = await bridge().invoke('quark:playShare', { rawText: raw });
+      if (!r.ok) { pushToast(r.error.message, 'error'); return; }
+      setGlobalPaste('');
+      onQuarkPlayed({
+        title: r.data.title, episodes: r.data.episodes,
+        index: r.data.index, total: r.data.total,
+      });
+      pushToast(r.data.total > 1 ? `共 ${r.data.total} 集，从第 ${r.data.index + 1} 集开始` : '开始播放');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e), 'error');
+    }
+  }, [onQuarkPlayed, pushToast]);
+
+  /** 停止播放（切集/退出播放页时清本地缓存 + 云端入队） */
+  const stopQuark = useCallback(async () => {
+    try { await bridge().invoke('mpv:stop'); } catch { /* */ }
+    try { await bridge().invoke('quark:cleanLocal'); } catch { /* */ }
+    setPlaying(false);
+    setEpisodes([]);
+    setEpIndex(0);
+  }, []);
 
   /* ---------------- 拖拽视频 ---------------- */
   useEffect(() => {
@@ -215,8 +283,34 @@ export function App(): JSX.Element {
         {/* 顶栏：全屏时整体隐藏（真 100% 画面） */}
         <header className="app-chrome flex h-14 shrink-0 items-center gap-3 border-b px-5"
           style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
-          <div className="text-[15px] font-semibold">{navTitle}</div>
+          <div className="shrink-0 text-[15px] font-semibold">{navTitle}</div>
+
+          {/* 全局「粘贴即看」：任意页面贴入夸克分享文案，回车直接开播 */}
+          <div className="mx-2 flex min-w-0 max-w-[620px] flex-1 items-center gap-2">
+            <input
+              className="min-w-0 flex-1 rounded-lg border px-3 py-1.5 text-[12.5px] outline-none"
+              style={{ borderColor: 'var(--line)', background: 'var(--bg, #fff)' }}
+              placeholder="粘贴夸克分享链接，回车直接开播"
+              value={globalPaste}
+              onChange={(e) => setGlobalPaste(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void playGlobalPaste(globalPaste);
+              }}
+              onPaste={(e) => {
+                const t = e.clipboardData.getData('text');
+                if (/pan\.quark\.cn\/s\//.test(t)) {
+                  e.preventDefault();
+                  setGlobalPaste(t);
+                  void playGlobalPaste(t);
+                }
+              }}
+            />
+          </div>
+
           <div className="flex-1" />
+          {playing ? (
+            <button className="btn h-8 px-3 text-[12px]" onClick={() => void stopQuark()}>停止播放</button>
+          ) : null}
           <button className="btn" onClick={() => void openLocalVideo()}>选择本地视频</button>
           <button className="btn" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
             {theme === 'light' ? '深色' : '浅色'}
@@ -243,6 +337,8 @@ export function App(): JSX.Element {
                 onExitFullscreen={() => void exitFullscreen()}
                 onToast={pushToast}
               />
+            ) : nav === 'quark' ? (
+              <QuarkPage onPlayed={onQuarkPlayed} onToast={pushToast} />
             ) : (
               <Placeholder nav={nav} onOpenLocal={() => void openLocalVideo()} />
             )}
@@ -250,15 +346,44 @@ export function App(): JSX.Element {
 
           {/* 右侧栏（选集/列表）：播放时可一键收起铺满 */}
           {playing && rightRailOpen ? (
-            <aside className="app-chrome w-[300px] shrink-0 border-l p-4"
+            <aside className="app-chrome flex w-[300px] shrink-0 flex-col border-l p-4"
               style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
               <div className="mb-2 flex items-center justify-between">
-                <div className="text-[13px] font-semibold">播放列表</div>
+                <div className="text-[13px] font-semibold">
+                  {episodes.length > 1 ? `选集（共 ${episodes.length} 集）` : '播放列表'}
+                </div>
                 <button className="btn h-7 px-2 text-[12px]" onClick={() => setRightRailOpen(false)}>收起</button>
               </div>
-              <div className="muted text-[12px] leading-relaxed">
-                阶段 1 只接了「本地视频」。选集/剧集列表在阶段 2（夸克网盘）与阶段 3（直播源）接入。
-              </div>
+
+              {episodes.length > 1 ? (
+                <div className="min-h-0 flex-1 overflow-auto">
+                  {episodes.map((e, i) => (
+                    <button
+                      key={e.fid}
+                      className="mb-0.5 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px]"
+                      style={{
+                        background: i === epIndex ? 'var(--brand-soft, #eef2ff)' : 'transparent',
+                        color: i === epIndex ? 'var(--brand, #4f46e5)' : 'var(--ink)',
+                        fontWeight: i === epIndex ? 600 : 400,
+                      }}
+                      title={e.name}
+                      onClick={() => void selectEpisode(i)}
+                    >
+                      <span className="w-9 shrink-0 tabular-nums opacity-70">
+                        {e.episode > 0 ? `E${String(e.episode).padStart(2, '0')}` : String(i + 1)}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{e.name}</span>
+                      {e.subtitleName ? <span className="shrink-0 text-[10.5px] opacity-60">字幕</span> : null}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="muted text-[12px] leading-relaxed">
+                  {episodes.length === 1
+                    ? '单个视频（电影），没有其他集。'
+                    : '本地视频没有选集列表。夸克分享里的剧集会显示在这里，切到哪一集才转存哪一集。'}
+                </div>
+              )}
             </aside>
           ) : null}
         </div>
