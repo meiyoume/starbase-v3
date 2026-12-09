@@ -23,8 +23,15 @@ const CHANNELS: readonly string[] = [
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',
+  'stage:setRailOpen',
   'stage:setFullscreen',
   'stage:setEngine',
+  'stage:layoutSnapshot',
+  /**
+   * 真机验收诊断：真实 Win32 几何（物理像素）+ 真实窗口可见性。
+   * `verify:real` 靠它断言"mpv 有没有真的压住底栏"，DIP 快照不足以判定。
+   */
+  'stage:win32Snapshot',
   'mpv:available',
   'mpv:load',
   'mpv:stop',
@@ -38,6 +45,9 @@ const CHANNELS: readonly string[] = [
   'mpv:tracks',
   'mpv:setTrack',
   'mpv:addSubtitle',
+  /* ---- 真机验收诊断（读 mpv 自身属性 / 导出渲染帧）---- */
+  'mpv:diagProps',
+  'mpv:diagScreenshot',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',
@@ -70,10 +80,15 @@ const CHANNELS: readonly string[] = [
   'live:playChannel',
   'live:stepChannel',
   'live:stop',
+  'live:hideNow',
+  'stage:hideHud',
+  'stage:toggleFullscreen',
+  'stage:escape',
   'live:setVolume',
   'cctv:login',
   'cctv:status',
   'cctv:logout',
+  'cctv:loginWindowBox',
   'cctv:qualities',
   'cctv:setQuality',
   'live:sources',
@@ -88,7 +103,7 @@ const CHANNELS: readonly string[] = [
 /** 与 IPC_EVENTS 逐项一致（单测校验） */
 const EVENTS: readonly string[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
-  'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error',
+  'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
 ];
 
 const CHANNEL_SET = new Set(CHANNELS);

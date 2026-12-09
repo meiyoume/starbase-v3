@@ -136,15 +136,47 @@ describe('引擎启动参数与 dispose（源码级守卫）', () => {
     expect(src).not.toMatch(/'--wid=/);
   });
 
-  it('生成 input.conf 把鼠标事件发回主进程', () => {
-    expect(src).toContain('script-message sbx-left-click');
-    expect(src).toContain('script-message sbx-dbl-click');
-    expect(src).toContain('script-message sbx-wheel-up');
-    expect(src).toContain('script-message sbx-wheel-down');
+  it('生成 input.conf 把全部键鼠事件发回主进程（统一 sb-* 前缀）', () => {
+    /**
+     * **所有绑定都只发 `script-message`，语义在主进程**（`actEscape` /
+     * `actToggleFullscreen` / …）。这样 mpv 侧不存在"第二套逻辑"：
+     * 键盘、双击、滚轮走的是与 HUD、主窗、央视视图完全相同的动作方法。
+     */
+    expect(src).toContain('ESC script-message sb-escape');
+    expect(src).toContain('script-message sb-toggle-fullscreen');
+    expect(src).toContain('script-message sb-toggle-pause');
+    expect(src).toContain('script-message sb-toggle-mute');
+    expect(src).toContain('script-message sb-seek');
+    expect(src).toContain('script-message sb-vol');
+    expect(src).toContain('script-message sb-mouse-move');
     expect(src).toContain('MBTN_LEFT script-message');
     expect(src).toContain('MBTN_LEFT_DBL script-message');
     expect(src).toContain('WHEEL_UP script-message');
     expect(src).toContain('WHEEL_DOWN script-message');
+  });
+
+  it('input.conf 每次启动写一个**新文件**（用户目录里不会残留旧绑定）', () => {
+    expect(src).toMatch(/mpv-input-\$\{randomUUID\(\)\.slice\(0, 8\)\}\.conf/);
+    expect(src).toMatch(/--input-conf=' \+ inputPath/);
+  });
+
+  it('几何锁死参数齐备：禁 mpv 自主改尺寸 / 保宽高比 / 原生全屏 / 默认绑定', () => {
+    /**
+     * 真机事故：3840×1608 宽屏片起播后 mpv 自己按 2.39:1 把窗口拉宽，
+     * 左右冲出软件边界，盖住桌面与左侧 72px 导航栏。
+     * 这几组参数是"几何护栏不被 mpv 自己抹掉"的前提条件，缺一不可。
+     */
+    for (const flag of [
+      '--no-auto-window-resize',
+      '--no-keepaspect-window',
+      '--fs=no',
+      '--no-input-default-bindings',
+      '--input-vo-keyboard=yes',
+    ]) {
+      expect(src).toContain(flag);
+    }
+    // 绝不让 mpv 自己拖窗口
+    expect(src).toContain('--no-window-dragging');
   });
 
   it('每次起播强制重设 referrer / user-agent / http-header-fields', () => {

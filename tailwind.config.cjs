@@ -4,11 +4,11 @@ module.exports = {
   theme: {
     extend: {
       colors: {
-        // 默认浅色风；深色主题靠 data-theme 覆盖（不用 Tailwind dark: 前缀，
+        // 默认浅色风（冷白）；深色主题靠 data-theme 覆盖（不用 Tailwind dark: 前缀，
         // 因为 HUD 需要独立于主界面的主题状态）
-        ink: { DEFAULT: '#141922', soft: '#5a6473', mute: '#8b95a5' },
-        surf: { DEFAULT: '#ffffff', sunken: '#f6f7fa', line: '#e6e9f0' },
-        brand: { DEFAULT: '#2563eb', soft: '#dbe6ff' },
+        ink: { DEFAULT: '#111827', soft: '#6b7280', mute: '#9ca3af' },
+        surf: { DEFAULT: '#ffffff', sunken: '#f4f5f8', line: '#e5e7eb' },
+        brand: { DEFAULT: '#2563eb', soft: '#dbe8ff' },
       },
       transitionDuration: { hud: '180ms' },
     },

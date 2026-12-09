@@ -12,22 +12,38 @@
  *   · 这个文件是 `.ts`，`tsc --noEmit` 会逐行类型检查，单测还能把
  *     **编译产物**丢进 vm 里对着假 DOM 跑 —— 这是最强的防假绿。
  *
- * 三层隔离（对付「手机访问」二维码、导航、侧栏、弹幕、推荐浮层）：
- *   ① **网络层**：主进程在 `session.webRequest.onBeforeRequest` 里拦掉
- *      悬浮工具条/扫码浮窗/统计脚本（放行鉴权、CDM、播放核心）—— 见 `cctv/network-filter.ts`；
- *   ② **DOM 白名单手术**：
- *      · 找面积最大的 `<video>`；
- *      · 沿 `parentElement` 回溯到 `body`，每层打 `data-sbx-keep="1"`；
- *      · **每一层祖先的所有非标记兄弟节点**全部强制隐藏（不只是 body 的直系子节点）；
- *      · 所有**不在祖先链上**的 `position: fixed / sticky` 浮层（二维码盒就属于这类）全部隐藏；
- *      · `<video>` 钉死 `position:fixed; inset:0; 100vw/100vh; object-fit:contain`；
- *      · 祖先链全部 `overflow: visible`（否则放大后会被裁）。
- *   ③ **MutationObserver 持续盯防**：官网 2~5 秒后动态插入的浮层，下一帧就被消灭。
+ * ── 本轮真机事故（用户截图实锤）与对应的三条修复 ──
  *
- * 画质（这是「登录解锁 1080P」的落地）：
- *   · `qualities()` 读出播放器的档位列表，逐档标出 `requiresLogin`（锁图标 / VIP / 需登录文案）；
- *   · `autoUpgrade()` 按登录态选档：已登录 → 最高清；未登录 → **跳过需登录档**取免登录最高清；
- *   · `setQuality(id)` 真点那一档（走 element.click()，和用户手点同一条路径）。
+ *  **事故 A：隔离看起来"完全没生效"** —— 顶部官网导航、右侧节目单、
+ *  「手机访问」二维码全都露在外面。
+ *  根因：`collectQualityKeepChains` 为了保住"画质档位"不被兄弟屏蔽，
+ *  从档位元素**一路向上回溯了 14 层直到 body**，把整页的公共容器
+ *  （`#app` / `#pageWrap` 之类）全加进了 keep 白名单 ——
+ *  于是"隐藏非 keep 兄弟"这一步**几乎什么都没隐藏**。
+ *  修复（见 ③-c）：画质控件改成**软保留**（`opacity:0 / visibility:hidden /
+ *  pointer-events:none`，只保住布局尺寸供程序读档与 `.click()`），
+ *  **绝不**把它加入可见白名单；公共容器照旧被硬隐藏（`display:none`）。
+ *
+ *  **事故 B：`<video>` 仍缩在网页原本的小框里** ——
+ *  即便已经 `position:fixed; inset:0; width:100vw; height:100vh`。
+ *  根因：真实央视页的祖先容器上常有 `transform` / `filter` / **`will-change`** /
+ *  **`contain`** / `perspective` / `clip-path` —— 这些都会让 `position:fixed`
+ *  相对该祖先定位（CSS containing block），画面就被困在局部小框里。
+ *  旧版只清了 `overflow` 与 `transform` / `filter`，漏了后面几项。
+ *  修复（见 ③-b）：沿祖先**一路清到 `<html>` / `<body>`**，
+ *  把 `transform/filter/perspective/contain/clip-path/will-change/backdrop-filter`
+ *  全部 `none`，`overflow` 全部 `visible`。
+ *
+ *  **事故 C：护罩挡住画面 / 或根本不黑** ——
+ *  护罩的 `video{visibility:hidden}` 与钉死的 `visibility:visible` 谁赢
+ *  取决于"内联 important vs 样式表 important"这条细节，顺序错了就是
+ *  "隔离成功但黑屏"。
+ *  修复（见 ⑥）：**先钉 video，再撤护罩**；护罩只负责"还没找到画面时一律黑"。
+ *
+ * 三层隔离：
+ *   ① **网络层**：主进程 `session.webRequest.onBeforeRequest` 拦浮窗/统计脚本（network-filter.ts）；
+ *   ② **DOM 白名单手术**：主链 + 逐层兄弟硬隐藏 + 软保留画质控件；
+ *   ③ **MutationObserver + 前 10 秒每 500ms 复检**：播放器初始化重绘后立刻再压一次。
  *
  * 对外只暴露一个对象：`window.__SBX__`。
  */
@@ -50,8 +66,10 @@
 
   /** 打在白名单节点上的标记属性 */
   var KEEP_ATTR = 'data-sbx-keep';
+  /** 打在"软保留"节点上的标记属性（保布局但不可见） */
+  var SOFT_ATTR = 'data-sbx-soft';
 
-  /** 强制隐藏用的 CSS（`!important` 一个都不能少，官网很多规则也带 important） */
+  /** 硬隐藏四件套（`!important` 一个都不能少，官网很多规则也带 important） */
   var HIDE_CSS = {
     display: 'none',
     visibility: 'hidden',
@@ -74,22 +92,178 @@
     ['min-width', '0'],
     ['min-height', '0'],
     ['object-fit', 'contain'],
+    ['object-position', 'center center'],
     ['background', '#000'],
     ['z-index', '2147483647'],
     ['margin', '0'],
     ['padding', '0'],
     ['border', '0'],
     ['transform', 'none'],
+    ['filter', 'none'],
     ['visibility', 'visible'],
     ['opacity', '1'],
-    ['pointer-events', 'auto']
+    ['pointer-events', 'auto'],
+    /**
+     * ⚠ **`display:block` 是"直播卡首帧"的真根因**（真机验收实锤）。
+     *
+     * 央视真实直播页的 `<video id="h5player_player">` 初始是
+     * `display:none`（播放器在"待激活"状态下把自己藏起来）。实测：
+     *   readyState=0 / networkState=0 / videoWidth=0 / rect 0×0，
+     * 而 m3u8 与 `.ts` 请求**全是 200** —— 分片在下，但播放器没初始化 MSE。
+     *
+     * 上面这一串属性几乎覆盖了所有可见性维度，**唯独漏了 `display`**：
+     * `pinVideo()` 把 position/inset/z-index 都设好了，元素依然 `display:none`，
+     * 不参与布局、不解码。而 `forceRevealIfPlaying()` 虽然设了 display:block，
+     * 判据却是"已经有帧（readyState>=2 / videoWidth>0）"——
+     * 在 display:none 下这个条件永远不成立，形成**死锁**。
+     */
+    ['display', 'block']
   ];
 
   /**
-   * 画质标签词表（**按清晰度从高到低**）。
+   * **祖先必须被清零的约束属性**（这是"画面困在小框里"的完整清单）。
    *
-   * `height` 用于「最高清」的判定；词表顺序用于同高度时的稳定排序。
-   * 央视不同时期的播放器用的词不完全一样，所以宁可多列。
+   * 每一个都会创建新的 containing block 或裁剪上下文，让 `position:fixed`
+   * 不再是"相对视口"：
+   *   · `transform` / `will-change:transform` / `translate` / `scale` / `rotate`
+   *   · `filter` / `backdrop-filter`
+   *   · `perspective`
+   *   · `contain: layout|paint|strict|content`（现代央视页大量使用）
+   *   · `clip-path`
+   *   · `overflow: hidden`（裁剪）
+   */
+  var ANCESTOR_RESET: Array<[string, string]> = [
+    ['transform', 'none'],
+    ['transform-style', 'flat'],
+    ['translate', 'none'],
+    ['scale', 'none'],
+    ['rotate', 'none'],
+    ['will-change', 'auto'],
+    ['filter', 'none'],
+    ['backdrop-filter', 'none'],
+    ['perspective', 'none'],
+    ['perspective-origin', '50% 50%'],
+    ['contain', 'none'],
+    ['container-type', 'normal'],
+    ['clip-path', 'none'],
+    ['mask', 'none'],
+    ['mask-image', 'none'],
+    ['overflow', 'visible'],
+    ['overflow-x', 'visible'],
+    ['overflow-y', 'visible'],
+    ['max-width', 'none'],
+    ['max-height', 'none'],
+    ['inset', 'auto'],
+    ['z-index', 'auto'],
+    ['opacity', '1'],
+    ['visibility', 'visible'],
+    ['isolation', 'auto'],
+    ['mix-blend-mode', 'normal']
+  ];
+
+  /* ============================================================
+     ⓪ 黑底护罩（**铁律：先黑屏，不露网页**）
+     ------------------------------------------------------------
+     用户实测踩到的坑：央视检测到非标准 UA / 被拦了引导脚本时，会把
+     `/live/cctv1/` 302 到门户首页 `tv.cctv.com`，于是整张门户网页
+     （Banner + 导航栏）就直接显示在播放位里。
+
+     护罩规则：
+       · `html, body` 强制黑底 + 隐藏滚动；
+       · `body` 的**所有后代**先 `visibility: hidden`；
+       · 只有真正定位到 `<video>` 并**完成钉死之后**才撤掉护罩
+         （顺序见 ⑥ —— 先钉后撤，反过来就是"隔离成功但黑屏"）。
+     ============================================================ */
+
+  /** 护罩样式元素 id（只在文档里插一个） */
+  var SHIELD_ID = '__sbx_shield';
+
+  /** 护罩开启标记：定位到 video 并钉好之前一直是 true */
+  var shieldOn = true;
+
+  function ensureShield(doc: Document): void {
+    var head = doc.head || doc.documentElement;
+    if (!head) return;
+    if (doc.getElementById(SHIELD_ID)) return;
+    var st = doc.createElement('style');
+    st.id = SHIELD_ID;
+    st.textContent =
+      'html,body{background:#000 !important;overflow:hidden !important;margin:0 !important;padding:0 !important;}' +
+      /**
+       * **连一条白边滚动条都不许露**。
+       *
+       * 用户实测：画面最底边有一条刺眼的**亮白色横向滚动条**
+       * （官网给 body 撑出了水平溢出，Chromium 画了一条浅色滚动槽）。
+       * 三条一起上：`overflow:hidden` 防溢出、`scrollbar-width:none`（Firefox 口径）、
+       * `::-webkit-scrollbar{display:none}`（Chromium 口径，真正生效的是这条）。
+       */
+      'html,body{width:100vw !important;height:100vh !important;' +
+      'max-width:100vw !important;max-height:100vh !important;scrollbar-width:none !important;}' +
+      '::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important;}' +
+      '::-webkit-scrollbar-thumb,::-webkit-scrollbar-track{display:none !important;}' +
+      'body *{visibility:hidden !important;}';
+    try { head.appendChild(st); } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * **整页无滚动条**（护罩撤掉之后依然要保住）。
+   *
+   * 护罩只活到"确认有 video"那一刻，之后靠这条独立注入的样式压住：
+   * 官网给 body 撑出的水平溢出会在画面底边画出**一条亮白色横向滚动条**，
+   * 用户实测刺眼（截图实锤）。三口径一起上才彻底：
+   *   · `overflow:hidden` —— 掐掉溢出本身；
+   *   · `scrollbar-width:none` —— 标准属性（Chromium 121+ 也认）；
+   *   · `::-webkit-scrollbar{display:none}` —— 老 Chromium 真正生效的那条。
+   */
+  var NOSCROLL_ID = '__sbx_noscroll';
+
+  function ensureNoScroll(doc: Document): void {
+    var head = doc.head || doc.documentElement;
+    if (!head) return;
+    if (doc.getElementById(NOSCROLL_ID)) return;
+    var st = doc.createElement('style');
+    st.id = NOSCROLL_ID;
+    st.textContent =
+      'html,body{overflow:hidden !important;width:100vw !important;height:100vh !important;' +
+      'max-width:100vw !important;max-height:100vh !important;margin:0 !important;padding:0 !important;' +
+      'scrollbar-width:none !important;}' +
+      '::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important;}' +
+      '::-webkit-scrollbar-thumb,::-webkit-scrollbar-track,::-webkit-scrollbar-corner{display:none !important;}' +
+      /* 保留下来的容器也不许横向撑出视口 */
+      'body *{max-width:100vw !important;}';
+    try { head.appendChild(st); } catch (e) { /* ignore */ }
+  }
+
+  /** 撤掉护罩（只在成功钉死 video 之后调用） */
+  function liftShield(doc: Document): void {
+    if (!shieldOn) return;
+    shieldOn = false;
+    var st = doc.getElementById(SHIELD_ID);
+    if (st && st.parentNode) {
+      try { st.parentNode.removeChild(st); } catch (e) { /* ignore */ }
+    }
+    /**
+     * 护罩走了，但"无滚动条"必须留下 —— 换一条独立样式接棒。
+     * （护罩里的滚动条规则随护罩一起被删掉了，不补这一手就会重新冒出白条。）
+     */
+    ensureNoScroll(doc);
+    // 兜底：即使样式元素被官网抢走了，也把 body 的黑底与 overflow 保持住
+    try {
+      doc.documentElement.style.background = '#000';
+      if (doc.body) {
+        doc.body.style.background = '#000';
+        doc.body.style.overflow = 'hidden';
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ============================================================
+     画质词表
+     ============================================================ */
+
+  /**
+   * 画质标签词表（**按清晰度从高到低**）。
+   * `height` 用于「最高清」判定；词表顺序用于同高度时的稳定排序。
    */
   var QUALITY_WORDS: Array<{ re: RegExp; label: string; height: number }> = [
     { re: /(4K|超高清|UHD)/i, label: '4K', height: 2160 },
@@ -106,10 +280,14 @@
   /** 选中态特征（类名） */
   var ACTIVE_HINTS = /(active|current|selected|checked|cur|on|choose)/i;
 
+  /** 画质开关文案 */
+  var QUALITY_TOGGLE = /(画质|清晰度|quality)/i;
+
   /* ============================================================
      小工具
      ============================================================ */
 
+  /** **硬隐藏**：彻底消失，不占位（官网导航、节目单、二维码走这条） */
   function forceHide(el: HTMLElement | null): void {
     if (!el || !el.style) return;
     try {
@@ -117,6 +295,25 @@
       el.style.setProperty('visibility', HIDE_CSS.visibility, 'important');
       el.style.setProperty('pointer-events', HIDE_CSS.pointerEvents, 'important');
       el.style.setProperty('opacity', HIDE_CSS.opacity, 'important');
+    } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * **软保留**：看不见，但**布局尺寸保留**。
+   *
+   * 这是画质档位唯一合法的保留方式：
+   *   · 用户看不见任何官网控制条（`opacity:0` + `visibility:hidden`）；
+   *   · 但 `clientWidth/clientHeight` 仍然是真实值 → `readQualities` 能读到档位；
+   *   · `.click()` 不受 `pointer-events:none` 影响 → 程序化切档照常工作。
+   * 绝对不能改成 `display:none` —— 那样尺寸变 0，档位就全"消失"了。
+   */
+  function softHide(el: HTMLElement | null): void {
+    if (!el || !el.style) return;
+    try {
+      el.style.setProperty('visibility', 'hidden', 'important');
+      el.style.setProperty('pointer-events', 'none', 'important');
+      el.style.setProperty('opacity', '0', 'important');
+      el.setAttribute(SOFT_ATTR, '1');
     } catch (e) { /* ignore */ }
   }
 
@@ -131,13 +328,8 @@
     return w > 0 && h > 0 ? w * h : 0;
   }
 
-  /** 元素是否在「祖先链」里（用 Set 快速判定） */
-  function inChain(chain: Set<Element>, el: Element | null): boolean {
-    return !!el && chain.has(el);
-  }
-
   /* ============================================================
-     ① 找主 `<video>`
+     ① 找主 `<video>`（以及 iframe 兜底）
      ============================================================ */
 
   /**
@@ -155,18 +347,39 @@
       var v = list[i] as HTMLVideoElement;
       var a = areaOf(v);
       if (a <= 0) a = (v.videoWidth || 0) * (v.videoHeight || 0);
-      // 完全没尺寸也不完全排除（有些播放器首次布局前 clientWidth=0），给个最小权重
-      if (a <= 0) a = 1;
+      if (a <= 0) a = 1;                   // 首次布局前也算候选
       if (a > bestArea) { bestArea = a; best = v; }
     }
     return best;
   }
 
+  /**
+   * 兜底：主框架里没有 `<video>` 时，找面积最大的 iframe 当"画面"。
+   *
+   * 真实央视部分频道把播放器放在 iframe 里。主进程会额外往子帧注入本脚本，
+   * 这里只要把那个 iframe 自身钉满视口，子帧里的 video 就跟着满屏了。
+   */
+  function findMainFrameEl(doc: Document): HTMLElement | null {
+    var list = doc.querySelectorAll('iframe');
+    var best: HTMLElement | null = null;
+    var bestArea = -1;
+    for (var i = 0; i < list.length; i++) {
+      var f = list[i] as HTMLElement;
+      var a = areaOf(f);
+      if (a <= 0) a = 1;
+      var src = '';
+      try { src = (f as HTMLIFrameElement).src || ''; } catch (e) { src = ''; }
+      if (!src) continue;
+      if (a > bestArea) { bestArea = a; best = f; }
+    }
+    return best;
+  }
+
   /* ============================================================
-     ② 白名单标记 + 逐层兄弟屏蔽
+     ② 祖先链
      ============================================================ */
 
-  /** 从 video 回溯到 body，收集祖先链（不含 body 之外的 html） */
+  /** 从 video 回溯到 body，收集祖先链（含 video 自己，不含 body 之外） */
   function collectChain(video: HTMLElement, doc: Document): HTMLElement[] {
     var chain: HTMLElement[] = [];
     var cur: HTMLElement | null = video;
@@ -178,7 +391,7 @@
     return chain;
   }
 
-  /** 给祖先链打标记（含 video 自己） */
+  /** 给白名单节点打标记 */
   function markChain(chain: HTMLElement[]): void {
     for (var i = 0; i < chain.length; i++) {
       try { chain[i].setAttribute(KEEP_ATTR, '1'); } catch (e) { /* ignore */ }
@@ -186,50 +399,110 @@
   }
 
   /**
-   * **每一层祖先的所有非标记兄弟节点**全部隐藏。
+   * **每一层祖先的所有非白名单兄弟节点**全部处理。
    *
-   * 这一步是"彻底清掉右侧手机访问二维码"的关键：
-   * 二维码盒往往和播放器容器是**兄弟**（同一个页面 wrapper 下），
-   * 只清 body 的直系子节点根本碰不到它。
+   * 分类规则（这是本轮最重要的修复）：
+   *   · 在 keep 链上 → 留；
+   *   · 子树里**含画质控件**（`qPath` 命中）→ **软保留**（看不见但保布局）；
+   *   · 命中"垃圾特征"（二维码 / 导航 / 节目单 / 推荐…）→ **硬隐藏**；
+   *   · 其余 → **硬隐藏**。
+   *
+   * 旧版把画质控件的祖先链**并进 keep**，一路回溯到 body 级公共容器，
+   * 结果整页都没被隐藏 —— 用户看到的"隔离完全没生效"就是这么来的。
    */
-  function hideNonKeepSiblings(chain: HTMLElement[], doc: Document): number {
-    var keep = new Set<Element>(chain);
+  function hideNonKeepSiblings(chain: HTMLElement[], keep: Set<Element>, qPath: Set<Element>, doc: Document): {
+    hidden: number; soft: number;
+  } {
     var hidden = 0;
+    var soft = 0;
+    var visited = new Set<Element>();
+    /**
+     * **video 的真实祖先集合**：无论 chain 怎么算，这些节点**绝不许被隐藏**。
+     *
+     * 真机事故（`#player` 与整条祖先链一直是 `visibility:hidden`）：
+     * `keep` 来自 `collectChain(video)`，一旦播放器在隔离之后重建了 DOM
+     * （央视控制条/播放器会重绘），chain 就与新的祖先链脱节 ——
+     * 于是 `hideNonKeepSiblings` 把**播放器自己的容器**当成"非白名单兄弟"
+     * 硬隐藏掉。后果不是黑块，而是**整个播放器不可见 → MSE 挂起 →
+     * 永远 readyState=0**（m3u8 与 .ts 全是 200，分片在下但解不出来）。
+     *
+     * 这里每一轮都重新算一遍祖先集合，比依赖上一轮算出的 chain 稳得多。
+     */
+    var ancestors = new Set<Element>();
+    try {
+      var vid = findMainVideo(doc);
+      if (vid) {
+        ancestors.add(vid);
+        var up: Element | null = vid.parentElement;
+        var guard = 0;
+        while (up && guard++ < 64) {
+          ancestors.add(up);
+          up = up.parentElement;
+        }
+      }
+    } catch (e) { /* ignore */ }
     for (var i = 0; i < chain.length; i++) {
       var node = chain[i];
       var parent = node.parentElement;
       if (!parent) continue;
       var kids = parent.children;
       for (var k = 0; k < kids.length; k++) {
-        var sib = kids[k];
-        if (keep.has(sib)) continue;          // 在祖先链上：留
+        var sib = kids[k] as HTMLElement;
+        if (keep.has(sib)) continue;              // 在祖先链上：留
+        if (ancestors.has(sib)) continue;         // video 的真实祖先：**绝不动**
         if (sib.hasAttribute(KEEP_ATTR)) continue; // 已标记：留
-        forceHide(sib as HTMLElement);
-        hidden++;
+        if (visited.has(sib)) continue;
+        visited.add(sib);
+        if (qPath.has(sib)) {
+          /**
+           * ⚠ 画质控件所在容器：**软保留**。
+           * 绝不并入可见白名单（那会把公共容器一起放出来），
+           * 也绝不硬隐藏（尺寸变 0 就读不到档位）。
+           */
+          softHide(sib);
+          soft++;
+        } else {
+          forceHide(sib);
+          hidden++;
+        }
       }
     }
     void doc;
-    return hidden;
+    return { hidden: hidden, soft: soft };
   }
 
   /**
-   * 所有**不在祖先链上**的 `position: fixed / sticky` 浮层全部隐藏。
-   *
+   * 所有**不在白名单里**的 `position: fixed / sticky` 浮层全部硬隐藏。
    * 二维码浮窗、悬浮工具栏、弹幕层、推荐浮层基本都是 fixed/sticky。
-   * 只要它不在 video 的祖先链上，就不可能是画面的一部分，一律干掉。
    */
-  function hideFloatingOverlays(chain: HTMLElement[], doc: Document): number {
-    var keep = new Set<Element>(chain);
+  function hideFloatingOverlays(keep: Set<Element>, qPath: Set<Element>, doc: Document): number {
     var all = doc.querySelectorAll('*');
     var hidden = 0;
     for (var i = 0; i < all.length; i++) {
       var el = all[i] as HTMLElement;
       if (keep.has(el)) continue;
+      if (qPath.has(el)) continue;           // 画质控件容器交给软保留
+      if (el.hasAttribute(KEEP_ATTR)) continue;
       var pos = '';
       try { pos = (el.ownerDocument.defaultView || window).getComputedStyle(el).position; } catch (e) { pos = ''; }
-      // 内联样式也看一遍（computedStyle 在某些情况下还没算出来）
       if (!pos) pos = el.style && el.style.position ? el.style.position : '';
       if (pos === 'fixed' || pos === 'sticky') {
+        /**
+         * ⚠ **绝不允许隐藏 `<video>` 自己或它的祖先**（黑屏根因之二）。
+         *
+         * `pinVideo()` 会把 video 改成 `position:fixed; inset:0`，
+         * 于是它在这一轮扫描里**长得就像一个全屏浮层**。
+         * 更糟的是：播放器容器（`#player` / `.playingVideo`）本身也可能是
+         * `position:fixed` —— 一旦被当作浮层隐藏，整条链都不可见，
+         * Chromium 会挂起媒体管线（`networkState` 2→0，永远 readyState=0）。
+         */
+        try {
+          if (el.tagName === 'VIDEO') continue;
+          if (el.querySelector && el.querySelector('video')) continue;
+          /** 是 video 的祖先 → 不动 */
+          var vid2 = findMainVideo(doc);
+          if (vid2 && el.contains(vid2)) continue;
+        } catch (e) { /* ignore */ }
         forceHide(el);
         hidden++;
       }
@@ -237,28 +510,311 @@
     return hidden;
   }
 
-  /* ============================================================
-     ③ 钉死 video + 祖先 overflow
-     ============================================================ */
+  /**
+   * **找到"播放器容器"** —— 画质扫描的**唯一合法范围**。
+   *
+   * ⚠⚠ 这是"720P 被错标成 4K"的**真根因**：
+   * 旧实现用 `doc.querySelectorAll(...)` 扫**整页**，
+   * 于是央视官网顶栏导航里的「4K（4K专区）」链接被当成一个画质档位收进列表，
+   * `autoUpgrade()` 还"按高度排序取最高"把它选中并**真的点了下去** ——
+   * runtime.log 里 `自动升档 → 4K` 紧跟一条
+   * `⚠ 被重定向离开直播页：https://tv.cctv.com/4K/index.shtml` 就是铁证：
+   * 我们点的是"4K 专区"这个**站外跳转链接**，页面直接被导航走了。
+   *
+   * 现在的规则：
+   *   ① 以 `<video>` 为起点向上找，取**最近的**、包含"控件特征"的容器
+   *      （`controls` 类名 / 有多个按钮 / 有自己的尺寸且不是 body）；
+   *   ② 兜底限深 5 层；再兜底用 `video.parentElement`；
+   *   ③ 后续所有扫描都在这个容器**内部**做，
+   *      并且显式跳过 `<header> / <nav> / <footer>` 及其后代；
+   *   ④ **任何 `<a href>` 一律不参评**（档位是按钮/div，不是站外链接）。
+   */
+  /**
+   * 播放器容器的类名/ID 特征。
+   *
+   * ⚠ **刻意不包含裸的 `video`**：真实页面里 `<video>` 的直接父级常常叫
+   * `video-holder` / `video-box` —— 那只是"装画面的盒子"，画质控制条往往是
+   * 它**兄弟**（一起放在 `.player-wrap` 里）。把 `holder` 当成 playerRoot
+   * 会把控制条排除在外，结果一条档位都读不到。
+   */
+  var PLAYER_HINT = /(player|dplayer|prism|live-?wrap|play-?box|media-?wrap|播放器|控制条)/i;
 
+  function findPlayerRoot(video: HTMLElement, doc: Document): HTMLElement {
+    var cur: HTMLElement | null = video.parentElement;
+    var best: HTMLElement | null = null;
+    for (var depth = 0; cur && cur !== doc.documentElement && depth < 6; depth++) {
+      /** 命中播放器类名 → 直接认定 */
+      var cls = String(cur.className || '') + ' ' + String(cur.id || '');
+      if (PLAYER_HINT.test(cls)) { best = cur; break; }
+      /**
+       * 结构特征：容器里已经有 2 个以上 `<button>`，
+       * 说明这是控制条所在的层级（比裸 holder 更靠上、又不到 body）。
+       */
+      try {
+        if (cur.querySelectorAll('button').length >= 2) { best = cur; break; }
+      } catch (e) { /* ignore */ }
+      cur = cur.parentElement;
+    }
+    if (best) return best;
+    return video.parentElement || video;
+  }
+
+  /** 元素是否位于 `<header>/<nav>/<footer>` 内（官网导航区，绝不能拿来当画质档位） */
+  function insideChrome(el: HTMLElement): boolean {
+    var cur: HTMLElement | null = el;
+    for (var i = 0; cur && i < 12; i++) {
+      var tag = cur.tagName;
+      if (tag === 'HEADER' || tag === 'NAV' || tag === 'FOOTER') return true;
+      var cls = String(cur.className || '');
+      if (/(^|[\s-])(nav|navbar|nav-bar|header|topbar|top-bar|breadcrumb|footer|menu-bar)([\s-]|$)/i.test(cls)) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  /**
+   * 「画质候选」判定（**唯一入口**，避免各处规则漂移）。
+   *
+   * 返回 false 的元素绝不会出现在档位列表里：
+   *   · 在任何 `<header>/<nav>/<footer>` 内；
+   *   · 是 `<a href>`（站外跳转链接 —— 「4K 专区」就是这种）；
+   *   · 在播放器容器之外。
+   */
+  function isQualityCandidate(el: HTMLElement, playerRoot: HTMLElement): boolean {
+    if (!playerRoot.contains(el)) return false;
+    if (insideChrome(el)) return false;
+    /** `<a>` 带 href = 站外/站内跳转链接，不是画质档位 */
+    if (el.tagName === 'A' && el.hasAttribute('href')) return false;
+    /** 祖先里有带 href 的 `<a>` 也一样 */
+    try {
+      if (el.closest && el.closest('a[href]')) return false;
+    } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  /** `<video>` 本体钉满视口（21 条属性逐条 important） */
   function pinVideo(video: HTMLElement): void {
     for (var i = 0; i < VIDEO_CSS.length; i++) {
       setImportant(video, VIDEO_CSS[i][0], VIDEO_CSS[i][1]);
     }
+    /**
+     * 有些播放器把尺寸写在 attribute 上（`width="640" height="360"`），
+     * CSS 优先级够，但属性会让某些浏览器回退 → 顺手清掉。
+     */
+    try {
+      if (video.hasAttribute('width')) video.removeAttribute('width');
+      if (video.hasAttribute('height')) video.removeAttribute('height');
+    } catch (e) { /* ignore */ }
   }
 
-  function freeAncestorOverflow(chain: HTMLElement[]): void {
+  /**
+   * **沿祖先一路清零约束属性，直到 `<html>`**（本轮事故 B 的修复）。
+   *
+   * 只清到 `body` 不够：`<html>` / `<body>` 上的 `transform` / `contain`
+   * 同样会劫持 `position:fixed` 的 containing block。
+   */
+  function freeAncestors(chain: HTMLElement[], doc: Document): void {
     for (var i = 0; i < chain.length; i++) {
       var el = chain[i];
-      setImportant(el, 'overflow', 'visible');
-      setImportant(el, 'overflow-x', 'visible');
-      setImportant(el, 'overflow-y', 'visible');
-      setImportant(el, 'max-width', 'none');
-      setImportant(el, 'max-height', 'none');
-      // 祖先不能有 transform/filter：会让子元素的 fixed 相对于它定位（画面会缩成一块）
-      setImportant(el, 'transform', 'none');
-      setImportant(el, 'filter', 'none');
+      for (var p = 0; p < ANCESTOR_RESET.length; p++) {
+        setImportant(el, ANCESTOR_RESET[p][0], ANCESTOR_RESET[p][1]);
+      }
     }
+    // html / body 也必须清（顺序上它们不在 chain 里）
+    var roots: HTMLElement[] = [];
+    if (doc.body) roots.push(doc.body);
+    if (doc.documentElement) roots.push(doc.documentElement as HTMLElement);
+    for (var r = 0; r < roots.length; r++) {
+      for (var q = 0; q < ANCESTOR_RESET.length; q++) {
+        setImportant(roots[r], ANCESTOR_RESET[q][0], ANCESTOR_RESET[q][1]);
+      }
+    }
+  }
+
+  /**
+   * **有画面就必须露出来**（保险丝）。
+   *
+   * 只要 `<video>` 的 `readyState >= 2`（有当前帧）或 `videoWidth > 0`（解出了尺寸），
+   * 就把 video 自己与整条祖先链**强制**设成可见：
+   *   `visibility: visible / opacity: 1 / display: block`（video 自己）。
+   *
+   * 为什么需要这条独立于 `isolate()`：真实央视页的 DOM 结构千变万化，
+   * 任何一步扫描/清理出错都可能留下一个不可见的祖先，
+   * 而"有流却纯黑"是用户最不能接受的状态。这里**不依赖任何扫描结果**，
+   * 只看视频自己有没有帧 —— 有帧就一定让它可见。
+   */
+  function forceRevealIfPlaying(doc: Document): boolean {
+    var v = findMainVideo(doc);
+    if (!v) return false;
+    var playing = (v.videoWidth > 0) || (v.readyState >= 2);
+    /**
+     * ⚠ **不再因为"还没有帧"就跳过**（这是卡首帧的死锁修复）。
+     *
+     * 旧逻辑：没有帧 → 提前 return → 祖先保持 `visibility:hidden`
+     * → Chromium 认为播放器不可见 → **挂起媒体管线**
+     * （实测 `networkState` 从 2 掉回 0，m3u8 与 `.ts` 都 200 但 readyState 永远 0）
+     * → 永远没有帧。自锁。
+     *
+     * 现在：**无论有没有帧，先把 video 与整条祖先链摆成可见**，
+     * 让播放器有正常的布局与合成上下文；有帧时再多做一步强制 video 可见。
+     */
+    if (!playing) {
+      /** 没帧也要把链放出来（否则 MSE 初始化会被"不可见"掐死） */
+      var chain0 = collectChain(v, doc);
+      for (var j = 0; j < chain0.length; j++) {
+        setImportant(chain0[j], 'visibility', 'visible');
+        setImportant(chain0[j], 'opacity', '1');
+      }
+      try {
+        if (doc.body) { setImportant(doc.body, 'visibility', 'visible'); setImportant(doc.body, 'opacity', '1'); }
+        if (doc.documentElement) {
+          setImportant(doc.documentElement as HTMLElement, 'visibility', 'visible');
+          setImportant(doc.documentElement as HTMLElement, 'opacity', '1');
+        }
+      } catch (e) { /* ignore */ }
+      return false;
+    }
+    /** video 自己：三件套 + 钉死样式（顺序：先钉再强制可见） */
+    pinVideo(v);
+    setImportant(v, 'visibility', 'visible');
+    setImportant(v, 'opacity', '1');
+    setImportant(v, 'display', 'block');
+    /** 整条祖先链：只要不挡住子元素可见性即可 */
+    var chain = collectChain(v, doc);
+    for (var i = 0; i < chain.length; i++) {
+      var el = chain[i];
+      if (el === v) continue;
+      setImportant(el, 'visibility', 'visible');
+      setImportant(el, 'opacity', '1');
+      /** 祖先不强制 display:block（有些是 flex/grid，改了会破坏布局） */
+    }
+    /** html / body 也放开 */
+    try {
+      if (doc.documentElement) {
+        setImportant(doc.documentElement as HTMLElement, 'visibility', 'visible');
+        setImportant(doc.documentElement as HTMLElement, 'opacity', '1');
+        /** 有画面时同样不许出现滚动条（护罩撤掉后这条仍然生效） */
+        setImportant(doc.documentElement as HTMLElement, 'overflow', 'hidden');
+        setImportant(doc.documentElement as HTMLElement, 'height', '100vh');
+        setImportant(doc.documentElement as HTMLElement, 'width', '100vw');
+      }
+      if (doc.body) {
+        setImportant(doc.body, 'visibility', 'visible');
+        setImportant(doc.body, 'opacity', '1');
+        setImportant(doc.body, 'overflow', 'hidden');
+        setImportant(doc.body, 'height', '100vh');
+        setImportant(doc.body, 'width', '100vw');
+        setImportant(doc.body, 'margin', '0');
+        setImportant(doc.body, 'padding', '0');
+      }
+    } catch (e) { /* ignore */ }
+    return true;
+  }
+
+  /* ============================================================
+     ⑥.5 自动起播踢活 + 首帧冻结自愈
+     ------------------------------------------------------------
+     真机事故：进直播页自动播第一台（CCTV-1）时，底栏已经显示 1280×720
+     （说明元数据解出来了），但画面定格在第一帧黑蓝块不动；
+     手动点别的台就正常 —— 因为手动点击带来了"用户手势"。
+
+     也就是说：无手势起播时播放器被 Chromium / 官网逻辑停在首帧。
+     `webPreferences.autoplayPolicy` 管不到央视播放器**自己新建的**
+     `<video>` / MSE，所以必须在这里补两件事：
+      ① 主动 `play()`：paused 且不是用户暂停就踢一脚；
+         被"非静音需要手势"拒绝时短暂 muted 起播再恢复；
+      ② 首帧冻结自愈：`readyState>=2` 但 `currentTime` 2.5s 纹丝不动，
+         再踢一次（必要时点播放器自己的播放按钮）。
+
+     ⚠ 必须区分「用户自己按了暂停」与「被卡住」：`userPaused` 一旦置位
+       就不再自动起播 —— 否则用户暂停后画面自己动起来，那是更严重的 bug。
+     ============================================================ */
+
+  /** 用户主动暂停（只在"有过真实交互"之后才置位） */
+  var userPaused = false;
+  var kickTries = 0;
+  var lastTime = 0;
+  var lastProgressAt = 0;
+  var healTimer: ReturnType<typeof setInterval> | null = null;
+  /** 页面里有真实用户交互（点击/触摸/按键）—— 之后的 pause 才算"用户暂停" */
+  var hadUserGesture = false;
+
+  try {
+    var markGesture = function (): void { hadUserGesture = true; };
+    document.addEventListener('pointerdown', markGesture, true);
+    document.addEventListener('keydown', markGesture, true);
+  } catch (e) { /* ignore */ }
+
+  /**
+   * 踢一脚播放。先普通 `play()`；被拒（NotAllowedError）就临时静音再试，
+   * 成功后把静音恢复原样 —— 用户不会听到"先静音"的副作用。
+   */
+  function kickPlay(v: HTMLVideoElement, why: string): void {
+    if (userPaused || !v.paused) return;
+    void why;
+    try {
+      var p = v.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(function () {
+          try {
+            var wasMuted = v.muted;
+            v.muted = true;
+            var p2 = v.play();
+            if (p2 && typeof p2.then === 'function') {
+              p2.then(function () {
+                try { v.muted = wasMuted; } catch (e) { /* ignore */ }
+              }).catch(function () { /* 交给首帧自愈再试 */ });
+            }
+          } catch (e) { /* ignore */ }
+        });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * 首帧冻结自愈。
+   *
+   * 2.5s 是实测窗口：正常起播在这个时间内一定有推进；
+   * "被策略卡住"会一直停在 0（或某个固定值）。
+   */
+  function startHealWatch(doc: Document): void {
+    if (healTimer !== null) return;
+    healTimer = setInterval(function () {
+      var v = findMainVideo(doc);
+      if (!v) { lastProgressAt = 0; return; }
+      /** 记录"用户暂停"（仅在有真实交互后） */
+      if (v.paused && hadUserGesture && !userPaused && kickTries === 0) {
+        userPaused = true;
+      }
+      var now = Date.now();
+      if (v.paused) {
+        if (!userPaused) kickPlay(v, 'paused');
+        lastProgressAt = 0;
+        lastTime = v.currentTime;
+        return;
+      }
+      if (v.currentTime > lastTime + 0.02) {
+        lastTime = v.currentTime;
+        lastProgressAt = now;
+        kickTries = 0;
+        return;
+      }
+      if (lastProgressAt === 0) { lastProgressAt = now; return; }
+      if (now - lastProgressAt >= 2500 && kickTries < 4 && !userPaused) {
+        kickTries++;
+        lastProgressAt = now;
+        try {
+          kickPlay(v, 'frozen');
+          /** 有些播放器只认自己 DOM 里的播放按钮 */
+          var btn = doc.querySelector(
+            '.vjs-big-play-button, .prism-big-play-btn, [class*="play-btn"], [class*="playBtn"], [aria-label*="播放"]'
+          ) as HTMLElement | null;
+          if (btn && kickTries >= 2) { try { btn.click(); } catch (e) { /* ignore */ } }
+        } catch (e) { /* ignore */ }
+      }
+    }, 500);
   }
 
   /* ============================================================
@@ -303,10 +859,8 @@
   function hasLockOrVip(el: HTMLElement): boolean {
     try {
       var html = el.innerHTML || '';
-      // 锁图标（svg/i 带 lock / 锁）或"登录/VIP"文案
       if (/lock|锁|vip|VIP/.test(html)) return true;
       if (LOGIN_HINTS.test(el.textContent || '')) return true;
-      // 祖先里带 login/vip 类名也算（有些播放器把标记放父节点）
       var p: HTMLElement | null = el;
       for (var depth = 0; p && depth < 3; depth++) {
         var cls = (p.className && String(p.className)) || '';
@@ -317,19 +871,35 @@
     return false;
   }
 
+  /** 元素是否"像可点的控件"（避免把正文里提到 1080P 的段落当档位） */
+  function looksLikeControl(el: HTMLElement): boolean {
+    try {
+      var st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+      if (st.cursor === 'pointer') return true;
+    } catch (e) { /* ignore */ }
+    try {
+      if (el.hasAttribute('onclick') || el.hasAttribute('tabindex')) return true;
+      var tag = el.tagName;
+      return tag === 'BUTTON' || tag === 'A' || tag === 'LI';
+    } catch (e) { return false; }
+  }
+
   /**
    * 读播放器的清晰度列表。
    *
-   * 央视 H5 播放器的档位 UI 结构随版本变化，所以**不依赖固定选择器**：
-   * 全页扫文本，凡是「短文本 + 命中画质词表」且可点击（有 onclick/tabindex/cursor:pointer
-   * 或者父节点像按钮）的元素，就当成一档。同一 label 只保留第一个可见的。
+   * ⚠ **只在播放器容器内扫**（`findPlayerRoot` 的结果），且跳过导航区与 `<a href>`。
+   * 扫全页会把官网顶栏的「4K 专区」当档位（见 `findPlayerRoot` 上方说明）。
    */
   function readQualities(doc: Document): QualityLike[] {
     var out: QualityLike[] = [];
     var seen: Record<string, boolean> = {};
-    var all = doc.querySelectorAll('a,button,li,span,div,p,em,i,strong,label');
+    var video = findMainVideo(doc);
+    if (!video) return out;
+    var root = findPlayerRoot(video, doc);
+    var all = root.querySelectorAll('a,button,li,span,div,p,em,i,strong,label');
     for (var i = 0; i < all.length; i++) {
       var el = all[i] as HTMLElement;
+      if (!isQualityCandidate(el, root)) continue;
       var txt = (el.textContent || '').trim();
       if (!txt || txt.length > 12) continue;
       // 只认"叶子"（内部还有同样文本的子元素时交给子元素，避免重复收）
@@ -339,23 +909,17 @@
       }
       var cls = classifyLabel(txt);
       if (!cls) continue;
-      if (areaOf(el) <= 0) continue;            // 不可见的档位不要
+      /**
+       * ⚠ 这里只看**布局尺寸**，不看可见性。
+       * 画质控件被软保留（`opacity:0` + `visibility:hidden`）后
+       * `clientWidth/clientHeight` 仍是真实值 —— 这正是"看不见但读得到"的关键。
+       */
+      if (areaOf(el) <= 0) continue;
+      if (!looksLikeControl(el)) continue;
       var key = cls.label;
       if (seen[key]) continue;
-      // 过滤掉"正文里刚好提到 1080P"的段落：要求元素本身像控件
-      var looksControl = false;
-      try {
-        var st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
-        looksControl = st.cursor === 'pointer'
-          || el.hasAttribute('onclick')
-          || el.hasAttribute('tabindex')
-          || el.tagName === 'BUTTON'
-          || el.tagName === 'A'
-          || el.tagName === 'LI';
-      } catch (e) { looksControl = el.tagName === 'BUTTON' || el.tagName === 'LI'; }
-      if (!looksControl) continue;
-
       seen[key] = true;
+      el.setAttribute('data-sbx-q', cls.label);
       out.push({
         id: key,
         label: cls.label,
@@ -365,17 +929,15 @@
         _el: el
       });
     }
-    // 高 → 低
     out.sort(function (a, b) { return b.height - a.height; });
     return out;
   }
 
   /**
    * 按登录态选档（**纯函数语义，单测直接覆盖**）。
-   *
    *  · 已登录：选最高（含 requiresLogin 档）；
    *  · 未登录：**跳过 requiresLogin**，选免登录里最高的；
-   *  · 如果全都 requiresLogin（罕见），返回 null，调用方保留现状并提示登录。
+   *  · 全都 requiresLogin（罕见）→ null，调用方保留现状并提示登录。
    */
   function chooseQuality(
     list: Array<{ id: string; height: number; requiresLogin: boolean }>,
@@ -388,6 +950,61 @@
       return { id: q.id };
     }
     return null;
+  }
+
+  /**
+   * 画出"画质控件路径"集合（`qPath`）：所有**画质档位 / 画质开关**元素的祖先。
+   *
+   * ⚠ 只用来决定"软保留还是硬隐藏"，**绝不并入可见白名单**。
+   * 这也是旧版最致命的一处：并进 keep 就等于把整页放出来了。
+   *
+   * ⚠ 同样必须**限定在播放器容器内** —— 否则官网顶栏的「4K 专区」会把
+   * `<nav>` / `<header>` 的祖先链全拉进软保留集合，等于把导航又"保"住了。
+   */
+  function collectQualityPath(doc: Document): { path: Set<Element>; leaves: number } {
+    var path = new Set<Element>();
+    var leaves = 0;
+    var video = findMainVideo(doc);
+    if (!video) return { path: path, leaves: leaves };
+    var root = findPlayerRoot(video, doc);
+    var all = root.querySelectorAll('a,button,li,span,div,p,em,i,strong,label');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i] as HTMLElement;
+      if (!isQualityCandidate(el, root)) continue;
+      var txt = (el.textContent || '').trim();
+      if (!txt || txt.length > 12) continue;
+      if (!classifyLabel(txt) && !QUALITY_TOGGLE.test(txt)) continue;
+      leaves++;
+      var p: HTMLElement | null = el;
+      for (var d = 0; p && p !== doc.documentElement && d < 14; d++) {
+        path.add(p);
+        /** **到播放器容器就停**：不再向上污染公共容器 */
+        if (p === root || p === doc.body) break;
+        p = p.parentElement;
+      }
+    }
+    return { path: path, leaves: leaves };
+  }
+
+  /**
+   * 点开"画质/清晰度"开关（档位菜单通常展开后才渲染）。
+   * 返回 true 表示找到了开关并点了；调用方应等一小会儿再 `qualities()`。
+   */
+  function openQualityMenu(doc: Document): boolean {
+    var video = findMainVideo(doc);
+    if (!video) return false;
+    var root = findPlayerRoot(video, doc);
+    var all = root.querySelectorAll('a,button,li,span,div,em,i,strong,label');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i] as HTMLElement;
+      if (!isQualityCandidate(el, root)) continue;
+      var txt = (el.textContent || '').trim();
+      if (!txt || txt.length > 8) continue;
+      if (!QUALITY_TOGGLE.test(txt)) continue;
+      if (classifyLabel(txt)) continue;   // 这本身就是档位，不是开关
+      try { el.click(); return true; } catch (e) { /* 下一个 */ }
+    }
+    return false;
   }
 
   /* ============================================================
@@ -432,101 +1049,105 @@
     if (!v) return false;
     try {
       if (v.muted) v.muted = false;
-      // 有些播放器把音量存 0 来实现"静音"
       if ((v.volume || 0) <= 0.001) v.volume = 1;
       return !v.muted;
     } catch (e) { return false; }
-  }
-
-  /**
-   * 收集「画质控件」的祖先链，作为**第二类白名单根**。
-   *
-   * 为什么必须这么做（这是个真会翻车的点）：
-   *  1. 画质档位通常渲染在播放器自己的控制条里 —— 那是 `<video>` 的**兄弟**；
-   *  2. 如果按"隐藏所有非祖先兄弟"把它们 `display:none` 掉，
-   *     档位元素 `clientWidth/clientHeight` 全变 0，`readQualities` 里的
-   *     `areaOf(el) <= 0 → continue` 会把它们全部丢掉 → 读不到任何画质、自动升档永远失败；
-   *  3. 保留它们不影响"纯净画面"：`<video>` 已经被钉成 `position:fixed; inset:0; z-index:2147483647`，
-   *     控制条在它**下面**，用户看不到；而程序化 `.click()` 不受遮挡与 pointer-events 影响。
-   *
-   * 除了档位文本，也把"画质/清晰度"这类**开关**的祖先链保留 ——
-   * 档位菜单往往要点了开关才渲染出来，开关被藏掉就点不到了。
-   */
-  var QUALITY_TOGGLE = /(画质|清晰度|quality)/i;
-
-  function collectQualityKeepChains(doc: Document): HTMLElement[] {
-    var out: HTMLElement[] = [];
-    var seen = new Set<Element>();
-    var all = doc.querySelectorAll('a,button,li,span,div,p,em,i,strong,label');
-    for (var i = 0; i < all.length; i++) {
-      var el = all[i] as HTMLElement;
-      var txt = (el.textContent || '').trim();
-      if (!txt || txt.length > 12) continue;
-      if (!classifyLabel(txt) && !QUALITY_TOGGLE.test(txt)) continue;
-      var p: HTMLElement | null = el;
-      for (var d = 0; p && p !== doc.documentElement && d < 14; d++) {
-        if (!seen.has(p)) { seen.add(p); out.push(p); }
-        if (p === doc.body) break;
-        p = p.parentElement;
-      }
-    }
-    return out;
-  }
-
-  /**
-   * 点开"画质/清晰度"开关（档位菜单通常展开后才渲染）。
-   *
-   * 返回 true 表示找到了开关并点了；调用方应等一小会儿再 `qualities()`。
-   */
-  function openQualityMenu(doc: Document): boolean {
-    var all = doc.querySelectorAll('a,button,li,span,div,em,i,strong,label');
-    for (var i = 0; i < all.length; i++) {
-      var el = all[i] as HTMLElement;
-      var txt = (el.textContent || '').trim();
-      if (!txt || txt.length > 8) continue;
-      if (!QUALITY_TOGGLE.test(txt)) continue;
-      if (classifyLabel(txt)) continue;   // 这本身就是档位，不是开关
-      try { el.click(); return true; } catch (e) { /* 下一个 */ }
-    }
-    return false;
   }
 
   /* ============================================================
      ⑥ 主隔离流程（幂等，可重复调用）
      ============================================================ */
 
-  var lastStats = { hiddenSiblings: 0, hiddenOverlays: 0, pinned: false, hasVideo: false };
+  var lastStats = {
+    hiddenSiblings: 0, hiddenOverlays: 0, softKept: 0, pinned: false, hasVideo: false,
+  };
 
   function isolate(): typeof lastStats {
     var doc = document;
+
+    // 护罩先在（跳转/重建 DOM 时它的 style 可能被冲掉）
+    if (shieldOn) ensureShield(doc);
+
     var video = findMainVideo(doc);
+    /**
+     * **iframe 兜底**：主框架没有 video 时，把最大的 iframe 钉满视口。
+     * 子帧里的 video 由主进程往子帧注入本脚本后自己钉。
+     */
     if (!video) {
-      lastStats = { hiddenSiblings: 0, hiddenOverlays: 0, pinned: false, hasVideo: false };
+      var frameEl = findMainFrameEl(doc);
+      if (!frameEl) {
+        lastStats = { hiddenSiblings: 0, hiddenOverlays: 0, softKept: 0, pinned: false, hasVideo: false };
+        return lastStats;
+      }
+      var fChain = collectChain(frameEl, doc);
+      var fKeep = new Set<Element>(fChain);
+      var fQ = collectQualityPath(doc);
+      markChain(fChain);
+      for (var fi = 0; fi < fChain.length; fi++) {
+        for (var fp = 0; fp < ANCESTOR_RESET.length; fp++) {
+          setImportant(fChain[fi], ANCESTOR_RESET[fp][0], ANCESTOR_RESET[fp][1]);
+        }
+      }
+      pinVideo(frameEl);
+      /** 先钉后撤（顺序错了就是黑屏） */
+      liftShield(doc);
+      var fh = hideNonKeepSiblings(fChain, fKeep, fQ.path, doc);
+      var fo = hideFloatingOverlays(fKeep, fQ.path, doc);
+      lastStats = {
+        hiddenSiblings: fh.hidden, hiddenOverlays: fo, softKept: fh.soft + fQ.path.size,
+        pinned: true, hasVideo: false,
+      };
       return lastStats;
     }
-    /**
-     * 白名单 = 主链（video → body）**加上**画质控件的祖先链。
-     * 两条链要一起参与"兄弟屏蔽"与"浮层屏蔽"的 keep 判定，
-     * 否则画质控件要么被藏掉（读不到档位），要么被当浮层干掉。
-     */
+
+    /** 主链：video → body；画质路径只用于"软保留"，不并入白名单 */
     var chain = collectChain(video, doc);
-    var qChain = collectQualityKeepChains(doc);
-    var keep: HTMLElement[] = chain.slice();
-    for (var qi = 0; qi < qChain.length; qi++) {
-      if (keep.indexOf(qChain[qi]) < 0) keep.push(qChain[qi]);
-    }
-    markChain(keep);
-    var hs = hideNonKeepSiblings(keep, doc);
-    var ho = hideFloatingOverlays(keep, doc);
+    var keep = new Set<Element>(chain);
+    var qp = collectQualityPath(doc);
+
+    markChain(chain);
+
+    /**
+     * **顺序铁律：先钉 video + 清祖先约束，再撤护罩，最后隐藏杂物。**
+     * 反过来（先撤护罩）会让网页内容在"钉死"之前闪出来，
+     * 而如果护罩留在钉死之后，`video{visibility:hidden}` 又可能压住画面。
+     */
+    freeAncestors(chain, doc);
     pinVideo(video);
-    // 只有主链放开 overflow（画质控件的祖先不需要，放开了反而可能演出滚动条）
-    freeAncestorOverflow(chain);
-    lastStats = { hiddenSiblings: hs, hiddenOverlays: ho, pinned: true, hasVideo: true };
+    liftShield(doc);
+    /**
+     * **再加一道保险**：如果此刻视频已经有帧（`readyState>=2` / `videoWidth>0`），
+     * 把 video 与整条祖先链强制设为可见 —— 不依赖任何扫描结果。
+     */
+    forceRevealIfPlaying(doc);
+
+    var hs = hideNonKeepSiblings(chain, keep, qp.path, doc);
+    var ho = hideFloatingOverlays(keep, qp.path, doc);
+
+    /**
+     * **自动起播踢活 + 首帧自愈必须在找到 video 之后立刻挂上**。
+     *
+     * 这是"进直播页自动播第一台卡首帧"的修复点：无用户手势时播放器被
+     * 停在首帧，底栏能读到 1280×720 但画面不动。`isolate()` 会被
+     * `dom-ready` / `did-finish-load` / MutationObserver 反复调用，
+     * 两个函数内部都做了幂等（`healTimer` 只建一次；`kickPlay` 只在
+     * paused 时动作），重复调用无害。
+     */
+    kickPlay(video, 'isolate');
+    startHealWatch(doc);
+
+    lastStats = {
+      hiddenSiblings: hs.hidden,
+      hiddenOverlays: ho,
+      softKept: hs.soft,
+      pinned: true,
+      hasVideo: true,
+    };
     return lastStats;
   }
 
   /* ============================================================
-     ⑦ MutationObserver（延迟插入的浮层下一帧就被消灭）
+     ⑦ MutationObserver + 10 秒复检（播放器初始化重绘会改回去）
      ============================================================ */
 
   var pending = false;
@@ -545,6 +1166,35 @@
         setTimeout(run, 0);
       }
     } catch (e) { setTimeout(run, 0); }
+  }
+
+  /* ============================================================
+     ⑦.5 双击画面 → 切换全屏（第四层输入收口）
+     ------------------------------------------------------------
+     央视页把 `<video>` 钉满视口后，双击落在**页面自己**的文档里：
+     主进程的 `before-input-event` 只收键盘，收不到鼠标双击；
+     而 `<video>` 是页面元素，也不是我们的 DOM。
+     这里在捕获阶段听 `dblclick`，往 console 打一个**哨兵字符串**，
+     由 EmbedEngine 的 `console-message` 监听转发给 StageCoordinator ——
+     与 mpv 双击 / HUD 双击 / 渲染层 onDoubleClick 共用同一个
+     `actToggleFullscreen()`，全屏状态只有一个真源。
+     ============================================================ */
+
+  var DBL_SENTINEL = '__SBX_DBLCLICK__';
+
+  function bindDblClick(): void {
+    try {
+      if (W.__sbxDblBound) return;
+      W.__sbxDblBound = true;
+      document.addEventListener('dblclick', function (e) {
+        var t = e.target as HTMLElement | null;
+        /** 播放器自己的按钮（画质/音量/全屏）和输入框上双击不抢 */
+        try {
+          if (t && t.closest && t.closest('button,a,input,select,textarea,[role="button"]')) return;
+        } catch (err) { /* ignore */ }
+        try { console.log(DBL_SENTINEL); } catch (err) { /* ignore */ }
+      }, true);
+    } catch (e) { /* ignore */ }
   }
 
   function startObserver(): void {
@@ -594,7 +1244,6 @@
     if (!qs.length) return { ok: false, qualityId: '', label: '', error: '还没读到清晰度列表' };
     var pick = chooseQuality(qs, loggedIn);
     if (!pick) return { ok: false, qualityId: '', label: '', error: '所有清晰度都需要登录' };
-    // 已经是最高可用档且处于选中态：不用点（避免无意义的 DOM 抖动）
     var cur = '';
     for (var i = 0; i < qs.length; i++) { if (qs[i].selected) { cur = qs[i].id; break; } }
     if (cur === pick.id) {
@@ -620,19 +1269,35 @@
     openQualityMenu: function () { return openQualityMenu(document); },
     status: function () { return statusOf(document); },
     setVolume: function (v: number) { return setVolume(document, v); },
-    unmute: function () { return unmute(document); }
+    unmute: function () { return unmute(document); },
+    /** 诊断：护罩是否仍开启（没有 video 时必须一直开着） */
+    shielded: function () { return shieldOn; }
   };
 
   /* ============================================================
-     ⑨ 启动：立刻隔离一次 + 起观察者
+     ⑨ 启动：立刻装护罩 + 隔离一次 + 起观察者
      ============================================================ */
+  /**
+   * **护罩必须最先装，不能等 isolate 里那次**。
+   * `isolate()` 内部虽然也会 ensureShield，但它前面要跑 findMainVideo 等逻辑；
+   * 万一那些逻辑在某个畸形页面上抛异常，护罩就装不上了 —— 黑底保护是硬承诺。
+   */
+  try { ensureShield(document); } catch (e) { /* ignore */ }
   try { isolate(); } catch (e) { /* ignore */ }
+  bindDblClick();
   startObserver();
-  // 官网的播放器/浮层通常在 1~5 秒后才真正到位，前 8 秒每 400ms 补一次
+
+  /**
+   * **前 10 秒每 500ms 复检一次**。
+   *
+   * 真实央视播放器的初始化是"渐进重绘"：它会在 2~8 秒里多次重建 DOM、
+   * 重写祖先内联样式（把 `transform` / `overflow` 改回去），
+   * 只靠 MutationObserver 会漏掉"改完又改回来"的时序。
+   */
   var ticks = 0;
   var timer = setInterval(function () {
     ticks++;
     try { isolate(); } catch (e) { /* ignore */ }
     if (ticks >= 20) { clearInterval(timer); }
-  }, 400);
+  }, 500);
 })();

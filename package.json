@@ -19,6 +19,9 @@
     "verify:stage1": "node tools/verify-stage1.cjs",
     "verify:stage2": "node tools/verify-stage2.cjs",
     "verify:stage3": "node tools/verify-stage3.cjs",
+    "verify:real": "node tools/verify-real.cjs",
+    "verify:dblclick": "node tools/_verify-dblclick-real.cjs",
+    "verify:mpv-input": "node tools/_verify-mpv-dblclick-real.cjs",
     "dist": "npm run build && electron-builder --win"
   },
   "dependencies": {

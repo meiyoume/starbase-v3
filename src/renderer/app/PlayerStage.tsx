@@ -1,7 +1,7 @@
-import { useState, type JSX } from 'react';
-import type { LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
+import type { JSX } from 'react';
 import type { PlaybackState } from '../../shared/types';
-import type { NavKey } from './Sidebar';
+import type { LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
+import { bridge } from './bridge';
 
 export interface PlayerStageProps {
   readonly stageRef: React.RefObject<HTMLDivElement>;
@@ -12,158 +12,347 @@ export interface PlayerStageProps {
   readonly onToggleRight: () => void;
   readonly onExitFullscreen: () => void;
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
-  /** 直播态元信息（央视/卫视/自定义）；点播时 undefined */
+  /** 「打开本地视频」轻量入口 */
+  readonly onOpenLocal?: () => void;
+  /** 直播态（直播页自带舞台，这里仅保留兼容） */
   readonly live?: LivePlayMeta | null;
-  /** 直播切台/登录后回传新元信息（App 更新片名与状态） */
-  readonly onLiveChange?: (meta: LivePlayMeta) => void;
+  /**
+   * **返回网盘**（不踢回根目录，保留浏览上下文）。
+   * 由 App 实现：停播 → 清缓存 → 切回网盘页（QuarkPage 自己保留 listing 状态）。
+   */
+  readonly onBack?: () => void;
+  /**
+   * **关闭播放**（顶部「× 关闭」/ Esc）。
+   * 与 `onBack` 是同一条闭环：停播 → 清缓存 → 硬藏 HUD → 回网盘目录浏览。
+   */
+  readonly onClose?: () => void;
+  /** 当前是本地视频（顶部按钮显示「返回」而不是「返回网盘」） */
+  readonly local?: boolean;
+  /** 剧集/同目录影片（抽屉内容） */
+  readonly episodes?: readonly ShareEpisode[];
+  readonly epIndex?: number;
+  readonly onSelectEpisode?: (i: number) => void;
+  /**
+   * **解析中**（已切到舞台、还没拿到可播放地址）。
+   *
+   * 点击视频那一刻界面就切过来，中央显示「正在解析夸克原画流…」；
+   * mpv 窗口一起来会精确盖住这块区域，加载层随即消失。
+   */
+  readonly parsing?: boolean;
 }
 
 /**
- * 播放舞台。
+ * **点播影院壳子**（夸克 / 本地视频）。
  *
- * **这块黑区是给 mpv 原生窗口"让位"的**：mpv 会浮在这个矩形上，
- * 所以这里只画一个黑色占位 + 一层贴在底部的控制条（窗口态）。
+ * 设计目标：**和直播页同一套深色舞台语言**，消除"网盘列表 → 播放器"的割裂感。
  *
- * 全屏时：这块区域被隐藏（`body[data-fullscreen=1] .app-chrome`），
- * 画面由 mpv 铺满整块显示器，控制条交给透明 HUD。
+ *   ┌──────────────────────────────────────────────┐
+ *   │ ← 返回网盘 · 片名 · 原画/缓冲                  │  ← 顶部信息条（与直播顶栏同质感）
+ *   ├──────────────────────────────────┬───────────┤
+ *   │                                  │ 选集抽屉   │
+ *   │        纯黑舞台（mpv 在这里）      │ 可一键收起 │
+ *   │      加载时显示居中精致文案        │           │
+ *   ├──────────────────────────────────┴───────────┤
+ *   │  播放 · 进度 · 音量 · 倍速/画质/音轨/字幕 · 全屏 │  ← 底部控制栏
+ *   └──────────────────────────────────────────────┘
+ *
+ * 两个关键点：
+ *  ① **无闪烁过渡**：mpv 是独立原生窗口，`ready` 为 false 时它还没出画面。
+ *     这段时间舞台里显示"正在解析/缓冲"的居中文案（由 App 传入的 `stageHint` 驱动），
+ *     等 `state.ready === true` 才把文案收掉 —— 用户看不到突兀的原生黑窗闪跳。
+ *  ② **油管式返回**：顶部 `← 返回网盘` 走 App 的 `onBack`，保留网盘浏览位置。
  */
 export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const { state } = props;
-  const live = props.live ?? null;
-  const isLive = !!live;
   const pos = state?.positionSec ?? 0;
   const dur = state?.durationSec ?? 0;
   const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
-
-  const curQuality = live?.qualities.find((q) => q.id === live.qualityId)
-    ?? live?.qualities.find((q) => q.selected);
-
-  if (isLive) {
-    return (
-      <div className="relative flex h-full w-full flex-col">
-        {/* 直播视频区（央视内嵌视图 / mpv 原生窗口都会盖住这块） */}
-        <div ref={props.stageRef} className="stage-surface min-h-0 flex-1 relative" />
-
-        {/* 直播的窗口态控制条：频道名 / 上下台 / 音量 / 画质 / 全屏 */}
-        <div
-          className="app-chrome shrink-0 border-t px-4 py-2"
-          style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}
-        >
-          <div className="flex items-center gap-2">
-            <span className="rounded px-1.5 py-0.5 text-[11px]"
-              style={{ background: 'var(--brand-soft, #eef2ff)', color: 'var(--brand, #4f46e5)' }}>
-              {live.kind === 'cctv' ? '央视内嵌' : live.kind === 'satellite' ? '精选卫视' : '自定义源'}
-            </span>
-            <span className="text-[13px] font-semibold">{live.channelName}</span>
-            <span className="muted text-[11.5px] tabular-nums">
-              {live.index + 1}/{live.total}
-              {live.videoWidth > 0 ? ` · ${live.videoWidth}×${live.videoHeight}` : ''}
-              {live.muted ? ' · 已静音' : ''}
-            </span>
-            <button className="btn h-8 px-2" title="上一台" onClick={() => void bridgeStepLive(-1)}>上一台</button>
-            <button className="btn h-8 px-2" title="下一台" onClick={() => void bridgeStepLive(1)}>下一台</button>
-
-            <div className="flex-1" />
-
-            <input
-              type="range" min={0} max={100} step={1}
-              value={live.volume}
-              className="w-24 accent-[var(--brand)]"
-              onChange={(e) => void bridgeLiveVolume(Number(e.target.value))}
-              aria-label="音量"
-            />
-            <span className="muted text-[11.5px] tabular-nums">{live.volume}</span>
-
-            {live.kind === 'cctv' ? (
-              <>
-                {!live.loggedIn ? (
-                  <button className="btn h-8 px-2" style={{ color: '#ad6800' }}
-                    onClick={() => void bridgeCctvLogin()}>
-                    🔒 登录解锁 1080P
-                  </button>
-                ) : null}
-                <LiveQualityMenu live={live} current={curQuality} onToast={props.onToast} />
-              </>
-            ) : null}
-
-            <button className="btn btn-primary h-8 px-3" onClick={() => void bridgeFullscreen(true)}>全屏</button>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const ready = !!state?.ready;
+  const episodes = props.episodes ?? [];
+  const showRail = props.rightOpen && episodes.length > 1;
 
   return (
-    <div className="relative flex h-full w-full flex-col">
-      {/* 视频区：mpv 原生窗口会精确盖住这块 */}
-      <div ref={props.stageRef} className="stage-surface min-h-0 flex-1 relative">
-        {/* 这层只用于"没有视频时"的提示，mpv 一起来就被盖住 */}
-        <div className="pointer-events-none absolute inset-0 grid place-items-center">
-          <div className="text-center text-[13px]" style={{ color: 'rgba(255,255,255,.45)' }}>
-            {state?.ready ? '' : '正在准备播放…'}
-          </div>
+    <div className="flex h-full min-h-0 flex-col">
+      {/* ================= 顶部操作栏（44px，紧贴顶栏下方、与舞台同宽） ================= */}
+      <div
+        className="app-chrome flex shrink-0 items-center gap-3 px-3"
+        style={{
+          height: 44,
+          background: 'var(--surface)',
+          borderBottom: '1px solid var(--line)',
+        }}
+      >
+        {/* 左：清晰的「← 返回网盘」按钮 + 加粗片名 */}
+        <button
+          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors"
+          style={{
+            background: 'var(--bg)',
+            borderColor: 'var(--line)',
+            color: 'var(--ink)',
+          }}
+          onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
+          onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--bg)'; }}
+          title="返回网盘（保留刚才浏览的位置）"
+          onClick={() => props.onBack?.()}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M15 6l-6 6 6 6" />
+          </svg>
+          {props.local ? '返回' : '返回网盘'}
+        </button>
+
+        <div
+          className="min-w-0 flex-1 truncate text-[13px] font-semibold"
+          style={{ color: 'var(--ink)' }}
+          title={props.title}
+        >
+          {shortTitle(props.title) || '未命名影片'}
+        </div>
+
+        {/* 右：清晰度 + 真实分辨率 → 选集 → 显眼「× 关闭」 */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!ready ? (
+            <span
+              className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] sm:inline-flex"
+              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+            >
+              <span className="stage-spinner stage-spinner--sm" style={{ borderTopColor: 'var(--accent)' }} />
+              缓冲中
+            </span>
+          ) : (
+            <span
+              className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums sm:inline-flex"
+              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+            >
+              <span style={{ color: 'var(--accent)' }}>{localQualityLabel(state)}</span>
+              {(state?.width ?? 0) > 0 ? (
+                <span>{state!.width}×{state!.height}</span>
+              ) : null}
+              {episodes.length > 1 ? (
+                <span style={{ color: 'var(--ink-mute)' }}>
+                  第 {(props.epIndex ?? 0) + 1}/{episodes.length} 集
+                </span>
+              ) : null}
+            </span>
+          )}
+
+          {/* 选集抽屉切换（只有多集才显示） */}
+          {episodes.length > 1 ? (
+            <button
+              className="btn btn-ghost h-8 w-8 shrink-0 px-0"
+              data-active={props.rightOpen}
+              title={props.rightOpen ? '收起选集' : '展开选集'}
+              onClick={props.onToggleRight}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+                <path d="M15 4.5v15" />
+              </svg>
+            </button>
+          ) : null}
+
+          {/* **关闭播放**：显眼、悬停微红，点击立刻停播 + 清缓存 + 回网盘 */}
+          <button
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors"
+            style={{
+              background: 'var(--bg)',
+              borderColor: 'var(--line)',
+              color: 'var(--ink-soft)',
+            }}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.background = 'color-mix(in srgb, var(--live) 12%, transparent)';
+              e.currentTarget.style.borderColor = 'color-mix(in srgb, var(--live) 34%, transparent)';
+              e.currentTarget.style.color = 'var(--live)';
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.background = 'var(--bg)';
+              e.currentTarget.style.borderColor = 'var(--line)';
+              e.currentTarget.style.color = 'var(--ink-soft)';
+            }}
+            title="关闭播放（Esc）"
+            onClick={() => props.onClose?.()}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+            关闭
+          </button>
         </div>
       </div>
 
-      {/* 窗口态控制条（全屏时隐藏，交给 HUD） */}
-      <div
-        className="app-chrome shrink-0 border-t px-4 py-2"
-        style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}
-      >
-        {/* 进度条 */}
-        <div className="mb-2 h-1 w-full overflow-hidden rounded-full" style={{ background: 'var(--line)' }}>
-          <div className="h-full rounded-full transition-[width] duration-200"
-            style={{ width: `${pct}%`, background: 'var(--brand)' }} />
+      {/* ================= 舞台 + 选集抽屉 ================= */}
+      <div className="flex min-h-0 flex-1">
+        <div className="stage-pad flex min-w-0 flex-1 flex-col">
+          <div className="stage-frame relative min-h-0 flex-1">
+            {/*
+              ⚠ 定位靠 Tailwind 的 `.absolute .inset-0`；
+              `.stage-surface` 里绝不能写 `position: relative`（会把 `.absolute` 覆盖掉，
+              `inset-0` 随即失效、高度塌成 0）。已由单测钉死。
+
+              `onDoubleClick`：窗口态双击画面进全屏（第四层输入收口 —— 渲染层这层
+              在 mpv 还没盖上来时仍有效，比如加载态、或 mpv 窗口还没显示的那几百毫秒）。
+            */}
+            <div
+              ref={props.stageRef}
+              className="stage-surface absolute inset-0"
+              onDoubleClick={() => { void bridge().invoke('stage:toggleFullscreen'); }}
+            />
+
+            {/* **首帧前的精致加载态**（在原生层下面，mpv 出画面就被盖住） */}
+            {!ready ? (
+              <div className="pointer-events-none absolute inset-0 grid place-items-center">
+                <div className="text-center">
+                  <div className="mb-4 flex items-center justify-center">
+                    <span className="stage-spinner" />
+                  </div>
+                  <div className="mb-1.5 text-[13px] font-medium"
+                    style={{ color: 'rgba(255,255,255,.82)' }}>
+                    {props.parsing ? '正在解析夸克原画流…' : stageHint(props.title)}
+                  </div>
+                  <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.4)' }}>
+                    {props.parsing ? '马上就好，正在拿这条视频的直链' : '原画直链已就绪，等待首帧'}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button className="btn h-8 px-3" onClick={() => void bridgeTogglePause()}>
-            {state?.paused ? '▶' : '❚❚'}
-          </button>
-          <button className="btn h-8 px-3" onClick={() => void bridgeSeekBy(-5)}>−5s</button>
-          <button className="btn h-8 px-3" onClick={() => void bridgeSeekBy(5)}>+5s</button>
+        {/* 选集抽屉：与直播右栏同一套材质 */}
+        {showRail ? (
+          <aside
+            className="app-chrome flex w-[260px] shrink-0 flex-col"
+            style={{ borderLeft: '1px solid var(--line)', background: 'var(--surface)' }}
+          >
+            <div className="flex items-center justify-between px-3 pb-1.5 pt-3">
+              <div className="text-[12px] font-semibold">
+                选集 <span className="text-[10.5px]" style={{ color: 'var(--ink-mute)' }}>共 {episodes.length} 集</span>
+              </div>
+              <button className="btn btn-ghost h-6 w-6 px-0" title="收起选集"
+                onClick={props.onToggleRight}>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <path d="M9 6l6 6-6 6" />
+                </svg>
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto px-1.5 pb-3 pt-1">
+              {episodes.map((e, i) => (
+                /*
+                 * 用 `<button>` 而不是 `<div>`：键盘可聚焦、语义正确，
+                 * 也和直播页的频道卡片保持一致（同一个 `.ch-card` 视觉）。
+                 */
+                <button
+                  key={e.fid}
+                  type="button"
+                  className="ch-card"
+                  data-active={i === (props.epIndex ?? 0)}
+                  title={e.name}
+                  onClick={() => props.onSelectEpisode?.(i)}
+                >
+                  <span className="ch-index">{i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate text-left text-[12px]">{e.name}</span>
+                  {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
+                </button>
+              ))}
+            </div>
+          </aside>
+        ) : null}
+      </div>
 
-          <span className="ml-1 text-[12px] tabular-nums muted">
+      {/* ================= 底部控制栏（56px，无边框渐变，紧贴舞台） ================= */}
+      <div
+        className="app-chrome flex shrink-0 flex-col justify-center gap-1 px-3"
+        style={{
+          height: 'var(--bottombar-h)',
+          background: 'linear-gradient(180deg, var(--surface) 0%, var(--bg) 100%)',
+        }}
+      >
+        {/* 进度条 */}
+        <div
+          className="group relative h-[3px] w-full cursor-pointer overflow-hidden rounded-full"
+          style={{ background: 'var(--line-strong)' }}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+            if (dur > 0) void bridge().invoke('mpv:seek', ratio * dur);
+          }}
+        >
+          <div className="h-full rounded-full"
+            style={{ width: `${pct}%`, background: 'var(--accent)', boxShadow: '0 0 8px var(--glow)' }} />
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button className="btn btn-ghost h-8 w-8 px-0" title="播放/暂停"
+            onClick={() => void bridge().invoke('mpv:togglePause')}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+              {state?.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
+            </svg>
+          </button>
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" onClick={() => void seekBy(-5)}>−5s</button>
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" onClick={() => void seekBy(5)}>+5s</button>
+
+          <span className="ml-1 text-[11px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
             {fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}
           </span>
 
-          <div className="flex-1" />
+          <span className="mx-1 min-w-0 flex-1" />
 
           {/* 音量 */}
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="var(--ink-mute)" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
+            <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+          </svg>
           <input
             type="range" min={0} max={100} step={1}
             value={state?.volume ?? 100}
-            className="w-24 accent-[var(--brand)]"
-            onChange={(e) => void bridgeSetVolume(Number(e.target.value))}
+            className="w-20 accent-[var(--accent)]"
             aria-label="音量"
+            onChange={(e) => void bridge().invoke('mpv:setVolume', Number(e.target.value) as never)}
           />
-          <button className="btn h-8 px-2" title="静音" onClick={() => void bridgeToggleMute()}>
-            {state?.muted ? '🔇' : '🔊'}
+          <button className="btn btn-ghost h-8 w-8 px-0" title="静音"
+            onClick={() => void bridge().invoke('mpv:setMuted', !(state?.muted ?? false))}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
+              {state?.muted ? (
+                <path d="M16 9.5l5 5M21 9.5l-5 5" />
+              ) : (
+                <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+              )}
+            </svg>
           </button>
 
-          {/* 倍速 / 画质 / 音轨 / 字幕
-           * 这四个菜单**必须画在透明 HUD 上**：mpv 是原生窗口，会盖住主窗口 HTML，
-           * 在主窗口里弹菜单会被视频整块压住、点不到（Airspace 规则）。
-           * 所以这里只发一个请求，由主进程把 HUD 浮出来并转给 HUD 渲染菜单。
-           */}
-          <button className="btn h-8 px-2" title="倍速" onClick={() => void bridgeOpenMenu('speed')}>
-            {fmtSpeed(state?.speed ?? 1)}
-          </button>
-          <button className="btn h-8 px-2" title="画质" onClick={() => void bridgeOpenMenu('quality')}>
-            画质
-          </button>
-          <button className="btn h-8 px-2" title="音轨" onClick={() => void bridgeOpenMenu('audio')}>
-            音轨
-          </button>
-          <button className="btn h-8 px-2" title="字幕" onClick={() => void bridgeOpenMenu('subtitle')}>
-            字幕
-          </button>
+          {/* HUD 菜单入口（走 HUD：mpv 是原生窗口，会盖住主窗口 HTML） */}
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="倍速"
+            onClick={() => void openMenu('speed')}>{fmtSpeed(state?.speed ?? 1)}</button>
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="画质"
+            onClick={() => void openMenu('quality')}>画质</button>
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="音轨"
+            onClick={() => void openMenu('audio')}>音轨</button>
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="字幕"
+            onClick={() => void openMenu('subtitle')}>字幕</button>
 
-          <button className="btn h-8 px-3" onClick={props.onToggleRight}>
-            {props.rightOpen ? '收起列表' : '展开列表'}
+          <button className="btn btn-ghost h-8 w-8 px-0"
+            title={props.rightOpen ? '收起选集' : '展开选集'}
+            onClick={props.onToggleRight}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+              <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+              <path d="M15 4.5v15" />
+            </svg>
           </button>
-          <button className="btn btn-primary h-8 px-3" onClick={() => void bridgeFullscreen(true)}>
-            全屏
+          {/* 全屏：克制的图标按钮（用户明确不喜欢实心蓝块） */}
+          <button className="btn btn-ghost h-8 w-8 px-0" title="全屏"
+            onClick={() => void bridge().invoke('stage:setFullscreen', true)}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+            </svg>
           </button>
         </div>
       </div>
@@ -171,131 +360,18 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   );
 }
 
-/* ---------------- 直播控制条 ---------------- */
+/* ---------------- 小工具 ---------------- */
 
-/**
- * 画质菜单。
- *
- * 需要登录的档位（1080P/蓝光）在未登录时**标锁并点它直接唤起登录** ——
- * 这是"画质菜单里对需登录档位清晰标出小锁/登录解锁"的落地。
- */
-function LiveQualityMenu(props: {
-  live: LivePlayMeta;
-  current?: LiveQuality | undefined;
-  onToast: (text: string, kind?: 'info' | 'error') => void;
-}): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const [err, setErr] = useState('');
-  const qs = props.live.qualities;
-
-  const pick = async (q: LiveQuality): Promise<void> => {
-    if (q.requiresLogin && !props.live.loggedIn) {
-      setOpen(false);
-      setErr('');
-      await bridgeCctvLogin();
-      return;
-    }
-    setErr('');
-    const r = await bridgeCctvSetQuality(q.id);
-    if (!r.ok) { setErr(r.error ?? '这一档切不了'); return; }
-    setOpen(false);
-    props.onToast(`已切到 ${r.label || q.label}`);
-  };
-
-  return (
-    <div className="relative">
-      <button className="btn h-8 px-2" onClick={() => setOpen((v) => !v)} title="画质">
-        画质{props.current ? ` · ${props.current.label}` : ''}
-      </button>
-      {open ? (
-        <div className="card absolute right-0 z-30 mb-1 w-60 p-1"
-          style={{ bottom: '100%', background: 'var(--surface)' }}>
-          {qs.length === 0 ? (
-            <div className="muted px-2 py-1.5 text-[12px]">播放器还没给出清晰度列表</div>
-          ) : qs.map((q) => {
-            const locked = q.requiresLogin && !props.live.loggedIn;
-            const checked = q.id === props.live.qualityId || q.selected;
-            return (
-              <button key={q.id}
-                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12.5px]"
-                style={{ background: checked ? 'var(--brand-soft, #eef2ff)' : 'transparent' }}
-                onClick={() => void pick(q)}>
-                <span className="min-w-0 flex-1 truncate">{q.label}</span>
-                {locked ? <span className="shrink-0 text-[11px]" style={{ color: '#ad6800' }}>🔒 登录解锁</span> : null}
-                {checked && !locked ? <span className="shrink-0">✓</span> : null}
-              </button>
-            );
-          })}
-          {err ? <div className="px-2 py-1 text-[11.5px]" style={{ color: '#b42318' }}>⚠ {err}</div> : null}
-          {!props.live.loggedIn ? (
-            <button className="mt-1 w-full rounded px-2 py-1.5 text-left text-[12px]"
-              style={{ background: '#fff7e6', color: '#ad6800' }}
-              onClick={() => { setOpen(false); void bridgeCctvLogin(); }}>
-              登录央视解锁 1080P / 蓝光 →
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
+async function seekBy(d: number): Promise<void> {
+  const b = bridge();
+  const st = await b.invoke('mpv:state');
+  await b.invoke('mpv:seek', Math.max(0, st.positionSec + d));
 }
 
-/* ---------------- 小工具（直接调桥，不引全局状态） ---------------- */
-
-async function b() {
-  const { bridge } = await import('./bridge');
-  return bridge();
-}
-
-async function bridgeStepLive(delta: number): Promise<void> {
-  const br = await b();
-  // 直播切台后主进程已经把新频道播起来了；界面靠轮询拿到新元信息
-  await br.invoke('live:stepChannel', delta);
-}
-async function bridgeLiveVolume(v: number): Promise<void> {
-  const br = await b();
-  await br.invoke('live:setVolume', v);
-}
-async function bridgeCctvLogin(): Promise<void> {
-  const br = await b();
-  await br.invoke('cctv:login');
-}
-async function bridgeCctvSetQuality(id: string): Promise<{ ok: boolean; label?: string; error?: string }> {
-  const br = await b();
-  return br.invoke('cctv:setQuality', id);
-}
-
-async function bridgeTogglePause(): Promise<void> {
-  const br = await b();
-  await br.invoke('mpv:togglePause');
-}
-async function bridgeSeekBy(d: number): Promise<void> {
-  const br = await b();
-  const st = await br.invoke('mpv:state');
-  await br.invoke('mpv:seek', Math.max(0, st.positionSec + d));
-}
-async function bridgeSetVolume(v: number): Promise<void> {
-  const br = await b();
-  const { volume } = await import('../../shared/types');
-  await br.invoke('mpv:setVolume', volume(v));
-}
-async function bridgeToggleMute(): Promise<void> {
-  const br = await b();
-  const st = await br.invoke('mpv:state');
-  await br.invoke('mpv:setMuted', !st.muted);
-}
-async function bridgeFullscreen(on: boolean): Promise<void> {
-  const br = await b();
-  await br.invoke('stage:setFullscreen', on);
-}
-async function bridgeOpenMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void> {
-  const br = await b();
-  // anchorDip 由 HUD 自己按版式定位，这里给零矩形即可
-  await br.invoke('ui:openHudMenu', { kind, anchorDip: { left: 0, top: 0, width: 0, height: 0 } as never });
-}
-
-function fmtSpeed(r: number): string {
-  return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`;
+async function openMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void> {
+  await bridge().invoke('ui:openHudMenu', {
+    kind, anchorDip: { left: 0, top: 0, width: 0, height: 0 } as never,
+  });
 }
 
 function fmt(sec: number): string {
@@ -307,4 +383,47 @@ function fmt(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-void ((): NavKey | null => null);
+function fmtSpeed(r: number): string {
+  return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`;
+}
+
+function shortTitle(p: string): string {
+  const base = String(p || '').replace(/^.*[\\/]/, '');
+  return base.length > 56 ? base.slice(0, 54) + '…' : base;
+}
+
+/** 首帧前的加载文案（分阶段，让等待有"进度感"） */
+function stageHint(title: string): string {
+  const t = String(title || '');
+  if (!t) return '正在准备播放…';
+  if (/\.(mp4|mkv|avi|mov|webm|ts|m2ts|flv|wmv|m4v)$/i.test(t)) return '正在打开本地视频…';
+  return '正在解析夸克原画直链…';
+}
+
+/**
+ * 分辨率 → 档位文案。
+ *
+ * ⚠ **必须同时看宽和高**：影院宽银幕影片高度被裁得很低，
+ * 只看高度会把 `3840×1608` 判成 1080P（用户截图实锤）。
+ * 3840 宽的片子在观感上就是 4K，档位标签必须认这个。
+ */
+function localQualityLabel(s: PlaybackState | null): string {
+  const w = s?.width ?? 0;
+  const h = s?.height ?? 0;
+  if (w >= 3800 || h >= 2100) return '4K';
+  if (w >= 2500 || h >= 1400) return '2K';
+  if (w >= 1900 || h >= 1000) return '1080P';
+  if (w >= 1200 || h >= 700) return '720P';
+  if (h >= 540) return '高清';
+  if (w > 0 || h > 0) return '标清';
+  return '原画';
+}
+
+/** 直播画质菜单（保留导出，HUD 有自己的实现；这里不再使用） */
+export function LiveQualityMenu(_p: {
+  live: LivePlayMeta;
+  current?: LiveQuality | undefined;
+  onToast: (text: string, kind?: 'info' | 'error') => void;
+}): JSX.Element {
+  return <></>;
+}

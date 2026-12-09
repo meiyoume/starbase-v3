@@ -41,6 +41,11 @@ export interface LiveServiceOptions {
   readonly liveUrlFor?: (slug: string) => string;
   /** **仅自动化验收**：相关窗口一律不 show（零弹窗零抢焦点） */
   readonly hideWindows?: boolean;
+  /**
+   * 央视频道被重定向离开直播页时的回调（真实落点 URL）。
+   * 界面据此给出白话提示，而不是让用户对着门户首页发呆。
+   */
+  readonly onCctvRedirected?: (landedUrl: string) => void;
 }
 
 export class LiveService {
@@ -55,7 +60,9 @@ export class LiveService {
   /** 央视登录后自动升档的进行中标记（防并发重入） */
   private upgrading = false;
   /** 最近一次隔离统计（诊断/验收用；由 embed 的 onReady 回调回填） */
-  private lastIsolateStats = { hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false };
+  private lastIsolateStats = {
+    hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, softKept: 0,
+  };
 
   constructor(opts: LiveServiceOptions) {
     this.opts = opts;
@@ -66,6 +73,16 @@ export class LiveService {
       ...(opts.hideWindows ? { hideWindow: true } : {}),
     });
     this.store = new CustomLiveStore(opts.userDataDir, this.log);
+    /**
+     * 把「央视被重定向离开直播页」的事件从 EmbedEngine 接到上层。
+     * 这是用户可见的白话提示来源（"央视把这个频道跳到了首页"）。
+     */
+    if (opts.onCctvRedirected) {
+      opts.embed.setRedirectHandler((landedUrl) => {
+        this.log('[live] 央视把频道页重定向到了：' + landedUrl.slice(0, 140));
+        try { opts.onCctvRedirected?.(landedUrl); } catch { /* */ }
+      });
+    }
   }
 
   /** 启动：重解析本地文件源（用户可能改过文件）+ 装上网络层拦截 */
@@ -202,6 +219,15 @@ export class LiveService {
     // 两种引擎都清一遍（幂等）
     try { await this.opts.mpv.stop(); } catch { /* */ }
     try { await this.opts.stage.setEngine(null); } catch { /* */ }
+    /**
+     * **兜底强制销毁内嵌视图**。
+     *
+     * `setEngine(null)` 只在 `active` 非空时才 stop+dispose；如果状态机因为
+     * 任何原因已经认为"没有活跃引擎"，而内嵌视图其实还挂在主窗口上，
+     * 它就会留在那里 —— 那正是用户实测的"切页后侧栏点不动"（视图在拦截鼠标）。
+     * 所以这里无条件再 dispose 一次（`dispose()` 是幂等的）。
+     */
+    try { await this.opts.embed.dispose(); } catch { /* */ }
     this.log('[live] 已停止' + (cur ? `（${cur.channel.name}）` : ''));
     return ok(undefined);
   }
@@ -345,6 +371,11 @@ export class LiveService {
     return this.auth.status();
   }
 
+  /** 登录窗尺寸诊断（只读；窗口是 show:false，验收靠它断言尺寸） */
+  loginWindowBox(): { width: number; height: number; x: number; y: number } | null {
+    return this.auth.loginWindowBox();
+  }
+
   async logout(): Promise<void> {
     await this.auth.logout();
     // 登出后当前央视页的"已登录才有的档位"会失效 → 降回免登录最高清
@@ -480,13 +511,24 @@ export class LiveService {
   }
 
   /** 记录隔离统计（由 EmbedEngine 的 onReady 回调注入） */
-  noteIsolateStats(s: { hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean }): void {
-    this.lastIsolateStats = s;
+  noteIsolateStats(s: { hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean; softKept?: number }): void {
+    this.lastIsolateStats = {
+      hiddenSiblings: s.hiddenSiblings,
+      hiddenOverlays: s.hiddenOverlays,
+      hasVideo: s.hasVideo,
+      softKept: s.softKept ?? 0,
+    };
   }
 
   /** 诊断：内嵌引擎状态 */
   embedDiag(): LiveEmbedDiag {
     const cur = this.current;
+    /** 内嵌引擎的可选诊断方法（用类型守卫取，避免 LiveService 硬依赖 EmbedEngine 实现） */
+    const e = this.opts.embed as unknown as {
+      isViewVisible?(): boolean;
+      viewBounds?(): { x: number; y: number; width: number; height: number } | null;
+    };
+    const bounds = e.viewBounds?.() ?? null;
     return {
       mounted: this.opts.embed.isMounted?.() ?? false,
       pageUrl: this.opts.embed.currentPageUrl(),
@@ -496,6 +538,9 @@ export class LiveService {
       hiddenOverlays: this.lastIsolateStats.hiddenOverlays,
       hasVideo: this.lastIsolateStats.hasVideo,
       currentChannel: cur?.channel.id ?? '',
+      viewVisible: e.isViewVisible?.() ?? false,
+      ...(bounds ? { viewBounds: bounds } : {}),
+      softKept: this.lastIsolateStats.softKept ?? 0,
     } as LiveEmbedDiag;
   }
 }

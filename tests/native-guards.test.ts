@@ -197,10 +197,17 @@ describe('窗口样式配置', () => {
     expect(src).toMatch(/&\s*~WS_EX_APPWINDOW/);
   });
 
-  it('关掉 Win11 圆角（DWMWA_WINDOW_CORNER_PREFERENCE = 33）', () => {
+  it('关掉 Win11 圆角（DWMWA_WINDOW_CORNER_PREFERENCE = 33，DONOTROUND = 1）', () => {
     const src = readFileSync(join(SRC, 'main', 'win32', 'native-window.ts'), 'utf8');
     expect(src).toMatch(/DWMWA_WINDOW_CORNER_PREFERENCE\s*=\s*33/);
-    expect(src).toMatch(/DWMWCP_DONOTROUND\s*=\s*2/);
+    /**
+     * ⚠ **必须是 1**。这条断言以前写的是 2，而 dwmapi.h 里 `DWMWCP_ROUND = 2`
+     * —— 那正是透明 HUD 在播视频时被系统描一圈圆角灰边的根因。
+     */
+    expect(src).toMatch(/DWMWCP_DONOTROUND\s*=\s*1;/);
+    expect(src).not.toMatch(/DWMWCP_DONOTROUND\s*=\s*2/);
+    // 边框色也必须一起清掉（Win11 那圈 1px 系统边框）
+    expect(src).toMatch(/DWMWA_BORDER_COLOR\s*=\s*34/);
   });
 
   it('placeWindow 支持两种口径（asClientArea）且不做 N 轮迭代', () => {

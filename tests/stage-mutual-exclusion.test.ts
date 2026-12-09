@@ -26,19 +26,30 @@ function fakeMainWindow(opts: { w?: number; h?: number; hwnd?: bigint } = {}) {
   const hwnd = opts.hwnd ?? 0xaaaa0n;
   const buf = Buffer.alloc(8);
   buf.writeBigUInt64LE(hwnd, 0);
+  let fs = false;
+  let maximized = false;
   const win = {
     getBounds: () => ({ x: 0, y: 0, width: 1360, height: 860 }),
     getContentSize: () => [opts.w ?? 1360, opts.h ?? 820] as [number, number],
     getNativeWindowHandle: () => buf,
     webContents: { send: (e: string, p: unknown) => { sent.push([e, p]); } },
-    setFullScreen: () => { /* */ },
+    /**
+     * **全屏/最大化状态自己记账**：`setFullscreen()` 现在是"缓存 or 实际"双源判据，
+     * 假窗口不提供 `isFullScreen()` 就测不了完整的退出链路。
+     */
+    setFullScreen: (v: boolean) => { fs = v; },
+    isFullScreen: () => fs,
+    isMaximized: () => maximized,
     moveTop: () => { /* */ },
+    on: () => { /* 事件在单测里不触发，由 bindMainWindowTracking 注册 */ },
     isDestroyed: () => false,
     contentView: {
       addChildView: () => { /* */ },
       removeChildView: () => { /* */ },
     },
     _sent: sent,
+    /** 模拟"系统/用户手势把主窗切到全屏"，用于验证双源判据 */
+    _forceFullScreen: (v: boolean) => { fs = v; },
   };
   return win;
 }
@@ -120,6 +131,11 @@ describe('媒体引擎互斥 + HUD 属主', () => {
       placeWindow: () => ({ x: 0, y: 0, width: 100, height: 100 }),
       setOwner: vi.fn(),
       setWindowVisible: vi.fn(),
+      /**
+       * **每轮重排都要剥掉"可撑大"的样式位**（`WS_THICKFRAME` 等）。
+       * 这是宽屏片起播后 mpv 自己把窗口拉宽的根源之一，必须有这个导出。
+       */
+      stripResizableFrame: () => true,
       nativeStatus: () => ({ ok: true }),
     }));
     vi.doMock('../src/main/win32/geometry', () => ({
@@ -278,18 +294,33 @@ describe('媒体引擎互斥 + HUD 属主', () => {
       hud: fakeHud() as never,
       embed: embed as never,
     });
-    await sc.setVideoRect({ left: 80, top: 40, width: 1200, height: 700 } as never);
+    /**
+     * 舞台矩形必须是**合法**的（left≥72 / top≥52 / 不越过右栏与底栏）。
+     * 早先这里用的是 `{80, 40, 1200, 700}` —— `top=40` 比顶栏(52)还小，
+     * 那是渲染层不该上报的越界值；新护栏会把它裁进安全区，
+     * 于是"退出全屏后回 videoDip"就对不上了。用合法矩形表达真实场景：
+     * 1600×900 内容区，左栏 72、顶栏 52、右栏 280、底栏 56。
+     */
+    const stageRect = { left: 72, top: 52, width: 1200, height: 700 } as never;
+    await sc.setVideoRect(stageRect);
     await sc.setEngine('embed');
 
     await sc.setFullscreen(true);
     const fsRect = (embed.setBounds as unknown as { mock: { calls: Array<[Record<string, number>]> } })
       .mock.calls.at(-1)?.[0];
-    expect(fsRect).toEqual({ left: 0, top: 0, width: 1600, height: 900 });
+    /**
+     * 全屏铺满的是**显示器**，不是 `getContentSize()`。
+     * 真机上 `setFullScreen()` 后 `getContentSize()` 会滞后一两百毫秒
+     * （实测已全屏却仍返回窗口舞台的 1008×752），所以代码取
+     * `max(getContentSize, display.bounds)` —— 这里显示器是 1920×1080，
+     * 内容区 1600×900，取大值即 1920×1080。
+     */
+    expect(fsRect).toEqual({ left: 0, top: 0, width: 1920, height: 1080 });
 
     await sc.setFullscreen(false);
     const backRect = (embed.setBounds as unknown as { mock: { calls: Array<[Record<string, number>]> } })
       .mock.calls.at(-1)?.[0];
-    expect(backRect).toEqual({ left: 80, top: 40, width: 1200, height: 700 });
+    expect(backRect).toEqual({ left: 72, top: 52, width: 1200, height: 700 });
   });
 
   it('键位：Esc 100% 退全屏；内嵌态方向键调 embed 音量', async () => {

@@ -1,37 +1,48 @@
-/**
+﻿/**
  * **央视直播内嵌引擎**（`MediaEngine` 的第二个实现，与 `MpvEngine` 严格互斥）。
  *
  * 为什么必须内嵌网页而不是拿 m3u8 丢给 mpv：
  *   · 央视高清档是 **DRM 保护**的，直链要经过 Widevine/CDM 解密，mpv 没有 CDM；
  *   · 「登录解锁 1080P」这个能力本身就住在播放器 JS 里，脱离页面就没有了。
  *
- * 五条硬约束（每条都对应一个真机上会翻车的点）：
+ * 硬约束（每条都对应一个真机上翻过车的点）：
  *
- *  ① **坐标必须是 `DipRect`**：`WebContentsView.setBounds()` 只收主窗口逻辑像素。
- *     旧项目把它当物理像素喂（乘了 scaleFactor、加了屏幕原点），全屏后画面缩在左上角。
- *     这里由品牌类型在编译期锁死。
+ *  ① **坐标必须是 `DipRect`，且必须过边界护栏**：`WebContentsView.setBounds()` 只收
+ *     主窗口逻辑像素。旧项目把它当物理像素喂（乘了 scaleFactor、加了屏幕原点），
+ *     全屏后画面缩在左上角。
+ *     ⚠ 本轮线上事故的**真根因**是另一条：`videoDip` 的初始值是 `(0,0,1280,720)`，
+ *     在渲染层还没量出舞台之前就起播 → 视图直接铺在 `(0,0)` 且比舞台大，
+ *     物理盖住左侧 76px 导航、顶部 56px 顶栏和右侧 300px 频道栏，用户点不到任何东西。
+ *     现在：**没有可信矩形就一直 `setVisible(false)`**，绝不回退成整窗。
  *
  *  ② **改完尺寸必须通知页面**：官网播放器会把尺寸缓存起来，`setBounds` 之后
  *     它还以为自己是旧尺寸 → 画面被拉伸/留黑边。所以立即 + 双 rAF + 250ms 兜底各发一次 `resize`。
  *
- *  ③ **音频**：`--autoplay-policy=no-user-gesture-required`（main.ts 已设）+ 开播前 8 秒
+ *  ③ **黑底护罩必须在导航之后注入**：`loadURL()` 之前调 `insertCSS` 会在页面提交导航
+ *     的瞬间被 Chromium 清空（实测：完全不起作用）。现在挂在
+ *     `did-start-navigation` / `dom-ready` / `did-finish-load` 三处，且**每个文档重注一次**。
+ *
+ *  ④ **音频**：`--autoplay-policy=no-user-gesture-required`（main.ts 已设）+ 开播前 8 秒
  *     持续把 `video.muted` 掰回 false（官网 JS 会自动改回 true，实测）。
  *     音量全工程统一 0~100，**只在这里**除 100。
  *
- *  ④ **键位透传**：`before-input-event` 抓 Esc/Space/F/M/方向键交给 StageCoordinator，
+ *  ⑤ **键位透传**：`before-input-event` 抓 Esc/Space/F/M/方向键交给 StageCoordinator，
  *     否则全屏时按 Esc 退不出来（焦点在 WebContentsView 里）。
  *
- *  ⑤ **彻底释放**：静音 → `stop()` → 从主窗移除视图 → `webContents.destroy()`。
+ *  ⑥ **彻底释放**：静音 → `stop()` → 从主窗移除视图 → `webContents.close()`。
  *     只 `removeChildView` 不 destroy 会让央视页面继续在后台解码（CPU 烧一个核 + 一直有声音）。
  */
-import { WebContentsView, type BrowserWindow } from 'electron';
+import { WebContentsView, type BrowserWindow, type WebFrameMain } from 'electron';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { CCTV_PARTITION, CCTV_UNMUTE_GUARD_MS, CCTV_UNMUTE_GUARD_POLL_MS } from '../../shared/constants';
+import {
+  CCTV_CHROME_UA, CCTV_LIVE_PATH_RE, CCTV_PARTITION, CCTV_UNMUTE_GUARD_MS, CCTV_UNMUTE_GUARD_POLL_MS,
+} from '../../shared/constants';
 import type { DipRect, LoadOptions, LoadResult, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import type { LiveQuality } from '../../shared/ipc-contract';
 import type { MediaEngine } from '../stage/stage-coordinator';
+import { clampEmbedRect, CHROME_DIP } from './embed-geometry';
 
 /** 隔离脚本在页面里暴露的 API（对应 page-isolator.ts 的 `window.__SBX__`） */
 interface IsolatorApi {
@@ -41,22 +52,54 @@ interface IsolatorApi {
   chooseQuality(list: Array<{ id: string; height: number; requiresLogin: boolean }>, loggedIn: boolean): { id: string } | null;
   autoUpgrade(loggedIn: boolean): { ok: boolean; qualityId: string; label: string; error?: string };
   setQuality(id: string): { ok: boolean; qualityId: string; label: string; error?: string };
-  /** 点开"画质/清晰度"开关（档位菜单展开后才渲染） */
   openQualityMenu(): boolean;
   status(): { videoWidth: number; videoHeight: number; muted: boolean; volume: number; qualityId: string; hasVideo: boolean };
   setVolume(v: number): number;
   unmute(): boolean;
 }
 
+/**
+ * 主进程侧认定的"允许播放的布局上下文"。
+ *
+ * **全部是 DIP**。刻意不包含 scaleFactor —— 少一个参数就少一条乘错的路径。
+ */
+export interface EmbedLayoutContext {
+  readonly contentWidth: number;
+  readonly contentHeight: number;
+  /** 右侧频道栏是否展开（展开时视图不许侵入它） */
+  readonly railOpen: boolean;
+  readonly fullscreen: boolean;
+}
+
 export interface EmbedEngineOptions {
   readonly mainWindow: BrowserWindow;
   /** 隔离脚本编译产物路径（默认 dist/cctv/page-isolator.js） */
   readonly isolatorScriptPath?: string;
+  /**
+   * 双击专用 preload 路径（默认 `dist/preload/cctv-preload.js`）。
+   * 与隔离脚本分开：隔离脚本是**页面里跑的** DOM 手术，preload 是
+   * 沙箱里跑的 IPC 出口，两者生命周期与信任级别不同。
+   */
+  readonly preloadPath?: string;
   readonly log?: (msg: string) => void;
   /** 键位回调（由 StageCoordinator 注入） */
   readonly onKey?: (input: { key: string; type: string }) => void;
-  /** 隔离脚本就绪回调（验收用；拿到 stats/qualities） */
-  readonly onReady?: (info: { hasVideo: boolean; hiddenOverlays: number }) => void;
+  /**
+   * 画面双击回调（第四层输入收口）。来源有两条：
+   *  · **主通道**：独立 preload 的 `ipcRenderer.send('cctv:dblclick')`；
+   *  · **兜底**：隔离脚本的 console 哨兵。
+   * 两者都转给 `StageCoordinator.actToggleFullscreen()`，重复由冷却吃掉。
+   */
+  readonly onDoubleClick?: () => void;
+  /** 隔离脚本就绪回调（验收用；拿到完整 stats） */
+  readonly onReady?: (info: {
+    hasVideo: boolean; hiddenOverlays: number; hiddenSiblings: number; softKept: number;
+  }) => void;
+  /**
+   * 被重定向离开直播页时回调（真实落点 URL）。
+   * 界面据此提示"央视把这个频道跳到了首页，请重试"——不再让用户对着首页发呆。
+   */
+  readonly onRedirected?: (landedUrl: string) => void;
 }
 
 export class EmbedEngine implements MediaEngine {
@@ -65,6 +108,8 @@ export class EmbedEngine implements MediaEngine {
   private readonly main: BrowserWindow;
   private readonly log: (m: string) => void;
   private readonly opts: EmbedEngineOptions;
+  /** 双击 preload 的绝对路径（构造时解析一次） */
+  private readonly preloadPath: string;
   private view: WebContentsView | null = null;
   private loaded = false;
   private state: PlaybackState = {
@@ -81,14 +126,66 @@ export class EmbedEngine implements MediaEngine {
   private guardUntil = 0;
   /** 隔离脚本源码（只读一次盘） */
   private isolatorSource: string | null = null;
-  /** 已注入的 webContents id（导航后要重注） */
-  private injectedFor = -1;
+  /**
+   * **当前文档的注入标记**。
+   *
+   * ⚠ 以前用 `webContents.id` 去重 —— 同一个 webContents 里 302 纠正后加载的
+   * **第二个文档**永远不会再注入（id 没变），表现为"第一屏是干净的，纠正后就露出整张网页"。
+   * 现在按"文档序号"递增，每次主框架提交导航都重置。
+   */
+  private docSeq = 0;
+  private injectedDocSeq = -1;
+  /** 黑底 CSS 注入过的文档序号（`&&` 语义：同一个文档只注一次） */
+  private blackoutDocSeq = -1;
+  /**
+   * **黑底护罩 CSS 的 key**（`insertCSS` 的返回值）。
+   *
+   * ⚠⚠ 这是"央视有流（1280×720）却纯黑一片"的**真根因**：
+   * 旧代码只 `insertCSS(...)` 没保存返回值，也**从没调过 `removeInsertedCSS`** ——
+   * 那层 `body * { visibility: hidden !important }` 就一直留在文档里，
+   * 把已经解码出画面的 `<video>` 也一起按死了。
+   * 底部能读出 1280×720 恰恰证明流是好的、只是被 CSS 盖住。
+   *
+   * 还有第二个隐蔽点：`insertCSS` 的 `cssOrigin: 'user'` 产生的是**用户级**样式，
+   * 而用户在 CSS 层叠里的优先级**高于页面内联样式** ——
+   * 也就是说隔离脚本写的 `video{visibility:visible !important}` **赢不了它**。
+   * 所以必须显式移除，光靠隔离脚本覆盖是没用的。
+   */
+  private blackoutCssKey: string | null = null;
+  /** 这一代文档的护罩是否已撤（防重复 remove） */
+  private blackoutRemoved = false;
+  /** 保险丝定时器：等到视频有画面就强制撤护罩 */
+  private blackoutFuse: NodeJS.Timeout | null = null;
   private disposed = false;
+  /** 本次想加载的直播页地址（用于识别"被 302 踢出直播页"） */
+  private expectedLiveUrl = '';
+  /** 实际落点（诊断/界面提示用） */
+  private lastLandedUrl = '';
+  /** 已做过的跳转纠正次数（只纠一次，防无限循环） */
+  private redirectRetries = 0;
+  /** 被重定向回调（运行期注入，见 setRedirectHandler） */
+  private redirectHandler: ((landedUrl: string) => void) | null = null;
+
+  /** 布局上下文（由 StageCoordinator 每次摆位前更新） */
+  private layoutCtx: EmbedLayoutContext = {
+    contentWidth: 1280, contentHeight: 800, railOpen: true, fullscreen: false,
+  };
+  /** 当前是否已有一个"可信"的矩形（没有就把视图藏起来） */
+  private hasValidRect = false;
+  /** 视图最后一次设置的可见性（`WebContentsView` 没有 getter，只能自己记账） */
+  private viewVisible = false;
+  /** 上次因为"没有可信矩形"而隐藏的日志只打一次（避免刷屏） */
+  private warnedNoRect = false;
 
   constructor(opts: EmbedEngineOptions) {
     this.opts = opts;
     this.main = opts.mainWindow;
     this.log = opts.log ?? (() => { /* silent */ });
+    /**
+     * preload 路径默认值：`dist/main/cctv/` → `dist/preload/cctv-preload.js`。
+     * 与 `hud-window.ts` 用的是同一套相对路径口径（`__dirname/../../preload`）。
+     */
+    this.preloadPath = opts.preloadPath ?? join(__dirname, '..', '..', 'preload', 'cctv-preload.js');
   }
 
   /* ============================================================
@@ -96,7 +193,20 @@ export class EmbedEngine implements MediaEngine {
      ============================================================ */
 
   async start(): Promise<{ ok: boolean; version: string; reason?: string }> {
-    if (this.disposed) return { ok: false, version: '', reason: '引擎已销毁' };
+    /**
+     * ⚠ **这里绝不能因为 `disposed` 就永久拒绝启动**。
+     *
+     * `dispose()` 是"这一轮播放结束、把视图彻底销毁"，不是"引擎报废"。
+     * 用户从直播页切到别的页面会触发 `live:stop → setEngine(null) → dispose()`，
+     * 再切回直播页点频道时必须能重新建视图 ——
+     * 早期版本在这里写了 `if (this.disposed) return {ok:false}`，
+     * 结果是"切走一次就再也出不了画面"（只有重启软件才行）。
+     * 现在把 `disposed` 复位，表示"重新武装"。
+     */
+    if (this.disposed) {
+      this.disposed = false;
+      this.log('[embed] 引擎从已销毁状态重新启用');
+    }
     if (this.view && !this.view.webContents.isDestroyed()) {
       return { ok: true, version: 'embed' };
     }
@@ -108,14 +218,59 @@ export class EmbedEngine implements MediaEngine {
         sandbox: true,
         backgroundThrottling: false,       // 不能被后台节流（会影响播放器时钟）
         autoplayPolicy: 'no-user-gesture-required',
+        /**
+         * **独立 preload 专管双击**（见 `cctv-preload.ts` 顶部说明）。
+         *
+         * 不能靠注入脚本里的 `console.log` 哨兵：官网脚本会重写 console、
+         * 吞 dblclick，且播放器对 mousedown 调 preventDefault 时
+         * Chromium 根本不合成 dblclick —— 三条都实测过。
+         * preload 里的 `ipcRenderer` 页面脚本拿不到，最稳。
+         */
+        preload: this.preloadPath,
       },
     });
     v.setBackgroundColor('#000000');
+    /**
+     * **先藏起来**：新视图的默认 bounds 是 (0,0,0,0)，但这不代表安全 ——
+     * 一旦有人（或某次 resize 回调）用旧矩形 `setBounds` 一次，它就会盖住界面。
+     * 只有拿到"可信的舞台矩形"才 `setVisible(true)`。
+     */
+    this.setViewVisible(v, false);
     this.view = v;
     this.main.contentView.addChildView(v);
 
     const wc = v.webContents;
+    /**
+     * **必须覆盖 UA**：央视看到 `Electron/33.x` 就不挂播放器并把 `/live/xxx/`
+     * 302 到门户首页（用户实测：看到的是《乌蒙深处》Banner 和网站导航栏）。
+     * 设成同版本的干净桌面 Chrome UA 后，官网会正常走直播页分支。
+     */
+    try {
+      wc.setUserAgent(CCTV_CHROME_UA);
+      this.log('[embed] UA 已设为桌面 Chrome（去掉 Electron 特征）');
+    } catch (e) {
+      this.log('[embed] 设 UA 失败：' + (e instanceof Error ? e.message : String(e)));
+    }
     wc.setAudioMuted(false);
+    /**
+     * **Flash 探测禁用已移到 preload**（`cctv-preload.ts`），
+     * 那里是真正的 `document_start` 时机。从主进程 `executeJavaScript`
+     * 改 `window.isFlashPlayer` 太晚——页面的分支早已选完（实测无效）。
+     */
+
+    /* ---------------- 文档序号：每次主框架提交导航就换一"代" ---------------- */
+    wc.on('did-start-navigation', (details) => {
+      if (!details.isMainFrame || details.isSameDocument) return;
+      this.docSeq++;
+      this.injectedDocSeq = -1;
+      this.blackoutDocSeq = -1;
+      /**
+       * 这一代文档刚起步：先把手上的黑底 CSS 打进去。
+       * Chromium 会在提交时清掉旧文档的 `insertCSS`，所以真正的兜底在下面
+       * `dom-ready` / `did-finish-load` 两处，这里只是把"最早能黑"的窗口抓住。
+       */
+      this.injectBlackoutCss('did-start-navigation');
+    });
 
     // 键位透传（全屏时焦点在视图里，Esc 必须能出去）
     wc.on('before-input-event', (event, input) => {
@@ -128,11 +283,79 @@ export class EmbedEngine implements MediaEngine {
       event.preventDefault?.();
     });
 
-    // 导航完成 → 注入隔离脚本（必须在 DOM 就绪时，越早越好）
-    wc.on('dom-ready', () => { void this.injectIsolator('dom-ready'); });
-    wc.on('did-finish-load', () => { void this.injectIsolator('did-finish-load'); });
+    /**
+     * **画面双击 → 全屏**（第四层输入收口）。
+     *
+     * 主通道是独立 preload（`cctv-preload.ts`）里的 `ipcRenderer.send('cctv:dblclick')`：
+     * preload 与页面脚本隔离，官网重写 `console`、吞 `dblclick`、
+     * 对 `mousedown` 调 `preventDefault` 都影响不到它。
+     *
+     * ⚠ `ipcMain.on` 在**构造函数里只注册一次**（这里不注册）：
+     * 引擎会随切页反复 `dispose()` / `start()`，每次 start 都注册一遍
+     * 会让一次双击触发 N 次。
+     *
+     * 下面保留 console 哨兵作为**最后兜底**：万一 preload 因路径问题没挂载
+     * （打包布局变化），隔离脚本的哨兵仍能救回双击。两者都指向同一个
+     * `actToggleFullscreen()`，重复触发由主进程的跨层冷却吃掉。
+     */
+    wc.on('console-message', (_e, _level, message) => {
+      if (message !== '__SBX_DBLCLICK__') return;
+      try { this.opts.onDoubleClick?.(); } catch { /* */ }
+    });
 
-    this.log('[embed] WebContentsView 已创建');
+    /**
+     * **注入时机（本轮事故的关键修复点）**。
+     *
+     * `dom-ready`：DOM 建好，隔离脚本可以跑（也才能拿到 `<video>`）。
+     * `did-finish-load`：播放器/浮层常在 load 之后才插入 → 必须再跑一遍 `isolate()`。
+     * `did-frame-finish-load`：真实央视页把 `<video>` 放在 iframe 里的情况，
+     *   主框架注入碰不到子帧，必须逐帧注入。
+     */
+    wc.on('dom-ready', () => { void this.injectAll('dom-ready', { includeFrames: false }); });
+    wc.on('did-finish-load', () => { void this.injectAll('did-finish-load', { includeFrames: true }); });
+    wc.on('did-frame-finish-load', (_e, isMainFrame) => {
+      if (isMainFrame) return;             // 主框架由上面两处覆盖
+      void this.injectAll('did-frame-finish-load', { includeFrames: true });
+    });
+
+    /**
+     * **黑底先行**：即便隔离脚本因为任何原因没跑起来，用户最多看到一块纯黑 ——
+     * **绝不会露出整张网页**。三处都注，是因为 `insertCSS` 的生命周期跟着文档走。
+     */
+    wc.on('did-start-loading', () => { this.injectBlackoutCss('did-start-loading'); });
+
+    /**
+     * **跳转纠正**：监听所有导航类事件。
+     *
+     * 央视一旦把 `/live/cctv1/` 302 到门户首页（`https://tv.cctv.com/`），
+     * 这里就能立刻发现，并把"真实落点"记进日志 + 回调出去（界面可提示），
+     * 同时**重新加载原始直播页**（一次为限，防止无限循环）。
+     */
+    const onNavigated = (why: string, url: string): void => {
+      if (!url || !/^https?:/i.test(url)) return;
+      this.lastLandedUrl = url;
+      const want = this.expectedLiveUrl;
+      if (!want) return;
+      // 只有"本想看直播页，却落到了别的路径"才算被踢
+      const wantedLive = CCTV_LIVE_PATH_RE.test(want);
+      if (!wantedLive) return;
+      if (CCTV_LIVE_PATH_RE.test(url)) return;
+      this.log(`[embed] ⚠ 被重定向离开直播页（${why}）：${url.slice(0, 140)}`);
+      if (this.redirectRetries >= 1) {
+        this.log('[embed] 已经纠正过一次，不再重试（避免无限循环）');
+        try { this.opts.onRedirected?.(url); } catch { /* */ }
+        try { this.redirectHandler?.(url); } catch { /* */ }
+        return;
+      }
+      this.redirectRetries++;
+      this.log('[embed] 自动纠正：重新加载原始直播页（新文档会重新注入护罩与隔离脚本）');
+      try { void wc.loadURL(want); } catch { /* */ }
+    };
+    wc.on('did-navigate', (_e, url) => onNavigated('did-navigate', url));
+    wc.on('did-redirect-navigation', (_e, url) => onNavigated('did-redirect-navigation', url));
+    wc.on('did-navigate-in-page', (_e, url) => onNavigated('did-navigate-in-page', url));
+
+    this.log('[embed] WebContentsView 已创建（初始不可见，等可信矩形）');
     return { ok: true, version: 'embed' };
   }
 
@@ -147,7 +370,17 @@ export class EmbedEngine implements MediaEngine {
 
     this.currentUrl = url;
     this.loaded = false;
-    this.injectedFor = -1;
+    /** 重置跳转纠正计数（换台是新的加载，允许重新纠正一次） */
+    this.expectedLiveUrl = url;
+    this.lastLandedUrl = '';
+    this.redirectRetries = 0;
+    this.injectedDocSeq = -1;
+    this.blackoutDocSeq = -1;
+    /**
+     * 进 load 之前先打一次黑底（这个文档马上要被换掉，它的 CSS 会丢，
+     * 但如果是 `loadURL` 因故没产生新文档，至少还有它兜住）。
+     */
+    this.injectBlackoutCss('before-load');
     try {
       await v.webContents.loadURL(url);
       this.loaded = true;
@@ -157,29 +390,33 @@ export class EmbedEngine implements MediaEngine {
       };
       this.applyVolume();
       this.startUnmuteGuard();
-      // 导航后立刻再注一次（dom-ready 事件偶发早于我们的 listener 注册）
-      void this.injectIsolator('after-load');
+      // 导航后立刻再注一次（事件偶发早于 listener 注册）
+      void this.injectAll('after-load', { includeFrames: true });
       return { ok: true };
     } catch (e) {
       return { ok: false, error: `央视页面加载失败：${e instanceof Error ? e.message : String(e)}` };
     }
   }
 
-  /** 停止（静音 → stop → 移除视图；不 destroy，留给 dispose） */
+  /** 停止（静音 → stop → 隐藏并移除视图；不 destroy，留给 dispose） */
   async stop(): Promise<void> {
     this.stopUnmuteGuard();
+    this.stopBlackoutFuse();
     this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0 };
     const v = this.view;
     if (!v) return;
     try { v.webContents.setAudioMuted(true); } catch { /* */ }
     try { v.webContents.stop(); } catch { /* */ }
+    /** 先藏再摘：只 remove 不隐藏，某些合成路径下还会留下一帧残影 */
+    this.setViewVisible(v, false);
+    this.hasValidRect = false;
     try { this.main.contentView.removeChildView(v); } catch { /* */ }
   }
 
   /**
    * 彻底释放。
    *
-   * **必须 destroy**：只 removeChildView 的话，央视页面还在后台跑解码和动画，
+   * **必须 close（destroy）**：只 removeChildView 的话，央视页面还在后台跑解码和动画，
    * 任务管理器里能看到一个核被吃掉、还有声音。
    */
   async dispose(): Promise<void> {
@@ -187,7 +424,10 @@ export class EmbedEngine implements MediaEngine {
     this.stopUnmuteGuard();
     const v = this.view;
     this.view = null;
+    this.hasValidRect = false;
+    this.warnedNoRect = false;
     if (!v) return;
+    this.setViewVisible(v, false);
     try { v.webContents.setAudioMuted(true); } catch { /* */ }
     try { v.webContents.stop(); } catch { /* */ }
     try { this.main.contentView.removeChildView(v); } catch { /* */ }
@@ -195,30 +435,131 @@ export class EmbedEngine implements MediaEngine {
   }
 
   /* ============================================================
-     几何（DipRect → view.setBounds）
+     几何（DipRect → 边界护栏 → view.setBounds）
      ============================================================ */
+
+  /** 由 StageCoordinator 在每次摆位前更新（内容区尺寸 / 频道栏 / 全屏态） */
+  setLayoutContext(ctx: EmbedLayoutContext): void {
+    this.layoutCtx = ctx;
+  }
 
   /**
    * 设置视图矩形。
    *
-   * ⚠ 入参是 **`DipRect`**（主窗口内容区逻辑像素），直接交给 `setBounds`。
-   * 这里**绝不做任何 scaleFactor 换算** —— 换算就是旧项目那个"全屏后画面缩在左上角"的 bug。
+   * ⚠ 入参是 **`DipRect`**（主窗口内容区逻辑像素），**绝不做任何 scaleFactor 换算**
+   * —— 换算就是旧项目那个"全屏后画面缩在左上角"的 bug。
+   *
+   * 但"不做换算"不等于"照单全收"：本轮事故里渲染层给出的矩形是 `(0,0)` 整窗，
+   * 于是视图把左侧导航、顶栏、右侧频道栏全盖住了。这里用 `clampEmbedRect`
+   * 做**最后一道硬防御**：越界就裁，裁不出可用空间就隐藏视图。
    */
   setBounds(rect: DipRect): void {
     const v = this.view;
     if (!v) return;
+    const ctx = this.layoutCtx;
+    const r = clampEmbedRect({
+      rect,
+      contentWidth: ctx.contentWidth,
+      contentHeight: ctx.contentHeight,
+      railOpen: ctx.railOpen,
+      fullscreen: ctx.fullscreen,
+    });
+    if (!r.rect) {
+      /**
+       * 拿不到可用矩形 → **藏起来**，而不是退回整窗。
+       * 恢复成整窗正是"侧边栏点不动"的直接成因。
+       */
+      this.hasValidRect = false;
+      this.setViewVisible(v, false);
+      if (!this.warnedNoRect) {
+        this.warnedNoRect = true;
+        this.log(`[embed] 舞台矩形不可用（${r.reason}），视图保持隐藏：`
+          + `${Math.round(rect.left)},${Math.round(rect.top)} `
+          + `${Math.round(rect.width)}x${Math.round(rect.height)}`);
+      }
+      return;
+    }
+    if (r.clamped) {
+      // 只在"确实发生了裁剪"时打日志；正常 resize 不该刷屏
+      this.log(`[embed] 舞台矩形已被裁进安全区（${r.reason}）→ `
+        + `${r.rect.left},${r.rect.top} ${r.rect.width}x${r.rect.height}`);
+    }
     try {
       v.setBounds({
-        x: Math.round(rect.left),
-        y: Math.round(rect.top),
-        width: Math.max(1, Math.round(rect.width)),
-        height: Math.max(1, Math.round(rect.height)),
+        x: Math.round(r.rect.left),
+        y: Math.round(r.rect.top),
+        width: Math.max(1, Math.round(r.rect.width)),
+        height: Math.max(1, Math.round(r.rect.height)),
       });
+      if (!this.hasValidRect) {
+        this.hasValidRect = true;
+        this.warnedNoRect = false;
+        this.log(`[embed] 视图就位：${r.rect.left},${r.rect.top} ${r.rect.width}x${r.rect.height}`
+          + `（侧栏 ${CHROME_DIP.sidebarW} / 顶栏 ${CHROME_DIP.topbarH} / 底栏 ${CHROME_DIP.bottomBarH}）`);
+      }
+      this.setViewVisible(v, true);
     } catch (e) {
       this.log('[embed] setBounds 失败：' + (e instanceof Error ? e.message : String(e)));
       return;
     }
     this.notifyResize();
+  }
+
+  /** 只隐藏，不改 bounds（离开直播页时用：立刻让出鼠标，避免残留拦截） */
+  hideView(): void {
+    const v = this.view;
+    if (!v) return;
+    this.setViewVisible(v, false);
+    this.hasValidRect = false;
+  }
+
+  /**
+   * 当前内嵌视图的 `webContents`（没有视图时 null）。
+   *
+   * `cctv:dblclick` 的发送方校验用：只认这个视图发来的 IPC。
+   */
+  webContents(): Electron.WebContents | null {
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return null;
+    return v.webContents;
+  }
+
+  /** 诊断：视图当前是否真的可见（真机排查"点了没反应"要能区分"盖住了"和"没挂载"） */
+  isViewVisible(): boolean {
+    /**
+     * `WebContentsView` 在 Electron 33 的类型里只有 `setVisible`，没有 `getVisible`，
+     * 所以可见性以"我们最后一次设的值"为准（`viewVisible`）。
+     */
+    return !!this.view && this.viewVisible && !this.view.webContents.isDestroyed();
+  }
+
+  /**
+   * 诊断：视图**实际生效**的矩形（DIP）。
+   *
+   * 这是"点不到侧边栏"这类问题的唯一硬证据来源：验收断言
+   * `left ≥ 76` / `top ≥ 56` / `right ≤ 内容区-频道栏` / `bottom ≤ 内容区-底栏`。
+   * 没有它就只能靠截图肉眼看，而肉眼看不住 76px 这种小偏差。
+   */
+  viewBounds(): { x: number; y: number; width: number; height: number } | null {
+    const v = this.view;
+    if (!v) return null;
+    try {
+      const b = v.getBounds();
+      return { x: b.x, y: b.y, width: b.width, height: b.height };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 统一的可见性设置点（顺便记账）。
+   *
+   * `WebContentsView` 只有 `setVisible`、没有 `getVisible`，所以要自己记住最后的值 ——
+   * 诊断接口 `isViewVisible()` 依赖它来区分"视图把界面盖住了"和"视图压根没挂载"。
+   */
+  private setViewVisible(v: WebContentsView, visible: boolean): void {
+    this.viewVisible = visible;
+    try { v.setVisible(visible); } catch { /* 老版本/异常时只保留记账，便于排障 */ }
   }
 
   /**
@@ -244,8 +585,148 @@ export class EmbedEngine implements MediaEngine {
   }
 
   /* ============================================================
-     隔离脚本注入
+     隔离脚本 / 黑底护罩 注入
      ============================================================ */
+
+  /**
+   * 注入"只许黑底"的 CSS（每个文档一次）。
+   *
+   * ⚠ **保存返回值**（`blackoutCssKey`）—— 这是能撤掉护罩的前提。
+   * 也**不能用 `cssOrigin: 'user'`**：用户级样式在层叠里压过页面内联样式，
+   * 隔离脚本那些 `visibility:visible !important` 会输给它，
+   * 结果就是"隔离成功、画面全黑"。用默认的 `author` 级即可，
+   * 反正我们会显式移除它。
+   */
+  private injectBlackoutCss(why: string): void {
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return;
+    if (this.blackoutDocSeq === this.docSeq) return;
+    /**
+     * 这层 CSS 只在"还没确认播放器就绪"阶段有意义；
+     * 它不隐藏 video（隔离脚本会负责把 video 放行），只负责把**网页其它内容**按住。
+     * 用 `insertCSS` 而不是 executeJavaScript：它不需要等 DOM（`document.head` 可能还不存在）。
+     *
+     * ⚠ Chromium 在文档提交导航时会清空上一个文档的 `insertCSS`，
+     * 所以**必须**在 `did-start-navigation` / `dom-ready` / `did-finish-load` 各注一次。
+     * 每次注入都换新 key，旧的（如果还在）先移除。
+     */
+    const css = [
+      'html,body{background:#000 !important;overflow:hidden !important;margin:0 !important;padding:0 !important;}',
+      'body *{visibility:hidden !important;}',
+      /** video 不在这里按死 —— 交给隔离脚本判断"该不该露"（避免护罩和放行互相打架） */
+    ].join('\n');
+    const wc = v.webContents;
+    this.blackoutDocSeq = this.docSeq;
+    this.blackoutRemoved = false;
+    /** 先把上一代的 key 卸掉（导航后它其实已随文档失效，但保险起见） */
+    const old = this.blackoutCssKey;
+    this.blackoutCssKey = null;
+    if (old) {
+      void wc.removeInsertedCSS(old).catch(() => { /* 旧文档已卸载，忽略 */ });
+    }
+    void wc.insertCSS(css).then((key) => {
+      /**
+       * 竞态：如果 await 期间视图被换掉（切台/离开直播页），
+       * 这个 key 属于已经作废的文档，直接删掉别留着。
+       */
+      if (this.view !== v) {
+        void wc.removeInsertedCSS(key).catch(() => { /* */ });
+        return;
+      }
+      this.blackoutCssKey = key;
+      this.log('[embed] 黑底护罩 CSS 已注入（' + why + '，doc#' + this.docSeq + '，key=' + key.slice(0, 12) + '…）');
+    }).catch((e: unknown) => {
+      this.log('[embed] 黑底 CSS 插入失败：' + (e instanceof Error ? e.message : String(e)));
+    });
+    this.startBlackoutFuse();
+  }
+
+  /**
+   * **撤掉黑底护罩**（唯一出口）。
+   *
+   * 调用时机：
+   *   ① 隔离脚本确认 `hasVideo === true`（正常路径）；
+   *   ② 检测到 `videoWidth > 0` / `readyState >= 2`（保险丝路径）。
+   *
+   * 幂等：同一代文档只真正 remove 一次。
+   */
+  private async liftBlackout(why: string): Promise<void> {
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return;
+    if (this.blackoutRemoved) return;
+    this.blackoutRemoved = true;
+    const key = this.blackoutCssKey;
+    this.blackoutCssKey = null;
+    if (!key) return;
+    try {
+      await v.webContents.removeInsertedCSS(key);
+      /** 双保险：万一 key 失效（文档已被替换），再用内联样式把画面掰亮 */
+      await v.webContents.executeJavaScript(
+        'try{'
+        + 'var d=document.documentElement,b=document.body;'
+        + 'if(d)d.style.setProperty("visibility","visible","important");'
+        + 'if(b){b.style.setProperty("visibility","visible","important");b.style.setProperty("background","#000","important");}'
+        + '}catch(e){}', true,
+      ).catch(() => { /* */ });
+      this.log('[embed] 黑底护罩已撤除（' + why + '）');
+    } catch (e) {
+      this.log('[embed] 撤除黑底护罩失败：' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  /**
+   * **防卡黑保险丝**：只要视频真的有画面，无条件撤护罩。
+   *
+   * 为什么需要它：隔离脚本要在页面里扫 DOM、清祖先、处理画质，
+   * 任何一步在真实央视页上出问题（结构变了、异常、时序错），
+   * 都不能让用户对着纯黑等 —— **有流就必须出画**是第一优先级。
+   *
+   * 探针只看两件事：`readyState >= 2`（有当前帧）或 `videoWidth > 0`（解出尺寸）。
+   * 3 秒内每 400ms 查一次；命中即撤，并再清一遍内联样式兜底。
+   */
+  private startBlackoutFuse(): void {
+    this.stopBlackoutFuse();
+    const started = Date.now();
+    const tick = (): void => {
+      this.blackoutFuse = null;
+      if (this.disposed || !this.view || this.blackoutRemoved) return;
+      const v = this.view;
+      if (v.webContents.isDestroyed()) return;
+      void v.webContents.executeJavaScript(`(function(){
+        try{
+          var vs=document.querySelectorAll('video');
+          for(var i=0;i<vs.length;i++){
+            var e=vs[i];
+            if((e.videoWidth>0)||(e.readyState>=2)) return true;
+          }
+        }catch(err){}
+        return false;
+      })()`, true).then((hit: unknown) => {
+        if (hit === true) {
+          void this.liftBlackout('保险丝：检测到视频已出画面');
+          return;
+        }
+        if (Date.now() - started < 3000) {
+          const t = setTimeout(tick, 400);
+          t.unref?.();
+          this.blackoutFuse = t;
+        }
+      }).catch(() => {
+        if (Date.now() - started < 3000) {
+          const t = setTimeout(tick, 400);
+          t.unref?.();
+          this.blackoutFuse = t;
+        }
+      });
+    };
+    const t = setTimeout(tick, 400);
+    t.unref?.();
+    this.blackoutFuse = t;
+  }
+
+  private stopBlackoutFuse(): void {
+    if (this.blackoutFuse) { clearTimeout(this.blackoutFuse); this.blackoutFuse = null; }
+  }
 
   private loadIsolatorSource(): string {
     if (this.isolatorSource !== null) return this.isolatorSource;
@@ -283,26 +764,80 @@ export class EmbedEngine implements MediaEngine {
     return this.isolatorSource;
   }
 
-  /** 注入隔离脚本（幂等；每次导航后需要重注） */
-  private async injectIsolator(why: string): Promise<void> {
+  /**
+   * 注入隔离脚本到主框架（以及可选的子框架），然后跑一次 `isolate()`。
+   *
+   * 去重规则：**同一个文档只装一次脚本**，但 `isolate()` 每次都要跑 ——
+   * `dom-ready` 时 DOM 刚建好，`did-finish-load` 时播放器可能才插入，
+   * 两次都得重新隔离一遍才能把后来出现的浮层按下去。
+   */
+  private async injectAll(why: string, o: { includeFrames: boolean }): Promise<void> {
     const v = this.view;
     if (!v || v.webContents.isDestroyed()) return;
-    if (this.injectedFor === v.webContents.id) return;
+    /**
+     * **诊断逃生舱**：`STARBASE_CCTV_NO_ISOLATE=1` 时完全不注入 DOM 手术。
+     *
+     * 用于区分"播放器被我们的隔离脚本搞坏"与"官网自己起不来"：
+     * 关掉后如果画面正常出，就说明问题在隔离逻辑（黑屏时可这样排除）；
+     * 如果照样黑，那是网络/播放器本身，与隔离无关。
+     * 只在排障时用，绝不默认开启。
+     */
+    if (process.env['STARBASE_CCTV_NO_ISOLATE'] === '1') return;
     const src = this.loadIsolatorSource();
     if (!src) return;
+
+    const fresh = this.injectedDocSeq !== this.docSeq;
     try {
-      await v.webContents.executeJavaScript(src, true);
-      this.injectedFor = v.webContents.id;
+      if (fresh) {
+        await v.webContents.executeJavaScript(src, true);
+        this.injectedDocSeq = this.docSeq;
+      }
+      // 脚本已在（或刚装好）：立刻隔离一次，别等下个事件
       const st = await this.callIsolator<{ hiddenSiblings: number; hiddenOverlays: number; pinned: boolean; hasVideo: boolean }>('stats');
-      this.log(`[embed] 隔离脚本注入完成（${why}）：video=${st?.hasVideo ? 'Y' : 'n'} `
-        + `隐藏兄弟=${st?.hiddenSiblings ?? '?'} 浮层=${st?.hiddenOverlays ?? '?'}`);
-      this.opts.onReady?.({ hasVideo: !!st?.hasVideo, hiddenOverlays: st?.hiddenOverlays ?? 0 });
+      if (fresh || !st?.hasVideo) {
+        await this.callIsolator('isolate');
+      }
+      const after = await this.callIsolator<{
+        hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
+      }>('stats');
+      this.log(`[embed] 隔离脚本注入完成（${why}，doc#${this.docSeq}${fresh ? ' 首次' : ' 复检'}）：`
+        + `video=${after?.hasVideo ? 'Y' : 'n'} 隐藏兄弟=${after?.hiddenSiblings ?? '?'} `
+        + `浮层=${after?.hiddenOverlays ?? '?'} 软保留=${after?.softKept ?? '?'}`);
+      this.opts.onReady?.({
+        hasVideo: !!after?.hasVideo,
+        hiddenOverlays: after?.hiddenOverlays ?? 0,
+        hiddenSiblings: after?.hiddenSiblings ?? 0,
+        softKept: after?.softKept ?? 0,
+      });
+      /**
+       * **隔离脚本确认有 video → 立刻撤黑底护罩**。
+       * 这是"有流却纯黑"的主修复点：护罩撤不掉，画面永远是黑的。
+       */
+      if (after?.hasVideo) {
+        void this.liftBlackout(`隔离脚本确认有 video（${why}）`);
+      }
     } catch (e) {
-      this.log('[embed] 注入隔离脚本失败：' + (e instanceof Error ? e.message : String(e)));
+      /** ⚠ **绝不静默吞错**：注入失败必须留在主进程日志里，否则只有"黑屏"没有线索 */
+      this.log('[embed] 注入隔离脚本失败（' + why + '）：' + (e instanceof Error ? e.message : String(e)));
+    }
+
+    if (!o.includeFrames) return;
+    /** 子帧：真实央视页把 `<video>` 放进 iframe 的情况必须有这一条 */
+    let frames: WebFrameMain[] = [];
+    try { frames = v.webContents.mainFrame.framesInSubtree ?? []; } catch { frames = []; }
+    for (const f of frames) {
+      if (!f || f === v.webContents.mainFrame) continue;
+      try {
+        await f.executeJavaScript(src, true);
+        await f.executeJavaScript('try{window.__SBX__&&window.__SBX__.isolate()}catch(e){}', true);
+        this.log('[embed] 子帧隔离完成：' + String(f.url).slice(0, 120));
+      } catch (e) {
+        this.log('[embed] 子帧隔离失败：' + (e instanceof Error ? e.message : String(e)));
+      }
     }
   }
 
-  /** 调页面里的 `window.__SBX__.xxx(...)` */
+  /** 调页面里的 `window.__SBX__.xxx(...)`（异常要留痕，不能装死） */
   private async callIsolator<T>(method: string, ...args: unknown[]): Promise<T | null> {
     const v = this.view;
     if (!v || v.webContents.isDestroyed()) return null;
@@ -311,7 +846,10 @@ export class EmbedEngine implements MediaEngine {
     try {
       const r = await v.webContents.executeJavaScript(js, true) as T | null;
       return r ?? null;
-    } catch { return null; }
+    } catch (e) {
+      this.log(`[embed] 调隔离脚本 ${method}() 失败：` + (e instanceof Error ? e.message : String(e)));
+      return null;
+    }
   }
 
   /* ============================================================
@@ -361,6 +899,11 @@ export class EmbedEngine implements MediaEngine {
   /** 页面侧状态（含 muted / volume） */
   async pageStatus(): Promise<{ muted: boolean; volume: number; qualityId: string; hasVideo: boolean } | null> {
     return this.callIsolator<{ muted: boolean; volume: number; qualityId: string; hasVideo: boolean }>('status');
+  }
+
+  /** 手动跑一次隔离（诊断/验收用） */
+  async forceIsolate(): Promise<{ hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean } | null> {
+    return this.callIsolator('stats');
   }
 
   /* ============================================================
@@ -454,5 +997,24 @@ export class EmbedEngine implements MediaEngine {
   }
 
   /** 诊断：隔离脚本是否成功注入（用来排"二维码没清掉"这类问题） */
-  isolatorLoaded(): boolean { return this.isolatorSource !== '' && this.injectedFor >= 0; }
+  isolatorLoaded(): boolean { return this.isolatorSource !== '' && this.injectedDocSeq >= 0; }
+
+  /** 诊断：实际落点（被重定向后是门户首页的 URL） */
+  landedUrl(): string { return this.lastLandedUrl || this.currentPageUrl(); }
+
+  /** 诊断：是否被踢出过直播页 */
+  wasRedirectedAway(): boolean {
+    const want = this.expectedLiveUrl;
+    const got = this.lastLandedUrl;
+    if (!want || !got) return false;
+    return CCTV_LIVE_PATH_RE.test(want) && !CCTV_LIVE_PATH_RE.test(got);
+  }
+
+  /** 运行期注入"被重定向"回调（main.ts 先建 embed、后建 LiveService，用 setter 接线） */
+  setRedirectHandler(fn: (landedUrl: string) => void): void {
+    this.redirectHandler = fn;
+  }
 }
+
+/** 供调试：未使用的类型引用（隔离脚本 API 形状的静态说明） */
+export type { IsolatorApi };

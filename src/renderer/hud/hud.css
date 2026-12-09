@@ -78,7 +78,8 @@ body {
 .hud-progress__fill {
   position: absolute; inset: 0 auto 0 0;
   border-radius: 99px;
-  background: #6f9bff;
+  /* 与主界面 --accent 深色态（#3B82F6）同源，保持"经典科技蓝"的一致性 */
+  background: #3b82f6;
 }
 .hud-progress__dot {
   position: absolute; top: 50%;
@@ -86,7 +87,7 @@ body {
   border-radius: 50%;
   background: #fff;
   transform: translateY(-50%);
-  box-shadow: 0 0 0 3px rgba(111, 155, 255, .35);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, .35);
   opacity: 0;
   transition: opacity 140ms ease;
 }
@@ -102,7 +103,7 @@ body {
 
 .hud-vol {
   width: 88px;
-  accent-color: #6f9bff;
+  accent-color: #3b82f6;
 }
 
 /* 菜单：贴在按钮上方浮出，绝不铺满整屏 */
@@ -135,7 +136,7 @@ body {
   cursor: pointer;
 }
 .hud-menu__item:hover { background: rgba(255, 255, 255, .1); }
-.hud-menu__item[data-checked='true'] { color: #9dbcff; }
+.hud-menu__item[data-checked='true'] { color: #7fb2ff; }
 .hud-menu__item:disabled { color: #6b7484; cursor: default; }
 
 /* 画质菜单底部那行缓存/速度说明（不可点） */

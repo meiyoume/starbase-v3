@@ -51,6 +51,15 @@ export interface HttpResponse {
   readonly status: number;
   readonly ok: boolean;
   readonly headers: Record<string, string>;
+  /**
+   * **逐条 `Set-Cookie`**（保留原始字符串）。
+   *
+   * 为什么不从 `headers['set-cookie']` 里切：多个 Set-Cookie 合并后
+   * 会被逗号连起来，而 `Expires=Wed, 21 Oct 2025 07:28:00 GMT` 本身含逗号，
+   * 简单 split(',') 会把一条切成两条、解析出垃圾 —— 这是夸克
+   * `__puus` 刷新丢失的经典坑。能拿到 `getSetCookie()` 就逐条保留。
+   */
+  readonly setCookies: readonly string[];
   readonly text: string;
   readonly bytes: number;
   readonly url: string;
@@ -195,10 +204,20 @@ export class RateLimitedHttpClient {
       const buf = new Uint8Array(await res.arrayBuffer());
       const headers: Record<string, string> = {};
       res.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
+      /**
+       * `Set-Cookie` 只走 `getSetCookie()`（Fetch 规范里它是唯一的"逐条"接口）。
+       * 拿不到就退回空数组 —— **绝不去 split 合并后的字符串**，见接口注释。
+       */
+      let setCookies: readonly string[] = [];
+      try {
+        const g = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+        if (typeof g === 'function') setCookies = g.call(res.headers) ?? [];
+      } catch { /* 老实现没有这个方法 */ }
       return {
         status: res.status,
         ok: res.ok,
         headers,
+        setCookies,
         text: new TextDecoder('utf-8').decode(buf),
         bytes: buf.byteLength,
         // **最终响应地址**（重定向之后）—— 相对地址必须以它为基准，
@@ -238,11 +257,28 @@ export class RateLimitedHttpClient {
         st.active++;
         resolve({ ok: true });
       });
-      // 并发没满、只是间隔没到 → 定时器到点推进队首
-      const wait = Math.max(0, st.nextAllowedAt - this.now());
-      if (st.active < this.maxConcurrencyPerHost && wait > 0) {
-        setTimeout(() => this.pump(host), wait);
-      }
+      /**
+       * **必须无条件挂一次定时器推进队列。**
+       *
+       * 这里曾经有一个真实的死锁：
+       *   · 旧写法只在「并发没满、只是间隔没到」时才 `setTimeout(pump)`；
+       *   · 而「并发已满」时完全靠 `release()` 来唤醒；
+       *   · 但 `release()` 只有在某个请求**真正结束**时才跑 ——
+       *     如果此刻并没有在飞的请求（例如前面几次请求都因为
+       *     熔断/超时提前返回、`active` 计数与真实在飞数已经不一致），
+       *     队列就**永远没人来推**。
+       *
+       * 实测表现：`cleanCloud` 发删除请求后一直不返回，
+       * 直到 cloud-cleaner 的 45 秒硬超时把它掐掉（日志停在上一条）。
+       *
+       * 现在无条件挂（取「间隔到点」与「并发可能空出」的较小者），
+       * 最坏情况下每 `gapSameHostMs` 再试一次 —— 有界、不会永久卡住。
+       * `pump()` 自身每次都重新检查并发与间隔，重复唤醒是无害的。
+       */
+      const gapWait = Math.max(0, st.nextAllowedAt - this.now());
+      const wait = Math.min(gapWait, this.gapSameHostMs);
+      const t = setTimeout(() => this.pump(host), wait);
+      t.unref?.();
     });
   }
 
@@ -250,7 +286,15 @@ export class RateLimitedHttpClient {
     return st.nextAllowedAt <= this.now();
   }
 
-  /** 把队首往前推（并发空出 / 间隔到点） */
+  /**
+   * 把队首往前推（并发空出 / 间隔到点）。
+   *
+   * ⚠ **队列非空就必须保证"还有人会再来推一次"**。
+   * 旧实现在"并发已满"时直接返回、且不重挂定时器，只能等 `release()`；
+   * 一旦没有在飞的请求（超时/熔断提前返回后计数错位），队列就永久卡住
+   * ——表现为 `cleanCloud` 的删除请求 45 秒硬超时（实测）。
+   * 现在无论能不能放行，只要队列里还有人，就挂一次有界重试。
+   */
   private pump(host: string): void {
     const st = this.stateOf(host);
     while (st.queue.length && st.active < this.maxConcurrencyPerHost && this.intervalReady(st) && st.blockedUntil <= this.now()) {
@@ -260,6 +304,12 @@ export class RateLimitedHttpClient {
       // 每放一个就推到下一个间隔窗口，避免同一 tick 放一串
       if (st.queue.length) setTimeout(() => this.pump(host), this.gapSameHostMs);
       break;
+    }
+    /** 断点续推：队列里还有人就再挂一次（有界，不会自旋） */
+    if (st.queue.length && st.blockedUntil <= this.now()) {
+      const wait = Math.max(0, Math.min(st.nextAllowedAt - this.now(), this.gapSameHostMs));
+      const t = setTimeout(() => this.pump(host), wait);
+      t.unref?.();
     }
   }
 

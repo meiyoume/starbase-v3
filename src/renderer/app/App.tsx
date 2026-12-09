@@ -2,19 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DipRect, PlaybackState, ThemeMode } from '../../shared/types';
 import { dipRect, volume as mkVolume } from '../../shared/types';
 import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
-import { bridge, unwrap } from './bridge';
+import { bridge } from './bridge';
 import { Sidebar, type NavKey } from './Sidebar';
 import { PlayerStage } from './PlayerStage';
 import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
 import { QuarkPage } from './QuarkPage';
 import { LivePage } from './LivePage';
+import { formatErrorMessage, isAuthError } from '../../shared/format-error';
+import {
+  EMPTY_TOAST_STATE, TOAST_TTL_MS,
+  clearToasts as clearToastState, expireToast, pushToast as pushToastState,
+  type ToastItem, type ToastState,
+} from './toast-store';
 
-export interface Toast {
-  readonly id: number;
-  readonly text: string;
-  readonly kind: 'info' | 'error';
-}
+export type Toast = ToastItem;
 
 export interface AppState {
   readonly nav: NavKey;
@@ -23,14 +25,36 @@ export interface AppState {
   readonly title: string;
 }
 
+const NAV_TITLE: Record<NavKey, string> = {
+  discover: '发现大厅',
+  quark: '夸克网盘',
+  live: '电视台直播',
+  library: '观影记录与收藏',
+  settings: '设置',
+};
+
 export function App(): JSX.Element {
   const [nav, setNav] = useState<NavKey>('discover');
+  /**
+   * **默认浅色（白天白）**。
+   *
+   * 上一版默认深色，用户反馈"过于压抑"——白天的桌面软件应该是亮的。
+   * 深色保留在左下角的主题切换里，夜里想用随时切。
+   * 首帧由 `main.tsx` 从 localStorage 读回来，避免闪一帧另一套配色。
+   */
   const [theme, setTheme] = useState<ThemeMode>('light');
+  /** 点播（夸克/本地视频）是否在播 —— **不再用它当路由门禁** */
   const [playing, setPlaying] = useState(false);
+  /**
+   * **解析中**：已切到舞台但还没拿到可播放地址。
+   *
+   * 点击那一刻就该切界面（0ms 响应），而不是干等 861ms 的取流链路。
+   * 与 `playing` 同时为真时，舞台显示「正在解析夸克原画流…」加载层。
+   */
+  const [parsing, setParsing] = useState(false);
   const [title, setTitle] = useState('');
-  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [toasts, setToastState] = useState<ToastState>(EMPTY_TOAST_STATE);
   const [fullscreen, setFullscreen] = useState(false);
-  const [railOpen, setRailOpen] = useState(true);
   const [rightRailOpen, setRightRailOpen] = useState(true);
   const [mpvState, setMpvState] = useState<PlaybackState | null>(null);
   /** 当前播放的夸克剧集列表（本地视频时为空） */
@@ -41,17 +65,97 @@ export function App(): JSX.Element {
   /** 顶部全局粘贴框（任意页面可用） */
   const [globalPaste, setGlobalPaste] = useState('');
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const toastSeq = useRef(1);
+  /** 自动消失计时器（同时只允许一条，所以只需要一个句柄） */
+  const toastTimer = useRef<number | null>(null);
+  /** 顶栏命令条里输入的"非链接"文本 → 交给夸克页当搜索词 */
+  const [quarkSearchSeed, setQuarkSearchSeed] = useState('');
+  /** 每次自增 → 让 QuarkPage 重新拉状态与目录（登录完成后用） */
+  const [quarkReloadSeed, setQuarkReloadSeed] = useState(0);
+  /** 当前 nav 的最新值（给异步回调读，避免闭包读到旧值） */
+  const navRef = useRef<NavKey>(nav);
+  navRef.current = nav;
 
-  const pushToast = useCallback((text: string, kind: 'info' | 'error' = 'info') => {
-    const id = toastSeq.current++;
-    setToasts((t) => [...t, { id, text, kind }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3600);
+  /**
+   * **关闭播放的转发 ref**。
+   *
+   * 为什么用 ref：`backToQuark` 定义在下面（依赖一大堆 state 与回调），
+   * 而键盘 effect 定义在上面。直接在 effect 里引用会踩 TDZ
+   * （`Cannot access 'backToQuark' before initialization`）。
+   * 用 ref 转发既避免了这个顺序问题，又不会让键盘监听每次重建。
+   */
+  const closePlaybackRef = useRef<() => void>(() => { /* 待挂载后填 */ });
+
+  const clearToasts = useCallback(() => {
+    if (toastTimer.current !== null) {
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+    setToastState(clearToastState());
+  }, []);
+
+  /**
+   * **全局 Toast 管理器**（用户实测的"6 条报错叠罗汉"就是这里没有约束）。
+   *
+   * 判定逻辑全在 `toast-store.ts`（纯函数、可单测）；这里只负责挂定时器：
+   *  ① 同一句话 **5 秒内**重复出现 → 不叠新条，只把计数 +1 并重置消失计时；
+   *  ② **同时最多 1 条**（新的直接顶掉旧的）；
+   *  ③ 3.5 秒自动淡出；
+   *  ④ 位置在**顶部居中、顶栏下方 12px** —— 不压状态栏按钮，也不压底部控制条。
+   *
+   * `action` 是登录类提示的行内出口（例如「立即扫码登录」），
+   * 避免"提示要重新登录，但满界面找不到按钮"。
+   */
+  const pushToast = useCallback((
+    text: string,
+    kind: 'info' | 'error' = 'info',
+    action?: ToastItem['action'],
+  ) => {
+    let aliveId = 0;
+    setToastState((prev) => {
+      const next = pushToastState(prev, text, kind, Date.now(), action);
+      aliveId = next.items[0]!.id;
+      return next;
+    });
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      // 只移除这一条（若已被新条顶掉，id 不匹配自然无事）
+      setToastState((prev) => expireToast(prev, aliveId));
+    }, TOAST_TTL_MS);
+  }, []);
+
+  /**
+   * **登录类错误的统一出口**。
+   *
+   * 把 `AUTH` 类错误一律挂上「立即扫码登录」，其它错误原样弹。
+   *
+   * ⚠⚠ 文案一律走 `formatErrorMessage()` —— 这是 `[object Object] ×2` 的根治点：
+   * 调用方可能传 `{ message, code }` 这种普通对象，`String(obj)` 就是 `"[object Object]"`。
+   * `formatErrorMessage` 会逐层挖出 `message` / `error` / `detail`，永远返回人话。
+   */
+  const pushError = useCallback((err: unknown, extra?: string) => {
+    const msg = formatErrorMessage(err);
+    if (isAuthError(err, msg)) {
+      pushToast(extra ?? '夸克登录已失效，请重新扫码', 'error', { label: '立即扫码登录', kind: 'quark-login' });
+      return;
+    }
+    pushToast(msg, 'error');
+  }, [pushToast]);
+
+  useEffect(() => () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
   }, []);
 
   /* ---------------- 主题 ---------------- */
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    /** 持久化（首帧由 main.tsx 读回来，避免深色模式闪一帧浅色） */
+    try { window.localStorage.setItem('starbase.theme', theme); } catch { /* */ }
+    /**
+     * **通知主进程切系统标题栏按钮配色**。
+     * 无边框窗口右上角那三个按钮是系统画的，颜色只能由主进程 `setTitleBarOverlay` 换；
+     * 不通知的话，浅色主题下会出现"看不见的按钮"。
+     */
+    void bridge().invoke('app:theme', theme).catch(() => { /* 主进程没就绪 */ });
   }, [theme]);
 
   /* ---------------- 事件订阅 ---------------- */
@@ -62,41 +166,89 @@ export function App(): JSX.Element {
       setFullscreen(f.fullscreen);
       document.body.dataset.fullscreen = f.fullscreen ? '1' : '0';
     });
-    const offErr = b.on('evt:error', (m) => pushToast(m, 'error'));
-    return () => { offState(); offFs(); offErr(); };
+    /**
+     * 主进程推来的错误：登录类自动挂「立即扫码登录」动作，其余原样。
+     * （`evt:error` 只带文本，所以这里按文本判 AUTH —— 与 api.ts 的中文口径一致）
+     */
+    const offErr = b.on('evt:error', (m) => {
+      if (/登录状态已失效|重新扫码登录|还没登录夸克/.test(m)) {
+        pushToast('夸克登录已失效，请重新扫码', 'error', { label: '立即扫码登录', kind: 'quark-login' });
+        return;
+      }
+      pushToast(m, 'error');
+    });
+    /**
+     * **主进程请求关闭播放**（窗口态 Esc）。
+     *
+     * 全屏态的 Esc 在主进程里已经处理（只退全屏）；只有"窗口态且在播"
+     * 才会推这条事件。走到同一条 `backToQuark` 闭环：停播 + 清缓存 + 切回列表。
+     */
+    const offClose = b.on('evt:closePlayback', () => { closePlaybackRef.current(); });
+    return () => { offState(); offFs(); offErr(); offClose(); };
   }, [pushToast]);
 
   /* ---------------- 视频区上报 ----------------
-   * mpv 是**独立原生窗口**，它不知道自己该在哪 —— 由渲染层量出视频区的 DIP 矩形上报。
+   * mpv 是**独立原生窗口**，内嵌（央视）是主窗口的 `WebContentsView` —— 两者都不知道
+   * 自己该在哪，由渲染层量出视频区的 DIP 矩形上报。
    * 每次布局变化（窗口 resize / 侧栏折叠 / 全屏进出）都要报一次。
+   *
+   * ⚠ 只有**当前路由真的在显示播放器**时才上报：
+   * 否则切到别的页面后会把上一次的尺寸继续喂给 mpv/内嵌视图，
+   * 让它们停在旧位置（表现为"切走了但画面上还盖着一块"）。
+   *
+   * ⚠ 量到"整窗"时**必须丢弃**：那几乎一定是量错了元素（拿到 body/#root），
+   * 用它 `setBounds` 就会让内嵌视图物理盖住左导航、顶栏和右侧频道栏 ——
+   * 用户实测的"侧边栏、顶栏、频道栏全部点不到"就是这么来的。
    */
   const reportVideoRect = useCallback(async () => {
     const el = stageRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return;
+    /**
+     * 防御性丢弃：`(0,0)` + 接近整窗尺寸 = 量到的不是舞台。
+     * 这一层夹在渲染侧，比"等主进程回一句失败"更早止血。
+     */
+    const cw = window.innerWidth;
+    const ch = window.innerHeight;
+    if (r.left <= 0.5 && r.top <= 0.5 && r.width >= cw - 2 && r.height >= ch - 2) {
+      console.warn('[app] 视频区量测等于整窗，已丢弃（测量对象不对）');
+      return;
+    }
     const rect: DipRect = dipRect(r.left, r.top, r.width, r.height);
     try {
       await bridge().invoke('stage:setVideoRect', rect);
     } catch { /* 主进程还没就绪时忽略 */ }
   }, []);
 
+  const showingStage = nav === 'live' || (nav === 'quark' && playing);
+
   useEffect(() => {
-    void reportVideoRect();
-    const onResize = (): void => { void reportVideoRect(); };
+    if (!showingStage) return;
+    /**
+     * 首帧量测要靠 rAF：刚切到直播页时 `stageRef` 才挂上，
+     * 同步读 `getBoundingClientRect()` 可能拿到"还没排版"的中间值。
+     * 再加一次 160ms 兜底，覆盖 flex + 圆角过渡期间的那一帧抖动。
+     */
+    let alive = true;
+    const report = (): void => { if (alive) void reportVideoRect(); };
+    const raf = window.requestAnimationFrame(() => {
+      report();
+      window.setTimeout(report, 160);
+    });
+    const onResize = (): void => { report(); };
     window.addEventListener('resize', onResize);
-    const ro = new ResizeObserver(() => { void reportVideoRect(); });
+    const ro = new ResizeObserver(() => { report(); });
     if (stageRef.current) ro.observe(stageRef.current);
     return () => {
+      alive = false;
+      window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
       ro.disconnect();
     };
-  }, [reportVideoRect, railOpen, rightRailOpen, nav, playing, fullscreen]);
+  }, [reportVideoRect, nav, playing, fullscreen, rightRailOpen, showingStage]);
 
-  /* ---------------- 热键（主窗口焦点下） ----------------
-   * HUD 与 mpv 窗口各有自己的热键路径（HUD 在 hud 渲染进程里处理，
-   * mpv 窗口的鼠标事件通过 input.conf → script-message 回来）。
-   */
+  /* ---------------- 热键（主窗口焦点下） ---------------- */
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
@@ -105,8 +257,13 @@ export function App(): JSX.Element {
       if (k === ' ') { e.preventDefault(); void b.invoke('mpv:togglePause'); return; }
       if (k === 'Escape') {
         e.preventDefault();
-        if (fullscreen) { void b.invoke('stage:setFullscreen', false); }
-        else { void b.invoke('ui:closeMenus'); }
+        /**
+         * **Esc 两段语义只在主进程实现一次**（`actEscape()`：菜单 → 全屏 →
+         * 关闭播放），这里只转发。真机踩过的坑：主进程 `before-input-event`
+         * **先于**页面执行，它已经退过全屏、React 的 `fullscreen` 还没重渲染，
+         * 这里再判一遍就落到"关闭播放"分支 —— 按一次 Esc 视频直接没了。
+         */
+        void b.invoke('stage:escape');
         return;
       }
       if (k === 'f' || k === 'F') { e.preventDefault(); void b.invoke('stage:setFullscreen', !fullscreen); return; }
@@ -123,7 +280,7 @@ export function App(): JSX.Element {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreen, mpvState]);
+  }, [fullscreen, mpvState, playing]);
 
   async function seekBy(delta: number): Promise<void> {
     const b = bridge();
@@ -138,6 +295,84 @@ export function App(): JSX.Element {
     await b.invoke('mpv:setVolume', mkVolume(st.volume + delta));
   }
 
+  /* ============================================================
+     播放清理
+     ============================================================ */
+
+  /**
+   * **彻底停掉一切播放**（点播 + 直播 + 原生窗口）。
+   *
+   * 这是"切页必须释放"的唯一实现点：内嵌 `WebContentsView` 与 mpv 都是
+   * **主窗口上的原生子窗口**，它们不随 React 路由卸载而消失 ——
+   * 留着就会盖在新页面上、并且拦截鼠标（用户实测的"侧边栏点不动"）。
+   */
+  const stopEverything = useCallback(async (why: string) => {
+    const b = bridge();
+    /**
+     * **第一步必须是"立刻隐藏"**，而且不 await。
+     *
+     * `live:stop` 内部要停 mpv、清本地缓存、排云端清理，那条链可能几百毫秒；
+     * 这段时间里 `WebContentsView` 还浮在原位置拦截鼠标 ——
+     * 用户点了侧边栏感觉像"界面死了"。隐藏是同步的、零成本的止血动作，
+     * 必须抢在所有清理之前发出去。
+     */
+    void b.invoke('live:hideNow').catch(() => { /* 主进程没就绪 */ });
+    /**
+     * **同时硬藏透明 HUD**。
+     *
+     * 用户实锤：从直播切到网盘后，视频区原位置留着一个带 Win11 圆角灰边框与投影的
+     * 透明大矩形，能透出底下的网盘内容，但框内所有元素点不动 ——
+     * 那是 Layer 2 的 `HudWindow` 没被藏起来（它比 `WebContentsView` 更"隐形"，
+     * 因为它本来就是全透明的，只在系统给它描边时才看得见）。
+     * 两条通道并行发，谁也不等谁，保证切页第一帧两个原生层都让开。
+     */
+    void b.invoke('stage:hideHud').catch(() => { /* */ });
+    try { await b.invoke('mpv:stop'); } catch { /* */ }
+    try { await b.invoke('live:stop'); } catch { /* */ }
+    try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
+    // 退播时顺手把全屏退掉，否则回到别的页面还是全屏黑块
+    try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
+    setPlaying(false);
+    setEpisodes([]);
+    setEpIndex(0);
+    setLiveMeta(null);
+    console.log('[app] 已停止全部播放（' + why + '）');
+  }, []);
+
+  /**
+   * **切页**：无条件立刻改 nav，然后（如果是离开播放页）销毁媒体层。
+   *
+   * 顺序是刻意的：
+   *   ① 先 `setNav` —— 界面**立即**响应，绝不被任何 await 拖住
+   *      （旧版就是"在播时 nav 被 playing 门禁压住"，看起来像侧栏锁死）；
+   *   ② 再异步停播 —— 停播慢一点没关系，界面已经切走了。
+   */
+  const goto = useCallback((next: NavKey) => {
+    const leavingLive = navRef.current === 'live' && next !== 'live';
+    const leavingPlayback = !(next === 'live' || (next === 'quark' && playing));
+    setNav(next);
+    /**
+     * **切页必须清空旧页的错误**。
+     * 用户实测：夸克接口 400 那几条报错跟着切到直播页，还挡在底栏上 ——
+     * 旧页面的错误对当前页面没有意义，一律在这里抹掉。
+     */
+    clearToasts();
+    /**
+     * **只要离开播放态，就先同步发一条硬藏 HUD**。
+     *
+     * 不能只在 `stopEverything()` 里发：那条分支带条件（`playing || liveMeta`），
+     * 而"直播页看完切到网盘、此时 playing 已是 false"恰好不满足 —— 于是
+     * HUD 留了下来，变成那块点不动的透明灰框。这里**无条件**发，幂等且廉价。
+     */
+    if (leavingPlayback) {
+      void bridge().invoke('stage:hideHud').catch(() => { /* 主进程没就绪 */ });
+    }
+    // 离开直播页，或离开播放态 → 立刻销毁媒体层
+    if (leavingLive || (leavingPlayback && (playing || liveMeta))) {
+      void stopEverything('切到 ' + next);
+    }
+  }, [clearToasts, playing, liveMeta, stopEverything]);
+
   /* ---------------- 本地视频播放 ---------------- */
   const openLocalVideo = useCallback(async () => {
     try {
@@ -145,16 +380,18 @@ export function App(): JSX.Element {
       if (picked.canceled || !picked.path) return;
       await playLocal(picked.path, picked.name ?? '');
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : String(e), 'error');
+      pushError(e);
     }
   }, [pushToast]);
 
   const playLocal = useCallback(async (filePath: string, name: string) => {
     try {
+      setNav('quark');
       setPlaying(true);
       setTitle(name);
       setEpisodes([]);
       setEpIndex(0);
+      setLiveMeta(null);
       // 文件路径要转成 file:// URL（mpv 认 file 协议）
       const url = filePath.startsWith('file://') ? filePath : 'file:///' + filePath.replace(/\\/g, '/');
       const r = await bridge().invoke('mpv:load', { url });
@@ -164,7 +401,7 @@ export function App(): JSX.Element {
       setTimeout(() => { void reportVideoRect(); }, 700);
     } catch (e) {
       setPlaying(false);
-      pushToast(`打不开这个视频：${e instanceof Error ? e.message : String(e)}`, 'error');
+      pushToast(`打不开这个视频：${formatErrorMessage(e)}`, 'error');
     }
   }, [pushToast, reportVideoRect]);
 
@@ -186,6 +423,38 @@ export function App(): JSX.Element {
     setTimeout(() => { void reportVideoRect(); }, 700);
   }, [reportVideoRect]);
 
+  /**
+   * **0ms 进入舞台**（点击即响应，不等网络）。
+   *
+   * 真机账单：点 `02.mp4` → 会话就绪 **861ms**，这期间界面停在文件列表上
+   * 一动不动，用户以为"点了没反应"（实际是在解析）。
+   *
+   * 现在点击那一刻**同步**切到播放页并显示「正在解析夸克原画流…」，
+   * 真正的取流在后台继续；成功则原地换成画面，失败则退回列表并报错。
+   * 语义上 `playing` 为真、`parsing` 也为真 —— 两者都真时舞台显示加载层，
+   * 播放器坐标照常上报（mpv 窗口一起来就能贴合）。
+   */
+  const enterStagePending = useCallback((title: string) => {
+    setPlaying(true);
+    setParsing(true);
+    setTitle(title);
+    setEpisodes([]);
+    setEpIndex(0);
+    setLiveMeta(null);
+    setTimeout(() => { void reportVideoRect(); }, 120);
+  }, [reportVideoRect]);
+
+  /** 解析失败/用户取消：退回网盘列表（不碰播放器，本来就没起播） */
+  const leaveStagePending = useCallback(() => {
+    setParsing(false);
+    setPlaying(false);
+    setEpisodes([]);
+    setEpIndex(0);
+  }, []);
+
+  /** 解析成功：加载层收起，画面接管 */
+  const settleStagePending = useCallback(() => { setParsing(false); }, []);
+
   /** 切集（选集栏点击） */
   const selectEpisode = useCallback(async (i: number) => {
     try {
@@ -197,57 +466,88 @@ export function App(): JSX.Element {
       pushToast(`第 ${r.data.index + 1} 集`);
       setTimeout(() => { void reportVideoRect(); }, 300);
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : String(e), 'error');
+      pushError(e);
     }
   }, [pushToast, reportVideoRect]);
 
-  /** 顶部全局粘贴「粘贴即看」 */
-  const playGlobalPaste = useCallback(async (text: string) => {
-    const raw = text.trim();
-    if (!raw) return;
-    try {
-      const r = await bridge().invoke('quark:playShare', { rawText: raw });
-      if (!r.ok) { pushToast(r.error.message, 'error'); return; }
-      setGlobalPaste('');
-      onQuarkPlayed({
-        title: r.data.title, episodes: r.data.episodes,
-        index: r.data.index, total: r.data.total,
-      });
-      pushToast(r.data.total > 1 ? `共 ${r.data.total} 集，从第 ${r.data.index + 1} 集开始` : '开始播放');
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : String(e), 'error');
-    }
-  }, [onQuarkPlayed, pushToast]);
+  /**
+   * **返回网盘**（影院壳子的 `← 返回网盘`）。
+   *
+   * 三条要求，缺一条就是"割裂感"：
+   *  ① 立刻停播（mpv 窗口要收掉，不能留在屏幕上）；
+   *  ② 清本地缓存（不把几个 G 留在盘上）；
+   *  ③ **不重置网盘浏览上下文** —— `QuarkPage` 只在 `nav==='quark' && !playing`
+   *     时才渲染，它自己的 `listing` state 会随卸载丢失。
+   *     所以这里把"刚才在哪"记进 sessionStorage，QuarkPage 挂载时读回来。
+   */
+  const backToQuark = useCallback(async () => {
+    const b = bridge();
+    /**
+     * **顺序同样重要**：先同步硬藏 HUD（零成本止血），再停播、清缓存、退全屏。
+     * 少了 `stage:hideHud`，那块透明浮层可能留在原地 —— 它虽然看不见，
+     * 但会拦鼠标（与切页那条是同一类问题）。
+     */
+    void b.invoke('stage:hideHud').catch(() => { /* */ });
+    try { await b.invoke('mpv:stop'); } catch { /* */ }
+    try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
+    try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
+    setPlaying(false);
+    setEpIndex(0);
+  }, []);
+
+  /** 键盘 effect 里通过 ref 调它（避免 TDZ，见 closePlaybackRef 的说明） */
+  closePlaybackRef.current = () => { void backToQuark(); };
 
   /**
-   * 直播起播后的回调（LivePage 调）。
+   * **直接拉起夸克扫码登录**（Toast 动作 / 状态栏按钮共用同一个出口）。
    *
-   * 与夸克的区别：直播**没有进度/时长/选集**，所以清空 `episodes`，
-   * 片名用频道名。真正的起播已经在主进程做完（`live:playChannel`）。
+   * 统一在这里做，是因为用户实测反馈「提示要重新登录，但满界面找不到按钮」：
+   * 现在无论从哪个入口（提示条、状态栏、设置），都走这一个函数，
+   * 一定弹窗、一定给反馈。
    */
-  const onLivePlayed = useCallback((meta: LivePlayMeta) => {
-    setPlaying(true);
-    setLiveMeta(meta);
-    setTitle(meta.channelName);
-    setEpisodes([]);
-    setEpIndex(0);
-    setTimeout(() => { void reportVideoRect(); }, 260);
-    setTimeout(() => { void reportVideoRect(); }, 700);
-  }, [reportVideoRect]);
-
-  /** 停止播放（切集/退出播放页时清本地缓存 + 云端入队） */
-  const stopQuark = useCallback(async () => {
-    try { await bridge().invoke('mpv:stop'); } catch { /* */ }
-    try { await bridge().invoke('quark:cleanLocal'); } catch { /* */ }
-    if (liveMeta) {
-      // 直播要真的 destroy 掉内嵌视图（只 stop 会留声音和一个核的 CPU）
-      try { await bridge().invoke('live:stop'); } catch { /* */ }
+  const openQuarkLogin = useCallback(async () => {
+    clearToasts();
+    try {
+      const r = await bridge().invoke('quark:login');
+      if (!r.ok) {
+        pushToast(r.error.message, 'error');
+        return;
+      }
+      pushToast(`已登录：${r.data.nickname || '夸克用户'}`);
+      /** 登录成功后必须把目录/状态拉一次（新 Cookie 已落盘） */
+      setQuarkReloadSeed((n) => n + 1);
+    } catch (e) {
+      pushError(e);
     }
-    setPlaying(false);
-    setEpisodes([]);
-    setEpIndex(0);
-    setLiveMeta(null);
-  }, [liveMeta]);
+  }, [clearToasts, pushToast]);
+
+  /** 顶部全局粘贴「粘贴即看 / 搜索」 */
+  const runCommand = useCallback(async (text: string) => {
+    const raw = text.trim();
+    if (!raw) return;
+    /** 夸克分享链接 → 直接开播；其它文本 → 当作网盘搜索词 */
+    if (/pan\.quark\.cn\/s\//.test(raw) || /^https?:\/\//i.test(raw)) {
+      try {
+        setNav('quark');
+        clearToasts();
+        const r = await bridge().invoke('quark:playShare', { rawText: raw });
+        if (!r.ok) { pushToast(r.error.message, 'error'); return; }
+        setGlobalPaste('');
+        onQuarkPlayed({
+          title: r.data.title, episodes: r.data.episodes,
+          index: r.data.index, total: r.data.total,
+        });
+        pushToast(r.data.total > 1 ? `共 ${r.data.total} 集，从第 ${r.data.index + 1} 集开始` : '开始播放');
+      } catch (e) {
+        pushError(e);
+      }
+      return;
+    }
+    setNav('quark');
+    clearToasts();
+    setQuarkSearchSeed(raw);
+    setGlobalPaste('');
+  }, [clearToasts, onQuarkPlayed, pushToast]);
 
   /* ---------------- 拖拽视频 ---------------- */
   useEffect(() => {
@@ -282,154 +582,228 @@ export function App(): JSX.Element {
     try { await bridge().invoke('stage:setFullscreen', false); } catch { /* */ }
   }, []);
 
-  const navTitle = useMemo(() => {
-    switch (nav) {
-      case 'discover': return '发现大厅';
-      case 'quark': return '夸克网盘';
-      case 'live': return '电视台直播';
-      case 'library': return '观影记录与收藏';
-      case 'settings': return '设置';
-      default: return '';
-    }
-  }, [nav]);
+  const navTitle = useMemo(() => NAV_TITLE[nav], [nav]);
 
+  /* ============================================================
+     渲染
+     ------------------------------------------------------------
+     路由结构（**nav 是唯一真相**，playing 只影响"哪一页内部显示舞台"）：
+       nav === 'live'                → LivePage（自带左舞台 + 右频道栏）
+       nav === 'quark' && playing    → PlayerStage（点播舞台）
+       nav === 'quark'               → QuarkPage
+       nav === 'settings'            → SettingsPanel
+       其它                          → Placeholder
+     ============================================================ */
   return (
-    <div className="flex h-full w-full overflow-hidden">
-      {/* 左侧栏：进入播放页自动收起（只留 64px 图标条） */}
+    <div className="flex h-full w-full overflow-hidden" style={{ background: 'var(--bg)' }}>
       <Sidebar
         nav={nav}
-        onNav={setNav}
-        railOpen={railOpen && !playing}
-        onToggleRail={() => setRailOpen((v) => !v)}
-        collapsed={playing}
+        onNav={goto}
+        theme={theme}
+        onTheme={(t) => setTheme(t)}
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
-        {/* 顶栏：全屏时整体隐藏（真 100% 画面） */}
-        <header className="app-chrome flex h-14 shrink-0 items-center gap-3 border-b px-5"
-          style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
-          <div className="shrink-0 text-[15px] font-semibold">{navTitle}</div>
+        {/* ---------------- 顶栏（52px，无边框，可拖动窗口）---------------- */}
+        <header
+          className="app-chrome app-drag relative flex shrink-0 items-center gap-3"
+          style={{
+            height: 'var(--topbar-h)',
+            background: 'var(--surface)',
+            borderBottom: '1px solid var(--line)',
+            paddingLeft: 20,
+            /**
+             * **右侧必须给系统窗口按钮让位**。
+             *
+             * `titleBarOverlay` 把最小化/最大化/关闭画进我们的顶栏（右上角，
+             * 约 138px 宽），它是**系统层、盖在 HTML 之上**的。
+             * 顶栏右边如果直接顶到窗边，右侧内容就会被那三个按钮压住、
+             * 点不到（旧版"右上角点不动"就是这个问题）。
+             */
+            paddingRight: 150,
+          }}
+        >
+          {/* 左侧：页面标题（设计稿：15px semibold，不做任何按钮） */}
+          <div
+            className="w-44 shrink-0 truncate text-[15px] font-semibold tracking-tight"
+            style={{ color: 'var(--ink)' }}
+          >
+            {navTitle}
+          </div>
 
-          {/* 全局「粘贴即看」：任意页面贴入夸克分享文案，回车直接开播 */}
-          <div className="mx-2 flex min-w-0 max-w-[620px] flex-1 items-center gap-2">
-            <input
-              className="min-w-0 flex-1 rounded-lg border px-3 py-1.5 text-[12.5px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg, #fff)' }}
-              placeholder="粘贴夸克分享链接，回车直接开播"
-              value={globalPaste}
-              onChange={(e) => setGlobalPaste(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void playGlobalPaste(globalPaste);
-              }}
-              onPaste={(e) => {
-                const t = e.clipboardData.getData('text');
-                if (/pan\.quark\.cn\/s\//.test(t)) {
-                  e.preventDefault();
-                  setGlobalPaste(t);
-                  void playGlobalPaste(t);
-                }
-              }}
-            />
+          {/* 唯一的一条命令条：粘链接开播 / 搜影片（不再有第二个输入框） */}
+          <div className="pointer-events-none absolute inset-x-0 flex justify-center">
+            <div className="app-no-drag pointer-events-auto flex w-full max-w-[520px] items-center px-4">
+              <div
+                className="flex h-9 w-full items-center gap-2.5 rounded-full border pl-3.5 pr-1.5 transition-all"
+                style={{
+                  background: 'var(--surface-2)',
+                  borderColor: 'transparent',
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--surface-2)'; }}
+                onFocusCapture={(e) => {
+                  e.currentTarget.style.background = 'var(--bg)';
+                  e.currentTarget.style.borderColor = 'var(--accent-line)';
+                  e.currentTarget.style.boxShadow = '0 0 0 3px var(--accent-soft)';
+                }}
+                onBlurCapture={(e) => {
+                  e.currentTarget.style.background = 'var(--surface-2)';
+                  e.currentTarget.style.borderColor = 'transparent';
+                  e.currentTarget.style.boxShadow = 'none';
+                }}
+              >
+                {/* 链接图标（与设计稿 Link2 语义一致） */}
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" className="shrink-0"
+                  stroke="var(--ink-mute)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9.5 14.5l5-5" />
+                  <path d="M13 6.5l1.2-1.2a3.6 3.6 0 0 1 5.1 5.1L18.1 11.6" />
+                  <path d="M11 17.5l-1.2 1.2a3.6 3.6 0 0 1-5.1-5.1L5.9 12.4" />
+                </svg>
+                <input
+                  data-role="command-bar"
+                  className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+                  style={{ color: 'var(--ink)' }}
+                  placeholder="粘贴夸克分享链接回车开播，或搜索影片…"
+                  value={globalPaste}
+                  onChange={(e) => setGlobalPaste(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runCommand(globalPaste);
+                    if (e.key === 'Escape') { setGlobalPaste(''); e.currentTarget.blur(); }
+                  }}
+                  onPaste={(e) => {
+                    const t = e.clipboardData.getData('text');
+                    if (/pan\.quark\.cn\/s\//.test(t)) {
+                      e.preventDefault();
+                      setGlobalPaste(t);
+                      void runCommand(t);
+                    }
+                  }}
+                />
+                {globalPaste ? (
+                  <button
+                    className="grid h-6 w-6 shrink-0 place-items-center rounded-full transition-colors"
+                    style={{ color: 'var(--ink-mute)' }}
+                    title="清空"
+                    onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
+                    onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                    onClick={() => setGlobalPaste('')}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                      stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                      <path d="M6 6l12 12M18 6L6 18" />
+                    </svg>
+                  </button>
+                ) : (
+                  /* 轻巧的 Ctrl+V 提示（Windows 快捷键，不用 Mac 那套 Command 符号） */
+                  <span
+                    className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
+                    style={{ background: 'var(--bg)', color: 'var(--ink-mute)' }}
+                  >
+                    Ctrl+V
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
 
           <div className="flex-1" />
-          {playing ? (
-            <button className="btn h-8 px-3 text-[12px]" onClick={() => void stopQuark()}>停止播放</button>
-          ) : null}
-          <button className="btn" onClick={() => void openLocalVideo()}>选择本地视频</button>
-          <button className="btn" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
-            {theme === 'light' ? '深色' : '浅色'}
-          </button>
+          {/*
+            顶栏保持纯粹：不放任何按钮。
+            「选择本地视频」已收进设置页（SettingsPanel）—— 日常路径是拖放文件进窗口，
+            或在设置里主动选，不需要常驻顶栏占位。
+          */}
         </header>
 
+        {/* ---------------- 内容区 ---------------- */}
         <div className="flex min-h-0 flex-1">
-          {/* 主内容 */}
-          <section className="min-w-0 flex-1 overflow-auto">
-            {nav === 'settings' ? (
+          <section className="min-w-0 flex-1 overflow-hidden">
+            {nav === 'live' ? (
+              <LivePage
+                stageRef={stageRef}
+                onToast={pushToast}
+                onRequestFullscreen={() => void bridge().invoke('stage:setFullscreen', true)}
+                fullscreen={fullscreen}
+                onState={(m) => setLiveMeta(m)}
+                liveMeta={liveMeta}
+                playback={mpvState}
+              />
+            ) : nav === 'quark' ? (
+              playing ? (
+                <PlayerStage
+                  stageRef={stageRef}
+                  state={mpvState}
+                  title={title}
+                  fullscreen={fullscreen}
+                  rightOpen={rightRailOpen}
+                  onToggleRight={() => setRightRailOpen((v) => !v)}
+                  onExitFullscreen={() => void exitFullscreen()}
+                  onToast={pushToast}
+                  onOpenLocal={() => void openLocalVideo()}
+                  onBack={() => void backToQuark()}
+                  onClose={() => void backToQuark()}
+                  local={episodes.length === 0}
+                  episodes={episodes}
+                  epIndex={epIndex}
+                  onSelectEpisode={(i) => void selectEpisode(i)}
+                  parsing={parsing}
+                />
+              ) : (
+                <QuarkPage
+                  onPlayed={onQuarkPlayed}
+                  onOpening={enterStagePending}
+                  onOpenFailed={leaveStagePending}
+                  onOpenSettled={settleStagePending}
+                  onToast={pushToast}
+                  onError={pushError}
+                  searchSeed={quarkSearchSeed}
+                  onSearchSeedUsed={() => setQuarkSearchSeed('')}
+                  reloadSeed={quarkReloadSeed}
+                  onLoginClick={() => void openQuarkLogin()}
+                />
+              )
+            ) : nav === 'settings' ? (
               <SettingsPanel
                 theme={theme}
                 onTheme={setTheme}
                 onToast={pushToast}
+                onOpenLocal={() => void openLocalVideo()}
               />
-            ) : playing ? (
-              <PlayerStage
-                stageRef={stageRef}
-                state={mpvState}
-                title={title}
-                fullscreen={fullscreen}
-                rightOpen={rightRailOpen}
-                onToggleRight={() => setRightRailOpen((v) => !v)}
-                onExitFullscreen={() => void exitFullscreen()}
-                onToast={pushToast}
-                live={liveMeta}
-                onLiveChange={setLiveMeta}
-              />
-            ) : nav === 'quark' ? (
-              <QuarkPage onPlayed={onQuarkPlayed} onToast={pushToast} />
-            ) : nav === 'live' ? (
-              <LivePage onPlayed={onLivePlayed} onToast={pushToast} />
             ) : (
-              <Placeholder nav={nav} onOpenLocal={() => void openLocalVideo()} />
+              <Placeholder
+                nav={nav}
+                onOpenLocal={() => void openLocalVideo()}
+                onGoLive={() => goto('live')}
+                onGoQuark={() => goto('quark')}
+              />
             )}
           </section>
-
-          {/* 右侧栏（选集/列表）：播放时可一键收起铺满。直播没有选集，不占位 */}
-          {playing && rightRailOpen && !liveMeta ? (
-            <aside className="app-chrome flex w-[300px] shrink-0 flex-col border-l p-4"
-              style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
-              <div className="mb-2 flex items-center justify-between">
-                <div className="text-[13px] font-semibold">
-                  {episodes.length > 1 ? `选集（共 ${episodes.length} 集）` : '播放列表'}
-                </div>
-                <button className="btn h-7 px-2 text-[12px]" onClick={() => setRightRailOpen(false)}>收起</button>
-              </div>
-
-              {episodes.length > 1 ? (
-                <div className="min-h-0 flex-1 overflow-auto">
-                  {episodes.map((e, i) => (
-                    <button
-                      key={e.fid}
-                      className="mb-0.5 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px]"
-                      style={{
-                        background: i === epIndex ? 'var(--brand-soft, #eef2ff)' : 'transparent',
-                        color: i === epIndex ? 'var(--brand, #4f46e5)' : 'var(--ink)',
-                        fontWeight: i === epIndex ? 600 : 400,
-                      }}
-                      title={e.name}
-                      onClick={() => void selectEpisode(i)}
-                    >
-                      <span className="w-9 shrink-0 tabular-nums opacity-70">
-                        {e.episode > 0 ? `E${String(e.episode).padStart(2, '0')}` : String(i + 1)}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">{e.name}</span>
-                      {e.subtitleName ? <span className="shrink-0 text-[10.5px] opacity-60">字幕</span> : null}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div className="muted text-[12px] leading-relaxed">
-                  {episodes.length === 1
-                    ? '单个视频（电影），没有其他集。'
-                    : '本地视频没有选集列表。夸克分享里的剧集会显示在这里，切到哪一集才转存哪一集。'}
-                </div>
-              )}
-            </aside>
-          ) : null}
         </div>
       </main>
 
-      {/* Toast */}
-      <div className="pointer-events-none fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            className="card pointer-events-auto px-4 py-2 text-[13px]"
-            style={{
-              borderColor: t.kind === 'error' ? '#f0b4b4' : 'var(--line)',
-              color: t.kind === 'error' ? '#b42318' : 'var(--ink)',
-            }}
-          >
-            {t.text}
+      {/* Toast：**顶部居中、顶栏下方 12px**，同时最多一条，3.5 秒淡出 */}
+      <div className="toast-wrap">
+        {toasts.items.map((t) => (
+          <div key={t.id} className="toast-item" data-kind={t.kind}>
+            <span>{t.text}</span>
+            {t.count > 1 ? (
+              <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>
+                ×{t.count}
+              </span>
+            ) : null}
+            {/*
+              行内动作：登录失效时这里就是「立即扫码登录」。
+              用户实测「提示要重新登录，但满界面找不到按钮」——
+              所以出口必须长在提示条自己身上。
+            */}
+            {t.action ? (
+              <button
+                className="toast-action"
+                onClick={() => { void openQuarkLogin(); }}
+              >
+                {t.action.label}
+              </button>
+            ) : null}
           </div>
         ))}
       </div>

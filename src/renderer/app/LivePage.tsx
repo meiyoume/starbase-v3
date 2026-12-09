@@ -2,57 +2,98 @@ import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'rea
 import type {
   AddLiveSourceInput, CctvAccountStatus, LiveChannel, LivePlayMeta, LiveQuality, LiveSourceRecord,
 } from '../../shared/ipc-contract';
+import type { PlaybackState } from '../../shared/types';
 import { bridge } from './bridge';
 
 export interface LivePageProps {
-  /** 起播成功（主进程已真的起播）→ 切到播放页 */
-  readonly onPlayed: (meta: LivePlayMeta) => void;
+  /** 舞台 DOM（主进程据此摆 mpv / 内嵌视图） */
+  readonly stageRef: React.RefObject<HTMLDivElement>;
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
+  readonly onRequestFullscreen: () => void;
+  readonly fullscreen: boolean;
+  /** 播放态变化 → 通知 App（用于全屏/HUD 判定） */
+  readonly onState: (meta: LivePlayMeta | null) => void;
+  readonly liveMeta: LivePlayMeta | null;
+  /** 点播状态（仅用于控制条上的播放/暂停图标；直播时通常为 null） */
+  readonly playback?: PlaybackState | null;
 }
 
+/** 分类（轻量文字 Tab，不做胶囊描边） */
+type CatKey = 'all' | 'cctv' | 'satellite' | 'custom';
+const CATS: ReadonlyArray<{ key: CatKey; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'cctv', label: '央视' },
+  { key: 'satellite', label: '卫视' },
+  { key: 'custom', label: '自定义' },
+];
+
 /**
- * 电视台直播页。
+ * **电视台直播 · 无缝影院工作台**。
  *
- * 三块：
- *  ① **央视登录胶囊**：未登录「登录解锁 1080P」，已登录显示账号 + 退出。
- *  ② **源选择器**：自定义源 → 央视 18 台（默认首选）→ 精选卫视，
- *     右侧「+ 添加源」弹窗（贴网址 / 选本地文件 / 管理已添加源）。
- *  ③ **频道格**：按组分块，点一下直接起播（央视走内嵌、卫视/自定义走 mpv）。
+ * 布局（无任何"框套框"）：
+ *   ┌──────────────────────────────┬───────────────┐
+ *   │ 舞台：紧贴左侧主区，零内边距   │ 频道栏 270px  │
+ *   │ （mpv / 内嵌视图精确盖住这块） │ 源 / 搜索 / Tab│
+ *   ├──────────────────────────────┤ 频道行         │
+ *   │ 56px 无边框渐变控制条         │               │
+ *   └──────────────────────────────┴───────────────┘
+ *
+ * 三条关键行为：
+ *  ① 舞台与界面**同底同色**，不用圆角厚边框把它框起来（用户明确要求）；
+ *  ② 右侧频道栏可一键折叠，折叠后舞台占满宽度（尺寸变化会触发重报 videoRect）；
+ *  ③ 所有控件都是"用户能看见的结果" —— 不做假按钮（未登录时登录入口一定可点）。
  */
 export function LivePage(props: LivePageProps): JSX.Element {
   const [cctv, setCctv] = useState<CctvAccountStatus | null>(null);
   const [catalog, setCatalog] = useState<LiveChannel[]>([]);
   const [sources, setSources] = useState<LiveSourceRecord[]>([]);
-  const [active, setActive] = useState<LivePlayMeta | null>(null);
+  const [cat, setCat] = useState<CatKey>('all');
+  const [kw, setKw] = useState('');
+  const [railOpen, setRailOpen] = useState(true);
   const [busy, setBusy] = useState('');
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const [srcMenuOpen, setSrcMenuOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [srcUrl, setSrcUrl] = useState('');
   const [srcName, setSrcName] = useState('');
   const [qualityOpen, setQualityOpen] = useState(false);
   const pollRef = useRef<number | null>(null);
 
+  const active = props.liveMeta;
+
+  /* ---------------- 数据 ---------------- */
   const refresh = useCallback(async () => {
     try {
       const b = bridge();
-      const [st, cat, src] = await Promise.all([
+      const [st, list, src] = await Promise.all([
         b.invoke('cctv:status').catch(() => null),
         b.invoke('live:catalog').catch(() => [] as LiveChannel[]),
         b.invoke('live:sources').catch(() => [] as LiveSourceRecord[]),
       ]);
       if (st) setCctv(st);
-      setCatalog(cat);
+      setCatalog(list);
       setSources(src);
     } catch { /* 主进程没就绪 */ }
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
-  /* 播放态轮询（2s）：画质档/真实分辨率/音频状态都在变化 */
+  /**
+   * **频道栏开/关如实上报主进程**。
+   *
+   * 内嵌视图的右边界取决于这一位：展开时不许越过 `rail-w`（270），
+   * 折叠后才可以占满整个宽度。少了这次上报，主进程只能假设"一直展开"，
+   * 于是折叠后画面右侧空一条；或者假设"一直折叠"，于是展开后视图压住频道栏。
+   */
+  useEffect(() => {
+    void bridge().invoke('stage:setRailOpen', railOpen).catch(() => { /* 主进程没就绪 */ });
+  }, [railOpen]);
+
+  /* 播放态轮询：真实分辨率 / 画质档 / 登录态都在变 */
   useEffect(() => {
     const tick = async (): Promise<void> => {
       try {
         const m = await bridge().invoke('live:playMeta');
-        setActive(m);
+        props.onState(m);
       } catch { /* */ }
     };
     void tick();
@@ -61,24 +102,44 @@ export function LivePage(props: LivePageProps): JSX.Element {
       if (pollRef.current !== null) window.clearInterval(pollRef.current);
       pollRef.current = null;
     };
+    // onState 是父组件给的稳定回调
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* ---------------- 播放 / 切台 ---------------- */
+  const [pendingChannel, setPendingChannel] = useState<string | null>(null);
 
   const play = useCallback(async (ch: LiveChannel) => {
     if (!ch.available) { props.onToast('这个频道当前不可用', 'error'); return; }
-    setBusy(`正在打开 ${ch.name}…`);
+    setPendingChannel(ch.id);
+    setBusy(`正在连接 ${ch.name}…`);
     try {
+      /**
+       * **先把舞台矩形报上去**。点击这一刻 DOM 一定已经排版完成，
+       * 这是最可靠的一次量测机会；晚于它上报，主进程会先按上次的值摆位。
+       */
+      const el = props.stageRef.current;
+      if (el) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 2 && r.height > 2) {
+          await bridge().invoke('stage:setVideoRect', {
+            left: r.left, top: r.top, width: r.width, height: r.height,
+          } as never).catch(() => { /* 主进程没就绪 */ });
+        }
+      }
       const r = await bridge().invoke('live:playChannel', ch.id);
-      if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
-      setActive(r.data);
-      props.onPlayed(r.data);
+      if (!r.ok) {
+        props.onToast(`「${ch.name}」打不开：${r.error.message}`, 'error');
+        return;
+      }
+      props.onState(r.data);
       props.onToast(r.data.kind === 'cctv'
         ? (r.data.loggedIn ? '已登录，正在升到最高清…' : '正在起播（登录央视可解锁 1080P）')
-        : `正在播放 ${ch.name}`);
+        : `正在播放 ${r.data.channelName}`);
     } catch (e) {
-      props.onToast(e instanceof Error ? e.message : String(e), 'error');
+      props.onToast(`「${ch.name}」起播失败：${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
+      setPendingChannel(null);
       setBusy('');
     }
   }, [props]);
@@ -88,8 +149,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
     try {
       const r = await bridge().invoke('live:stepChannel', delta);
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
-      setActive(r.data);
-      props.onPlayed(r.data);
+      props.onState(r.data);
     } catch (e) {
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
@@ -98,7 +158,6 @@ export function LivePage(props: LivePageProps): JSX.Element {
   }, [props]);
 
   /* ---------------- 央视登录 ---------------- */
-
   const doLogin = useCallback(async () => {
     setBusy('正在打开央视登录窗口…（登录成功后会自动关闭）');
     try {
@@ -106,9 +165,8 @@ export function LivePage(props: LivePageProps): JSX.Element {
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
       setCctv(r.data);
       props.onToast(`已登录央视：${r.data.nickname || '已登录'}，正在刷新并升到最高清`);
-      // 登录后 Service 会重载当前频道；这里刷新一次状态即可
       const m = await bridge().invoke('live:playMeta');
-      setActive(m);
+      props.onState(m);
       void refresh();
     } catch (e) {
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
@@ -130,7 +188,6 @@ export function LivePage(props: LivePageProps): JSX.Element {
   }, [props]);
 
   /* ---------------- 自定义源 ---------------- */
-
   const addUrl = useCallback(async () => {
     const url = srcUrl.trim();
     if (!url) return;
@@ -140,9 +197,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
       const r = await bridge().invoke('live:addSource', input);
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
       props.onToast(`已添加「${r.data.name}」，共 ${r.data.channelCount} 个频道`);
-      setSrcUrl('');
-      setSrcName('');
-      setDialogOpen(false);
+      setSrcUrl(''); setSrcName(''); setAddOpen(false);
       void refresh();
     } catch (e) {
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
@@ -163,8 +218,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
       const r = await bridge().invoke('live:addSource', input);
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
       props.onToast(`已添加「${r.data.name}」，共 ${r.data.channelCount} 个频道`);
-      setSrcName('');
-      setDialogOpen(false);
+      setSrcName(''); setAddOpen(false);
       void refresh();
     } catch (e) {
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
@@ -185,10 +239,8 @@ export function LivePage(props: LivePageProps): JSX.Element {
   }, [props, refresh]);
 
   /* ---------------- 画质 ---------------- */
-
   const setQuality = useCallback(async (q: LiveQuality) => {
     if (q.requiresLogin && !active?.loggedIn) {
-      // 需要登录 → 直接唤起登录（这是产品要求的"点它就登录"）
       setQualityOpen(false);
       await doLogin();
       return;
@@ -199,7 +251,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
       if (!r.ok) { props.onToast(r.error ?? '这一档切不了', 'error'); return; }
       props.onToast(`已切到 ${r.label || q.label}`);
       const m = await bridge().invoke('live:playMeta');
-      setActive(m);
+      props.onState(m);
     } catch (e) {
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
@@ -208,219 +260,505 @@ export function LivePage(props: LivePageProps): JSX.Element {
     }
   }, [active, doLogin, props]);
 
-  /* ---------------- 分组渲染 ---------------- */
+  /* ---------------- 过滤后的清单 ---------------- */
+  const filtered = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    return catalog.filter((c) => {
+      if (cat !== 'all' && c.kind !== cat) return false;
+      if (!q) return true;
+      return c.name.toLowerCase().includes(q) || c.group.toLowerCase().includes(q);
+    });
+  }, [catalog, cat, kw]);
 
-  const groups = useMemo(() => {
-    const order: string[] = [];
-    const map = new Map<string, LiveChannel[]>();
-    for (const c of catalog) {
-      const g = c.group || '其它';
-      if (!map.has(g)) { map.set(g, []); order.push(g); }
-      map.get(g)!.push(c);
-    }
-    return order.map((g) => ({ name: g, items: map.get(g) ?? [] }));
-  }, [catalog]);
-
-  const cctvCount = catalog.filter((c) => c.kind === 'cctv').length;
   const curQuality = active?.qualities.find((q) => q.id === active.qualityId)
     ?? active?.qualities.find((q) => q.selected);
 
+  /* ---------------- 进入页面自动起播第 1 台 ---------------- */
+  /**
+   * 用户要求：「点进直播页就该有画面，不用再手动点一次右侧列表」。
+   *
+   * 三条硬约束：
+   *  ① **只在真的空闲时自动播**：已经在播（`props.liveMeta` 有值）、或正在起播
+   *     （`pendingChannel` 非空）就什么都不做 —— 否则用户手动切台会被这条打断；
+   *  ② **必须等舞台量测就绪**：先 `requestAnimationFrame` 让 React 完成排版，
+   *     再读 `getBoundingClientRect()`；矩形不可信时主进程会退回安全区估算，
+   *     所以即使这里提前一点点也不会摆歪（由 `isPlausibleStageRect` 兜底）；
+   *  ③ **切页要能中止**：用 `alive` 标志 + 卸载清理。用户在起播还没回来时切走，
+   *     这里立刻放弃、不再 `onState`/`onToast`，避免把直播视图带到别的页面。
+   */
+  const autoStartedRef = useRef(false);
+  /**
+   * 用 ref 存"当前是否有画面/正在起播"，让自动起播的 effect **不依赖**这两个值。
+   * 依赖它们会导致：自己刚一起播 → `pendingChannel` 变非空 → effect 重跑 →
+   * cleanup 把还没执行的 rAF 取消掉 → 自动起播被自己掐死。
+   */
+  const busyRef = useRef(false);
+  busyRef.current = !!pendingChannel || !!props.liveMeta;
+
+  const catalogRef = useRef<LiveChannel[]>([]);
+  catalogRef.current = catalog;
+  const playRef = useRef(play);
+  playRef.current = play;
+
+  useEffect(() => {
+    if (autoStartedRef.current) return;
+    const list = catalogRef.current;
+    if (list.length === 0) return;        // 清单还没到（`catalog.length` 进依赖，到货后本 effect 重跑）
+    if (busyRef.current) return;          // 已有画面或正在起播
+
+    autoStartedRef.current = true;
+    let alive = true;
+    /**
+     * 等一帧：让 React 把舞台真正排版好，`getBoundingClientRect()` 才有意义。
+     * 矩形仍不可信时主进程会退回安全区估算（`isPlausibleStageRect` 兜底），
+     * 所以这里只是尽量给准值，不承担正确性。
+     */
+    const raf = window.requestAnimationFrame(() => {
+      if (!alive) return;
+      if (busyRef.current) return;        // 一帧之内用户已手动点台
+      void playRef.current(list.find((c) => c.available) ?? list[0]!);
+    });
+    return () => { alive = false; window.cancelAnimationFrame(raf); };
+    /**
+     * 只依赖**清单长度**：0 → n 时重跑一次就够。
+     * 依赖 `liveMeta` / `pendingChannel` 会让 effect 在自动起播刚开始时
+     * 重跑并 cancel 掉自己那一帧（见上面 `busyRef` 的说明）。
+     */
+  }, [catalog.length]);
+
   /* ---------------- 渲染 ---------------- */
-
   return (
-    <div className="flex h-full flex-col gap-3 overflow-auto p-5">
-      {/* ① 央视登录胶囊 + 当前频道状态 */}
-      <div className="card flex flex-wrap items-center gap-3 p-4">
-        <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[13px] font-bold text-white"
-          style={{ background: cctv?.loggedIn ? '#0a7d4f' : 'var(--brand)' }}>
-          {cctv?.loggedIn ? '央' : '锁'}
-        </div>
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-[13.5px] font-semibold">
-            {cctv?.loggedIn ? `央视已登录（${cctv.nickname || '已登录'}）` : '未登录央视'}
-            {cctv?.loggedIn ? (
-              <span className="rounded px-1.5 py-0.5 text-[11px]"
-                style={{ background: '#e8f7ef', color: '#0a7d4f' }}>1080P / 蓝光已解锁</span>
-            ) : null}
-          </div>
-          <div className="muted mt-0.5 text-[12px]">
-            {cctv?.loggedIn
-              ? '登录态保存在独立分区里，重启软件仍然有效。'
-              : '登录央视官方账号后，央视频道会自动升到 1080P / 蓝光（免登录最高只有超清）。'}
-          </div>
-        </div>
-        <div className="flex-1" />
-        {cctv?.loggedIn ? (
-          <button className="btn h-8 px-3 text-[12px]" onClick={() => void doLogout()}>退出登录</button>
-        ) : (
-          <button className="btn btn-primary h-8 px-3 text-[12px]" disabled={!!busy} onClick={() => void doLogin()}>
-            登录解锁 1080P
-          </button>
-        )}
-        <button className="btn h-8 px-3 text-[12px]" onClick={() => void refresh()}>刷新</button>
-      </div>
+    <div className="flex h-full min-h-0">
+      {/* ================= 左：舞台 + 控制条（零内边距，接管整个主区） ================= */}
+      <div className="stage-pad flex min-w-0 flex-1 flex-col">
+        {/* 舞台：mpv / 央视内嵌视图会精确盖住这块 */}
+        <div className="stage-frame relative min-h-0 flex-1">
+          {/*
+            ⚠ `id="liveVideoStage"` 是**主进程摆内嵌视图的唯一依据**。
+            它的 `getBoundingClientRect()` 就是允许播放的矩形（DIP）：
+            已经天然扣掉了左导航 68px、顶栏 48px（不在本 `<section>` 内），
+            以及右侧频道栏（本元素的父级 flex 已把 rail 挤出去）和底部控制条（sibling）。
+            主进程还会再按 `clampEmbedRect` 做一次硬校验，双保险。
 
-      {/* 当前播放条（只有在播直播时才出现） */}
-      {active ? (
-        <div className="card flex flex-wrap items-center gap-2 p-3">
-          <span className="rounded px-1.5 py-0.5 text-[11px]"
-            style={{ background: 'var(--brand-soft, #eef2ff)', color: 'var(--brand, #4f46e5)' }}>
-            {active.kind === 'cctv' ? '央视内嵌' : active.kind === 'satellite' ? '精选卫视' : '自定义源'}
-          </span>
-          <span className="text-[13.5px] font-semibold">{active.channelName}</span>
-          <span className="muted text-[11.5px] tabular-nums">
-            {active.index + 1}/{active.total}
-            {active.videoWidth > 0 ? ` · ${active.videoWidth}×${active.videoHeight}` : ''}
-            {curQuality ? ` · ${curQuality.label}` : ''}
-            {active.muted ? ' · 已静音' : ''}
-          </span>
-          <div className="flex-1" />
-          <button className="btn h-7 px-2 text-[12px]" onClick={() => void step(-1)}>上一台</button>
-          <button className="btn h-7 px-2 text-[12px]" onClick={() => void step(1)}>下一台</button>
+            ⚠ 它的定位靠 Tailwind 的 `.absolute .inset-0`。
+            **`.stage-surface` 里绝不能写 `position: relative`** —— 会覆盖掉
+            `.absolute`（styles.css 排在 utilities 之后），`inset-0` 随即失效，
+            高度塌成 0，整条几何链路就废了（已由单测钉死）。
+          */}
+          <div
+            id="liveVideoStage"
+            ref={props.stageRef}
+            className="stage-surface absolute inset-0"
+            onDoubleClick={() => { void bridge().invoke('stage:toggleFullscreen'); }}
+          />
 
-          {/* 画质菜单 */}
-          {active.kind === 'cctv' ? (
-            <div className="relative">
-              <button className="btn h-7 px-2 text-[12px]" onClick={() => setQualityOpen((v) => !v)}>
-                画质{curQuality ? ` · ${curQuality.label}` : ''}
-              </button>
-              {qualityOpen ? (
-                <div className="card absolute right-0 z-20 mt-1 w-56 p-1"
-                  style={{ background: 'var(--surface)' }}>
-                  {active.qualities.length === 0 ? (
-                    <div className="muted px-2 py-1.5 text-[12px]">播放器还没给出清晰度列表</div>
-                  ) : (
-                    active.qualities.map((q) => {
-                      const locked = q.requiresLogin && !active.loggedIn;
-                      const checked = q.id === active.qualityId || q.selected;
-                      return (
-                        <button
-                          key={q.id}
-                          className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12.5px]"
-                          style={{ background: checked ? 'var(--brand-soft, #eef2ff)' : 'transparent' }}
-                          onClick={() => void setQuality(q)}
-                        >
-                          <span className="min-w-0 flex-1 truncate">{q.label}</span>
-                          {locked ? <span className="shrink-0 text-[11px]" style={{ color: '#ad6800' }}>🔒 登录解锁</span> : null}
-                          {checked && !locked ? <span className="shrink-0">✓</span> : null}
-                        </button>
-                      );
-                    })
-                  )}
-                  {!active.loggedIn ? (
-                    <button className="mt-1 w-full rounded px-2 py-1.5 text-left text-[12px]"
-                      style={{ background: '#fff7e6', color: '#ad6800' }}
-                      onClick={() => { setQualityOpen(false); void doLogin(); }}>
-                      登录央视解锁 1080P / 蓝光 →
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+          {/* 空态/连接中：画在原生视图之下，出画面就被盖住 */}
+          {!active ? (
+            <div className="pointer-events-none absolute inset-0 grid place-items-center">
+              <div className="text-center">
+                {pendingChannel || busy ? (
+                  <>
+                    <div className="mb-3 flex items-center justify-center">
+                      <span className="stage-spinner" />
+                    </div>
+                    <div className="mb-1.5 text-[13px] font-medium" style={{ color: 'rgba(255,255,255,.78)' }}>
+                      {busy || '正在连接…'}
+                    </div>
+                    <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.42)' }}>
+                      正在加载频道页面并准备画面
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="mb-2 text-[13px]" style={{ color: 'rgba(255,255,255,.55)' }}>
+                      从右侧选一个频道开始
+                    </div>
+                    <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.28)' }}>
+                      央视 18 台 · 精选卫视 · 自定义源
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           ) : null}
         </div>
-      ) : null}
 
-      {busy ? <div className="muted px-1 text-[12px]">{busy}</div> : null}
+        {/* 底部控制条（56px）：一体化舒展条，文字与图标提对比度 */}
+        <div
+          className="app-chrome flex shrink-0 items-center gap-2 px-4"
+          style={{
+            height: 'var(--bottombar-h)',
+            background: 'var(--surface)',
+            borderTop: '1px solid var(--line)',
+          }}
+        >
+          {/* 左组：播放/暂停 + 上下台 */}
+          <button className="btn btn-ghost h-9 w-9 px-0" title={props.playback?.paused ? '播放' : '暂停'}
+            onClick={() => void bridge().invoke('mpv:togglePause')}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              {props.playback?.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
+            </svg>
+          </button>
+          <button className="btn btn-ghost h-8 w-8 px-0" title="上一个频道" onClick={() => void step(-1)}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M18.5 6.5v11L9.5 12z" />
+              <path d="M5.5 6v12" />
+            </svg>
+          </button>
+          <button className="btn btn-ghost h-8 w-8 px-0" title="下一个频道" onClick={() => void step(1)}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5.5 6.5v11L14.5 12z" />
+              <path d="M18.5 6v12" />
+            </svg>
+          </button>
 
-      {/* ② 源管理入口 */}
-      <div className="card flex items-center gap-2 p-3">
-        <div className="text-[13px] font-semibold">频道源</div>
-        <span className="muted text-[11.5px]">
-          自定义源 {sources.length} 个 · 央视 {cctvCount} 台 · 精选卫视 {catalog.filter((c) => c.kind === 'satellite').length} 条
-        </span>
-        <div className="flex-1" />
-        <button className="btn btn-primary h-8 px-3 text-[12px]" onClick={() => setDialogOpen((v) => !v)}>
-          + 添加源
-        </button>
+          {/* 竖分割 */}
+          <div className="mx-2 h-4 w-px shrink-0" style={{ background: 'var(--line)' }} />
+
+          {/* 直播红点 + 台名 + 真实分辨率 */}
+          <div className="flex min-w-0 items-center gap-2">
+            {active || pendingChannel ? <span className="live-dot" /> : null}
+            <span className="min-w-0 truncate text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+              {pendingChannel
+                ? `正在连接 ${(catalog.find((c) => c.id === pendingChannel)?.name) ?? '频道'}…`
+                : active ? active.channelName : '未选择频道'}
+            </span>
+            {active && active.videoWidth > 0 ? (
+              <span
+                className="hidden shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums sm:inline-block"
+                style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+              >
+                {active.videoWidth}×{active.videoHeight}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex-1" />
+
+          {/* 右组：音量、登录胶囊、画质、频道栏、全屏 —— 全部去边框 */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* 音量 */}
+            <button
+              className="btn btn-ghost h-8 w-8 px-0"
+              title={(active?.volume ?? 100) === 0 ? '恢复音量' : '静音'}
+              onClick={() => {
+                const cur = active?.volume ?? 100;
+                void bridge().invoke('live:setVolume', cur === 0 ? 70 : 0);
+              }}
+            >
+              {(active?.volume ?? 100) === 0 ? (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
+                  <path d="M16 9.5l5 5M21 9.5l-5 5" />
+                </svg>
+              ) : (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
+                  <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+                </svg>
+              )}
+            </button>
+            <input
+              type="range" min={0} max={100} step={1}
+              value={active?.volume ?? 100}
+              className="w-[76px] accent-[var(--accent)]"
+              aria-label="音量"
+              onChange={(e) => void bridge().invoke('live:setVolume', Number(e.target.value))}
+            />
+
+            {/* 央视登录胶囊：未登录是浅蓝描边，已登录是浅绿点 + 昵称 */}
+            {active?.kind === 'cctv' ? (
+              cctv?.loggedIn ? (
+                <button
+                  className="flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors"
+                  style={{
+                    background: 'var(--ok-soft)',
+                    borderColor: 'color-mix(in srgb, var(--ok) 26%, transparent)',
+                    color: 'var(--ok)',
+                  }}
+                  title="点击退出央视账号"
+                  onClick={() => void doLogout()}
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: 'var(--ok)' }} />
+                  <span className="max-w-[84px] truncate">已登录 · 1080P</span>
+                </button>
+              ) : (
+                <button
+                  className="flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors"
+                  style={{
+                    background: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-line)',
+                    color: 'var(--accent)',
+                  }}
+                  disabled={!!busy}
+                  title="登录央视解锁 1080P"
+                  onClick={() => void doLogin()}
+                >
+                  {/* 微光星点（设计稿 Sparkles） */}
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                    stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 4l1.5 3.8L17.3 9.3l-3.8 1.5L12 14.6l-1.5-3.8L6.7 9.3l3.8-1.5z" />
+                  </svg>
+                  <span>登录解锁 1080P</span>
+                </button>
+              )
+            ) : null}
+
+            {active?.kind === 'cctv' ? (
+              <div className="relative">
+                <button
+                  className="btn btn-ghost flex h-8 items-center gap-1 px-2 text-[12px] font-medium"
+                  onClick={() => setQualityOpen((v) => !v)}
+                >
+                  <span>{curQuality ? curQuality.label : '画质'}</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+                    className="opacity-70" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                    <path d="M6 9l6 6 6-6" />
+                  </svg>
+                </button>
+                {qualityOpen ? (
+                  <div className="card absolute bottom-full right-0 z-30 mb-2 w-56 p-1.5"
+                    style={{ boxShadow: 'var(--shadow-pop)', background: 'var(--bg)' }}>
+                    {active.qualities.length === 0 ? (
+                      <div className="muted px-2 py-1.5 text-[12px]">播放器还没给出清晰度列表</div>
+                    ) : active.qualities.map((q) => {
+                      const locked = q.requiresLogin && !active.loggedIn;
+                      const checked = q.id === active.qualityId || q.selected;
+                      return (
+                        <button key={q.id}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[12.5px]"
+                          style={{ background: checked ? 'var(--accent-soft)' : 'transparent' }}
+                          onClick={() => void setQuality(q)}>
+                          <span className="min-w-0 flex-1 truncate font-medium">{q.label}</span>
+                          {locked ? <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--warn)' }}>需登录</span> : null}
+                          {checked && !locked ? (
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
+                              style={{ color: 'var(--accent)' }} stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+                              <path d="M5 13l4.5 4.5L19 7" />
+                            </svg>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                    {!active.loggedIn ? (
+                      <button className="mt-1 w-full rounded-lg px-2 py-1.5 text-left text-[12px]"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                        onClick={() => { setQualityOpen(false); void doLogin(); }}>
+                        登录央视解锁 1080P / 蓝光 →
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* 折叠/展开频道栏 */}
+            <button className="btn btn-ghost h-8 w-8 px-0"
+              title={railOpen ? '收起频道列表' : '展开频道列表'}
+              onClick={() => setRailOpen((v) => !v)}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+                <path d="M15 4.5v15" />
+                {railOpen ? <path d="M17.6 9.6l-2 2.4 2 2.4" /> : <path d="M16.4 9.6l2 2.4-2 2.4" />}
+              </svg>
+            </button>
+            {/* 全屏：克制的图标按钮，不再是刺眼的实心蓝块 */}
+            <button className="btn btn-ghost h-8 w-8 px-0" title="全屏" onClick={props.onRequestFullscreen}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+              </svg>
+            </button>
+          </div>
+        </div>
       </div>
 
-      {/* 添加源弹窗（内嵌卡片，不用系统对话框） */}
-      {dialogOpen ? (
-        <div className="card p-4">
-          <div className="mb-2 text-[13.5px] font-semibold">添加直播源</div>
-          <div className="mb-2 flex gap-2">
-            <input
-              className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-[12.5px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg, #fff)' }}
-              placeholder="网络源地址：http(s)://…/iptv.m3u"
-              value={srcUrl}
-              onChange={(e) => setSrcUrl(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void addUrl(); }}
-            />
-            <input
-              className="w-40 rounded-lg border px-3 py-2 text-[12.5px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg, #fff)' }}
-              placeholder="显示名（可选）"
-              value={srcName}
-              onChange={(e) => setSrcName(e.target.value)}
-            />
-            <button className="btn btn-primary shrink-0" disabled={!!busy || !srcUrl.trim()} onClick={() => void addUrl()}>
-              添加网址
+      {/* ================= 右：频道面板 280px（无外框） ================= */}
+      {railOpen ? (
+        <aside
+          className="flex shrink-0 flex-col"
+          style={{
+            width: 'var(--rail-w)',
+            background: 'var(--surface)',
+            borderLeft: '1px solid var(--line)',
+          }}
+        >
+          {/* 源选择下拉 + 加号（设计稿：h-8 圆角描边白底） */}
+          <div className="flex items-center gap-2 px-3 pb-2 pt-3">
+            <div className="relative min-w-0 flex-1">
+              <button
+                className="flex h-8 w-full items-center gap-1 rounded-lg border pl-3 pr-7 text-left text-[12px] font-medium transition-colors"
+                style={{
+                  background: 'var(--bg)',
+                  borderColor: 'var(--line)',
+                  color: 'var(--ink)',
+                }}
+                onClick={() => setSrcMenuOpen((v) => !v)}
+              >
+                <span className="min-w-0 truncate">
+                  {sources.length ? `${sources.length} 个自定义源` : '精选源 · 央视 + 卫视'}
+                </span>
+              </button>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
+                className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
+                stroke="var(--ink-mute)" strokeWidth="2" strokeLinecap="round">
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </div>
+            <button
+              className="btn h-8 w-8 shrink-0 px-0"
+              title="添加自定义直播源 (M3U / TXT)"
+              style={{ background: 'var(--bg)', borderColor: 'var(--line)' }}
+              onClick={() => setAddOpen((v) => !v)}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
             </button>
           </div>
-          <div className="mb-3 flex items-center gap-2">
-            <button className="btn h-8 px-3 text-[12px]" disabled={!!busy} onClick={() => void addFile()}>
-              选择本地文件（.m3u / .m3u8 / .txt）
-            </button>
-            <span className="muted text-[11.5px]">单文件上限 64MB；支持 #EXTM3U、#EXTVLCOPT 逐台头、同名多线路、#genre# 分组</span>
-          </div>
-          {sources.length ? (
-            <div>
-              <div className="muted mb-1 text-[12px]">已添加的源</div>
-              {sources.map((s) => (
-                <div key={s.id} className="flex items-center gap-2 border-b py-1.5 text-[12.5px] last:border-b-0"
-                  style={{ borderColor: 'var(--line)' }}>
-                  <span className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px]"
-                    style={{ background: 'var(--line)' }}>{s.origin === 'url' ? '网址' : '文件'}</span>
-                  <span className="min-w-0 flex-1 truncate" title={s.target}>{s.name}</span>
-                  <span className="muted shrink-0 text-[11px]">{s.channelCount} 台</span>
-                  {s.error ? <span className="shrink-0 text-[11px]" style={{ color: '#ad6800' }}>{s.error}</span> : null}
-                  <button className="btn h-6 shrink-0 px-2 text-[11px]"
+
+          {/* 源列表下拉 */}
+          {srcMenuOpen ? (
+            <div className="mx-3 mt-1 rounded-xl p-1.5"
+              style={{ background: 'var(--surface-2)' }}>
+              {sources.length === 0 ? (
+                <div className="muted px-2 py-1.5 text-[11.5px]">还没添加自定义源</div>
+              ) : sources.map((s) => (
+                <div key={s.id} className="flex items-center gap-1.5 rounded-lg px-2 py-1.5">
+                  <span className="tag shrink-0">{s.origin === 'url' ? '网址' : '文件'}</span>
+                  <span className="min-w-0 flex-1 truncate text-[11.5px]" title={s.target}>{s.name}</span>
+                  <span className="muted shrink-0 text-[10.5px]">{s.channelCount} 台</span>
+                  <button className="btn btn-ghost h-6 px-1.5 text-[10.5px]"
                     onClick={() => void removeSource(s.id, s.name)}>移除</button>
                 </div>
               ))}
             </div>
           ) : null}
-        </div>
-      ) : null}
 
-      {/* ③ 频道格（按组分块） */}
-      <div className="card min-h-0 flex-1 overflow-auto p-4">
-        {groups.length === 0 ? (
-          <div className="muted grid h-full place-items-center text-[13px]">没有可用的频道</div>
-        ) : (
-          groups.map((g) => (
-            <div key={g.name} className="mb-4">
-              <div className="mb-2 flex items-center gap-2">
-                <div className="text-[12.5px] font-semibold">{g.name}</div>
-                <span className="muted text-[11px]">{g.items.length} 个</span>
+          {/* 添加源表单 */}
+          {addOpen ? (
+            <div className="mx-3 mt-1 rounded-xl p-2.5" style={{ background: 'var(--surface-2)' }}>
+              <input
+                className="input mb-1.5 h-8 w-full text-[11.5px]"
+                placeholder="http(s)://…/iptv.m3u"
+                value={srcUrl}
+                onChange={(e) => setSrcUrl(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void addUrl(); }}
+              />
+              <input
+                className="input mb-2 h-8 w-full text-[11.5px]"
+                placeholder="显示名（可选）"
+                value={srcName}
+                onChange={(e) => setSrcName(e.target.value)}
+              />
+              <div className="flex gap-1.5">
+                <button className="btn btn-primary h-8 flex-1 text-[11.5px]"
+                  disabled={!!busy || !srcUrl.trim()} onClick={() => void addUrl()}>添加网址</button>
+                <button className="btn h-8 flex-1 text-[11.5px]" disabled={!!busy}
+                  onClick={() => void addFile()}>选本地文件</button>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {g.items.map((c) => (
-                  <button
-                    key={c.id}
-                    className="flex w-[140px] shrink-0 items-center gap-2 rounded-lg border px-2.5 py-2 text-left"
-                    style={{
-                      borderColor: active?.channelId === c.id ? 'var(--brand)' : 'var(--line)',
-                      background: active?.channelId === c.id ? 'var(--brand-soft, #eef2ff)' : 'var(--surface)',
-                      opacity: c.available ? 1 : 0.45,
-                    }}
-                    title={c.name}
-                    onClick={() => void play(c)}
-                  >
-                    <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[10.5px] font-bold text-white"
-                      style={{ background: c.kind === 'cctv' ? '#c0392b' : c.kind === 'satellite' ? '#2c3e91' : '#5d6d7e' }}>
-                      {c.short}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[12px]">{c.name}</span>
-                  </button>
-                ))}
+              <div className="muted mt-1.5 text-[10.5px] leading-relaxed">
+                支持 .m3u / .m3u8 / .txt，同名多线路、#genre# 分组
               </div>
             </div>
-          ))
-        )}
-      </div>
+          ) : null}
+
+          {/* 搜索：浅灰圆角框（设计稿：h-8 / 圆角 8px / surface-2 底） */}
+          <div className="px-3 pb-2.5">
+            <label className="search-flat" style={{ height: 32 }}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
+                stroke="var(--ink-mute)" strokeWidth="1.9" strokeLinecap="round">
+                <circle cx="11" cy="11" r="6.5" />
+                <path d="M16 16l4.5 4.5" />
+              </svg>
+              <input
+                className="min-w-0 flex-1 bg-transparent text-[12px] outline-none"
+                style={{ color: 'var(--ink)' }}
+                placeholder="搜台名 / 频道号"
+                value={kw}
+                onChange={(e) => setKw(e.target.value)}
+              />
+              {kw ? (
+                <button
+                  className="grid h-4 w-4 shrink-0 place-items-center rounded-full"
+                  style={{ color: 'var(--ink-mute)' }}
+                  title="清空"
+                  onClick={() => setKw('')}
+                >
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none"
+                    stroke="currentColor" strokeWidth="2.6" strokeLinecap="round">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              ) : null}
+            </label>
+          </div>
+
+          {/* 分类：4 个轻量切换（设计稿：小圆角胶囊，选中用浅蓝底） */}
+          <div
+            className="mx-3 mb-2 flex items-center gap-1 border-b pb-2"
+            style={{ borderColor: 'var(--line)' }}
+          >
+            {CATS.map((c) => (
+              <button key={c.key} className="tab" data-active={cat === c.key}
+                onClick={() => setCat(c.key)}>
+                {c.label}
+              </button>
+            ))}
+          </div>
+
+          {/* 频道行（设计稿：h-10 / 圆角 8px / 在播浅蓝底 + 左侧 3px + 声波） */}
+          <div className="min-h-0 flex-1 overflow-auto px-2 pb-3 pt-1">
+            {filtered.length === 0 ? (
+              <div className="muted grid h-24 place-items-center text-[12px]">没有匹配的频道</div>
+            ) : filtered.map((c, i) => {
+              const isPlaying = active?.channelId === c.id;
+              const isPending = pendingChannel === c.id;
+              return (
+                <button
+                  key={c.id}
+                  className="ch-card"
+                  data-active={isPlaying || isPending}
+                  data-disabled={!c.available}
+                  title={c.name}
+                  onClick={() => void play(c)}
+                >
+                  <span className="ch-index">
+                    {isPending ? <span className="stage-spinner stage-spinner--sm" /> : i + 1}
+                  </span>
+                  {/* 中性低饱和圆形徽标（不再是多彩渐变方块） */}
+                  <span className="ch-logo">{c.short}</span>
+                  {/*
+                    **每行只留"序号 + 频道名"**。
+                    用户实测：`C1` + `CCTV-1` + `央视` + `CCTV` 四个元素挤在一起，
+                    而且"央视/卫视频道"已经在 Tab 里分好组了，行内再重复标两遍纯属噪音。
+                    台标（c.short）自己就承担了"哪个台"的识别，不再单独铺一行小字。
+                  */}
+                  <span
+                    className={`min-w-0 flex-1 truncate text-[13px] leading-tight ${
+                      isPlaying || isPending ? 'font-semibold' : 'font-normal'
+                    }`}
+                  >
+                    {c.name}
+                  </span>
+                  {/* 正在播 → 声波；否则什么都不贴 */}
+                  {isPlaying ? (
+                    <span className="sound-wave shrink-0" aria-label="正在播放">
+                      <i /><i /><i />
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+      ) : null}
     </div>
   );
 }

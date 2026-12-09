@@ -36,20 +36,46 @@ export const WS_EX_APPWINDOW = 0x00040000;
 export const WS_VISIBLE = 0x10000000;
 export const WS_CHILD = 0x40000000;
 export const WS_POPUP = 0x80000000;
+/** 可调边框/标题栏/最大化/最小化/系统菜单 —— 这些让窗口能被"撑大" */
+export const WS_THICKFRAME = 0x00040000;
+export const WS_CAPTION = 0x00c00000;
+export const WS_MAXIMIZEBOX = 0x00010000;
+export const WS_MINIMIZEBOX = 0x00020000;
+export const WS_SYSMENU = 0x00080000;
+/**
+ * ⚠ **绝不用于 mpv**：`WS_EX_LAYERED` 会让 DWM 走软件合成路径，
+ * 破坏 `--vo=gpu` 的硬件直出，表现为画面撕裂/黑屏/掉帧。
+ */
+export const WS_EX_LAYERED = 0x00080000;
 
 export const SWP_NOZORDER = 0x0004;
 export const SWP_NOACTIVATE = 0x0010;
 export const SWP_SHOWWINDOW = 0x0040;
 export const SWP_FRAMECHANGED = 0x0020;
+export const SWP_NOMOVE = 0x0002;
+export const SWP_NOSIZE = 0x0001;
 
 /** 放置窗口时的 z-order 锚点：只是"插在某窗口之后"，**不是置顶** */
 export const HWND_TOP: bigint = 0n;
 export const HWND_BOTTOM: bigint = 1n;
 
 export const DWMWA_EXTENDED_FRAME_BOUNDS = 9;
-/** Win11 圆角偏好：2 = DWMWCP_DONOTROUND */
+/**
+ * Win11 DWM 窗口属性。
+ *
+ * ⚠ **`DWMWCP_DONOTROUND` 是 1，不是 2**。
+ * 官方枚举（dwmapi.h）：
+ *   `DWMWCP_DEFAULT = 0` / `DWMWCP_DONOTROUND = 1` / `DWMWCP_ROUND = 2` / `DWMWCP_ROUNDSMALL = 3`
+ * 旧代码把 2 当成"不要圆角"写进 `DwmSetWindowAttribute`，实际等于**主动要求圆角** ——
+ * 这就是透明 HUD 在播视频时被系统描出一圈圆角灰边 + 投影的直接原因。
+ */
 export const DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-export const DWMWCP_DONOTROUND = 2;
+export const DWMWCP_DONOTROUND = 1;
+/** 窗口边框颜色：0xFFFFFFFE = DWMWA_COLOR_NONE（不画边框） */
+export const DWMWA_BORDER_COLOR = 34;
+export const DWMWA_COLOR_NONE = 0xfffffffe;
+/** 窗口标题/文字色（不透明彩色窗口用不到，但一起置成"无"更保险） */
+export const DWMWA_CAPTION_COLOR = 35;
 
 const GA_ROOT = 2;
 const GA_ROOTOWNER = 3;
@@ -504,14 +530,82 @@ export function configureVideoWindow(hwnd: bigint): boolean {
     const cur = getExStyle(hwnd);
     const next = (cur | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW;
     if (next !== cur) n.fns.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, BigInt(next));
-    // Win11 圆角：2 = 不要圆角
-    try {
-      const pref = Buffer.alloc(4);
-      pref.writeInt32LE(DWMWCP_DONOTROUND, 0);
-      n.fns.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, pref, 4);
-    } catch { /* 老系统没有这个属性 */ }
+  } catch { /* 拿不到 exStyle 不致命 */ }
+  stripDwmChrome(hwnd);
+  return true;
+}
+
+/**
+ * **剥掉能让窗口自己被"撑大"的样式位**（mpv 专用）。
+ *
+ * 真机事故：3840×1608 的宽屏片起播后，mpv 窗口左右冲出软件边界、盖到桌面。
+ * 除了 mpv 自己的 `auto-window-resize` / `keepaspect-window`，
+ * Windows 侧的 `WS_THICKFRAME` 也会让窗口具备"可改变尺寸"的边框语义，
+ * 某些 mpv 构建在 reconfig 时会据此重算客户区。
+ *
+ * 同时清掉标题栏/最大化/最小化/系统菜单，让它彻底变成一个**纯画面方块**：
+ * 没有边框可拖、没有标题栏可双击最大化 —— 几何只由 `placeWindow` 说了算。
+ *
+ * ⚠ **绝不加 `WS_EX_LAYERED`**：那会让 DWM 走软件合成，
+ * `--vo=gpu` 的硬件直出就废了（表现为撕裂 / 黑屏 / 掉帧）。
+ */
+export function stripResizableFrame(hwnd: bigint): boolean {
+  const n = need();
+  try {
+    const style = Number(n.fns.GetWindowLongPtrW(hwnd, GWL_STYLE) ?? 0n);
+    if (!style) return false;
+    const strip = WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU;
+    const next = style & ~strip;
+    if (next !== style) {
+      n.fns.SetWindowLongPtrW(hwnd, GWL_STYLE, BigInt(next));
+      /**
+       * 改完 style 必须让 DWM 重算非客户区，否则旧边框还在屏幕上占位
+       * （`SetWindowPos` 带 `SWP_FRAMECHANGED` 就是干这个的）。
+       */
+      try {
+        n.fns.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+      } catch { /* 老系统忽略 */ }
+    }
+    /**
+     * 防御性断言：**绝不允许** exStyle 带上 LAYERED。
+     * 万一外部（mpv 自己/第三方注入）加上了，这里主动摘掉。
+     */
+    const ex = getExStyle(hwnd);
+    if ((ex & WS_EX_LAYERED) !== 0) {
+      n.fns.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, BigInt(ex & ~WS_EX_LAYERED));
+    }
     return true;
   } catch { return false; }
+}
+
+/**
+ * **彻底剥掉 Win11 给窗口加的系统外框**：圆角、边框色、投影。
+ *
+ * 透明窗口（`transparent: true` + `frame: false`）在 Win11 上仍然会被 DWM 描一圈
+ * 圆角与 1px 边框 —— 对不透明窗口是"精致"，对透明 HUD 就是**一条浮在视频上的灰框**。
+ *
+ * 三个属性都要设：
+ *   · `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND(1)` —— 不要圆角；
+ *   · `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE(0xFFFFFFFE)` —— 不画边框；
+ *   · `DWMWA_CAPTION_COLOR = DWMWA_COLOR_NONE` —— 标题区不染色。
+ *
+ * 属性在 Win10 上不存在，`DwmSetWindowAttribute` 会返回非 0；**逐个 try 掉**，
+ * 不能因为第一个失败就跳过后面（老系统上至少能少画点东西）。
+ */
+export function stripDwmChrome(hwnd: bigint): void {
+  let n: ReturnType<typeof need>;
+  try { n = need(); } catch { return; }
+  const setInt = (attr: number, value: number): void => {
+    try {
+      const buf = Buffer.alloc(4);
+      buf.writeInt32LE(value | 0, 0);
+      n.fns.DwmSetWindowAttribute(hwnd, attr, buf, 4);
+    } catch { /* 该属性在当前系统不支持 */ }
+  };
+  setInt(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+  setInt(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE | 0);
+  setInt(DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE | 0);
 }
 
 /**
@@ -546,6 +640,17 @@ export interface PlaceOptions {
    *   需要两轮差值补偿把 DWM/边框偏移修平。
    */
   readonly asClientArea?: boolean;
+  /**
+   * 摆位时是否**顺带显示**窗口（`SWP_SHOWWINDOW`），默认 `true`。
+   *
+   * ⚠ **HUD 必须传 `false`**。`layoutHud()` 会在每次重排时调 `place()`，
+   * 而 `placeWindow` 一直带着 `SWP_SHOWWINDOW` —— 等于"每次重排都把 HUD
+   * 强行显示一次"。真机实锤：窗口态（没进全屏）时 JS 侧 `isVisible()`
+   * 仍是 false，但 Win32 `IsWindowVisible()` 返回 true，屏幕上出现一整块
+   * 覆盖视频区的不透明黑块（`rgba(0,0,0,0.005)` 的命中底被 DWM 合成成实心），
+   * 用户看到的就是"黑块压在底部控制栏上"。
+   */
+  readonly show?: boolean;
 }
 
 /**
@@ -565,7 +670,12 @@ export function placeWindow(
   opts: PlaceOptions = {},
 ): PhysicalRect | null {
   const n = need();
-  const flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+  /**
+   * `SWP_SHOWWINDOW` 只在明确要求显示时才带。
+   * 少了这个开关，"摆位"和"显示"就绑死了：想把窗口挪到某处却保持隐藏
+   * 是做不到的 —— 而 HUD 恰恰需要这种行为（窗口态改尺寸时不许显示）。
+   */
+  const flags = SWP_NOACTIVATE | (opts.show === false ? 0 : SWP_SHOWWINDOW);
   const after: bigint = insertAfterHwnd ?? HWND_TOP;
   const measure = opts.asClientArea === true
     ? (h: bigint) => getClientBounds(h)

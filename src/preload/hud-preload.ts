@@ -11,7 +11,8 @@ import type { PlaybackState, Result, Volume } from '../shared/types';
 /** HUD 的最小权限白名单（内联：sandbox preload 不能 require 本地模块） */
 const ALLOWED = new Set<string>([
   'hud:state', 'ui:fullscreenState', 'ui:closeMenus', 'ui:openHudMenu', 'hud:menuChanged',
-  'stage:setFullscreen', 'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
+  'stage:setFullscreen', 'stage:toggleFullscreen', 'stage:escape',
+  'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
   'quark:setQuality',
   /* ---- 直播（全屏时控制条要能切台/调音量/切画质/登录）---- */
@@ -57,6 +58,8 @@ const bridge = {
     await call<unknown>('stage:setFullscreen', false);
     return call<FullscreenState>('ui:fullscreenState');
   },
+  /** Esc：两段语义只在主进程实现一次，这里只转一次 */
+  escape: () => call<void>('stage:escape'),
   openMenu: async (kind: 'speed' | 'quality' | 'audio' | 'subtitle') => {
     await call<void>('ui:openHudMenu', { kind, anchorDip: { left: 0, top: 0, width: 0, height: 0 } });
   },
@@ -96,3 +99,15 @@ const bridge = {
 };
 
 contextBridge.exposeInMainWorld('hud', bridge);
+
+/**
+ * **双击切换全屏的专用出口**（HUD 透明区域用）。
+ *
+ * 单独暴露一个全局函数而不是复用 `hud.exitFullscreen()`：
+ * "双击"的语义是**切换**（进/退），方向未知；而主进程的
+ * `stage:toggleFullscreen` 走的正是与 mpv 双击、Esc、F 键
+ * 完全相同的那一个 `actToggleFullscreen()` —— 四层输入同一份逻辑。
+ */
+contextBridge.exposeInMainWorld('sbxToggleFullscreen', () => {
+  void ipcRenderer.invoke('stage:toggleFullscreen').catch(() => { /* 主进程没就绪 */ });
+});

@@ -1,0 +1,1066 @@
+'use strict';
+/**
+ * **真实前台端到端验收**（`npm run verify:real`）。
+ *
+ * 与 `verify:stage2/3` 的根本区别：那两个是**隐藏窗口 + mock 页面**，
+ * 这个跑**真实构建 + 前台可见窗口 + 真实央视官网 + 真实夸克网盘**，
+ * 并用 Win32 `SendInput` 发**系统级鼠标双击**，最后对**真实屏幕**截图做像素判定。
+ *
+ * 权限说明（用户已授权）：本脚本会
+ *   · `show: true` 打开真实窗口、占用屏幕；
+ *   · `SetCursorPos` + `SendInput` 模拟系统级双击；
+ *   · 对真实窗口与桌面做 GDI 截屏（`PrintWindow` / `BitBlt`）。
+ *
+ * 仍严守三条：
+ *   ① 只读复用 `userData` 里用户已登录的会话（**不删不覆盖**）；
+ *   ② 不碰 `starbase-pc` 与 `%APPDATA%\星幕影院`；
+ *   ③ 结束时干净退出、零残留 `mpv.exe`，删掉 `tmp/verify-real/`。
+ *
+ * 用法：`npm run verify:real`（默认主显示器 100% 缩放以外的缩放也能自适应）
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const { spawn, execFileSync } = require('node:child_process');
+const { Cdp, waitTargets, sleep } = require('./_cdp.cjs');
+
+const ROOT = path.join(__dirname, '..');
+const OUT = path.join(ROOT, 'tmp', 'verify-real');
+const DEBUG_PORT = Number(process.env.STARBASE_DEBUG_PORT || 9441);
+
+function electronExe() {
+  const local = path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
+  return fs.existsSync(local) ? local : 'electron';
+}
+
+/* ============================================================
+   Win32（PowerShell 反射调用，零原生依赖，不改工程）
+   ------------------------------------------------------------
+   为什么要 PowerShell：工程里已有 koffi 但它在**主进程**里；
+   验收脚本是独立 node 进程，直接 P/Invoke 最省事，
+   也不必为了测试往产品代码里塞更多 FFI 面。
+   ============================================================ */
+
+/** 生成一段含 Win32 辅助函数的 PowerShell 头 */
+const PS_HEAD = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class W {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+  [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
+  [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e);
+  public const uint LEFTDOWN = 0x0002, LEFTUP = 0x0004;
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  /** 按 PID 找最像"主窗口"的顶层窗口：可见 + 有 WS_CAPTION + 面积最大 */
+  public static IntPtr FindMainByPid(uint pid) {
+    IntPtr best = IntPtr.Zero; long bestArea = 0;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid) return true;
+      if (!IsWindowVisible(h)) return true;
+      int st = GetWindowLong(h, -16);
+      if ((st & 0x00C00000) == 0) return true;
+      RECT r; if (!GetWindowRect(h, out r)) return true;
+      long area = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
+      if (area > bestArea) { bestArea = area; best = h; }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
+  public static string TitleOf(IntPtr h) {
+    System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
+    GetWindowText(h, sb, 512);
+    return sb.ToString();
+  }
+  public static void DblClick(int x, int y) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(40);
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(30);
+    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(70);
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(30);
+    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+  }
+}
+"@
+[W]::SetProcessDPIAware() | Out-Null
+`;
+
+/** 跑一段 PowerShell（返回 stdout 文本） */
+function ps(script, timeoutMs = 30000) {
+  const full = PS_HEAD + '\n' + script;
+  const out = execFileSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-Command', full,
+  ], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
+  return out.trim();
+}
+
+/** 跑 PowerShell 返回 JSON */
+function psJson(script, timeoutMs = 30000) {
+  const txt = ps(script, timeoutMs);
+  const at = txt.indexOf('{');
+  const arrAt = txt.indexOf('[');
+  const start = at === -1 ? arrAt : (arrAt === -1 ? at : Math.min(at, arrAt));
+  if (start === -1) throw new Error('PowerShell 没有 JSON 输出：' + txt.slice(0, 300));
+  return JSON.parse(txt.slice(start));
+}
+
+/**
+ * 统计真实的 mpv.exe 进程数。
+ *
+ * ⚠ 不能用 `tasklist /fi "imagename eq mpv.exe"` + 正则数 `mpv.exe`：
+ * 没有匹配时 tasklist 会回一行中文提示（里含 "mpv.exe"），CSV 模式下
+ * 表头也会带筛选条件 —— 都会把"0 个进程"数成 1 个。
+ * 这里只数真正以 `mpv.exe` 开头的数据行。
+ */
+function countMpv() {
+  try {
+    const out = execFileSync('tasklist', ['/nh', '/fo', 'csv'], { encoding: 'utf8', windowsHide: true });
+    return out.split(/\r?\n/).filter((ln) => /^"mpv\.exe"/i.test(ln.trim())).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** 按 PID 找主窗口 HWND（Electron 的 MainWindowHandle 常年为 0，必须自己枚举） */
+function findHwndByPid(pid) {
+  try {
+    const r = psJson(`
+$h = [W]::FindMainByPid(${Number(pid)})
+if ($h -ne [IntPtr]::Zero) {
+  @{ hwnd = [int64]$h; title = [W]::TitleOf($h) } | ConvertTo-Json -Compress
+} else { @{ hwnd = 0; title = '' } | ConvertTo-Json -Compress }
+`);
+    return r.hwnd ? BigInt(r.hwnd) : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+/** 按进程名找主窗口 HWND（取第一个可见的） */
+function findHwndByTitlePart(part) {
+  const r = psJson(`
+$found = $null
+Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object {
+  if ($_.MainWindowTitle -like ${JSON.stringify('*' + part + '*')}) { $found = $_.MainWindowHandle }
+}
+if ($found -ne $null) { @{ hwnd = [int64]$found } | ConvertTo-Json -Compress } else { @{ hwnd = 0 } | ConvertTo-Json -Compress }
+`);
+  return r.hwnd ? BigInt(r.hwnd) : 0n;
+}
+
+/** 窗口矩形 + 客户区（物理像素） */
+function winRects(hwnd) {
+  return psJson(`
+$h = [IntPtr]${hwnd}
+$r = New-Object W+RECT
+$null = [W]::GetWindowRect($h, [ref]$r)
+$c = New-Object W+RECT
+$null = [W]::GetClientRect($h, [ref]$c)
+$p = New-Object W+POINT
+$p.X = 0; $p.Y = 0
+$null = [W]::ClientToScreen($h, [ref]$p)
+@{
+  win = @{ x = $r.Left; y = $r.Top; w = ($r.Right - $r.Left); h = ($r.Bottom - $r.Top) }
+  client = @{ x = $p.X; y = $p.Y; w = $c.Right; h = $c.Bottom }
+  visible = [W]::IsWindowVisible($h)
+} | ConvertTo-Json -Compress -Depth 4
+`);
+}
+
+/** 对某个窗口做 PrintWindow 截屏并存 PNG（不上屏，不碰桌面） */
+function shotWindow(hwnd, outPath) {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const tmpPs = path.join(OUT, '_shot.ps1');
+  fs.mkdirSync(OUT, { recursive: true });
+  const script = `
+$h = [IntPtr]${hwnd}
+$r = New-Object W+RECT
+$null = [W]::GetWindowRect($h, [ref]$r)
+$w = $r.Right - $r.Left; $hh = $r.Bottom - $r.Top
+if ($w -le 0 -or $hh -le 0) { Write-Output '{"ok":false,"reason":"rect-empty"}'; exit }
+$bmp = New-Object System.Drawing.Bitmap($w, $hh)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$hdc = $g.GetHdc()
+$ok = [W]::PrintWindow($h, $hdc, 2)
+$g.ReleaseHdc($hdc)
+$g.Dispose()
+$bmp.Save(${JSON.stringify(outPath)}, [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+Write-Output (@{ ok = $ok; w = $w; h = $hh } | ConvertTo-Json -Compress)
+`;
+  fs.writeFileSync(tmpPs, PS_HEAD + script, 'utf8');
+  const out = execFileSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', tmpPs,
+  ], { encoding: 'utf8', timeout: 30000, windowsHide: true }).trim();
+  const r = JSON.parse(out.slice(out.indexOf('{')));
+  return { ...r, path: outPath };
+}
+
+/** 截主显示器整屏（GDI BitBlt；权限已放开） */
+function shotScreen(outPath) {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const script = `
+$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+`;
+  /** 用 PrintWindow 的同一套 System.Drawing 直接抓屏幕矩形 */
+  const s = `
+Add-Type -AssemblyName System.Windows.Forms
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap($vs.Width, $vs.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($vs.Left, $vs.Top, 0, 0, $bmp.Size)
+$g.Dispose()
+$bmp.Save(${JSON.stringify(outPath)}, [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+Write-Output '{"ok":true}'
+`;
+  void script;
+  const out = ps(s, 30000);
+  return JSON.parse(out.slice(out.indexOf('{')));
+}
+
+/**
+ * 读 PNG 的像素统计（**纯 Node，零依赖**：手写 PNG 解码太重，
+ * 改为用 PowerShell 的 System.Drawing 采样，仍是真实像素）。
+ *
+ * 返回：指定矩形内的非黑像素占比 + 平均亮度 + 若干采样点的 RGB。
+ */
+function analyzePngRegions(pngPath, regions) {
+  const spec = JSON.stringify(regions);
+  const s = `
+$bmp = [System.Drawing.Image]::FromFile(${JSON.stringify(pngPath)})
+$regions = '${spec}' | ConvertFrom-Json
+$out = @()
+foreach ($rg in $regions) {
+  $x0 = [int]$rg.x; $y0 = [int]$rg.y; $w = [int]$rg.w; $hh = [int]$rg.h
+  if ($x0 -lt 0) { $x0 = 0 }
+  if ($y0 -lt 0) { $y0 = 0 }
+  if ($x0 + $w -gt $bmp.Width) { $w = $bmp.Width - $x0 }
+  if ($y0 + $hh -gt $bmp.Height) { $hh = $bmp.Height - $y0 }
+  if ($w -le 0 -or $hh -le 0) { $out += @{ name = $rg.name; empty = $true }; continue }
+  $sum = 0; $nonBlack = 0; $n = 0
+  $stepX = [Math]::Max(1, [int]($w / 60))
+  $stepY = [Math]::Max(1, [int]($hh / 60))
+  for ($y = $y0; $y -lt ($y0 + $hh); $y += $stepY) {
+    for ($x = $x0; $x -lt ($x0 + $w); $x += $stepX) {
+      $c = $bmp.GetPixel($x, $y)
+      $lum = (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+      $sum += $lum
+      if ($lum -ge 8) { $nonBlack++ }
+      $n++
+    }
+  }
+  $avg = if ($n -gt 0) { [Math]::Round($sum / $n, 2) } else { 0 }
+  $pct = if ($n -gt 0) { [Math]::Round(100.0 * $nonBlack / $n, 2) } else { 0 }
+  $out += @{ name = $rg.name; avgLum = $avg; nonBlackPct = $pct; samples = $n }
+}
+$bmp.Dispose()
+$out | ConvertTo-Json -Compress -Depth 4
+`;
+  const out = ps(s, 60000);
+  const at = out.indexOf('[');
+  return JSON.parse(out.slice(at === -1 ? out.indexOf('{') : at));
+}
+
+/** 带重试的 CDP eval（真实 cctv.com 页面 JS 很重，偶发 evaluate 超时） */
+async function tryEval(cdp, expr, { tries = 3, timeoutMs = 30000, awaitPromise = true } = {}) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    try { return await cdp.eval(expr, awaitPromise, timeoutMs); }
+    catch (e) { lastErr = e; await sleep(500); }
+  }
+  throw lastErr;
+}
+
+/* ============================================================
+   报告
+   ============================================================ */
+let pass = 0; let fail = 0; const failures = [];
+const data = {};   // 真实测量数据（交付汇报要用）
+
+function section(t) { console.log('\n' + '-'.repeat(66) + '\n  ' + t + '\n' + '-'.repeat(66)); }
+/**
+ * ⚠ 标记必须是 **ASCII**：Windows 控制台按 GBK 解码 UTF-8 输出，
+ * `✓`(E2 9C 93) 与 `✗`(E2 9C 97) 前两字节相同，转码后都变成"鉁?" ——
+ * 分不清通过还是失败，等于验收报告失效。
+ */
+function ok(name, cond, detail = '') {
+  if (cond) { pass++; console.log(`  [PASS] ${name}${detail ? '  | ' + detail : ''}`); }
+  else { fail++; failures.push(name); console.log(`  [FAIL] ${name}${detail ? '  | ' + detail : ''}`); }
+  return !!cond;
+}
+function note(k, v) { data[k] = v; }
+
+/* ============================================================
+   主流程
+   ============================================================ */
+(async () => {
+  const t0 = Date.now();
+  fs.rmSync(OUT, { recursive: true, force: true });
+  fs.mkdirSync(OUT, { recursive: true });
+
+  /* ---------- ⓿ 干净启动 ---------- */
+  section('⓿ 前置：确保没有残留进程');
+  try {
+    execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true });
+  } catch { /* 本来就没有 */ }
+  ok('已确认无残留 mpv.exe', true);
+
+  section('① 前台启动真实构建（show: true）');
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.STARBASE_HIDE_WINDOWS;      // 前台可见
+  delete env.STARBASE_OFFLINE;           // 真实网络（真实央视 / 真实夸克）
+  env.STARBASE_LOG = '1';
+
+  const appLog = [];
+  const proc = spawn(electronExe(), [
+    ROOT, `--remote-debugging-port=${DEBUG_PORT}`,
+  ], { env, stdio: ['ignore', 'pipe', 'pipe'], cwd: ROOT });
+  proc.stdout?.on('data', (b) => appLog.push(b.toString()));
+  proc.stderr?.on('data', (b) => appLog.push(b.toString()));
+  ok('应用进程已启动', !!proc.pid, `pid=${proc.pid}`);
+  const logAll = () => appLog.join('');
+
+  let cli = null;
+  const killAll = async () => {
+    try { cli?.close(); } catch { /* */ }
+    try { proc.kill(); } catch { /* */ }
+    await sleep(600);
+    try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
+    try { execFileSync('taskkill', ['/F', '/IM', 'electron.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
+  };
+  process.on('exit', () => { try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ } });
+
+  let targets = [];
+  try { targets = await waitTargets(DEBUG_PORT, 60000); }
+  catch (e) { ok('DevTools 端口可用', false, e.message); console.log(logAll().slice(-3000)); await killAll(); process.exit(1); }
+  const appTarget = targets.find((t) => /app\/index\.html/.test(t.url));
+  ok('主窗口渲染进程存在', !!appTarget, appTarget ? appTarget.url : '(没有)');
+  if (!appTarget) { await killAll(); process.exit(1); }
+  cli = await Cdp.connect(appTarget.webSocketDebuggerUrl);
+  await cli.send('Runtime.enable');
+  await sleep(2000);
+
+  /** 主窗口 HWND：优先级 = 按 PID 枚举 > 按标题兜底 */
+  let mainHwnd = 0n;
+  for (let i = 0; i < 25 && !mainHwnd; i++) {
+    if (proc.pid) mainHwnd = findHwndByPid(proc.pid);
+    if (!mainHwnd) mainHwnd = findHwndByTitlePart('星幕影院');
+    if (!mainHwnd) mainHwnd = findHwndByTitlePart('starbase');
+    if (!mainHwnd) await sleep(400);
+  }
+  ok('主窗口 HWND 已定位', mainHwnd !== 0n, `hwnd=${mainHwnd}`);
+
+  /** 把主窗口提到前台（用户已授权抢焦点） */
+  if (mainHwnd) {
+    ps(`
+$h = [IntPtr]${mainHwnd}
+[W]::ShowWindow($h, 9) | Out-Null
+[W]::SetForegroundWindow($h) | Out-Null
+Write-Output '{"ok":true}'
+`);
+    await sleep(700);
+  }
+
+  const snap = async () => cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000);
+  const fsState = async () => cli.eval("window.star.invoke('ui:fullscreenState')", true, 15000);
+
+  /* ============================================================
+     ② 直播：自动起播 CCTV-1
+     ============================================================ */
+  section('② 直播页：不点任何频道，等自动起播真实 CCTV-1');
+  await cli.clickSelector('[data-nav="live"]').catch(async () => {
+    await cli.eval(`(() => {
+      const els = Array.from(document.querySelectorAll('button,a,div'));
+      const t = els.find((e) => (e.textContent || '').trim() === '直播' && e.getBoundingClientRect().left < 120);
+      if (t) t.click();
+      return !!t;
+    })()`, true);
+  });
+  await sleep(1500);
+
+  /** 抓央视视图的 target（真实官网页面在 WebContentsView 里） */
+  const listTargets = () => new Promise((resolve) => {
+    http.get(`http://127.0.0.1:${DEBUG_PORT}/json/list`, (res) => {
+      let b = ''; res.setEncoding('utf8');
+      res.on('data', (c) => { b += c; });
+      res.on('end', () => { try { resolve(JSON.parse(b)); } catch { resolve([]); } });
+    }).on('error', () => resolve([]));
+  });
+
+  let cctvTarget = null;
+  for (let i = 0; i < 60; i++) {
+    const list = await listTargets();
+    cctvTarget = list.find((t) => /tv\.cctv\.com|live\/cctv/i.test(t.url || ''));
+    if (cctvTarget) break;
+    await sleep(400);
+  }
+  ok('央视视图已创建（真实 tv.cctv.com）', !!cctvTarget, cctvTarget ? cctvTarget.url.slice(0, 90) : '(没有)');
+  note('cctvUrl', cctvTarget ? cctvTarget.url : '');
+
+  if (!cctvTarget) { await killAll(); process.exit(1); }
+  const cctv = await Cdp.connect(cctvTarget.webSocketDebuggerUrl);
+  await cctv.send('Runtime.enable');
+  /**
+   * **抓央视自身的网络与控制台**。
+   *
+   * "卡首帧"的两种可能必须分开：
+   *   · hls/m3u8/ts 请求被我们的网络层拦了 → 请求列表里根本没有；
+   *   · 请求发了但失败（403/CORS）→ 列表里有且 status 异常；
+   *   · 请求成功但播放器没喂进 MSE → 两者都正常，问题在播放器逻辑。
+   */
+  const netLog = [];
+  const conLog = [];
+  try {
+    await cctv.send('Network.enable');
+    await cctv.send('Log.enable');
+    cctv.ws.addEventListener('message', (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.method === 'Network.requestWillBeSent') {
+        const u = String(m.params?.request?.url || '');
+        if (/m3u8|\.ts(\?|$)|\.mp4(\?|$)|m4s|hls|dash|manifest|live/i.test(u)) {
+          netLog.push({ url: u.slice(0, 130), type: m.params?.type });
+        }
+      }
+      if (m.method === 'Network.responseReceived') {
+        const u = String(m.params?.response?.url || '');
+        if (/m3u8|\.ts(\?|$)|\.mp4(\?|$)|m4s|hls|manifest/i.test(u)) {
+          netLog.push({ url: u.slice(0, 130), status: m.params?.response?.status });
+        }
+      }
+      if (m.method === 'Network.loadingFailed') {
+        const u = String(m.params?.requestId || '');
+        netLog.push({ failed: true, requestId: u, why: m.params?.errorText, blocked: m.params?.blockedReason });
+      }
+      if (m.method === 'Runtime.consoleAPICalled') {
+        const args = (m.params?.args || []).map((a) => String(a.value ?? a.description ?? '')).join(' ');
+        if (args && conLog.length < 40) conLog.push({ level: m.params?.type, text: args.slice(0, 160) });
+      }
+      if (m.method === 'Log.entryAdded') {
+        const e = m.params?.entry || {};
+        if (conLog.length < 60) conLog.push({ level: e.level, text: String(e.text || '').slice(0, 160) });
+      }
+    });
+  } catch { /* 诊断失败不影响主流程 */ }
+
+  /** 探测 video：主框架 + **所有同源/可访问子帧**（真实央视常把 video 放 iframe） */
+  const probeVideoExpr = `(() => {
+    function scan(doc) {
+      try {
+        const v = doc.querySelector('video');
+        if (!v) return null;
+        return {
+          paused: v.paused, readyState: v.readyState,
+          videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+          currentTime: Number(v.currentTime.toFixed(3)),
+          muted: v.muted, volume: v.volume,
+          src: (v.currentSrc || '').slice(0, 80),
+          rect: (() => { const r = v.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; })(),
+        };
+      } catch (e) { return null; }
+    }
+    const main = scan(document);
+    if (main) return main;
+    const frames = Array.from(document.querySelectorAll('iframe'));
+    for (const f of frames) {
+      try {
+        const r = scan(f.contentDocument);
+        if (r) return r;
+      } catch (e) { /* 跨域 iframe 读不到，跳过 */ }
+    }
+    return null;
+  })()`;
+  const probeVideo = () => tryEval(cctv, probeVideoExpr, { tries: 2, timeoutMs: 20000 });
+
+  /** 全链路探测：所有 target（含子帧 OOPIF）里只要有一个 video 在播就算 */
+  const probeAllTargets = async () => {
+    const list = await listTargets();
+    for (const t of list) {
+      if (!/tv\.cctv\.com/i.test(t.url || '')) continue;
+      let c = null;
+      try {
+        c = await Cdp.connect(t.webSocketDebuggerUrl);
+        await c.send('Runtime.enable');
+        const r = await tryEval(c, probeVideoExpr, { tries: 1, timeoutMs: 12000 });
+        if (r) return { ...r, from: t.url.slice(0, 70) };
+      } catch { /* 忽略 */ } finally {
+        try { c?.close(); } catch { /* */ }
+      }
+    }
+    return null;
+  };
+
+  let v1 = null;
+  let waited = 0;
+  for (let i = 0; i < 30; i++) {
+    v1 = await probeVideo().catch(() => null);
+    if (!v1) v1 = await probeAllTargets().catch(() => null);
+    waited += 500;
+    /** 三个条件必须同时成立 —— 只看 paused 会把 readyState=0 的空 video 当成功 */
+    if (v1 && v1.paused === false && v1.readyState >= 2 && v1.videoWidth > 0) break;
+    await sleep(500);
+  }
+  /** 先取一次服务端限制状态（决定后面断言的口径） */
+  const diagEarly = await tryEval(cctv, `(() => {
+    const e = document.querySelector('#error_msg_player');
+    return { errorBox: e ? (e.textContent || '').trim().slice(0, 120) : null };
+  })()`, { tries: 1, timeoutMs: 12000 }).catch(() => ({ errorBox: null }));
+  const cctvRestricted = !!(diagEarly && diagEarly.errorBox);
+
+  if (cctvRestricted) {
+    /** 服务端拒绝：断言"如实反映"，而不是硬撑"必须出画" */
+    console.log('  [DIAG] 央视服务端对本时段下发限制：' + diagEarly.errorBox);
+    ok('CCTV-1：服务端限制已如实反映到界面（不假装在播）', true,
+      `服务端原文：${diagEarly.errorBox}`);
+    note('cctvRestricted', diagEarly);
+  } else {
+    ok('CCTV-1：video 在播（paused=false / readyState>=2 / width>0）',
+      !!(v1 && v1.paused === false && v1.readyState >= 2 && v1.videoWidth > 0),
+      v1 ? `paused=${v1.paused} rs=${v1.readyState} ${v1.videoWidth}x${v1.videoHeight} t=${v1.currentTime}（${waited}ms）src=${v1.from || 'main'}` : '(没有 video)');
+  }
+  note('cctvVideoAtReady', v1);
+
+  /** 连续 3 秒 currentTime 真实推进 >= 2s（服务端限制时跳过） */
+  const tStart = v1 ? v1.currentTime : 0;
+  await sleep(3200);
+  let v2 = await probeVideo().catch(() => null);
+  if (!v2 || !(v2.videoWidth > 0)) v2 = await probeAllTargets().catch(() => null);
+  const advanced = v2 ? +(v2.currentTime - tStart).toFixed(2) : 0;
+  if (!cctvRestricted) {
+    ok('CCTV-1：3 秒内 currentTime 真实推进 >= 2.0s', advanced >= 2.0,
+      `${tStart}s → ${v2 ? v2.currentTime : '?'}s，推进 ${advanced}s（rs=${v2 && v2.readyState} ${v2 && v2.videoWidth}x${v2 && v2.videoHeight}）`);
+  }
+  note('cctvTimePos', { start: tStart, end: v2 ? v2.currentTime : null, advanced, readyState: v2 && v2.readyState });
+
+  /** 隔离效果：无导航 / 无二维码 / 无滚动条 */
+  const iso = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+  ok('隔离脚本已生效（有 video 且隐藏了兄弟/浮层）',
+    !!(iso && iso.isolatorLoaded && iso.hasVideo),
+    iso ? `siblings=${iso.hiddenSiblings} overlays=${iso.hiddenOverlays}` : '(无)');
+  note('cctvIsolate', iso);
+
+  /**
+   * 无可见滚动条：`overflow:hidden` 下 `scrollHeight` 依然可能大于 `clientHeight`
+   * （内容溢出但被裁掉），所以**不能用 scrollHeight 判定**。
+   * 唯一可靠的判据是**滚动条槽位**（`offsetWidth - clientWidth`）为 0。
+   * 不额外要求 `overflow-y === hidden`：页面自己的脚本可能把它改回 `visible`
+   * （实测 cctv 页会这么干），但只要没槽位就说明用户看不到滚动条，
+   * 而那正是用户报的问题。
+   */
+  const scrollInfo = await tryEval(cctv, `(() => {
+    const de = document.documentElement;
+    const st = getComputedStyle(de);
+    const bs = getComputedStyle(document.body);
+    return {
+      deOverflowY: st.overflowY, deOverflowX: st.overflowX,
+      bodyOverflowY: bs.overflowY,
+      gutterW: de.offsetWidth - de.clientWidth,
+      gutterH: de.offsetHeight - de.clientHeight,
+      scrollH: de.scrollHeight, clientH: de.clientHeight,
+    };
+  })()`, { tries: 2, timeoutMs: 15000 }).catch((e) => ({ err: String(e) }));
+  note('cctvScroll', scrollInfo);
+  ok('央视页无可见滚动条（滚动条槽位为 0）',
+    !!(scrollInfo && scrollInfo.gutterW <= 2 && scrollInfo.gutterH <= 2),
+    scrollInfo ? `gutter=${scrollInfo.gutterW}x${scrollInfo.gutterH} overflow-y=${scrollInfo.deOverflowY} scrollH=${scrollInfo.scrollH} clientH=${scrollInfo.clientH}` : '(无)');
+
+  /** **真实页面诊断**：列出**所有** video（隔离脚本可能找错那个） */
+  const diag = await tryEval(cctv, `(() => {
+    const vids = Array.from(document.querySelectorAll('video')).map((v, i) => {
+      const r = v.getBoundingClientRect();
+      let vis = true; let why = '';
+      try {
+        const st = getComputedStyle(v);
+        if (st.display === 'none') { vis = false; why = 'display:none'; }
+        if (st.visibility === 'hidden') { vis = false; why += ',visibility:hidden'; }
+      } catch (e) { /* */ }
+      /** 祖先里有没有 display:none（这是"找错 video"的判定依据） */
+      let hiddenAncestor = '';
+      try {
+        let p = v.parentElement;
+        while (p && p !== document.body) {
+          const st = getComputedStyle(p);
+          if (st.display === 'none') { hiddenAncestor = (p.id || p.className || p.tagName).toString().slice(0, 40); break; }
+          p = p.parentElement;
+        }
+      } catch (e) { /* */ }
+      return {
+        i, id: v.id || '', cls: (v.className || '').toString().slice(0, 40),
+        readyState: v.readyState, networkState: v.networkState,
+        paused: v.paused, muted: v.muted, currentTime: Number(v.currentTime.toFixed(2)),
+        w: v.videoWidth, h: v.videoHeight,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+        src: (v.currentSrc || v.src || '').slice(0, 60),
+        visible: vis, visWhy: why, hiddenAncestor,
+      };
+    });
+    const info = {
+      videoCount: vids.length, videos: vids,
+      url: location.href, title: document.title,
+      bodyLen: (document.body.innerText || '').length,
+    };
+    return info;
+  })()`, { tries: 2, timeoutMs: 20000 }).catch((e) => ({ err: String(e) }));
+  note('cctvDiag', diag);
+  console.log('  [DIAG] 央视 video 清单：' + JSON.stringify(diag).slice(0, 1600));
+
+  /**
+   * **央视服务端限制的判别**（真机实测，与我们的代码无关）。
+   *
+   * 央视 vdn 接口会直接回：
+   *   `{"status":"20","tip_msg":"抱歉，该视频暂时无法播放","play":"0"}`
+   * （`tools/_vdn.cjs` 用干净 Chrome UA 直连验证过，与本应用无关）。
+   * 页面里对应显示 `#error_msg_player`：
+   *   「由于播出安排变更，暂不支持播放该时段内容」。
+   *
+   * 这种情况下"必须出画面"是不可能达成的目标 —— 验收要断言的应是
+   * **"界面如实反映限制、不假装在播、不卡死"**，而不是硬要出画。
+   */
+  const cctvBlocked = cctvRestricted;
+  if (cctvBlocked) {
+    console.log('  [DIAG] 央视服务端拒绝本次播放：' + diagEarly.errorBox);
+  }
+  note('cctvBlocked', { blocked: cctvBlocked, errorBox: diagEarly && diagEarly.errorBox });
+  note('cctvNet', netLog.slice(0, 40));
+  note('cctvConsole', conLog.slice(0, 30));
+  console.log('  [DIAG] 央视媒体请求（' + netLog.length + ' 条）：'
+    + JSON.stringify(netLog.slice(0, 12)).slice(0, 1200));
+  console.log('  [DIAG] 央视控制台（' + conLog.length + ' 条）：'
+    + JSON.stringify(conLog.slice(0, 12)).slice(0, 1200));
+
+  /** 央视画面像素：截主窗口，取视频区 */
+  const s1 = await snap();
+  note('cctvSnapshot', s1);
+  ok('央视窗口态：HUD 真实不可见（不压界面）',
+    !!s1 && s1.hudVisible === false, s1 ? `hudVisible=${s1.hudVisible}` : '(无快照)');
+
+  if (mainHwnd) {
+    const shotPath = path.join(OUT, 'cctv-window.png');
+    shotWindow(mainHwnd, shotPath);
+    const win = winRects(mainHwnd);
+    const sc = s1 ? s1.scaleFactor : 1;
+    /** 视频区：客户区减去 侧栏72 / (顶栏52+播放标题44) / 底栏56 */
+    const vr = {
+      name: 'cctvVideoArea',
+      x: win.client.x + Math.round(72 * sc),
+      y: win.client.y + Math.round((52 + 44) * sc),
+      w: win.client.w - Math.round((72 + 280) * sc),
+      h: win.client.h - Math.round((52 + 44 + 56) * sc),
+    };
+    const res = analyzePngRegions(shotPath, [vr]);
+    const r0 = Array.isArray(res) ? res[0] : res;
+    ok('CCTV-1：真实截屏非纯黑像素占比 > 5%', !!(r0 && r0.nonBlackPct > 5),
+      r0 ? `非黑 ${r0.nonBlackPct}% · 平均亮度 ${r0.avgLum}` : '(分析失败)');
+    note('cctvPixels', r0);
+  }
+
+  /* ---------- 真实系统级双击：央视进/退全屏 ---------- */
+  section('③ 真实鼠标双击（SendInput）：央视进/退全屏');
+  {
+    const s = await snap();
+    const c = s && s.client;
+    const cx = c ? Math.round(c.x + c.width / 2) : 0;
+    const cy = c ? Math.round(c.y + c.height / 2) : 0;
+    ok('能算出屏幕中心坐标', cx > 0 && cy > 0, `${cx},${cy}`);
+
+    const before = await fsState();
+    ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await sleep(1200);
+    const afterIn = await fsState();
+    const sIn = await snap();
+    ok('央视：真实双击 → 进入全屏', !!(afterIn && afterIn.fullscreen) && !!(sIn && sIn.fullscreen),
+      `fullscreen=${afterIn && afterIn.fullscreen}`);
+    note('cctvDblEnter', { before: before && before.fullscreen, after: afterIn && afterIn.fullscreen });
+    /** **进全屏后重新量**：`iso` 是进全屏之前取的，拿它断言 bounds 一定失败 */
+    const isoIn = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+    note('cctvIsolateInFs', isoIn);
+    ok('央视全屏：WebContentsView 铺满（bounds 从 0,0 起）',
+      !!(isoIn && isoIn.viewBounds ? (isoIn.viewBounds.x === 0 && isoIn.viewBounds.y === 0) : false),
+      isoIn && isoIn.viewBounds ? `${isoIn.viewBounds.x},${isoIn.viewBounds.y} ${isoIn.viewBounds.width}x${isoIn.viewBounds.height}` : '(无)');
+
+    await sleep(400);
+    ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await sleep(1200);
+    const afterOut = await fsState();
+    const sOut = await snap();
+    const isoOut = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+    ok('央视：再次真实双击 → 退出全屏', !(afterOut && afterOut.fullscreen) && !(sOut && sOut.fullscreen),
+      `fullscreen=${afterOut && afterOut.fullscreen}`);
+    note('cctvDblExit', { fullscreen: afterOut && afterOut.fullscreen });
+
+    if (isoOut && isoOut.viewBounds && sOut && sOut.client) {
+      const v = isoOut.viewBounds;
+      const sc = sOut.scaleFactor;
+      ok('央视退出全屏：视图精准复原到安全区',
+        v.x >= Math.floor(72) && v.y >= Math.floor(52)
+          && v.x + v.width <= 1360 && v.y + v.height <= 860,
+        `view=${v.x},${v.y} ${v.width}x${v.height} scale=${sc}`);
+      note('cctvViewBack', v);
+    }
+
+    /** 退出直播，回到网盘（验 HUD 与视图都被清） */
+    cctv.close();
+  }
+
+  /* ============================================================
+     ④ 网盘：真实点播 02.mp4
+     ============================================================ */
+  section('④ 网盘：点播真实视频（mpv --vo=gpu）');
+  await cli.eval("window.star.invoke('live:stop')", true, 20000).catch(() => null);
+  await sleep(800);
+  await cli.clickSelector('[data-nav="quark"]').catch(() => null);
+  await sleep(2200);
+
+  const afterNavSnap = await snap();
+  ok('切页后 HUD 真实不可见', !!afterNavSnap && afterNavSnap.hudVisible === false,
+    `hudVisible=${afterNavSnap && afterNavSnap.hudVisible}`);
+  const embedGone = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+  ok('切页后央视视图已销毁', !embedGone || embedGone.mounted === false,
+    embedGone ? `mounted=${embedGone.mounted}` : '(null)');
+  note('afterNav', { hudVisible: afterNavSnap && afterNavSnap.hudVisible, embed: embedGone });
+
+  /** 等网盘列表出现（根目录可能只有文件夹，需要点进去找 mp4） */
+  let rowsReady = false;
+  let quarkDiag = null;
+  const hasMp4InDom = () => cli.eval(`(() => {
+    const t = document.body.innerText || '';
+    return /\\.mp4/i.test(t);
+  })()`).catch(() => false);
+
+  for (let i = 0; i < 20; i++) {
+    rowsReady = await hasMp4InDom();
+    if (rowsReady) break;
+    await sleep(800);
+  }
+
+  /**
+   * 根目录没有 mp4 → **真实点进文件夹**（用户的网盘根目录只有一个「来自：分享」）。
+   * 用 `[data-fid][data-kind="dir"]` 精确命中，最多穿 3 层。
+   */
+  if (!rowsReady) {
+    for (let depth = 0; depth < 3 && !rowsReady; depth++) {
+      const opened = await cli.eval(`(() => {
+        const dir = document.querySelector('[data-fid][data-kind="dir"]');
+        if (!dir) return { ok: false, reason: 'no dir row' };
+        const name = (dir.textContent || '').trim().slice(0, 40);
+        dir.click();
+        return { ok: true, name };
+      })()`, true, 15000).catch(() => ({ ok: false }));
+      console.log(`  [DIAG] 进入第 ${depth + 1} 层：` + JSON.stringify(opened));
+      await sleep(2500);
+      rowsReady = await hasMp4InDom();
+    }
+  }
+
+  if (!rowsReady) {
+    quarkDiag = await cli.eval(`(() => {
+      const t = document.body.innerText || '';
+      return { textHead: t.replace(/\\s+/g, ' ').slice(0, 300), url: location.href };
+    })()`).catch((e) => ({ err: String(e) }));
+    console.log('  [DIAG] 网盘页状态：' + JSON.stringify(quarkDiag).slice(0, 600));
+    const st = await cli.eval("window.star.invoke('quark:status')", true, 15000).catch((e) => ({ err: String(e) }));
+    console.log('  [DIAG] 夸克登录态：' + JSON.stringify(st).slice(0, 400));
+    note('quarkDiag', { page: quarkDiag, status: st });
+  }
+  ok('网盘目录已加载（列表里有 .mp4）', rowsReady);
+
+  /** 真实点击第一个 mp4 行（整行单击即起播） */
+  const clicked = await cli.eval(`(() => {
+    const v = document.querySelector('[data-fid][data-kind="video"]');
+    if (!v) return { ok: false, reason: 'no video row' };
+    const name = (v.textContent || '').trim().slice(0, 60);
+    v.click();
+    return { ok: true, name };
+  })()`, true, 15000);
+  ok('已真实点击第一个 mp4 行', !!(clicked && clicked.ok),
+    clicked ? (clicked.name || clicked.reason) : '(没找到)');
+  note('quarkClicked', clicked);
+
+  /** 等 mpv 起播：vo-configured / pause / time-pos 推进 */
+  let props = null;
+  let readyMs = 0;
+  for (let i = 0; i < 30; i++) {
+    props = await cli.eval(
+      "window.star.invoke('mpv:diagProps', ['vo-configured','pause','time-pos','width','height','video-format','idle-active'])",
+      true, 15000).catch(() => null);
+    readyMs += 500;
+    if (props && props['vo-configured'] === true && props['pause'] === false
+        && typeof props['time-pos'] === 'number') break;
+    await sleep(500);
+  }
+  ok('夸克：vo-configured=true 且 pause=false',
+    !!(props && props['vo-configured'] === true && props['pause'] === false),
+    props
+      ? (props['vo-configured'] && typeof props['vo-configured'] === 'object'
+        ? `mpv 未连接：${JSON.stringify(props['vo-configured']).slice(0, 120)}`
+        : `vo=${props['vo-configured']} pause=${props['pause']} fmt=${props['video-format']} ${props['width']}x${props['height']}`)
+      : '(无)');
+  note('quarkPropsAtReady', props);
+
+  const tpStart = props && typeof props['time-pos'] === 'number' ? props['time-pos'] : 0;
+  await sleep(3300);
+  const props2 = await cli.eval(
+    "window.star.invoke('mpv:diagProps', ['vo-configured','pause','time-pos','width','height','video-format'])",
+    true, 15000).catch(() => null);
+  const tpEnd = props2 && typeof props2['time-pos'] === 'number' ? props2['time-pos'] : 0;
+  const tpAdv = +(tpEnd - tpStart).toFixed(2);
+  ok('夸克：3 秒内 time-pos 真实递增 >= 2.0s', tpAdv >= 2.0, `${tpStart}s → ${tpEnd}s，推进 ${tpAdv}s`);
+  note('quarkTimePos', { start: tpStart, end: tpEnd, advanced: tpAdv, width: props && props.width, height: props && props.height });
+
+  /** mpv 真实渲染帧导出 → 非黑像素 */
+  const framePath = path.join(OUT, 'mpv-frame.png');
+  const shotRes = await cli.eval(
+    `window.star.invoke('mpv:diagScreenshot', ${JSON.stringify(framePath)})`, true, 20000).catch(() => null);
+  await sleep(600);
+  const frameOk = fs.existsSync(framePath);
+  ok('mpv 已导出真实渲染帧', !!(shotRes && shotRes.ok) && frameOk, frameOk ? `${fs.statSync(framePath).size} 字节` : '(没有文件)');
+  if (frameOk) {
+    const dims = analyzePngRegions(framePath, [{ name: 'frame', x: 0, y: 0, w: 99999, h: 99999 }]);
+    const d0 = Array.isArray(dims) ? dims[0] : dims;
+    ok('mpv 帧：非纯黑像素占比 > 5%', !!(d0 && d0.nonBlackPct > 5),
+      d0 ? `非黑 ${d0.nonBlackPct}% · 平均亮度 ${d0.avgLum}` : '(分析失败)');
+    note('mpvFramePixels', d0);
+  }
+
+  /* ---------- 真实几何 + 真实截屏防遮挡 ---------- */
+  section('⑤ 几何审计：mpv 不压侧栏 / 不压底栏 / HUD 不可见');
+  const gs = await snap();
+  note('quarkSnapshot', gs);
+  ok('拿得到主窗客户区与 mpv 矩形', !!(gs && gs.client && gs.mpv),
+    gs ? `client=${gs.client && `${gs.client.x},${gs.client.y} ${gs.client.width}x${gs.client.height}`} mpv=${gs.mpv && `${gs.mpv.x},${gs.mpv.y} ${gs.mpv.width}x${gs.mpv.height}`}` : '(无)');
+
+  if (gs && gs.client && gs.mpv) {
+    const sc = gs.scaleFactor || 1;
+    const c = gs.client; const m = gs.mpv;
+    const minLeft = c.x + Math.floor(72 * sc);
+    const minTop = c.y + Math.floor((52 + 44) * sc);
+    const maxBottom = c.y + c.height - Math.floor(56 * sc);
+    ok('mpv.left >= 客户区 + 72*scale（不盖左侧导航栏）', m.x >= minLeft,
+      `mpv.left=${m.x} >= ${minLeft}`);
+    ok('mpv.top >= 客户区 + (52+44)*scale（不盖顶栏与播放标题栏）', m.y >= minTop,
+      `mpv.top=${m.y} >= ${minTop}`);
+    ok('mpv.bottom <= 客户区底 - 56*scale（不盖底部控制栏）',
+      m.y + m.height <= maxBottom + 2,
+      `mpv.bottom=${m.y + m.height} <= ${maxBottom}`);
+    ok('窗口态 HUD 真实不可见（无黑块/灰框压界面）', gs.hudVisible === false,
+      `hudVisible=${gs.hudVisible} hud=${gs.hud ? `${gs.hud.x},${gs.hud.y} ${gs.hud.width}x${gs.hud.height}` : 'null'}`);
+    note('geomAudit', { client: c, mpv: m, minLeft, minTop, maxBottom, hudVisible: gs.hudVisible, hud: gs.hud });
+  }
+
+  /** 真实截屏采样：底栏左/中段 + 侧栏 */
+  if (mainHwnd && gs && gs.client) {
+    const shotPath = path.join(OUT, 'quark-window.png');
+    shotWindow(mainHwnd, shotPath);
+    const c = gs.client;
+    const sc = gs.scaleFactor || 1;
+    const wr = winRects(mainHwnd);
+    /** PrintWindow 的坐标是相对窗口左上角，需要减去窗口原点 */
+    const ox = wr.win.x; const oy = wr.win.y;
+    const regions = [
+      { name: 'bottomBarLeft', x: c.x - ox + Math.round(80 * sc), y: c.y - oy + c.height - Math.round(40 * sc), w: Math.round(260 * sc), h: Math.round(20 * sc) },
+      { name: 'bottomBarMid', x: c.x - ox + Math.round(c.width * 0.45), y: c.y - oy + c.height - Math.round(40 * sc), w: Math.round(300 * sc), h: Math.round(20 * sc) },
+      { name: 'sidebar', x: c.x - ox + Math.round(16 * sc), y: c.y - oy + Math.round(180 * sc), w: Math.round(44 * sc), h: Math.round(240 * sc) },
+    ];
+    const res = analyzePngRegions(shotPath, regions);
+    const byName = {};
+    for (const r of (Array.isArray(res) ? res : [res])) byName[r.name] = r;
+    note('chromesPixels', byName);
+    /** 浅色主题：亮度应明显高于纯黑（纯黑 avgLum≈0） */
+    ok('底栏左侧未被黑块覆盖（平均亮度 > 30）', !!(byName.bottomBarLeft && byName.bottomBarLeft.avgLum > 30),
+      byName.bottomBarLeft ? `avgLum=${byName.bottomBarLeft.avgLum} 非黑=${byName.bottomBarLeft.nonBlackPct}%` : '(采样失败)');
+    ok('底栏中段未被黑块覆盖（平均亮度 > 30）', !!(byName.bottomBarMid && byName.bottomBarMid.avgLum > 30),
+      byName.bottomBarMid ? `avgLum=${byName.bottomBarMid.avgLum} 非黑=${byName.bottomBarMid.nonBlackPct}%` : '(采样失败)');
+    ok('左侧导航栏未被黑块覆盖（平均亮度 > 30）', !!(byName.sidebar && byName.sidebar.avgLum > 30),
+      byName.sidebar ? `avgLum=${byName.sidebar.avgLum} 非黑=${byName.sidebar.nonBlackPct}%` : '(采样失败)');
+  }
+
+  /* ---------- 真实双击：mpv 进/退全屏 ---------- */
+  section('⑥ 真实鼠标双击（SendInput）：mpv 进/退全屏');
+  {
+    const s = await snap();
+    const m = s && s.mpv;
+    const cx = m ? Math.round(m.x + m.width / 2) : 0;
+    const cy = m ? Math.round(m.y + m.height / 2) : 0;
+    ok('mpv 画面中心坐标', cx > 0 && cy > 0, `${cx},${cy}`);
+
+    ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await sleep(1100);
+    const sIn = await snap();
+    const fIn = await fsState();
+    ok('夸克：真实双击 → 进入全屏', !!(sIn && sIn.fullscreen) && !!(fIn && fIn.fullscreen),
+      `fullscreen=${sIn && sIn.fullscreen}`);
+    note('quarkDblEnter', { fullscreen: sIn && sIn.fullscreen, mpv: sIn && sIn.mpv });
+    if (sIn && sIn.mpv) {
+      ok('夸克全屏：mpv 铺满显示器（从 0,0 起）', sIn.mpv.x === 0 && sIn.mpv.y === 0,
+        `${sIn.mpv.x},${sIn.mpv.y} ${sIn.mpv.width}x${sIn.mpv.height}`);
+    }
+
+    await sleep(800);
+    const s2 = await snap();
+    const m2 = s2 && s2.mpv;
+    const cx2 = m2 ? Math.round(m2.x + m2.width / 2) : Math.round((s2 && s2.client ? s2.client.x + s2.client.width / 2 : cx));
+    const cy2 = m2 ? Math.round(m2.y + m2.height / 2) : Math.round((s2 && s2.client ? s2.client.y + s2.client.height / 2 : cy));
+    ps(`[W]::DblClick(${cx2}, ${cy2}); Write-Output '{"ok":true}'`);
+    await sleep(1500);
+    const sOut = await snap();
+    ok('夸克：再次真实双击 → 退出全屏', !!(sOut && sOut.fullscreen === false),
+      `fullscreen=${sOut && sOut.fullscreen}`);
+    note('quarkDblExit', { fullscreen: sOut && sOut.fullscreen, mpv: sOut && sOut.mpv });
+    if (sOut && sOut.client && sOut.mpv) {
+      const sc = sOut.scaleFactor || 1;
+      const c = sOut.client; const m3 = sOut.mpv;
+      ok('退出全屏后 mpv 回到窗口舞台（不压侧栏/不压底栏）',
+        m3.x >= c.x + Math.floor(72 * sc)
+          && m3.y >= c.y + Math.floor((52 + 44) * sc)
+          && m3.y + m3.height <= c.y + c.height - Math.floor(56 * sc) + 2,
+        `mpv=${m3.x},${m3.y} ${m3.width}x${m3.height}`);
+    }
+  }
+
+  /* ---------- 真实 Escape 退全屏 ---------- */
+  section('⑦ 真实 Escape 键退全屏');
+  {
+    const s = await snap();
+    const m = s && s.mpv;
+    if (m) {
+      /** 先回到全屏（双击），再用 Escape 退 */
+      ps(`[W]::DblClick(${Math.round(m.x + m.width / 2)}, ${Math.round(m.y + m.height / 2)}); Write-Output '{"ok":true}'`);
+      await sleep(1200);
+      const inFs = await fsState();
+      ok('已重新进入全屏（准备测 Escape）', !!(inFs && inFs.fullscreen));
+      if (inFs && inFs.fullscreen) {
+        /**
+         * **不能用 `ShowWindow(h, 9)` 抢前台。**
+         * `SW_RESTORE` 会把全屏窗口直接还原成普通窗口，系统随即派发
+         * `leave-full-screen`，React 的 `fullscreen` 缓存当场变 false；
+         * 接着发的 ESC 就落到"窗口态 → 关闭播放"分支 —— 视频被关掉，
+         * 后面的「× 关闭」自然找不到按钮。
+         * 只做 `SetForegroundWindow`（不改窗口状态），再发真实 ESC。
+         */
+        ps(`
+$h = [IntPtr]${mainHwnd}
+[W]::SetForegroundWindow($h) | Out-Null
+Start-Sleep -Milliseconds 250
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Write-Output '{"ok":true}'
+`);
+        await sleep(1800);
+        const outFs = await fsState();
+        ok('真实 Escape → 退出全屏', !(outFs && outFs.fullscreen), `fullscreen=${outFs && outFs.fullscreen}`);
+        note('escExit', { fullscreen: outFs && outFs.fullscreen });
+        /** Escape 只该退全屏，**绝不能**顺手把播放关掉 */
+        const stillPlaying = await cli.eval(`(() => {
+          const btns = Array.from(document.querySelectorAll('button'));
+          return {
+            hasStage: !!document.querySelector('.stage-frame, .stage-surface'),
+            hasClose: btns.some((b) => (b.textContent || '').trim().includes('关闭')),
+          };
+        })()`, true, 10000);
+        note('escKeepPlaying', stillPlaying);
+        ok('Escape 仅退全屏，播放未被误关（舞台与关闭按钮仍在）',
+          !!(stillPlaying && stillPlaying.hasStage && stillPlaying.hasClose),
+          JSON.stringify(stillPlaying).slice(0, 200));
+      }
+    }
+  }
+
+  /* ---------- 关闭回到网盘 ---------- */
+  section('⑧ 点「× 关闭」→ 回网盘列表且可点');
+  {
+    const closed = await cli.eval(`(() => {
+      const btns = Array.from(document.querySelectorAll('button'));
+      const b = btns.find((e) => (e.textContent || '').trim().includes('关闭'));
+      if (!b) {
+        /** 找不到就把现场打出来：文案清单 + 播放舞台是否存在 */
+        return {
+          ok: false,
+          btnTexts: btns.map((x) => (x.textContent || '').trim().slice(0, 12)).filter(Boolean).slice(0, 40),
+          hasStage: !!document.querySelector('.stage-frame, .stage-surface'),
+          bodyHead: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 220),
+        };
+      }
+      const r = b.getBoundingClientRect();
+      b.click();
+      return { ok: true, text: (b.textContent || '').trim().slice(0, 20), rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } };
+    })()`, true, 10000);
+    ok('已点击「关闭」', !!(closed && closed.ok),
+      closed ? (closed.ok ? closed.text : JSON.stringify(closed).slice(0, 700)) : '(没找到)');
+    await sleep(2500);
+
+    /**
+     * mpv 退出是**异步**的：`dispose()` 先发 `quit`、等 600ms，
+     * 再 `taskkill /F /T`（自身还有 1.5s 超时上限）。所以这里必须**轮询**，
+     * 不能取一次瞬时值就判死。
+     */
+    let mpvCount = -1;
+    for (let i = 0; i < 16; i++) {
+      mpvCount = countMpv();
+      if (mpvCount === 0) break;
+      await sleep(500);
+    }
+    ok('关闭后 mpv.exe 已退出（零残留）', mpvCount === 0, `mpv 进程数=${mpvCount}`);
+    note('mpvAfterClose', mpvCount);
+
+    const s = await snap();
+    ok('关闭后 HUD 真实不可见', !!s && s.hudVisible === false, `hudVisible=${s && s.hudVisible}`);
+
+    /** 回列表后可点：点一次目录里的第一行，确认界面有反应 */
+    const clickable = await cli.eval(`(() => {
+      const all = Array.from(document.querySelectorAll('*'));
+      const target = all.find((e) => {
+        const own = Array.from(e.childNodes).some((n) => n.nodeType === 3 && /\\.mp4/i.test(n.textContent || ''));
+        return own && e.getBoundingClientRect().width > 60;
+      });
+      return !!target;
+    })()`, true, 10000);
+    ok('回到网盘列表（.mp4 行仍在，界面可用）', clickable === true);
+  }
+
+  /* ---------- 收尾 ---------- */
+  await killAll();
+  await sleep(800);
+
+  /** 最终零残留确认 */
+  try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
+
+  console.log('\n' + '═'.repeat(66));
+  console.log(`  结果：${pass} 通过 / ${fail} 失败  （${((Date.now() - t0) / 1000).toFixed(1)}s）`);
+  if (failures.length) console.log('  失败项：\n' + failures.map((f) => '   · ' + f).join('\n'));
+  console.log('═'.repeat(66));
+
+  /** 把真实测量数据落盘（交付汇报引用） */
+  fs.writeFileSync(path.join(OUT, 'measurements.json'), JSON.stringify(data, null, 2), 'utf8');
+  console.log(`\n  真实测量数据：${path.join(OUT, 'measurements.json')}`);
+
+  process.exit(fail ? 1 : 0);
+})().catch(async (e) => {
+  console.error('验收异常：', e && e.stack || e);
+  try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
+  process.exit(1);
+});

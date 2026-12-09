@@ -23,6 +23,7 @@ import { initNative, nativeStatus } from './win32/native-window';
 import { RateLimitedHttpClient, isLoopback } from './net/http-client';
 import { QuarkService } from './quark/service';
 import { assertHandlers, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
+import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
 /* ============================================================
    0. DPI 感知（必须在建窗口之前）
@@ -75,7 +76,7 @@ const MPV_EXE = resolveMpvExe();
  * 这样"验收期零外网"是代码保证的：即使有人设了这个环境变量指到真实域名，
  * 也会因为不是回环而被忽略。生产（不带 STARBASE_OFFLINE）永远走官方域。
  */
-function testEndpoint(): { endpoint?: { apiBase: string; shareBase: string } } {
+function testEndpoint(): { endpoint?: { apiBase: string; shareBase: string; accountBase?: string; memberBase?: string } } {
   if (process.env[OFFLINE_ENV_KEY] !== '1') return {};
   const raw = process.env['STARBASE_QUARK_ENDPOINT'];
   if (!raw) return {};
@@ -100,7 +101,14 @@ function testEndpoint(): { endpoint?: { apiBase: string; shareBase: string } } {
     const apiBase = `${u.protocol}//${apiHost}${port}`;
     const shareBase = `${u.protocol}//${shareHost}${port}`;
     console.log('[main] 夸克端点已指向本地 mock：' + apiBase + '  /  ' + shareBase);
-    return { endpoint: { apiBase, shareBase } };
+    /**
+     * **account / member 也要一起指向 mock**。
+     *
+     * 生产里 account 在 `pan.quark.cn`（与 drive-pc 不同域）、member 在 drive-pc；
+     * 验收期不覆盖的话，`account/info` 会真的去打 pan.quark.cn 的外网地址，
+     * 被离线硬闸拦掉 → 状态一直是「刷新中」。这里直接压成 mock 的 apiBase。
+     */
+    return { endpoint: { apiBase, shareBase, accountBase: apiBase, memberBase: apiBase } };
   } catch {
     console.error('[main] 夸克测试端点格式不对，已忽略');
     return {};
@@ -173,7 +181,20 @@ let stage: StageCoordinator | null = null;
 let ctx: IpcContext | null = null;
 let quark: QuarkService | null = null;
 let live: LiveService | null = null;
-const hud = new HudWindow({ rendererDir: RENDERER_DIR, log: logLine });
+  /**
+   * HUD：**第二层输入收口**。
+   *
+   * `onKey` —— 全屏时鼠标焦点可能落在 HUD 的底部控制条上，
+   * Esc / F / 空格 / 方向键只有 HUD 的 webContents 收得到；
+   * 不接这一层，用户在控制条上按 Esc 就毫无反应（"退不出全屏"的另一半原因）。
+   * 全部转给 `stage.handleKey()` —— 与 mpv / 主窗 / 央视视图走同一份逻辑。
+   */
+  const hud = new HudWindow({
+    rendererDir: RENDERER_DIR,
+    log: logLine,
+    onKey: (input) => { try { stage?.handleKey(input); } catch { /* */ } },
+    onToggleFullscreen: () => { try { stage?.actToggleFullscreen(); } catch { /* */ } },
+  });
 const mpv = new MpvEngine({
   exePath: MPV_EXE,
   workDir: join(app.getPath('userData'), 'mpv'),
@@ -182,11 +203,20 @@ const mpv = new MpvEngine({
 
 function logLine(msg: string): void {
   /**
-   * 开发期打到终端；打包后不打（避免无意义 IO）。
-   * `STARBASE_LOG=1` 时**任何构建都打** —— 真机验收要能看到主进程内部
-   * 到底走到哪一步（否则出问题只有"画面黑着"，什么线索都没有）。
+   * 开发期打到终端；打包后**必须**落到 `userData/logs/runtime.log`
+   * —— 用户是双击 exe 启动的，终端输出根本看不到，
+   * 真机出问题时只能靠这份日志定位（例如"直播点不动""登录态丢了"）。
+   * `STARBASE_LOG=1` 时任何时候都同时打 stdout。
    */
-  if (IS_DEV || process.env['STARBASE_LOG'] === '1') console.log(msg);
+  if (IS_DEV || process.env['STARBASE_LOG'] === '1') {
+    try { console.log(msg); } catch { /* */ }
+  }
+  try { rlog('main', msg); } catch { /* 日志失败绝不影响主流程 */ }
+}
+
+/** 从 URL 取主机名（出错时退回截断原文）—— 只用于给用户看的提示，不含任何凭据 */
+function safeHost(url: string): string {
+  try { return new URL(url).hostname || url.slice(0, 40); } catch { return url.slice(0, 40); }
 }
 
 /**
@@ -198,13 +228,32 @@ function logLine(msg: string): void {
 const HIDE_WINDOWS = process.env['STARBASE_HIDE_WINDOWS'] === '1';
 
 async function createMainWindow(): Promise<BrowserWindow> {
+  /**
+   * **无边框一体化窗口**（Infuse / IINA 那类观感）。
+   *
+   * `titleBarStyle: 'hidden'` 去掉悲白的 Windows 原生标题栏；
+   * `titleBarOverlay` 把系统的最小化/最大化/关闭按钮**画进我们的顶栏**里
+   * （高度 44px、**白底 `#FFFFFF` + 深灰符号 `#475569`** —— 默认白天白），
+   * 于是窗口从最上沿就是我们的配色，不再有"白条 + 黑底"的割裂。
+   *
+   * ⚠ 渲染层必须把顶栏空白处标成 `-webkit-app-region: drag`，
+   * 按钮/输入框标成 `no-drag`，否则整个窗口拖不动（或被按钮吃掉拖动）。
+   * 主题切换时主进程调 `setTitleBarOverlay` 换色（见 ipc 的 app:theme）。
+   */
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
-    minWidth: 960,
-    minHeight: 620,
+    minWidth: 1080,
+    minHeight: 680,
     show: false,
-    backgroundColor: '#f6f7fa',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#FFFFFF',
+      symbolColor: '#475569',
+      height: 44,
+    },
+    /** 与 styles.css 的浅色 `--bg` 一致（#FFFFFF），避免首帧闪色 */
+    backgroundColor: '#ffffff',
     title: '星幕影院 V3',
     autoHideMenuBar: true,
     webPreferences: {
@@ -256,7 +305,32 @@ function registerAppProtocol(): void {
 /* ============================================================
    启动
    ============================================================ */
+
+/**
+ * **Chromium 自动播放策略必须在 `whenReady()` 之前设定**。
+ *
+ * 真机事故：进直播页自动起播第一台（CCTV-1）时画面定格在第一帧黑蓝块，
+ * 底栏却已经显示 `1280×720` —— 这是「视频元数据已解析、但有声音/无手势
+ * 所以 Chromium 拒绝推进时钟」的典型症状。用户手动点别的台时因为有了
+ * 一次真实手势，播放器才被放行。
+ *
+ * `webPreferences.autoplayPolicy` 只在**该 webContents 创建时**生效，
+ * 而央视播放器内部还会自建 `<video>`/MSE，必须靠**进程级**开关兜住。
+ * `appendSwitch` 只有 `ready` 之前调用才生效，晚一行就没用了。
+ */
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 app.whenReady().then(async () => {
+  /**
+   * **日志必须最先初始化**（后面每一行 logLine 都要写进它）。
+   * 路径：`%APPDATA%/星幕影院 V3/logs/runtime.log`
+   */
+  const logPath = initRuntimeLog(app.getPath('userData'));
+  rlog('main', `=== 启动 v${app.getVersion()} · electron ${process.versions.electron} ===`);
+  rlog('main', `日志文件：${logPath}`);
+  rlog('main', `userData：${app.getPath('userData')}`);
+  rlog('main', `原生模块：${nativeOk ? 'OK' : '降级(' + (nativeStatus().reason ?? '?') + ')'}`);
+
   registerAppProtocol();
 
   mainWindow = await createMainWindow();
@@ -288,10 +362,15 @@ app.whenReady().then(async () => {
       mainWindow,
       log: logLine,
       onKey: (input) => { stage?.handleKey(input); },
+      /** 画面双击 → 与 mpv/HUD/渲染层共用的同一个全屏切换 */
+      onDoubleClick: () => { try { stage?.actToggleFullscreen(); } catch { /* */ } },
       /** 隔离统计回填给 LiveService（诊断/验收用） */
       onReady: (info) => {
         live?.noteIsolateStats({
-          hiddenSiblings: 0, hiddenOverlays: info.hiddenOverlays, hasVideo: info.hasVideo,
+          hiddenSiblings: info.hiddenSiblings,
+          hiddenOverlays: info.hiddenOverlays,
+          hasVideo: info.hasVideo,
+          softKept: info.softKept,
         });
       },
     }),
@@ -304,6 +383,19 @@ app.whenReady().then(async () => {
       void f;
     },
     onHudVisible: (v) => { if (ctx) pushHudVisible(ctx, v); },
+    /**
+     * **窗口态 Esc → 关闭播放**。
+     *
+     * 全屏态的 Esc 在 `actEscape()` 里已经处理（只退全屏，不关视频）；
+     * 只有"窗口态且在播"才会走到这里。这里做的正是渲染层「× 关闭」
+     * 那条闭环的同一套：停播 + 清缓存 + 硬藏 HUD + 通知界面回文件列表。
+     */
+    onRequestClose: () => {
+      rlog('stage', 'Esc（窗口态）→ 关闭播放');
+      if (quark) { void quark.stopPlayback().catch(() => { /* 已停 */ }); }
+      if (!mainWindow) return;
+      try { mainWindow.webContents.send('evt:closePlayback'); } catch { /* */ }
+    },
   });
 
   /**
@@ -349,6 +441,17 @@ app.whenReady().then(async () => {
           ? { liveUrlFor: (slug: string) => cctvUrls.liveTemplate!.replace('{slug}', slug) }
           : {}),
         ...(HIDE_WINDOWS ? { hideWindows: true } : {}),
+        /**
+         * 央视把 `/live/xxx/` 302 到门户首页时，把真实落点告诉界面。
+         * 界面弹一句白话提示（否则用户看到的是整张央视网首页，完全不知道发生了什么）。
+         */
+        onCctvRedirected: (landedUrl: string) => {
+          logLine('[main] 央视频道被重定向：' + landedUrl.slice(0, 160));
+          try {
+            mainWindow?.webContents.send('evt:error',
+              `央视把这个频道跳到了首页（${safeHost(landedUrl)}）。已尝试纠正，若仍不行请换台或稍后再试。`);
+          } catch { /* */ }
+        },
         log: logLine,
       });
       live.start();
@@ -386,10 +489,61 @@ app.whenReady().then(async () => {
 
   const stopPump = startStatePump(ipcCtx);
 
-  // 主窗口的层级：每次全屏进出都重排一次
-  mainWindow.on('enter-full-screen', () => { void stage?.setFullscreen(true); });
-  mainWindow.on('leave-full-screen', () => { void stage?.setFullscreen(false); });
-  mainWindow.on('resize', () => { void stage?.applyLayerOrder(); });
+  // 主窗口的层级：全屏进出与几何跟随**统一交给协调器**（bindMainWindowTracking）
+  /**
+   * ⚠ **这里绝不能再调 `stage.setFullscreen(...)`**。
+   *
+   * 旧写法是：
+   *   `mainWindow.on('enter-full-screen', () => void stage?.setFullscreen(true))`
+   * 而 `setFullscreen()` 内部又会调 `main.setFullScreen(on)` ——
+   * 形成 **事件 → setFullscreen → setFullScreen → 事件 …** 的回环，
+   * 期间 `this.fullscreen` 被反复改写，退全屏时状态机已经分裂，
+   * 这就是"进全屏后退不出来"的一条直接成因。
+   *
+   * 现在 `bindMainWindowTracking()` 只做"跟随重摆"，不回头改全屏状态；
+   * 全屏**只由 `StageCoordinator.setFullscreen()` 这一个入口驱动**。
+   */
+  stage?.bindMainWindowTracking();
+
+  /**
+   * **主窗口的键盘输入收口**（第三层）。
+   *
+   * 为什么在主进程听 `before-input-event` 而不是渲染层 DOM：
+   * 渲染层要处理"输入框里按 Esc 不该退全屏"这类特例，逻辑容易散；
+   * 而主进程这一层**只在渲染层没有消费时**才拿到（Electron 的顺序是
+   * 页面先处理，未 `preventDefault` 才冒泡到 here）——
+   * 所以这里接到的都是"用户确实想让播放器响应该按键"的情况。
+   */
+  mainWindow.webContents.on('before-input-event', (evt, input) => {
+    if (input.type !== 'keyDown') return;
+    if (input.alt || input.control || input.meta) return;
+    const norm = input.key === 'Esc' ? 'Escape' : input.key;
+    const interesting = ['Escape', 'f', 'F', ' ', 'm', 'M',
+      'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+    if (!interesting.includes(norm)) return;
+    /**
+     * **必须有"在播放"或"在全屏"才接管**。
+     *
+     * 主窗口里有粘贴框、搜索框与各种输入控件；`before-input-event` 在
+     * 页面之前触发，不加这道闸的话用户在输入框里打 `f` / 空格 / 方向键
+     * 就会触发全屏切换与暂停 —— 比"Esc 退不出全屏"更难用。
+     */
+    let busy = false;
+    try {
+      busy = (stage?.getFullscreenState().fullscreen ?? false)
+        || (stage?.activeKind() ?? null) !== null;
+    } catch { busy = false; }
+    if (!busy) return;
+    /**
+     * **必须吞掉按键**。`before-input-event` 处理完不回灌页面，否则页面
+     * 的 `keydown` 还会再转一次 `stage:escape` / `stage:toggleFullscreen` ——
+     * 同一个物理按键判两遍，Esc 会"退全屏 + 关播放"连做两件事。
+     * 由主进程统一处理并吞键，是这类"多层输入"唯一的正确收口。
+     */
+    evt.preventDefault();
+    try { stage?.handleKey({ key: norm, type: 'keyDown' }); } catch { /* */ }
+  });
+
   mainWindow.on('close', () => {
     stopPump();
     void stage?.dispose();
@@ -409,6 +563,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  /** 退出前把日志缓冲刷干净（此时才能接受一次同步写盘） */
+  rlog('main', '=== 退出 ===');
+  try { flushRuntimeLogSync(); } catch { /* */ }
   void mpv.dispose();
   hunCleanup();
   /**

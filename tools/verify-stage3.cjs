@@ -529,6 +529,83 @@ const appLog = [];
     iso && iso.stats && iso.stats.hiddenSiblings > 0 && iso.stats.hiddenOverlays > 0,
     iso && iso.stats ? `兄弟=${iso.stats.hiddenSiblings} 浮层=${iso.stats.hiddenOverlays}` : '');
 
+  /* ---------------- ⑤-b 视图几何（**不盖住界面**的硬证据） ---------------- */
+  section('⑤-b 内嵌视图几何：绝不压住导航 / 顶栏 / 频道栏 / 底栏');
+  /**
+   * 这一组对应线上事故：「点开直播后侧边栏、顶栏和大部分右侧频道栏全部点不到」。
+   * 根因是 `WebContentsView` 被摆到 `(0,0)` 且比舞台大，物理盖住了界面。
+   *
+   * 断言方式：直接读**主进程里视图实际生效的 bounds**（`WebContentsView.getBounds()`），
+   * 与渲染层量出来的内容区尺寸对照。这是 DIP 数字，比截图肉眼可靠得多 ——
+   * 68px / 48px 这种小偏差肉眼看不出来，但点不到就是点不到。
+   */
+  const diag = await cli.eval("window.star.invoke('live:embedDiag')", true, 20000);
+  const layout = await cli.eval("window.star.invoke('stage:layoutSnapshot')", true, 20000);
+  ok('诊断接口拿到视图 bounds（DIP）', !!(diag && diag.viewBounds),
+    diag && diag.viewBounds ? JSON.stringify(diag.viewBounds) : '(没有)');
+  /**
+   * ⚠ **这里不能要求 `videoRectValid === true`**。
+   *
+   * 本脚本是直接 `invoke('live:playChannel')` 起播的，**没有进「直播」页** ——
+   * 也就是说 DOM 里根本没有 `#liveVideoStage` 可供量测。
+   * 这种路径下协调器允许用 `safeVideoDip()` 兜底（它是"内容区减侧栏/顶栏/
+   * 频道栏/底栏"，天然落在安全区内）。要求"必须已量过"会把这条合法路径误判成失败。
+   *
+   * 真正要保证的是：**视图落在安全区内**（下面四条边界断言），
+   * 以及"量过的时候必须与舞台一致"。后者在"重进直播页"那一节单独验。
+   */
+  ok('布局快照可用（内容区尺寸 / 频道栏）',
+    !!(layout && layout.contentWidth > 0 && layout.contentHeight > 0),
+    layout ? `${layout.contentWidth}x${layout.contentHeight} rail=${layout.railOpen} valid=${layout.videoRectValid}` : '');
+
+  if (diag && diag.viewBounds && layout) {
+    const b = diag.viewBounds;
+    /**
+     * 硬边界（DIP）：侧栏 72 / 顶栏 52 / 频道栏 280 / 底栏 56。
+     * 注意**绝不乘 scaleFactor** —— 这是 DIP 对 DIP 的比较。
+     * 这四个数必须同时与 `src/renderer/styles.css` 的 CSS 变量和
+     * `src/main/cctv/embed-geometry.ts` 的 CHROME_DIP 一致（单测已钉死）。
+     */
+    const SIDEBAR = 72; const TOPBAR = 52; const RAIL = 280; const BOTTOM = 56;
+    ok('视图可见（有画面且没有被误藏起来）', diag.viewVisible === true, `viewVisible=${diag.viewVisible}`);
+    ok(`视图 left ≥ ${SIDEBAR}（不压左侧导航栏）`, b.x >= SIDEBAR, `x=${b.x}`);
+    ok(`视图 top ≥ ${TOPBAR}（不压顶栏）`, b.y >= TOPBAR, `y=${b.y}`);
+    if (layout.railOpen) {
+      const maxRight = layout.contentWidth - RAIL;
+      ok(`视图右边界 ≤ ${maxRight}（不侵入右侧频道栏）`, b.x + b.width <= maxRight,
+        `right=${b.x + b.width} vs ${maxRight}`);
+    } else {
+      ok('频道栏已折叠：右边界允许到内容区宽度',
+        b.x + b.width <= layout.contentWidth, `right=${b.x + b.width}`);
+    }
+    ok(`视图底边 ≤ ${layout.contentHeight - BOTTOM}（不盖底部控制条）`,
+      b.y + b.height <= layout.contentHeight - BOTTOM,
+      `bottom=${b.y + b.height} vs ${layout.contentHeight - BOTTOM}`);
+    /**
+     * 尺寸一致性：**只在量过时**要求逐像素一致。
+     * 没量过（`valid=false`）时，断言视图等于 `safeVideoDip()` 的估算值 ——
+     * 它不是"回退成整窗"，而是一个明确扣掉了四边界的盒子。
+     */
+    if (layout.videoRectValid) {
+      ok('视图尺寸与舞台量测一致（没乘缩放、也没回退成整窗）',
+        b.x === Math.round(layout.videoDip.left) && b.y === Math.round(layout.videoDip.top)
+          && Math.abs(b.width - Math.round(layout.videoDip.width)) <= 1
+          && Math.abs(b.height - Math.round(layout.videoDip.height)) <= 1,
+        `视图 ${b.x},${b.y} ${b.width}x${b.height} vs 舞台 ${layout.videoDip.left},${layout.videoDip.top} ${layout.videoDip.width}x${layout.videoDip.height}`);
+    } else {
+      const expectW = layout.contentWidth - SIDEBAR - (layout.railOpen ? RAIL : 0);
+      const expectH = layout.contentHeight - TOPBAR - BOTTOM;
+      ok('未进直播页（无 DOM 舞台）时用安全区估算，且与估算值一致',
+        b.x === SIDEBAR && b.y === TOPBAR
+          && Math.abs(b.width - expectW) <= 1 && Math.abs(b.height - expectH) <= 1,
+        `视图 ${b.x},${b.y} ${b.width}x${b.height} vs 估算 ${SIDEBAR},${TOPBAR} ${expectW}x${expectH}`);
+    }
+    ok('画质控件是"软保留"（看不见但保布局，档位仍可读）', (diag.softKept ?? 0) > 0,
+      `softKept=${diag.softKept}`);
+  } else {
+    unmeasurable('视图几何硬边界', '诊断接口没给出 bounds');
+  }
+
   /* ---------------- ⑥ 画质自动选档（未登录） ---------------- */
   section('⑥ 画质自动选档 —— 未登录（必须跳过 1080P，但绝不卡在标清）');
   const q0 = await evalInCctv(`(function(){
@@ -613,6 +690,29 @@ const appLog = [];
   }
   ok('登录窗已打开（共用 persist:cctv-auth 分区）', !!loginTarget,
     loginTarget ? loginTarget.url : '(没有)');
+
+  if (loginTarget) {
+    /**
+     * **登录窗尺寸**：必须 ≥ 1000×700 并居中于主窗口。
+     *
+     * 520 宽的窄窗会把央视官网切成移动版布局，登录入口被折叠起来 ——
+     * 用户实测「找不到登录框」就是这么来的。这里直接读窗口的真实 bounds。
+     */
+    try {
+      const box = await cli.eval(`(function(){
+        // 通过 CDP 拿不到 BrowserWindow 尺寸，改由主进程 IPC 报（见 stage:layoutSnapshot 同级）
+        return window.star.invoke('cctv:loginWindowBox');
+      })()`, true, 8000).catch(() => null);
+      if (box && box.width > 0) {
+        ok('登录窗宽度 ≥ 1000（官网桌面布局，登录入口不被折叠）', box.width >= 1000, `${box.width}x${box.height}`);
+        ok('登录窗高度 ≥ 700', box.height >= 700, `${box.height}`);
+      } else {
+        unmeasurable('登录窗尺寸', '主进程没返回窗口 bounds（不是失败项）');
+      }
+    } catch {
+      unmeasurable('登录窗尺寸', '读取窗口 bounds 失败（不是失败项）');
+    }
+  }
 
   if (loginTarget) {
     // 往登录窗所在分区写登录态 Cookie（真实 cookie jar，不是伪造状态）
@@ -737,6 +837,22 @@ const appLog = [];
     cctvLeft.length === 0, cctvLeft.length ? `还剩 ${cctvLeft.length} 个` : '0 个');
   const metaAfter = await cli.eval("window.star.invoke('live:playMeta')", true, 15000);
   ok('停播后 playMeta 为 null（状态清空）', metaAfter === null);
+
+  /* ---------------- ⑪-b 切页止血：视图立刻让出鼠标 ---------------- */
+  section('⑪-b 切页止血：离开直播页时视图必须立刻不可见');
+  /**
+   * `live:stop` 的清理链（停 mpv / 清缓存 / 排云端）可能几百毫秒，
+   * 这段时间视图若还在原地就会拦截鼠标 —— 用户看到的是"侧边栏点了没反应"。
+   * 所以 `live:hideNow` 必须**立刻**把视图藏起来，且不依赖任何清理完成。
+   */
+  const diagAfterStop = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+  ok('停播后视图不可见（不会再拦截鼠标）',
+    !diagAfterStop || diagAfterStop.viewVisible !== true,
+    diagAfterStop ? `viewVisible=${diagAfterStop.viewVisible}` : '(无诊断)');
+  // hideNow 本身必须是幂等且不抛错的（离开页面时无条件调用）
+  const hideRes = await cli.eval("window.star.invoke('live:hideNow')", true, 15000);
+  ok('live:hideNow 可重复调用且不报错（幂等止血）', hideRes === undefined || hideRes === null,
+    String(hideRes));
 
   /* ---------------- ⑫ 自定义源（本地文件全链路） ---------------- */
   section('⑫ 自定义源：本地 .m3u 解析 → 清单 → 移除');

@@ -196,8 +196,20 @@ function entryOf(f) {
 function startApi(cdnPort) {
   const srv = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
-    const p = u.pathname;
+    /**
+     * **剥掉 `/1/clouddrive` 前缀再匹配**。
+     *
+     * 真实夸克的 drive-pc 接口全部挂在 `/1/clouddrive/` 之下
+     * （`/1/clouddrive/account/info`、`/1/clouddrive/file/sort` …）。
+     * 生产代码已经统一带上前缀，所以 mock 侧要"按裸路径匹配"，
+     * 否则所有断言都会因为路径对不上而假红/假绿 ——
+     * 这层归一化让 mock 既接受带前缀（生产形态）也接受裸路径（老用例）。
+     */
+    const raw = u.pathname;
+    const p = raw.startsWith('/1/clouddrive/') ? raw.slice('/1/clouddrive'.length) : raw;
+    /** 命中计数按"归一化后的裸路径"记，断言里引用的也是裸路径 */
     api.hits.set(p, (api.hits.get(p) || 0) + 1);
+    if (p !== raw) api.hits.set(raw, (api.hits.get(raw) || 0) + 1);
 
     // ---- 账号信息（登录态校验；auth.ts 的 verify 就打这里）----
     if (p === '/account/info') {
@@ -211,6 +223,20 @@ function startApi(cdnPort) {
           nickname: '星幕测试账号', member_type: '1',
           used_size: 3 * 1024 * 1024 * 1024, total_size: 10 * 1024 * 1024 * 1024,
           member_id: 'mock-member-1',
+        },
+      });
+    }
+
+    // ---- 会员与容量（独立接口，与 account/info 分离）----
+    if (p === '/member') {
+      const cookie = String(req.headers.cookie || '');
+      if (!/(^|;\s*)__pus=/.test(cookie)) return json(res, { code: 31001, message: 'not login' });
+      return json(res, {
+        code: 0,
+        data: {
+          member_type: '1',
+          use_capacity: 3 * 1024 * 1024 * 1024,
+          total_capacity: 10 * 1024 * 1024 * 1024,
         },
       });
     }
@@ -680,14 +706,24 @@ let appProc = null;
   section('④ 粘贴分享链接 → 不弹确认框 → 只转存 1 集 → 真 mpv 出画');
 
   // 打开夸克页（真实点击左侧栏图标）
-  await cli.eval(`(() => {
-    const els = Array.from(document.querySelectorAll('.nav-item'));
-    const el = els.find((e) => (e.textContent || '').includes('夸克'));
+  /**
+   * 侧栏标签现在是「网盘」（不再是「夸克」）——
+   * 这里按 `data-nav` 定位，标签怎么改都不影响脚本，
+   * 并且**把点击结果断言出来**，避免找不到元素时静默继续。
+   */
+  const clickedNav = await cli.eval(`(() => {
+    const el = document.querySelector('.nav-item[data-nav="quark"]')
+      || Array.from(document.querySelectorAll('.nav-item')).find((e) => /网盘|夸克/.test(e.textContent || ''));
     if (el) el.click();
     return !!el;
   })()`);
   await sleep(1500);
-  const onQuarkPage = await cli.eval("!!document.querySelector('.card')");
+  ok('左栏「网盘」入口可点', clickedNav);
+  /**
+   * 已登录态落点用 `data-role="quark-panel"` 检测：
+   * 夸克页现在是「单行状态栏 + 文件列表」，旧的 `.card` 容器已经不在了。
+   */
+  const onQuarkPage = await cli.eval("!!document.querySelector('[data-role=quark-panel]')");
   ok('夸克页已打开（已登录态：粘贴框 + 账号概览）', onQuarkPage);
 
   const shareText = '我用夸克网盘给你分享了「星幕测试剧 全12集」，点击链接或复制整段内容，打开「夸克APP」即可获取。\n'

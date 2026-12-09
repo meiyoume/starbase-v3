@@ -19,7 +19,8 @@ describe('IPC 契约', () => {
   });
 
   it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:/live:/cctv:）', () => {
-    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv):[a-zA-Z]+$/.test(c));
+    /** 通道名的字母段允许带数字（如 `stage:win32Snapshot`） */
+    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv):[a-zA-Z0-9]+$/.test(c));
     expect(bad).toEqual([]);
   });
 
@@ -69,7 +70,13 @@ describe('IPC 契约', () => {
   it('HUD 收到全部事件（状态/全屏/显隐/菜单/快照），不是只有主窗口收', () => {
     const hudPreload = readFileSync(join(ROOT, 'src', 'preload', 'hud-preload.ts'), 'utf8');
     for (const evt of IPC_EVENTS) {
-      if (evt === 'evt:error') continue; // HUD 不弹错误 toast
+      /**
+       * 两条**只给主窗口**的事件，HUD 不收：
+       *  · `evt:error` —— HUD 不弹错误 toast（它是透明浮层，弹了就糊在画面上）；
+       *  · `evt:closePlayback` —— 窗口态 Esc 请求关闭播放，只有主窗口有
+       *    "回文件列表"的界面状态要复位（HUD 那时本就不可见）。
+       */
+      if (evt === 'evt:error' || evt === 'evt:closePlayback') continue;
       expect(hudPreload).toContain(`'${evt}'`);
     }
     // 主进程推事件必须同时发给主窗口与 HUD
@@ -109,7 +116,8 @@ describe('IPC 契约', () => {
   it('主窗口控制条有倍速/画质/音轨/字幕四个入口，且都走 ui:openHudMenu', () => {
     const src = readFileSync(join(ROOT, 'src', 'renderer', 'app', 'PlayerStage.tsx'), 'utf8');
     for (const kind of ['speed', 'quality', 'audio', 'subtitle']) {
-      expect(src).toContain(`bridgeOpenMenu('${kind}')`);
+      // 入口按钮必须存在（openMenu('xxx') 或历史写法 bridgeOpenMenu('xxx')）
+      expect(new RegExp(`(?:openMenu|bridgeOpenMenu)\\('${kind}'\\)`).test(src)).toBe(true);
     }
     expect(src).toMatch(/invoke\('ui:openHudMenu'/);
   });
@@ -134,7 +142,7 @@ describe('IPC 契约', () => {
     expect(at).toBeGreaterThan(-1);
     const end = src.indexOf('];', at);
     const block = src.slice(at, end);
-    const inlined = [...block.matchAll(/'([a-z]+:[a-zA-Z]+)'/g)].map((m) => m[1] as string);
+    const inlined = [...block.matchAll(/'([a-z]+:[a-zA-Z0-9]+)'/g)].map((m) => m[1] as string);
     expect(inlined.length).toBeGreaterThan(0);
     expect(new Set(inlined).size).toBe(inlined.length);
     // 双向比对：白名单不能多、不能少
@@ -175,7 +183,8 @@ describe('IPC 契约', () => {
     const body = src.slice(at, at + 1600);
     expect(body).toMatch(/type !== 'keyDown'/);
     expect(body).toMatch(/k === 'Escape'/);
-    expect(body).toMatch(/setFullscreen\(false\)/);
+    /** Esc 的具体语义收在 `actEscape()` 里（两段语义 + 跨层去重），这里只验委托 */
+    expect(body).toMatch(/actEscape\(\)/);
   });
 
   it('main.ts 把 EmbedEngine 注入 StageCoordinator，并把 keys 转给 handleKey', () => {

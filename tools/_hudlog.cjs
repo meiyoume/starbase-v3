@@ -1,0 +1,11 @@
+const fs = require('fs');
+const p = 'C:/Users/meiyou/AppData/Roaming/starbase-v3/logs/runtime.log';
+const raw = fs.readFileSync(p, 'utf8').split(/\r?\n/).filter((l) => /^\d{4}-/.test(l));
+const idx = [];
+raw.forEach((l, i) => { if (l.includes('=== 退出 ===')) idx.push(i); });
+console.log('sessions:', idx.length, 'lines:', raw.length);
+const tail = raw.slice(idx.length ? idx[idx.length - 1] + 1 : 0);
+console.log('tail lines:', tail.length);
+const keep = tail.filter((l) => /hud|HUD|全屏|showHud|双击|dblclick|单击|menu/i.test(l));
+console.log('matched:', keep.length);
+console.log(keep.slice(-60).join('\n'));

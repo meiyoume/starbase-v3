@@ -28,14 +28,26 @@ import {
   OFFLINE_ENV_KEY,
   QUARK_CACHE_DIR_NAME,
 } from '../../shared/constants';
-import { QuarkApi, friendlyRateLimit, type QuarkEndpoint } from './api';
-import { QuarkAuth } from './auth';
+import { QuarkApi, friendlyRateLimit, QUARK_PC_CLIENT_UA,
+  type QuarkEndpoint, type QuarkDirectLink } from './api';
+import { QuarkAuth, QUARK_PARTITION, buildCookieHeader } from './auth';
 import { CloudCleaner } from './cloud-cleaner';
 import { resolveShare, pickFidsToSave } from './share-resolver';
 import { parseShareText } from './share-parser';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
 import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
+import { QUARK_DIR_CACHE_MS, QUARK_DOWNLOAD_LIMIT_HINT_BYTES } from '../../shared/constants';
+
+/**
+ * 面包屑：根目录 + 当前目录两段。
+ * 真实实现需要路径栈；界面主要就「进目录 / 返回上一级」两个动作。
+ */
+function crumbsOf(fid: string): { fid: string; name: string }[] {
+  return (fid && fid !== '0')
+    ? [{ fid: '0', name: '我的网盘' }, { fid, name: '当前目录' }]
+    : [{ fid: '0', name: '我的网盘' }];
+}
 
 export interface QuarkServiceOptions {
   readonly userDataDir: string;
@@ -114,6 +126,24 @@ export class QuarkService {
    * 少这一跳就少 1.5 秒。目录被用户手动删掉时，转存会失败 → 这里清掉缓存重试一次。
    */
   private cacheDirFid: string | null = null;
+
+  /**
+   * **目录列表内存热缓存**（fid → {entries, at}）。
+   *
+   * 真机：点文件夹 → 1.5s 同域间隔 + 网络 → 才出列表；返回上一级又是 1.5s。
+   * 用户感受就是"点什么都顿一下"。30 秒内复用，来回切目录瞬间完成。
+   * 「刷新」按钮走 `list(fid, {force:true})` 跳过缓存。
+   */
+  private dirCache = new Map<string, { at: number; entries: QuarkEntry[] }>();
+
+  /**
+   * **`file/download` 的 23018 记忆**。
+   *
+   * 真机实测：> 100MB 的视频上 `file/download` 必然回
+   * `23018 download file size limit`，而每次要白等 600~900ms 才降级。
+   * 命中一次之后，本会话后续大文件直接走 `file/v2/play`。
+   */
+  private downloadSizeLimitHit = false;
   /**
    * **直链缓存（fid → 当前有效 URL）**。
    *
@@ -154,6 +184,31 @@ export class QuarkService {
         // 用 api 打一次账号信息接口（这是"先验证再保存"的落地）
         return this.api.fetchAccountStatus({ cookie, userAgent: ua });
       },
+      /**
+       * **第二层持久化兜底**：从 `persist:quark-auth` 分区回读 Cookie。
+       *
+       * 加密凭证文件是"我们自己写的"，分区 Cookie 是 Chromium 自己维护的 ——
+       * 两套独立落盘路径。只要有一套活着，用户就不该被迫重新扫码。
+       * 注意这里只在**主进程**可用（要 electron 的 session 模块），
+       * 所以用惰性 require，避免单测环境（无 electron）导入即崩。
+       */
+      readPartitionCookies: async () => {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const { session } = require('electron') as typeof import('electron');
+          const ses = session.fromPartition(QUARK_PARTITION);
+          const list = await ses.cookies.get({ domain: 'quark.cn' });
+          /**
+           * **必须走同一套去重**（`buildCookieHeader`）：
+           * 这里同样会捞出多个子域下的同名 Cookie，
+           * 脏拼接会让后续所有接口 400（详见 auth.ts 里那段说明）。
+           */
+          return buildCookieHeader(list);
+        } catch (e) {
+          this.log('[quark] 分区 Cookie 回读异常：' + (e instanceof Error ? e.message : String(e)));
+          return '';
+        }
+      },
       log: this.log,
       ...(opts.loginUrl ? { loginUrl: opts.loginUrl } : {}),
     });
@@ -163,6 +218,18 @@ export class QuarkService {
       ...(opts.endpoint ? { endpoint: opts.endpoint } : {}),
       log: this.log,
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
+      /**
+       * **`Set-Cookie` 回写落盘**。
+       *
+       * `drive-pc` 会通过 `Set-Cookie` 刷新 `__puus`（直链签名强依赖）。
+       * 只更新内存不落盘的话，下次重启又拿回旧值；
+       * 只落盘不更新内存的话，本次会话的后续请求还是旧值 —— 两边都要。
+       * `persist()` 内部会同时改内存与加密文件。
+       */
+      onCookieRefresh: (cookie: string) => {
+        const cur = this.auth.current();
+        this.auth.persist(cookie, cur?.userAgent ?? '');
+      },
     });
 
     this.proxy = new StreamProxy({
@@ -184,9 +251,26 @@ export class QuarkService {
      启动 / 关闭
      ============================================================ */
 
-  /** 启动：加载凭证 + 清扫本地残留 + 静默清理云端残留 + 起流代理 */
+  /** 启动：加载凭证（含分区兜底）+ 清扫本地残留 + 静默清理云端残留 + 起流代理 */
   async start(): Promise<void> {
-    this.auth.loadSaved();
+    /**
+     * **凭证恢复的完整顺序（这就是"退出重开还能记住登录"的落实）**：
+     *   ① 读加密凭证文件（`userData/quark-credentials.enc`）；
+     *   ② 读不到 → 去 `persist:quark-auth` 分区回读 Cookie 并重新加密落盘；
+     *   ③ 两处都没有 → 确实没登录过。
+     *
+     * 旧版只有 ①，而且 `loadSaved()` 失败时会**删掉**凭证文件 ——
+     * 一次解密失败就永久把登录态丢了，用户只能重扫。
+     */
+    const fromFile = this.auth.loadSaved();
+    if (!fromFile) {
+      const restored = await this.auth.restoreFromPartition();
+      this.log(`[quark] 启动凭证恢复：文件=${fromFile ? 'Y' : 'n'} 分区=${restored ? 'Y' : 'n'}`
+        + ` → ${this.auth.hasCreds() ? '已登录' : '未登录'}`);
+    } else {
+      this.log('[quark] 启动凭证恢复：已从加密文件加载');
+    }
+
     const s = this.auth.current();
     if (s) this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
 
@@ -237,7 +321,40 @@ export class QuarkService {
       return await this.auth.status();
     }
     this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
-    return await this.auth.status();
+    const st = await this.auth.status();
+    /**
+     * **补一次 member 接口拿 VIP 与容量**。
+     *
+     * account/info 只回答"这是谁"，容量与会员身份在独立接口里。
+     * 拿不到不影响登录结论（宁可用"—"显示未知容量，也不能因为
+     * 一个附属接口失败就让用户以为掉登录了）。
+     */
+    if (st.loggedIn && (st.usedBytes < 0 || st.totalBytes < 0 || !st.vip)) {
+      try {
+        const m = await this.api.fetchMember();
+        if (m) {
+          /**
+           * **member 成功就等于"状态已确认"，必须清掉 `stale`**。
+           *
+           * 用户实测：状态栏已经显示 `VIP · 447 GB / 6.0 TB`，
+           * 旁边却还挂着「状态刷新中」—— 因为 `stale` 是 `account/info`
+           * 那一次失败留下的，member 拿回真数据后没人清它。
+           * 判据：只要有**任一**远端接口给出了有效数据，就不是"刷新中"。
+           */
+          const { stale: _drop, reason: _drop2, ...rest } = st;
+          void _drop; void _drop2;
+          return {
+            ...rest,
+            vip: st.vip || m.vip,
+            usedBytes: m.usedBytes >= 0 ? m.usedBytes : st.usedBytes,
+            totalBytes: m.totalBytes >= 0 ? m.totalBytes : st.totalBytes,
+            stale: false,
+            reason: '',
+          };
+        }
+      } catch { /* 附属接口失败不影响登录结论 */ }
+    }
+    return st;
   }
 
   async logout(): Promise<void> {
@@ -251,16 +368,32 @@ export class QuarkService {
      浏览
      ============================================================ */
 
-  async list(fid: string): Promise<Result<QuarkListing>> {
+  async list(fid: string, opts: { force?: boolean } = {}): Promise<Result<QuarkListing>> {
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const key = fid || '0';
+    /** 30 秒内复用（「刷新」按钮传 force 跳过） */
+    if (!opts.force) {
+      const hit = this.dirCache.get(key);
+      if (hit && Date.now() - hit.at < QUARK_DIR_CACHE_MS) {
+        return ok({ fid: key, crumbs: crumbsOf(key), entries: hit.entries });
+      }
+    }
     const r = await this.api.listDir(fid);
     if (!r.ok) return r;
-    // 面包屑：根目录按下标组装（真实实现需要路径栈；这里做成"回到根 + 当前"两段，
-    // 因为界面主要是"进目录 / 返回上一级"两个动作）
-    const crumbs = (fid && fid !== '0')
-      ? [{ fid: '0', name: '我的网盘' }, { fid, name: '当前目录' }]
-      : [{ fid: '0', name: '我的网盘' }];
-    return ok({ fid: fid || '0', crumbs, entries: r.data });
+    this.dirCache.set(key, { at: Date.now(), entries: r.data });
+    return ok({ fid: key, crumbs: crumbsOf(key), entries: r.data });
+  }
+
+  /** 某个目录的缓存是否还在（诊断/单测用） */
+  hasCachedDir(fid: string): boolean {
+    const hit = this.dirCache.get(fid || '0');
+    return !!hit && Date.now() - hit.at < QUARK_DIR_CACHE_MS;
+  }
+
+  /** 清目录缓存（登录态变化 / 转存后目录变了 时必须调，否则会读到旧列表） */
+  invalidateDirCache(fid?: string): void {
+    if (fid === undefined) this.dirCache.clear();
+    else this.dirCache.delete(fid || '0');
   }
 
   async search(kw: string): Promise<Result<QuarkEntry[]>> {
@@ -334,30 +467,125 @@ export class QuarkService {
   /** 播放自己网盘里的一个文件（不涉及分享/转存） */
   async playOwnFile(fid: string): Promise<Result<SharePlayResult>> {
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
-    const dl = await this.api.getDownloadUrl(fid);
-    if (!dl.ok) return dl;
-    this.directUrls.set(fid, dl.data.url);
-    const fileName = dl.data.fileName || 'video.mp4';
+    const got = await this.resolveStreamFor(fid);
+    if (!got.ok) return got;
+    const dl = got.data;
+    /**
+     * **降级路径（`v2/play`）拿的是 CDN 直连地址，没有本地滚动缓存**。
+     * 这时把 URL 直接交给播放器，不建流会话 —— 建了也没人往上游取数。
+     */
+    if (dl.viaPlayApi) {
+      const fileName = dl.link.fileName || 'video.mp4';
+      const qualities = buildQualities(dl.link.transcode);
+      this.current = {
+        pwdId: '', index: 0, cloudFid: fid, title: fileName,
+        episodes: [], streamToken: '', directUrl: dl.link.url, originKey: 'own:' + fid,
+        qualities, selectedQuality: 'original',
+        transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
+      };
+      return ok({
+        ok: true, index: 0, total: 1, title: fileName,
+        episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
+        streamUrl: dl.link.url,
+        qualities,
+      });
+    }
+    this.directUrls.set(fid, dl.link.url);
+    const fileName = dl.link.fileName || 'video.mp4';
     const { url, token } = this.proxy.createSession({
       fid,
       fileName,
-      totalBytes: dl.data.sizeBytes,
+      totalBytes: dl.link.sizeBytes,
       cacheDir: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
     });
-    const qualities = buildQualities(dl.data.transcode);
+    const qualities = buildQualities(dl.link.transcode);
     this.current = {
       pwdId: '', index: 0, cloudFid: fid, title: fileName,
-      episodes: [], streamToken: token, directUrl: dl.data.url, originKey: 'own:' + fid,
+      episodes: [], streamToken: token, directUrl: dl.link.url, originKey: 'own:' + fid,
       qualities, selectedQuality: 'original',
-      transcodeUrls: new Map(dl.data.transcode.map((t) => [t.id, t.url])),
+      transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
     };
     return ok({
       ok: true, index: 0, total: 1, title: fileName,
-      episodes: [{ fid, name: fileName, sizeBytes: dl.data.sizeBytes, episode: 0 }],
+      episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
       streamUrl: url,
       qualities,
     });
+  }
+
+  /**
+   * **取可播放直链：`file/download` 优先，失败则无感降级到 `file/v2/play`。**
+   *
+   * 真机根因：`file/download` 对部分文件回
+   * `{"code":23018,"message":"download file size limit"}` —— 那是**下载通道**
+   * 的大小限制（桌面下载器口径），跟"播放"无关。夸克网页播放器自己走
+   * `file/v2/play`，没有这条限制，并直接回一组带签名的多档直播放流。
+   *
+   * 降级条件严格限定（绝不把频控也当成"可以降级"）：
+   *   · `RATE_LIMIT`（429/418/50003）→ **原样返回，不降级**，守住防风控红线；
+   *   · `AUTH` → 原样返回，降级也过不了鉴权；
+   *   · 其它（业务码 23018 之类的 NETWORK，或拿到了空地址）→ 试 `v2/play`。
+   */
+  private async resolveStreamFor(
+    fid: string,
+  ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {
+    /**
+     * **命中过 23018 就直接走播放接口，不再白等一次必败请求**。
+     *
+     * 真机账单：点 `02.mp4`（964MB）→ `06:02:13.764` 点击 → `06:02:14.625`
+     * 会话就绪，**861ms** 全花在「`file/download` 撞 23018 → 降级 `v2/play`」上。
+     * 大文件（> 100MB）在这台账号上必然触发，一次就够记忆了。
+     */
+    if (this.downloadSizeLimitHit) {
+      this.log('[quark] 本会话已确认大文件走不了 file/download，直接请求 v2/play（省一次必败）');
+      const direct = await this.api.getPlayUrl(fid);
+      if (direct.ok) {
+        return ok({ link: direct.data, viaPlayApi: true });
+      }
+      /** 记忆不等于必然成功：v2/play 也失败时回退完整链路再试一次 */
+      this.log('[quark] 直连 v2/play 失败，回退完整链路：' + direct.error.message);
+    }
+    const dl = await this.api.getDownloadUrl(fid);
+    if (dl.ok) {
+      return ok({ link: dl.data, viaPlayApi: false });
+    }
+    /**
+     * **记住「23018 = 下载通道大小限制」这一次**（业务码在 message 里）。
+     * 只记这一种：频控（RATE_LIMIT）与登录（AUTH）不能靠换接口绕过，
+     * 也不该被当成"以后都跳过下载接口"的理由。
+     */
+    if (/23018|file size limit|下载.*大小|size limit/i.test(dl.error.message)) {
+      if (!this.downloadSizeLimitHit) {
+        this.downloadSizeLimitHit = true;
+        this.log('[quark] 记住：23018（下载通道大小限制）→ 本会话后续大文件直接走 v2/play');
+      }
+    }    /** 频控/登录问题不能靠换接口绕过（换了也是同样的风控口径） */
+    if (dl.error.code === 'RATE_LIMIT' || dl.error.code === 'AUTH') return dl;
+
+    this.log('[quark] file/download 不可用，自动降级到官方播放接口 file/v2/play：'
+      + dl.error.message);
+    const pl = await this.api.getPlayUrl(fid);
+    if (!pl.ok) {
+      /**
+       * **两条路都失败：两条原因都要进日志、也都要说给用户。**
+       *
+       * 旧实现直接 `return dl`，于是界面上永远只看到 `file/download` 那句
+       * 400 —— 真正的拦路石（`v2/play` 解析不出流）被彻底掩盖，
+       * 用户和我都只能对着同一条旧错误猜。
+       *
+       * 提示口径：
+       *  · `v2/play` 拿到 200 但没有流 → 「播放接口没有返回可用的视频流」，
+       *    这才是可执行的线索（该文件可能被转码中 / 受限）；
+       *  · `v2/play` 明确失败（HTTP/业务码）→ 把它的 message 给出来。
+       */
+      this.log(`[quark] 两路都失败 · file/download=${dl.error.message}`
+        + ` · file/v2/play=${pl.error.message}`
+        + (pl.error.detail ? `（${pl.error.detail}）` : ''));
+      return fail(appError('NETWORK', `这条视频打不开：${pl.error.message}`, pl.error.detail));
+    }
+    this.log('[quark] 已切到官方播放流（无本地滚动缓存）：' + pl.data.url.slice(0, 80));
+    return ok({ link: pl.data, viaPlayApi: true });
   }
 
   /** 核心：给定已解析结果 + 集下标，走完"转存/复用 → 直链 → 流代理" */
@@ -438,10 +666,10 @@ export class QuarkService {
     }
     if (stale()) return STALE();
 
-    // ---- ④ 直链 ----
-    const dl = await this.api.getDownloadUrl(cloudFid);
+    // ---- ④ 直链（失败则无感降级到 file/v2/play）----
+    const dl = await this.resolveStreamFor(cloudFid);
     if (!dl.ok) return dl;
-    this.directUrls.set(cloudFid, dl.data.url);   // 续签/重试时按 fid 命中
+    this.directUrls.set(cloudFid, dl.data.link.url);   // 续签/重试时按 fid 命中
     if (stale()) return STALE();
 
     // ---- ⑤ 上一集入清理队列（切集时）----
@@ -463,29 +691,42 @@ export class QuarkService {
     if (prev) {
       try { await this.proxy.destroySession(prev.streamToken); } catch { /* */ }
     }
-    const fileName = ep.name || dl.data.fileName || 'video.mp4';
-    const { url, token } = this.proxy.createSession({
-      fid: cloudFid,
-      fileName,
-      totalBytes: dl.data.sizeBytes,
-      cacheDir: this.cacheRoot,
-      maxCacheBytes: this.maxCacheBytes,
-    });
+    const fileName = ep.name || dl.data.link.fileName || 'video.mp4';
+    /**
+     * **降级路径**（`v2/play`）拿的是 CDN 直连地址 —— 不建流会话，
+     * 直接把 URL 交给播放器。转存出来的云端文件仍记账、仍会被清理。
+     * 正常路径照旧建会话（本地滚动缓存 + 403 自动续签都在这里面）。
+     */
+    let streamUrl: string;
+    let token = '';
+    if (dl.data.viaPlayApi) {
+      streamUrl = dl.data.link.url;
+    } else {
+      const sess = this.proxy.createSession({
+        fid: cloudFid,
+        fileName,
+        totalBytes: dl.data.link.sizeBytes,
+        cacheDir: this.cacheRoot,
+        maxCacheBytes: this.maxCacheBytes,
+      });
+      streamUrl = sess.url;
+      token = sess.token;
+    }
 
-    const qualities = buildQualities(dl.data.transcode);
+    const qualities = buildQualities(dl.data.link.transcode);
     this.current = {
       pwdId: lr.pwdId, index: i, cloudFid,
       title: res.title, episodes: res.episodes,
-      streamToken: token, directUrl: dl.data.url, originKey,
+      streamToken: token, directUrl: dl.data.link.url, originKey,
       qualities, selectedQuality: 'original',
-      transcodeUrls: new Map(dl.data.transcode.map((t) => [t.id, t.url])),
+      transcodeUrls: new Map(dl.data.link.transcode.map((t) => [t.id, t.url])),
     };
 
     // 外挂字幕：下载到会话临时目录（由上层调 mpv.addSubtitle）
     return ok({
       ok: true, index: i, total: res.episodes.length, title: res.title,
       episodes: res.episodes,
-      streamUrl: url,
+      streamUrl,
       qualities,
     });
   }
@@ -589,10 +830,22 @@ export class QuarkService {
     try {
       const res = await fetch(url, {
         method: 'GET',
+        /**
+         * **CDN 也要"整套同源头"，且 UA 必须是取直链时用的那个客户端 UA。**
+         *
+         * 夸克直链的签名把 **UA + Referer + Cookie** 都算进去：
+         * `file/download` 是用 `quark-cloud-drive/…` 客户端 UA 签发的，
+         * 拉流时换成浏览器 UA 就会被判"不是同一个客户端"→ 403 / 断流。
+         * 所以这里**不能**用 `s.userAgent`（那是我方登录时记录的浏览器 UA），
+         * 必须用与签发时完全相同的 `QUARK_PC_CLIENT_UA`。
+         */
         headers: {
           Cookie: s.cookie,
-          'User-Agent': s.userAgent,
+          'User-Agent': QUARK_PC_CLIENT_UA,
           Referer: 'https://pan.quark.cn/',
+          Origin: 'https://pan.quark.cn',
+          Accept: '*/*',
+          'Accept-Encoding': 'identity',
           Range: `bytes=${a.start}-${a.end - 1}`,
         },
         signal: a.signal,
@@ -614,7 +867,11 @@ export class QuarkService {
 
   /** 直链续签（CDN 401/403 时流代理会调一次） */
   private async refreshDirectUrl(fid: string): Promise<string | null> {
-    const r = await this.api.getDownloadUrl(fid);
+    /**
+     * 续签也走 `resolveStreamFor`：下载通道可能在这一刻才开始拒绝
+     * （23018 是"大小限制"，与播放位置无关），这时续签同样要能降级。
+     */
+    const r = await this.resolveStreamFor(fid);
     if (!r.ok) {
       this.log('[quark] 直链续签失败：' + r.error.message);
       return null;
@@ -625,12 +882,13 @@ export class QuarkService {
      * 只写 current 的话，一旦 current 恰好被摘掉（切集/停播竞态），
      * 重试就读到空 → 404 → 熔断 → 画面卡住（真机实测踩过）。
      */
-    this.directUrls.set(fid, r.data.url);
+    this.directUrls.set(fid, r.data.link.url);
     if (this.current && this.current.cloudFid === fid) {
-      this.current = { ...this.current, directUrl: r.data.url };
+      this.current = { ...this.current, directUrl: r.data.link.url };
     }
-    this.log('[quark] 直链已续签（按 fid 记住）');
-    return r.data.url;
+    this.log('[quark] 直链已续签（按 fid 记住）'
+      + (r.data.viaPlayApi ? ' · 走官方播放流' : ''));
+    return r.data.link.url;
   }
 
   /* ============================================================

@@ -25,6 +25,7 @@ import type {
   LoadOptions, LoadResult, MediaTrack, PlaybackState, TrackType, Volume,
 } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
+import { DOUBLE_CLICK_WINDOW_MS } from '../../shared/constants';
 
 /* ============================================================
    类型
@@ -52,6 +53,14 @@ export type MpvEvent =
   | { kind: 'property'; name: string; value: unknown }
   | { kind: 'playback-restart' }
   | { kind: 'file-loaded' }
+  /**
+   * **视频尺寸/宽高比重算**（切分辨率、切画面比例、起播后首次解码都会触发）。
+   *
+   * 这是"宽屏片把窗口撑爆"的关键信号：即使关掉了 `auto-window-resize`，
+   * mpv 在 reconfig 时仍可能短暂改一次窗口——我们必须在这个事件上
+   * **立刻把窗口钉回舞台矩形**，而不是等下一次渲染层上报。
+   */
+  | { kind: 'video-reconfig' }
   | { kind: 'end-file'; reason: string }
   | { kind: 'script-message'; args: string[] }
   | { kind: 'shutdown' };
@@ -243,16 +252,49 @@ export class MpvEngine {
     const workDir = this.opts.workDir ?? join(this.opts.exePath, '..');
     try { mkdirSync(workDir, { recursive: true }); } catch { /* 已存在 */ }
 
-    // ---- input.conf：把窗口上的鼠标动作发回主进程 ----
-    // 单击 = 暂停/播放，双击 = 全屏，滚轮 = 音量。
-    // `script-message` 会以 `script-message` 事件回到我们的 IPC 里。
+    // ---- input.conf：把窗口上的键鼠动作**全部**发回主进程 ----
+    /**
+     * ⚠ **`--input-default-bindings=no` + 专属 input.conf 是必须的**。
+     *
+     * 默认绑定的两个致命问题（真机实锤）：
+     *  · `ESC` 在 mpv 里会 `quit` —— 用户按 Esc 想退全屏，mpv 进程直接被杀；
+     *  · `f` / 双击走 mpv 自己的 `--fs`，那是 **mpv 的原生全屏**，
+     *    由 mpv 自己改窗口几何 —— 我们的 `StageCoordinator` 完全不知道，
+     *    于是出现"主窗说在全屏、mpv 自己也在全屏"的分裂状态，
+     *    按 Esc 退不出来（状态机里那一半根本没动）。
+     *
+     * 现在所有动作都只发 `script-message`，**由主进程统一执行**。
+     */
+    /**
+     * 双击语义：`MBTN_LEFT_DBL` 是**独立**键位，但 mpv 在双击的第一下**也会**发
+     * `MBTN_LEFT`。如果单击直接暂停，双击就变成「先暂停再进全屏」——
+     * 用户看到的是画面卡一下然后全屏，且退出全屏时又暂停一次（状态错乱）。
+     *
+     * 所以单击/双击**都只上报**，由主进程做 350ms 去抖判定（见
+     * `StageCoordinator.handleScriptMessage` 的 `sb-click` 分支）：
+     * 350ms 内没等到双击才执行暂停。
+     */
     const inputConf = [
-      'MBTN_LEFT script-message sbx-left-click',
-      'MBTN_LEFT_DBL script-message sbx-dbl-click',
-      'WHEEL_UP script-message sbx-wheel-up',
-      'WHEEL_DOWN script-message sbx-wheel-down',
+      'ESC script-message sb-escape',
+      'f script-message sb-toggle-fullscreen',
+      'F script-message sb-toggle-fullscreen',
+      'MBTN_LEFT_DBL script-message sb-dbl-click',
+      'SPACE script-message sb-toggle-pause',
+      'MBTN_LEFT script-message sb-click',
+      'm script-message sb-toggle-mute',
+      'LEFT script-message sb-seek -5',
+      'RIGHT script-message sb-seek 5',
+      'UP script-message sb-vol 5',
+      'DOWN script-message sb-vol -5',
+      'WHEEL_UP script-message sb-vol 5',
+      'WHEEL_DOWN script-message sb-vol -5',
+      'MOUSE_MOVE script-message sb-mouse-move',
     ].join('\n');
-    const inputPath = join(workDir, 'input.conf');
+    /**
+     * 文件名带随机后缀：`--no-config` 只禁用户配置目录，
+     * 同名文件在多实例/测试之间仍可能互相踩，带后缀彻底隔离。
+     */
+    const inputPath = join(workDir, `mpv-input-${randomUUID().slice(0, 8)}.conf`);
     try { writeFileSync(inputPath, inputConf, 'utf8'); } catch { /* 只读目录也别炸 */ }
 
     // ---- 命名管道 ----
@@ -270,12 +312,62 @@ export class MpvEngine {
     this.pipePath = `\\\\.\\pipe\\starbase-v3-mpv-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
     // ---- 启动参数（不传 --wid）----
+    /**
+     * **窗口几何完全由我们掌控**（真机事故：3840×1608 宽屏片起播后
+     * mpv 自己按 2.39:1 把窗口拉宽，左右直接冲出软件窗口、盖到桌面和导航栏）。
+     *
+     * 罪魁是 mpv 的两个默认行为：
+     *  · `auto-window-resize`（默认 yes）：按下一条视频的宽高比**自动改窗口尺寸**；
+     *  · `keepaspect-window`（默认 yes）：窗口必须保持视频宽高比，于是为了
+     *    2.39:1 就去加宽窗口 —— 我们在 `placeWindow` 里设的尺寸被它覆盖。
+     *
+     * 这两个必须显式关掉，否则任何几何护栏都会被 mpv 在起播后自行抹掉。
+     */
     const args = [
       '--idle=yes',
       '--no-border',
       '--no-window-dragging',
       '--no-osd-bar',
       '--osc=no',
+      /**
+       * **禁止 mpv 自主改尺寸 / 保持宽高比 / 拖拽 / 原生全屏**。
+       * 全屏只由 `StageCoordinator.setFullscreen()` 通过坐标铺满显示器控制，
+       * 绝不让 mpv 的 `--fs` 参与（否则两套全屏状态机必然分裂）。
+       */
+      '--no-auto-window-resize',
+      '--no-keepaspect-window',
+      '--fs=no',
+      '--no-input-default-bindings',
+      /**
+       * ⚠ **必须同时关掉 builtin bindings**（真机自测抓到的真凶）。
+       *
+       * mpv 的输入绑定有**两套**，彼此独立：
+       *   · `input-default-bindings`（`input.conf` 里的默认表）；
+       *   · `input-builtin-bindings`（编译进 exe 的内置绑定）。
+       *
+       * 只关前者时，`MBTN_LEFT_DBL` 上仍然同时挂着两条绑定：
+       *   `cycle fullscreen`（builtin） + `script-message sb-dbl-click`（我们）。
+       * 于是双击会：先让 **mpv 自己** `cycle fullscreen`（脱离我们的几何控制、
+       * 另一个全屏状态机），紧接着 `StageCoordinator` 再切一次 ——
+       * 两套全屏互相打架，用户看到"双击进不去 / 退不出来"。
+       *
+       * `--input-builtin-bindings` 是实测出来的证据（见
+       * `tools/_verify-mpv-dblclick-real.cjs` 的「mpv 绑定表」一节）。
+       */
+      '--no-input-builtin-bindings',
+      /**
+       * **`--input-vo-keyboard=yes` 只管键盘**。鼠标事件（`MBTN_LEFT` /
+       * `MBTN_LEFT_DBL` / `WHEEL_*`）要靠 `--input-cursor=yes`（mpv 默认就是 yes，
+       * 但显式写出来，避免将来换默认值时静默失效）。
+       */
+      '--input-vo-keyboard=yes',
+      '--input-cursor=yes',
+      /**
+       * 双击判定窗口 350ms。mpv 默认 500ms，比 Windows 系统默认（500ms）还宽，
+       * 用户手速稍快就会把两次单击当成一次双击（或反过来）。
+       * 与主进程的去抖窗口保持一致，两边口径统一。
+       */
+      '--input-doubleclick-time=' + DOUBLE_CLICK_WINDOW_MS,
       '--hwdec=auto-safe',
       '--cache=yes',
       '--demuxer-max-bytes=64MiB',
@@ -415,6 +507,14 @@ export class MpvEngine {
         void this.refreshTracks();
         this.emit({ kind: 'file-loaded' });
         return;
+      case 'video-reconfig':
+        /**
+         * 视频参数重算（分辨率 / 宽高比 / 色彩空间变化）。
+         * **必须往上抛**：协调器要在这里把 mpv 窗口重新钉回舞台矩形，
+         * 否则宽屏片会把窗口拉到自己的宽高比（真机：3840×1608 撑破窗口）。
+         */
+        this.emit({ kind: 'video-reconfig' });
+        return;
       case 'end-file':
         this.state = { ...this.state, playing: false, paused: false };
         this.emit({ kind: 'end-file', reason: String(msg.reason ?? '') });
@@ -422,6 +522,18 @@ export class MpvEngine {
       case 'client-message':
       case 'script-message': {
         const args = Array.isArray(msg.args) ? msg.args.map((x) => String(x)) : [];
+        /**
+         * **鼠标/键盘 IPC 必须留痕**（排障刚需）。
+         *
+         * 双击不生效时最需要回答的第一个问题是"mpv 到底有没有把
+         * `MBTN_LEFT_DBL` 发上来"。没有这条日志，就只能靠猜是
+         * input.conf 没加载、还是样式位吃掉了消息、还是主进程分支没匹配。
+         * `sb-mouse-move` 太频繁（每次移动都发），单独过滤掉避免刷屏。
+         */
+        const cmd = args[0] ?? '';
+        if (cmd && cmd !== 'sb-mouse-move') {
+          this.log('[mpv] script-message: ' + args.join(' '));
+        }
         this.emit({ kind: 'script-message', args });
         return;
       }
@@ -485,6 +597,37 @@ export class MpvEngine {
   private setProp(name: string, value: unknown): Promise<unknown> {
     return this.command(['set_property', name, value]);
   }
+
+  /**
+   * **真机验收专用**：读一组 mpv 属性 / 执行一条命令。
+   *
+   * 为什么开这个口子而不让验收脚本自己连 IPC：
+   * 命名管道名带随机后缀、只在主进程里存在。验收要断言的是
+   * "mpv 自己认为的 vo-configured / pause / time-pos / 视频尺寸"，
+   * 这些只有 mpv 知道，必须从这里取。
+   *
+   * 只读为主（`get_property` / `screenshot-to-file`），不暴露任意命令执行。
+   */
+  async diagGetProps(names: readonly string[]): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = {};
+    for (const n of names) {
+      try { out[n] = await this.getProp(n); } catch (e) { out[n] = { error: (e as Error).message }; }
+    }
+    return out;
+  }
+
+  /** 让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 的输出，不是 DOM 截图） */
+  async diagScreenshotToFile(filePath: string): Promise<{ ok: boolean; reason?: string }> {
+    try {
+      const r = await this.command(['screenshot-to-file', filePath, 'video']);
+      return r === undefined || r === null || String(r) === 'success'
+        ? { ok: true }
+        : { ok: false, reason: String(r) };
+    } catch (e) {
+      return { ok: false, reason: (e as Error).message };
+    }
+  }
+
 
   private getProp(name: string): Promise<unknown> {
     return this.command(['get_property', name]);

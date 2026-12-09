@@ -40,8 +40,53 @@ export interface IpcMap {
    */
   'stage:geometry': { args: []; ret: StageGeometry };
   'stage:setVideoRect': { args: [DipRect]; ret: Result<PhysicalRect> };
+  /**
+   * 右侧频道栏开/关（渲染层如实上报）。
+   *
+   * 频道栏展开时内嵌视图**不许**侵入它的宽度（`--rail-w`）—— 少了这条上报，
+   * 主进程只能猜，猜错的后果就是"右侧频道点不到"。
+   */
+  'stage:setRailOpen': { args: [boolean]; ret: void };
   'stage:setFullscreen': { args: [boolean]; ret: Result<StageGeometry> };
   'stage:setEngine': { args: [EngineKind | null]; ret: Result<EngineKind | null> };
+  /** 布局诊断（DIP）：内容区尺寸 / 频道栏 / 全屏态 / 是否已拿到可信量测 */
+  'stage:layoutSnapshot': { args: []; ret: StageLayoutSnapshot };
+  /** 真实 Win32 几何（物理像素 + 真实可见性）——只给真机验收脚本用 */
+  'stage:win32Snapshot': { args: []; ret: StageWin32Snapshot };
+  /**
+   * **立刻隐藏**内嵌视图（不销毁）。
+   *
+   * 离开直播页的第一步必须走这里：`live:stop` 内部要等 mpv 停、缓存清理，
+   * 那条链可能有几百毫秒；这段时间视图还在原地拦截鼠标，
+   * 用户看到的就是"点了侧边栏没反应"。
+   */
+  'live:hideNow': { args: []; ret: void };
+
+  /**
+   * **硬隐藏透明 HUD**（切页/停播同步兜底）。
+   *
+   * 与 `live:hideNow` 成对使用：那条管 `WebContentsView`，这条管 Layer 2 的
+   * 透明 `HudWindow`。两者都是"必须在切页第一帧之前完成"的动作，
+   * 所以各自一条独立通道，谁都不等谁。
+   */
+  'stage:hideHud': { args: []; ret: void };
+
+  /**
+   * **切换全屏**（进/退，方向未知）。
+   *
+   * 四层输入共用的出口：mpv 双击 / HUD 双击 / 主窗双击 / 摄像头画面双击
+   * 都发这一条，主进程内部统一走 `StageCoordinator.actToggleFullscreen()`。
+   */
+  'stage:toggleFullscreen': { args: []; ret: void };
+  /**
+   * **Esc 唯一入口**（主窗口 / HUD 两个渲染层都发这一条）。
+   *
+   * 两段语义（菜单 → 全屏 → 关闭播放）只在主进程 `actEscape()` 里实现一次，
+   * 渲染层不再自己判断方向。真机踩过的坑：`before-input-event` 先于页面执行，
+   * 页面再判一遍时 `fullscreen` 缓存已被改掉，于是同一个 Esc 先退全屏、
+   * 紧接着关掉播放。
+   */
+  'stage:escape': { args: []; ret: void };
 
   /* ---- mpv 引擎 ---- */
   'mpv:available': { args: []; ret: MpvAvailability };
@@ -57,6 +102,14 @@ export interface IpcMap {
   'mpv:tracks': { args: []; ret: MediaTrack[] };
   'mpv:setTrack': { args: [TrackType, number]; ret: Result<number> };
   'mpv:addSubtitle': { args: [string]; ret: Result<void> };
+  /**
+   * **真机验收专用**：读 mpv 自己的属性（`vo-configured` / `pause` /
+   * `time-pos` / `width` / `height`…）。这些只有 mpv 知道，主进程的
+   * `PlaybackState` 是节流后的镜像，不足以证明"真的出帧了"。
+   */
+  'mpv:diagProps': { args: [string[]]; ret: Record<string, unknown> };
+  /** **真机验收专用**：让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 输出） */
+  'mpv:diagScreenshot': { args: [string]; ret: Result<{ path: string }> };
 
   /* ---- 主窗口控制栏（窗口态）---- */
   'ui:pickLocalVideo': { args: []; ret: PickResult };
@@ -75,7 +128,7 @@ export interface IpcMap {
   'quark:logout': { args: []; ret: void };
 
   /* ---- 夸克网盘：浏览 / 搜索 ---- */
-  'quark:list': { args: [string]; ret: Result<QuarkListing> };
+  'quark:list': { args: [string, ({ force?: boolean } | undefined)?]; ret: Result<QuarkListing> };
   'quark:search': { args: [string]; ret: Result<QuarkEntry[]> };
   'quark:mkdir': { args: [string, string]; ret: Result<QuarkEntry> };
 
@@ -121,6 +174,14 @@ export interface IpcMap {
   'cctv:login': { args: []; ret: Result<CctvAccountStatus> };
   'cctv:status': { args: []; ret: CctvAccountStatus };
   'cctv:logout': { args: []; ret: void };
+  /**
+   * **登录窗口尺寸诊断**（只读，不显示窗口）。
+   *
+   * `verify:stage3` 用来断言"登录窗 ≥ 1000×700"这条硬要求 ——
+   * 窗口是隐藏的（`show:false`），CDP 拿不到 BrowserWindow 的 bounds，
+   * 只能由主进程如实报出来。
+   */
+  'cctv:loginWindowBox': { args: []; ret: { width: number; height: number; x: number; y: number } | null };
   /** 当前频道的清晰度列表（央视；其它源为空） */
   'cctv:qualities': { args: []; ret: LiveQuality[] };
   /** 切清晰度（需要登录的档位未登录时返回白话错误） */
@@ -156,6 +217,49 @@ export interface LiveEmbedDiag {
   readonly hasVideo: boolean;
   /** 当前频道 id（没在播就是空串） */
   readonly currentChannel: string;
+  /** 视图当前是否真的可见（区分"被盖住点不到"与"压根没挂载"） */
+  readonly viewVisible?: boolean;
+  /** 视图**实际生效**的矩形（DIP）—— 断言"没盖住导航/顶栏/频道栏/底栏"用 */
+  readonly viewBounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  /** 硬隐藏 / 软保留（看不见但保布局）的节点数 */
+  readonly softKept?: number;
+}
+
+/** 布局快照（DIP）——真机排"视图位置不对"时一眼看出主进程以为的舞台在哪 */
+export interface StageLayoutSnapshot {
+  readonly contentWidth: number;
+  readonly contentHeight: number;
+  readonly railOpen: boolean;
+  readonly fullscreen: boolean;
+  /** 渲染层是否已经量过一次可信的舞台矩形 */
+  readonly videoRectValid: boolean;
+  readonly videoDip: { readonly left: number; readonly top: number; readonly width: number; readonly height: number };
+}
+
+/**
+ * **真实 Win32 几何快照**（物理像素；只给真机验收脚本用）。
+ *
+ * 与 `StageLayoutSnapshot` 的区别：那个是"主进程以为的 DIP"，这个是
+ * `GetWindowRect` / `GetClientRect` + `ClientToScreen` 读回的**真实窗口矩形**。
+ * 断言"mpv 有没有真的盖住侧栏/底栏"必须用这个 —— DIP 与物理像素之间隔着
+ * 缩放与边框，靠推算永远差几个像素。
+ */
+export interface StageWin32Snapshot {
+  readonly ok: boolean;
+  /** 主窗口客户区（物理像素，屏幕坐标） */
+  readonly client: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
+  /** 主窗口整窗矩形（物理像素） */
+  readonly mainWindow: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
+  /** mpv 窗口矩形（物理像素；没起播时 null） */
+  readonly mpv: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
+  readonly mpvVisible: boolean;
+  /** HUD 窗口矩形与**真实可见性**（`IsWindowVisible`，不是 JS 缓存） */
+  readonly hud: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
+  readonly hudVisible: boolean;
+  readonly scaleFactor: number;
+  readonly fullscreen: boolean;
+  /** 活跃引擎种类 */
+  readonly engine: string | null;
 }
 
 /** 由 Map 派生的合法通道名联合类型 */
@@ -168,8 +272,11 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',
+  'stage:setRailOpen',
   'stage:setFullscreen',
   'stage:setEngine',
+  'stage:layoutSnapshot',
+  'stage:win32Snapshot',
   'mpv:available',
   'mpv:load',
   'mpv:stop',
@@ -183,6 +290,8 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'mpv:tracks',
   'mpv:setTrack',
   'mpv:addSubtitle',
+  'mpv:diagProps',
+  'mpv:diagScreenshot',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',
@@ -213,10 +322,15 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'live:playChannel',
   'live:stepChannel',
   'live:stop',
+  'live:hideNow',
+  'stage:hideHud',
+  'stage:toggleFullscreen',
+  'stage:escape',
   'live:setVolume',
   'cctv:login',
   'cctv:status',
   'cctv:logout',
+  'cctv:loginWindowBox',
   'cctv:qualities',
   'cctv:setQuality',
   'live:sources',
@@ -246,13 +360,18 @@ export interface IpcEvents {
   'evt:snapshot': HudSnapshot;
   /** 未捕获错误（界面弹白话提示） */
   'evt:error': string;
+  /**
+   * 窗口态 Esc → 请求关闭当前播放（停播 + 清缓存 + 回文件列表）。
+   * 由主进程的 `actEscape()` 第三段语义发出（mpv/HUD/主窗/CCTV 四层共用）。
+   */
+  'evt:closePlayback': null;
 }
 
 export type IpcEventName = keyof IpcEvents;
 
 export const IPC_EVENTS: readonly IpcEventName[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
-  'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error',
+  'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
 ] as const;
 
 /* ============================================================
@@ -264,6 +383,8 @@ export interface AppInfo {
   readonly electron: string;
   readonly platform: string;
   readonly mpv: MpvAvailability;
+  /** 运行时日志文件绝对路径（真机排障一眼定位） */
+  readonly logPath?: string;
 }
 
 export interface MpvAvailability {
@@ -423,7 +544,6 @@ export interface CctvAccountStatus {
   /** 白话原因（未登录/检测中） */
   readonly reason?: string;
 }
-
 /** 切换清晰度的结果 */
 export interface LiveQualitySwitchResult {
   readonly ok: boolean;
@@ -450,6 +570,15 @@ export interface QuarkAccountStatus {
   readonly totalBytes: number;
   /** 不可用时的白话原因（未登录 / 凭证失效 / 风控中） */
   readonly reason?: string;
+  /**
+   * **状态刷新中**：本地凭证是好的，但这次没问到远端（网络抖动 / 接口 500 / 字段变化）。
+   *
+   * 它与 `loggedIn:false` 是**互斥**语义：
+   *   · `stale:true` + `loggedIn:true` → 界面照常进网盘，只在角落轻提示"状态刷新中"；
+   *   · `loggedIn:false` → 真的失效，要重新扫码。
+   * 「网络波动被误判成未登录」是这个字段要挡掉的线上问题。
+   */
+  readonly stale?: boolean;
 }
 
 /** 网盘里的一个条目 */

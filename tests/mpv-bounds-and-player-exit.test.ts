@@ -1,0 +1,232 @@
+/**
+ * L1 单测：**mpv 越界覆盖左侧导航栏 + 播放器退出交互 + 宽屏档位标签**。
+ *
+ * 真机事故（`runtime.log` 实锤）：
+ * ```
+ * 05:20:21 [stage] mpv → 368,195 1932x1050     ← 正常
+ * 05:20:57 [stage] mpv → 0,0   2561x1440       ← 铺满整个内容区，盖住左侧 72px 导航
+ * ```
+ *
+ * 根因：`setVideoRect` 只用 `isPlausibleStageRect` 校验，而那个函数**只否**
+ * 「负坐标」与「**恰好等于**整窗」两种。渲染层在播放页切换的那一帧上报了
+ * `left=0, top=0`、宽高接近（但不等于）整窗的矩形 —— 于是被放行，
+ * `videoDip` 被污染成整窗，`videoPhysical()` 算出 `0,0`，
+ * **mpv 这条路径完全没走 `clampEmbedRect`**（内嵌视图那条走了）。
+ */
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { CHROME_DIP } from '../src/main/cctv/embed-geometry';
+
+const ROOT = join(__dirname, '..');
+const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+
+function codeOnly(src: string): string {
+  return src.split('\n')
+    .filter((l) => {
+      const t = l.trim();
+      return !t.startsWith('*') && !t.startsWith('//') && !t.startsWith('/*');
+    })
+    .join('\n');
+}
+
+/* ============================================================
+   ① mpv 几何护栏
+   ============================================================ */
+
+describe('mpv 窗口态几何护栏（绝不越界盖住左侧 72px 导航）', () => {
+  const stage = read('src/main/stage/stage-coordinator.ts');
+
+  it('StageCoordinator 有 clampForMpv()：窗口态一律走 clampEmbedRect', () => {
+    expect(stage).toMatch(/private clampForMpv\(rect: DipRect\)/);
+    const at = stage.indexOf('private clampForMpv(');
+    const body = stage.slice(at, at + 1600);
+    expect(body).toMatch(/clampEmbedRect\(/);
+    // 全屏不裁（那是用户明确要的铺满）
+    expect(body).toMatch(/if \(this\.fullscreen\) return rect;/);
+    // 用真实的 railOpen 决定右边界
+    expect(body).toMatch(/railOpen: this\.railOpen/);
+  });
+
+  it('setVideoRect 在**存入 videoDip 之前**就裁剪（窗口态）', () => {
+    const at = stage.indexOf('async setVideoRect(');
+    expect(at).toBeGreaterThan(-1);
+    const body = stage.slice(at, at + 3000);
+    /**
+     * 关键：必须"先裁再存"。只在使用处裁会让 `videoDip` / `videoPhysical()`
+     * / `layoutHud()` 三处拿到不同的值，出现"mpv 裁了、HUD 没裁"的半修状态。
+     */
+    expect(body).toMatch(/if \(!this\.fullscreen\) \{\s*const clamped = this\.clampForMpv\(rect\)/);
+    expect(body).toMatch(/this\.videoDip = clamped/);
+  });
+
+  it('mpv 摆位前再裁一次（幂等，防旧值/频道栏刚切换）', () => {
+    const at = stage.indexOf('async setVideoRect(');
+    const body = stage.slice(at, at + 3600);
+    expect(body).toMatch(/const safe = this\.clampForMpv\(this\.videoDip\)/);
+    expect(body).toMatch(/this\.videoPhysicalOf\(safe\)/);
+  });
+
+  it('videoPhysicalOf(dip) 是新抽出的纯换算（videoPhysical 变成它的薄封装）', () => {
+    expect(stage).toMatch(/private videoPhysicalOf\(dip: DipRect\): PhysicalRect/);
+    const at = stage.indexOf('private videoPhysical(): PhysicalRect');
+    const body = stage.slice(at, at + 200);
+    expect(body).toMatch(/return this\.videoPhysicalOf\(this\.videoDip\)/);
+    /** 换算里必须用传入的 dip，不能用成员变量 */
+    const convAt = stage.indexOf('private videoPhysicalOf(dip: DipRect)');
+    const conv = stage.slice(convAt, convAt + 800);
+    expect(conv).toMatch(/dip\.left \* s/);
+    expect(conv).not.toMatch(/this\.videoDip\.left/);
+  });
+
+  it('侧栏宽度常量与 CLAUDE 常量一致（72，不是 68）', () => {
+    expect(CHROME_DIP.sidebarW).toBe(72);
+    expect(CHROME_DIP.topbarH).toBe(52);
+    expect(CHROME_DIP.railW).toBe(280);
+  });
+
+  it('渲染层用 getBoundingClientRect（不是 offsetLeft），且不是固定 0 起点', () => {
+    const app = codeOnly(read('src/renderer/app/App.tsx'));
+    expect(app).toMatch(/el\.getBoundingClientRect\(\)/);
+    expect(app).not.toMatch(/offsetLeft/);
+    /** 量到的矩形必须原样上报 left/top（而不是只报宽高） */
+    const at = app.indexOf('const rect: DipRect = dipRect(');
+    expect(at).toBeGreaterThan(-1);
+    expect(app.slice(at, at + 200)).toMatch(/dipRect\(r\.left, r\.top, r\.width, r\.height\)/);
+  });
+});
+
+/* ============================================================
+   ② 关闭 / 返回闭环
+   ============================================================ */
+
+describe('播放器退出闭环：× 关闭 / ← 返回 / Esc', () => {
+  const player = codeOnly(read('src/renderer/app/PlayerStage.tsx'));
+  const app = codeOnly(read('src/renderer/app/App.tsx'));
+
+  it('顶部栏有显眼的「关闭」按钮（带 × 图标，走 onClose）', () => {
+    expect(player).toContain('关闭');
+    const at = player.indexOf('props.onClose');
+    expect(at).toBeGreaterThan(-1);
+    /**
+     * `×` 图标画在 `onClick` **之后**（JSX 结构：className → 悬停样式 → title
+     * → onClick → > 然后是 svg）。所以从 onClose 往前找按钮壳、往后找图标。
+     */
+    const before = player.slice(Math.max(0, at - 1200), at);
+    const btnAt = before.lastIndexOf('flex h-8 shrink-0 items-center gap-1.5 rounded-lg border');
+    expect(btnAt).toBeGreaterThan(-1);
+    // 悬停微红（在按钮壳与 onClick 之间）
+    expect(before.slice(btnAt)).toMatch(/color-mix\(in srgb, var\(--live\)/);
+    // × 图标在 onClick 之后
+    expect(player.slice(at, at + 400)).toMatch(/M6 6l12 12M18 6L6 18/);
+  });
+
+  it('「← 返回网盘」有边框与悬停底色（不是淡灰文字）', () => {
+    const at = player.indexOf("props.local ? '返回' : '返回网盘'");
+    expect(at).toBeGreaterThan(-1);
+    const block = player.slice(Math.max(0, at - 1200), at);
+    expect(block).toMatch(/borderColor: 'var\(--line\)'/);
+    expect(block).toMatch(/var\(--surface-hover\)/);
+  });
+
+  it('顶部按钮文案随来源切换：本地视频显示「返回」', () => {
+    expect(player).toMatch(/props\.local \? '返回' : '返回网盘'/);
+  });
+
+  it('App 把 onClose 和 onBack 都接到 backToQuark（同一条闭环）', () => {
+    const at = app.indexOf('onBack={() => void backToQuark()}');
+    expect(at).toBeGreaterThan(-1);
+    const block = app.slice(at, at + 260);
+    expect(block).toMatch(/onClose=\{\(\) => void backToQuark\(\)\}/);
+    expect(block).toMatch(/local=\{episodes\.length === 0\}/);
+  });
+
+  it('backToQuark 包含停播 + 清缓存 + 退全屏 + 硬藏 HUD 四件事', () => {
+    const at = app.indexOf('const backToQuark');
+    const body = app.slice(at, app.indexOf('}, []);', at));
+    expect(body).toMatch(/stage:hideHud/);
+    expect(body).toMatch(/mpv:stop/);
+    expect(body).toMatch(/quark:cleanLocal/);
+    expect(body).toMatch(/stage:setFullscreen/);
+    expect(body).toMatch(/setPlaying\(false\)/);
+  });
+
+  it('Esc：渲染层只转发，两段语义收在主进程（同一按键绝不判两遍）', () => {
+    const at = app.indexOf("if (k === 'Escape')");
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 900);
+    /**
+     * 真机踩过的坑：主进程 `before-input-event` **先于**页面执行，
+     * 它退完全屏后 React 的 `fullscreen` 还没重渲染，页面再判一遍
+     * 就落进"关闭播放"分支 —— 按一次 Esc 视频直接被关掉。
+     * 现在的正确形态：渲染层只发 `stage:escape`，方向由主进程决定。
+     */
+    expect(body).toMatch(/b\.invoke\('stage:escape'\)/);
+    expect(body).not.toMatch(/if \(fullscreen\)/);
+    /** 两段语义仍在主进程 `actEscape()` 里（下面单独断言） */
+  });
+
+  it('主进程 actEscape：菜单 → 全屏 → 关闭播放，且带跨层去重', () => {
+    const src = readFileSync(join(ROOT, 'src', 'main', 'stage', 'stage-coordinator.ts'), 'utf8');
+    const at = src.indexOf('actEscape(): void {');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 1400);
+    expect(body).toMatch(/lastEscapeAt/);
+    expect(body).toMatch(/if \(this\.menuOpen\)/);
+    expect(body).toMatch(/setFullscreen\(false\)/);
+    expect(body).toMatch(/onRequestClose\?\.\(\)/);
+  });
+
+  it('Esc 通过 ref 转发（避免 TDZ：backToQuark 定义在键盘 effect 之后）', () => {
+    expect(app).toMatch(/const closePlaybackRef = useRef<\(\) => void>/);
+    expect(app).toMatch(/closePlaybackRef\.current = \(\) => \{ void backToQuark\(\); \}/);
+  });
+});
+
+/* ============================================================
+   ③ 宽屏档位标签
+   ============================================================ */
+
+describe('宽屏影片档位标签：同时看宽和高', () => {
+  const src = read('src/renderer/app/PlayerStage.tsx');
+
+  it('localQualityLabel 用 width 与 height 双判，4K 门槛含 width>=3800', () => {
+    const at = src.indexOf('function localQualityLabel');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 900);
+    expect(body).toMatch(/w >= 3800 \|\| h >= 2100/);
+    expect(body).toMatch(/w >= 2500 \|\| h >= 1400/);
+    expect(body).toMatch(/w >= 1900 \|\| h >= 1000/);
+    /** 不再只看 height */
+    expect(body).not.toMatch(/if \(h >= 2160\) return '4K';/);
+  });
+
+  it('判定口径覆盖真机三例：3840×1608→4K / 2560×1080→2K / 1920×800→1080P', () => {
+    /**
+     * 直接复刻 localQualityLabel 的判定序列验证口径
+     * （组件内函数未导出，这里按同一份阈值断言）
+     */
+    const label = (w: number, h: number): string => {
+      if (w >= 3800 || h >= 2100) return '4K';
+      if (w >= 2500 || h >= 1400) return '2K';
+      if (w >= 1900 || h >= 1000) return '1080P';
+      if (w >= 1200 || h >= 700) return '720P';
+      if (h >= 540) return '高清';
+      if (w > 0 || h > 0) return '标清';
+      return '原画';
+    };
+    expect(label(3840, 1608)).toBe('4K');
+    expect(label(2560, 1080)).toBe('2K');
+    expect(label(1920, 800)).toBe('1080P');
+    // 普通竖屏影片仍然正确
+    expect(label(1920, 1080)).toBe('1080P');
+    expect(label(3840, 2160)).toBe('4K');
+    expect(label(1280, 720)).toBe('720P');
+    expect(label(0, 0)).toBe('原画');
+  });
+
+  it('顶部栏同时显示档位与真实分辨率', () => {
+    expect(src).toMatch(/\{localQualityLabel\(state\)\}/);
+    expect(src).toMatch(/\{state!\.width\}×\{state!\.height\}/);
+  });
+});

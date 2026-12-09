@@ -19,6 +19,73 @@ export const HUD_CURSOR_JITTER_PX = 4;
 export const HUD_BOTTOM_BAR_DIP = 48;
 
 /* ============================================================
+   双击 / 单击
+   ============================================================ */
+
+/**
+ * 双击判定窗口（ms）。三处必须一致：
+ *  · mpv `--input-doubleclick-time`；
+ *  · 主进程单击延迟执行（等一等看是不是双击的第一下）；
+ *  · 央视隔离脚本自己合成的双 `pointerdown` 判定。
+ *
+ * 350 比 mpv 默认 500 更贴近 Windows 手感，也够让"两次点击"被当成双击。
+ */
+export const DOUBLE_CLICK_WINDOW_MS = 350;
+
+/** mpv 墙面单击延迟执行时长（略小于双击窗口，避免暂停感明显） */
+export const CLICK_DELAY_MS = 320;
+
+/**
+ * **跨输入层双击冷却**（ms）。
+ *
+ * 全屏是「切换」语义，若两层同时上报就自己抵消（真机实测过一次）。
+ * 窗口取得比 `DOUBLE_CLICK_WINDOW_MS` 宽，保证同一个物理双击被两层
+ * 各报一次时只执行一次；人手最快连点也在 400ms 以上，不会误吞。
+ */
+export const DOUBLE_CLICK_COOLDOWN_MS = 420;
+
+/**
+ * **HUD 透明命中层的底透明度**。
+ *
+ * Windows 上 Electron `transparent: true` 窗口里 alpha === 0 的区域会被 DWM
+ * 判为「不可命中」并让鼠标穿透过去 —— 于是写在 HUD 里的 `dblclick` 监听
+ * 在纯透明画面区**永远不会触发**（这正是"双击退不出全屏"的一半原因）。
+ * 0.005 的 alpha 肉眼完全看不出，但足以让 DWM 认为这块像素是实心的。
+ */
+export const HUD_HIT_LAYER_ALPHA = 0.005;
+
+/**
+ * HUD 全屏命中层的 CSS 底（与 `HUD_HIT_LAYER_ALPHA` 同值）。
+ *
+ * 渲染层不能直接 import 主进程常量（两边构建目标不同），
+ * 所以这里给出成品字符串，单测会断言两边数值一致。
+ */
+export const HUD_HIT_LAYER_BG = 'rgba(0, 0, 0, 0.005)';
+
+/* ============================================================
+   夸克网盘响应感
+   ============================================================ */
+
+/**
+ * 目录列表的内存热缓存时长（ms）。
+ *
+ * 真机：点文件夹 → 等 1.5s（同域间隔）+ 网络 → 才出列表；返回上一级又是 1.5s。
+ * 用户感受是"点什么都顿一下"。30 秒内同一目录直接复用上次结果，
+ * 返回上级/来回切目录瞬间完成。点「刷新」按钮走 `force` 跳过缓存。
+ */
+export const QUARK_DIR_CACHE_MS = 30_000;
+
+/**
+ * `file/download` 命中 `23018`（download file size limit）后，
+ * 本会话内超过这个大小的视频**直接走** `file/v2/play`。
+ *
+ * 真机实测：`file/download` 在 100MB 以上的文件上必然回 23018，
+ * 而每次白等约 600~900ms 才降级（`02.mp4` 那次点击 → 会话就绪 861ms）。
+ * 记住一次之后，后续大文件省掉这次必败的请求。
+ */
+export const QUARK_DOWNLOAD_LIMIT_HINT_BYTES = 100 * 1024 * 1024;
+
+/* ============================================================
    网络风控
    ============================================================ */
 
@@ -162,6 +229,25 @@ export const CCTV_LOGIN_URL = 'https://tv.cctv.com/';
 
 /** 央视某个频道的直播页地址模板（`{slug}` 由 channels.ts 提供） */
 export const CCTV_LIVE_URL_TEMPLATE = 'https://tv.cctv.com/live/{slug}/';
+
+/**
+ * **央视分区专用的 Chrome User-Agent**（必须不带 `Electron` / 应用名痕迹）。
+ *
+ * 为什么这条是硬要求（用户真机实测踩到的）：
+ *   Electron 默认 UA 形如 `... Chrome/126.0.0.0 Electron/33.4.11 Safari/537.36`。
+ *   央视官网的播放器引导脚本识别出"不是标准浏览器"后**不挂载播放器**，
+ *   并把 `/live/cctv1/` 用 302 送到门户首页 `https://tv.cctv.com/` ——
+ *   用户看到的会是《乌蒙深处》Banner + 网站导航栏，而不是直播画面。
+ *
+ * 取值策略：与当前 Electron 内核同版本的桌面 Chrome UA（版本号对齐，
+ * 避免 UA 字符串与 UA-CH 客户端提示自相矛盾触发别的风控）。
+ */
+export const CCTV_CHROME_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  + '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+/** 央视直播页路径特征（用于判定"是否被 302 踢出了 /live/ 直播页"） */
+export const CCTV_LIVE_PATH_RE = /\/live\/[a-z0-9]+\/?/i;
 
 /** 央视登录成功后自动切到最高清时的等待上限（ms） */
 export const CCTV_QUALITY_SWITCH_TIMEOUT_MS = 12_000;

@@ -455,10 +455,14 @@ describe('白名单隔离脚本（编译产物）', () => {
 
   it('画质自动选档：未登录跳过 requiresLogin 取免登录最高清，已登录取 1080P', () => {
     const { sb, body } = buildPage();
-    // 在页面上造一个清晰度列表（模拟播放器 DOM：短文本 + 可点 + 有布局尺寸）
-    const app = allDescendants(body).find((e) => e.id === 'app')!;
+    /**
+     * ⚠ 档位必须造在**播放器容器内部**（`.player-wrap`）。
+     * 画质扫描现在是"只在播放器容器内"—— 这是"720P 被错标成 4K"的根治办法：
+     * 扫全页会把官网顶栏的「4K 专区」站外链接当成一个档位，还会真的点下去。
+     */
+    const wrap = allDescendants(body).find((e) => e.className === 'player-wrap')!;
     const menu = makeEl('div', { className: 'quality-list', clientWidth: 240, clientHeight: 160 });
-    app.appendChild(menu);
+    wrap.appendChild(menu);
     const mk = (label: string, w = 60, h = 24): FakeEl => {
       const b = makeEl('div', { className: 'quality-item', text: label, clientWidth: w, clientHeight: h });
       b.setAttribute('tabindex', '0');
@@ -544,12 +548,12 @@ describe('白名单隔离脚本（编译产物）', () => {
 
   it('openQualityMenu 能点开"画质"开关（档位菜单展开后才渲染）', () => {
     const { sb, body } = buildPage();
-    const app = allDescendants(body).find((e) => e.id === 'app')!;
+    const wrap = allDescendants(body).find((e) => e.className === 'player-wrap')!;
     const list = makeEl('div', { className: 'q-list', clientWidth: 200, clientHeight: 120 });
-    app.appendChild(list);
+    wrap.appendChild(list);
     const toggle = makeEl('div', { className: 'q-toggle', text: '画质', clientWidth: 40, clientHeight: 24 });
     toggle.setAttribute('tabindex', '0');
-    app.appendChild(toggle);
+    wrap.appendChild(toggle);
     let clicked = 0;
     toggle.addEventListener('click', () => { clicked++; });
 

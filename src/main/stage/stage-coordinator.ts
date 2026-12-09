@@ -17,15 +17,17 @@
 import { BrowserWindow, screen, type BrowserWindow as BW } from 'electron';
 import { type DipRect, type DisplayInfo, type EngineKind, type PhysicalRect,
   type PlaybackState, type StageGeometry, dipRect, physicalRect } from '../../shared/types';
-import { HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX, HUD_CURSOR_POLL_MS, HUD_IDLE_HIDE_MS } from '../../shared/constants';
+import { CLICK_DELAY_MS, DOUBLE_CLICK_COOLDOWN_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
+  HUD_CURSOR_POLL_MS, HUD_IDLE_HIDE_MS } from '../../shared/constants';
 import { HudWindow, readHwndFromBuffer } from './hud-window';
 import { MpvEngine } from './mpv-engine';
 import {
   configureVideoWindow,
   findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getRoot,
-  isWindowVisible, placeWindow, setOwner, setWindowVisible,
+  isWindowVisible, placeWindow, setOwner, setWindowVisible, stripResizableFrame, getVisibleBounds,
 } from '../win32/native-window';
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
+import { CHROME_DIP, clampEmbedRect, isPlausibleStageRect } from '../cctv/embed-geometry';
 
 /** 媒体源统一接口（阶段 3 的 EmbedEngine 实现它即可接入） */
 export interface MediaEngine {
@@ -55,6 +57,16 @@ export interface StageCoordinatorOptions {
   readonly onHudVisible?: (visible: boolean) => void;
   /** 键位透传（来自内嵌视图的 before-input-event） */
   readonly onKey?: (input: { key: string; type: string }) => void;
+  /**
+   * **窗口态 Esc → 请求关闭播放**。
+   *
+   * 关闭播放要停播 + 清本地/云端缓存 + 切回网盘目录 —— 那是主进程服务层
+   * 与渲染层共同的事，协调器不自己干。这里只发一个"用户想关掉"的意图，
+   * 由 `ipc.ts` 接到 `stopPlayback + 通知渲染层切页` 的既有闭环上。
+   *
+   * 注意：**全屏态不会走这里**（Esc 在全屏时只退全屏，见 `actEscape`）。
+   */
+  readonly onRequestClose?: () => void;
 }
 
 /**
@@ -67,6 +79,22 @@ export interface EmbedLike extends MediaEngine {
   setBounds(rect: DipRect): void;
   setVolume(v100: number): number;
   isMounted?(): boolean;
+  /** 只隐藏不改 bounds（离开直播页时立刻让出鼠标） */
+  hideView?(): void;
+  /**
+   * 当前内嵌视图的 `webContents`（可能为 null）。
+   *
+   * 用途：校验 `cctv:dblclick` 是不是这个视图发来的（preload 单向 IPC），
+   * 避免别的 webContents 冒名触发全屏切换。
+   */
+  webContents?(): import('electron').WebContents | null;
+  /** 摆位前告知布局上下文（内容区尺寸 / 频道栏 / 全屏态）——**全部 DIP** */
+  setLayoutContext?(ctx: {
+    readonly contentWidth: number;
+    readonly contentHeight: number;
+    readonly railOpen: boolean;
+    readonly fullscreen: boolean;
+  }): void;
 }
 
 export class StageCoordinator {
@@ -78,6 +106,7 @@ export class StageCoordinator {
   private readonly onState?: (s: PlaybackState) => void;
   private readonly onFullscreen?: (f: boolean, h: boolean) => void;
   private readonly onHudVisible?: (v: boolean) => void;
+  private readonly onRequestClose?: () => void;
 
   /** 当前活跃的媒体引擎（互斥） */
   private active: MediaEngine | null = null;
@@ -94,8 +123,53 @@ export class StageCoordinator {
   private lastMoveAt = 0;
   private disposed = false;
 
-  /** 窗口态视频区（DIP，主窗口内容区坐标） */
-  private videoDip: DipRect = dipRect(0, 0, 1280, 720);
+  /** 主窗生命周期跟随是否已绑定（幂等） */
+  private trackingBound = false;
+  /** resize/move 防抖计时（拖动过程高频触发） */
+  private syncTimer: NodeJS.Timeout | null = null;
+  /** 进全屏前主窗是否最大化（退全屏时据此恢复） */
+  private wasMaximized = false;
+  /** 是否因为主窗最小化而藏起了 mpv（恢复时要按坐标重新显示） */
+  private mpvHiddenByMinimize = false;
+
+  /* ---------------- 双击 / 单击去抖 ---------------- */
+  /**
+   * 单击延迟执行计时（mpv `MBTN_LEFT`）。
+   *
+   * 双击的第一下 mpv 也会发 `MBTN_LEFT`：如果单击立刻暂停，
+   * 双击就变成「先暂停再进全屏」。所以单击延后 `CLICK_DELAY_MS` 执行，
+   * 期间若来了双击就取消。
+   */
+  private clickTimer: NodeJS.Timeout | null = null;
+  /**
+   * **全局双击冷却**（跨输入层去重）。
+   *
+   * 真机日志实锤：`06:02:21.829 全屏 → 开` 之后 3.4 秒就出现
+   * `全屏 → 关（缓存=false 实际=true）` —— 一次双击被 **两个** 输入层
+   * 同时执行了一遍（HUD 透明区命中 + 渲染层 onDoubleClick 各一次），
+   * 进全屏的立刻被第二次退出掉。用户看到的就是「双击完全没反应」。
+   *
+   * 现在所有层都先过这一道：`DOUBLE_CLICK_COOLDOWN_MS` 内的
+   * 第二次 `actToggleFullscreen` 直接丢弃。
+   */
+  private lastToggleAt = 0;
+  /** Esc 跨层去重时间戳（与 `lastToggleAt` 同理） */
+  private lastEscapeAt = 0;
+
+  /** 窗口态视频区（DIP，主窗口内容区坐标）。**只有渲染层真的量过才有效** */
+  private videoDip: DipRect = dipRect(0, 0, 1, 1);
+  /**
+   * `videoDip` 是否来自一次**可信的量测**。
+   *
+   * ⚠ 这是本轮线上事故的根因之一：以前 `videoDip` 的初始值写死成
+   * `dipRect(0, 0, 1280, 720)` —— 渲染层还没量出舞台，内嵌视图就已经按
+   * `(0,0,1280,720)` 摆好，物理盖住左侧 76px 导航、顶部 56px 顶栏和右侧频道栏，
+   * 于是「侧边栏、顶栏、频道栏全部点不到」。
+   * 现在没有可信量测就**摆都不摆**（引擎会把视图藏起来）。
+   */
+  private videoRectValid = false;
+  /** 右侧频道栏是否展开（由渲染层如实上报；折叠后才允许舞台占满右半边） */
+  private railOpen = true;
 
   /** 内嵌引擎音量（0~100；全工程统一单位） */
   private embedVolume100 = 100;
@@ -109,11 +183,27 @@ export class StageCoordinator {
     this.onState = opts.onState;
     this.onFullscreen = opts.onFullscreen;
     this.onHudVisible = opts.onHudVisible;
+    this.onRequestClose = opts.onRequestClose;
 
     this.mainHwnd = readHwndFromBuffer(this.main);
     if (this.mainHwnd) this.log('[stage] main hwnd=' + String(this.mainHwnd));
 
     this.mpv.onEvent((e) => {
+      /**
+       * **`video-reconfig` / `file-loaded` 必须立刻把 mpv 钉回舞台矩形。**
+       *
+       * 真机事故：3840×1608 宽屏片起播后 mpv 窗口左右冲出软件边界。
+       * 即使关掉了 `--auto-window-resize` / `--keepaspect-window`，
+       * mpv 在 reconfig 那一刻仍可能短暂按视频宽高比改一次窗口；
+       * 而渲染层下一次上报舞台矩形要等 ResizeObserver 触发，中间这段空窗期
+       * 用户看到的就是"视频撑破窗口盖住桌面"。
+       *
+       * 所以在这个事件上**主动重算一次**（`syncMpvBounds`），不等渲染层。
+       */
+      if (e.kind === 'video-reconfig' || e.kind === 'file-loaded') {
+        this.syncMpvBounds(e.kind);
+        if (e.kind === 'file-loaded') void this.mpv.getTracks().catch(() => { /* 轨道可选 */ });
+      }
       if (e.kind === 'script-message') this.handleScriptMessage(e.args);
       this.onState?.(this.mpv.getState());
     });
@@ -126,11 +216,28 @@ export class StageCoordinator {
   getGeometry(): StageGeometry {
     const d = this.currentDisplay();
     return {
-      videoDip: this.videoDip,
+      /** 没量过就报"允许播放的盒子"，别把那个假的 1280x720 递出去 */
+      videoDip: this.videoRectValid ? this.videoDip : this.safeVideoDip(),
       displayPhysical: displayPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor }),
       scaleFactor: d.scaleFactor,
       fullscreen: this.fullscreen,
     };
+  }
+
+  /** 允许播放的安全盒子（DIP）：从内容区减去左侧栏 / 顶栏 / 频道栏 / 底栏 */
+  private safeVideoDip(): DipRect {
+    const size = this.main.getContentSize();
+    const cw = Number(size[0]) || 0;
+    const ch = Number(size[1]) || 0;
+    /**
+     * 与 `embed-geometry.ts` 的 CHROME_DIP 保持一致（单测会比对）：
+     * 侧栏 72 / 顶栏 52 / 频道栏 280 / 底栏 56。
+     */
+    const left = CHROME_DIP.sidebarW;
+    const top = CHROME_DIP.topbarH;
+    const w = Math.max(1, cw - left - (this.railOpen ? CHROME_DIP.railW : 0));
+    const h = Math.max(1, ch - top - CHROME_DIP.bottomBarH);
+    return dipRect(left, top, w, h);
   }
 
   listDisplays(): DisplayInfo[] {
@@ -177,6 +284,11 @@ export class StageCoordinator {
    *     实测 mpv 偏了 136px（503 vs 367），而且比例刚好是 scale，极易误判成"缩放算错"。
    */
   private videoPhysical(): PhysicalRect {
+    return this.videoPhysicalOf(this.videoDip);
+  }
+
+  /** 同上，但接受一个显式的 DIP（用于"先裁再换算"的路径） */
+  private videoPhysicalOf(dip: DipRect): PhysicalRect {
     const d = this.currentDisplay();
     const s = Number.isFinite(d.scaleFactor) && d.scaleFactor > 0 ? d.scaleFactor : 1;
     const mb = this.main.getBounds();
@@ -185,10 +297,10 @@ export class StageCoordinator {
     const ox = client ? client.x : Math.round(mb.x * s);
     const oy = client ? client.y : Math.round(mb.y * s);
     return physicalRect(
-      Math.round(ox + this.videoDip.left * s),
-      Math.round(oy + this.videoDip.top * s),
-      Math.round(this.videoDip.width * s),
-      Math.round(this.videoDip.height * s),
+      Math.round(ox + dip.left * s),
+      Math.round(oy + dip.top * s),
+      Math.round(dip.width * s),
+      Math.round(dip.height * s),
     );
   }
 
@@ -292,18 +404,67 @@ export class StageCoordinator {
    * 窗口态：视频区（DIP，主窗口内容区坐标）。
    * 全屏：**整块主窗口内容区**（`0,0,winW,winH`）——主窗口本身已被铺到整屏，
    *       所以"内容区 = 整屏"，不需要再算物理坐标。
+   *
+   * 三级优先：
+   *   ① 全屏 → 整块内容区；
+   *   ② 渲染层量过 → 用它给的**真实**矩形（最精确）；
+   *   ③ 还没量过 → 用 `safeVideoDip()`（**内容区减侧栏/顶栏/频道栏/底栏**）。
+   *
+   * ⚠ 为什么第 ③ 级可以用估算值：
+   *   它算出来的是 **(76, 56, 内容区-76-300, 内容区-56-52)** —— 天然落在安全区内，
+   *   **不可能**盖住导航/顶栏/频道栏/底栏。这与旧 bug 的 `(0,0,1280,720)`
+   *   有本质区别：那个是从 (0,0) 开始、比舞台还大。
+   *
+   *   早期版本在这里选了"没量过就 hideView"，结果在"直接调用起播、
+   *   还没进直播页"的路径上画面全黑（验收抓到的真问题）——
+   *   用户看到的是"点了频道，黑着，什么都没有"。
+   *   估算 + 硬裁剪才是既安全又不黑屏的解。
    */
   private applyEmbedBounds(): void {
     if (!this.embed) return;
     if (this.active?.kind !== 'embed') return;
-    if (this.fullscreen) {
-      const size = this.main.getContentSize();
-      const w = size[0] ?? 1280;
-      const h = size[1] ?? 720;
-      this.embed.setBounds(dipRect(0, 0, w, h));
-    } else {
-      this.embed.setBounds(this.videoDip);
+    const size = this.main.getContentSize();
+    let cw = Number(size[0]) || 0;
+    let ch = Number(size[1]) || 0;
+    /**
+     * **全屏时不要信 `getContentSize()`。**
+     *
+     * `main.setFullScreen(true)` 之后渲染层尺寸要过一两百毫秒才跟上，
+     * 这段时间 `getContentSize()` 仍返回**窗口态**的内容尺寸（真机实测：
+     * 已全屏却量到窗口舞台的 1008×752），于是央视视图被死死钉在窗口矩形上，
+     * 全屏后画面只占左上角一小块。
+     *
+     * 全屏的"铺满"是确定事实（就是这块显示器），直接用 `screen` 的 DIP 界限，
+     * 同步可得、零时序依赖。
+     */
+    const inFs = this.fullscreen || this.main.isFullScreen();
+    if (inFs) {
+      try {
+        const d = this.currentDisplay();
+        const b = d.bounds;
+        if (b && b.width > 0 && b.height > 0) {
+          cw = Math.max(cw, Math.round(b.width));
+          ch = Math.max(ch, Math.round(b.height));
+        }
+      } catch { /* 拿不到显示器就退回内容尺寸 */ }
     }
+    /** 每次摆位都把布局上下文同步给引擎（引擎据此做越界裁剪） */
+    this.embed.setLayoutContext?.({
+      contentWidth: cw, contentHeight: ch, railOpen: this.railOpen, fullscreen: inFs,
+    });
+    if (inFs) {
+      this.embed.setBounds(dipRect(0, 0, Math.max(1, cw), Math.max(1, ch)));
+      return;
+    }
+    if (this.videoRectValid) {
+      this.embed.setBounds(this.videoDip);
+      return;
+    }
+    const fallback = this.safeVideoDip();
+    this.log(`[stage] 还没有可信量测，用安全区估算摆位：`
+      + `${fallback.left},${fallback.top} ${fallback.width}x${fallback.height}`
+      + `（内容区 ${cw}x${ch}，频道栏${this.railOpen ? '展开' : '折叠'}）`);
+    this.embed.setBounds(fallback);
   }
 
   /* ============================================================
@@ -342,6 +503,12 @@ export class StageCoordinator {
          * `configureVideoWindow` 是幂等的（按位或再清 APPWINDOW），重复调用无害。
          */
         configureVideoWindow(this.mpvHwnd);
+        /**
+         * **再剥一次"可撑大"的样式位**：`WS_THICKFRAME` 让窗口具备可改变尺寸的
+         * 边框语义，宽屏片 reconfig 时 mpv 会据此重算客户区、把窗口拉宽。
+         * 幂等，重复调用无害。
+         */
+        stripResizableFrame(this.mpvHwnd);
         if (this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
       }
     } else if (this.mpvHwnd) {
@@ -378,9 +545,55 @@ export class StageCoordinator {
     return !!this.mpvHwnd && isWindowVisible(this.mpvHwnd);
   }
 
-  /** 主窗口报告视频区变化（窗口态） */
-  async setVideoRect(rect: DipRect): Promise<PhysicalRect | null> {
+  /**
+   * 主窗口报告视频区变化（窗口态）。
+   *
+   * 入参是**渲染层 `getBoundingClientRect()` 量出来的 DIP**。这里要挡两种假量测：
+   *   ① 舞台还没排版（宽高 0/1）—— 摆上去就是一片缩在角落的黑块；
+   *   ② 量到的是整窗（`(0,0)` + 内容区尺寸）—— 摆上去就盖住导航与频道栏。
+   * 两种都**丢弃**并保留上一次的有效值，绝不"照单全收"。
+   */
+  async setVideoRect(rect: DipRect, opts: { railOpen?: boolean } = {}): Promise<PhysicalRect | null> {
+    if (typeof opts.railOpen === 'boolean') this.railOpen = opts.railOpen;
+    const size = this.main.getContentSize();
+    const cw = Number(size[0]) || 0;
+    const ch = Number(size[1]) || 0;
+    const plaus = isPlausibleStageRect(rect, cw, ch);
+    if (!plaus.ok) {
+      this.videoRectValid = false;
+      this.log('[stage] 丢弃不可信的视频区量测：' + plaus.reason);
+      /**
+       * 不可信 → 立刻把内嵌视图藏起来。
+       * 这一步是"用户点了侧边栏没反应"的止血点：宁可黑一下，
+       * 也不能让视图留在旧位置继续拦截鼠标。
+       */
+      if (this.active?.kind === 'embed') this.applyEmbedBounds();
+      return null;
+    }
     this.videoDip = rect;
+    this.videoRectValid = true;
+    /**
+     * **窗口态必须立刻把矩形裁进安全区再存**。
+     *
+     * 真机事故：渲染层上报了一个 `left=0, top=0`、宽高接近整窗的矩形
+     * （播放页切换那一帧的中间态），`isPlausibleStageRect` 只否"恰好等于整窗"，
+     * 略小一点的就放行了 —— 于是 `videoDip` 被污染成整窗，
+     * `videoPhysical()` 算出 `0,0 2561x1440`，mpv 一把盖住左侧导航栏。
+     *
+     * 在**存入之前**裁剪（而不是只在使用处裁），是为了让
+     * `videoDip` / `videoPhysical()` / `layoutHud()` 三处**永远共用同一个可信值**，
+     * 不会出现"mpv 被裁了、HUD 没裁"这种半修状态。
+     */
+    if (!this.fullscreen) {
+      const clamped = this.clampForMpv(rect);
+      if (clamped) {
+        this.videoDip = clamped;
+      } else {
+        this.videoDip = rect;     // 极端窄窗口：至少保留原值，下面的使用处仍会再裁一次
+      }
+    } else {
+      this.videoDip = rect;
+    }
     /**
      * 内嵌模式：只改 `view.setBounds`（DIP），**绝不做物理换算**。
      * mpv 模式：走 `placeWindow`（物理像素，koffi）。
@@ -391,7 +604,17 @@ export class StageCoordinator {
       this.layoutHud();
       return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
     }
-    const target = this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+    /**
+     * **mpv 的物理目标要再裁一次**（幂等）：`videoDip` 可能来自
+     * `setVideoRect` 之前的旧值，或者频道栏刚切换而这一帧还没重算。
+     */
+    let target: PhysicalRect;
+    if (this.fullscreen) {
+      target = this.fullscreenPhysical();
+    } else {
+      const safe = this.clampForMpv(this.videoDip);
+      target = safe ? this.videoPhysicalOf(safe) : this.videoPhysical();
+    }
     if (this.mpvHwnd) {
       const got = placeWindow(this.mpvHwnd, target);
       if (got) this.log(`[stage] mpv → ${got.x},${got.y} ${got.width}x${got.height}`);
@@ -400,9 +623,270 @@ export class StageCoordinator {
     return target;
   }
 
+  /**
+   * **把 mpv 的物理目标矩形再套一层与内嵌同等强度的边界护栏**。
+   *
+   * 真机事故（日志实锤）：`[stage] mpv → 0,0 2561x1440` ——
+   * mpv 铺满了整个内容区，把左侧 72px 导航栏完全盖住，用户点不到任何入口。
+   *
+   * 为什么 `isPlausibleStageRect` 没挡住：
+   * 它只否掉「负坐标」和「**恰好等于**整窗」两种。
+   * 而渲染层在播放页切换的某一帧上报了 `left=0, top=0, width=内容区-1` 这种
+   * "几乎整窗"的矩形 —— 尺寸比内容区略小，就不算"等于整窗"，于是被放行。
+   *
+   * 正确做法：**窗口态一律走 `clampEmbedRect`**（内嵌视图用的是同一套），
+   * 不管渲染层报什么，结果一定落在
+   *   x ≥ 72 / y ≥ 52 / right ≤ 内容区−频道栏 / bottom ≤ 内容区−底栏
+   * 的盒子里。全屏态才铺满（那是用户明确要的）。
+   */
+  private clampForMpv(rect: DipRect): DipRect | null {
+    if (this.fullscreen) return rect;      // 全屏由 fullscreenPhysical() 负责，不在此裁
+    const size = this.main.getContentSize();
+    const cw = Number(size[0]) || 0;
+    const ch = Number(size[1]) || 0;
+    const r = clampEmbedRect({
+      rect,
+      contentWidth: cw,
+      contentHeight: ch,
+      railOpen: this.railOpen,
+      fullscreen: false,
+    });
+    if (!r.rect) {
+      this.log('[stage] mpv 目标矩形被裁成空（空间不足）：' + r.reason);
+      return null;
+    }
+    if (r.clamped) {
+      this.log(`[stage] mpv 舞台矩形已裁进安全区（${r.reason}）`
+        + ` → ${r.rect.left},${r.rect.top} ${r.rect.width}x${r.rect.height}`);
+    }
+    return r.rect;
+  }
+
+  /**
+   * **把 mpv 窗口强行钉回舞台矩形**（不依赖渲染层上报）。
+   *
+   * 与 `relayoutActive()` 的区别：
+   *  · `relayoutActive` 是"用现有状态再摆一次"，给起播后那一帧用；
+   *  · `syncMpvBounds(why)` 是**带对账的强制同步**：算出来的物理矩形会与
+   *    主窗客户区做一次溢出检查并写日志，用于 `video-reconfig` / 主窗
+   *    move/resize/maximize/restore 这些"必须立刻对齐"的时刻。
+   */
+  syncMpvBounds(why = ''): void {
+    if (this.fullscreen) {
+      const target = this.fullscreenPhysical();
+      this.placeHudAndMpv(target);
+      if (why) this.log(`[stage] 同步 mpv（全屏 · ${why}）→ ${target.x},${target.y} ${target.width}x${target.height}`);
+      return;
+    }
+    /**
+     * 窗口态：先用**裁剪后**的 DIP 算物理矩形。
+     * `videoDip` 在 `setVideoRect` 里已经裁过，这里再裁一次是幂等兜底
+     * （`relayoutActive` / `video-reconfig` 可能在 setVideoRect 之前就触发）。
+     */
+    const safeDip = this.videoRectValid ? this.clampForMpv(this.videoDip) : this.safeVideoDip();
+    if (!safeDip) {
+      this.log('[stage] syncMpvBounds 放弃：没有可用的安全矩形');
+      return;
+    }
+    const target = this.videoPhysicalOf(safeDip);
+    this.placeHudAndMpv(target);
+    if (why) {
+      /**
+       * 对账日志：把**算出来的**与主窗客户区宽度一起打出来。
+       * 一旦出现 `right > 客户区右边界`，日志里立刻能看出来（不用等用户截图）。
+       */
+      const client = this.mainHwnd ? getClientBounds(this.mainHwnd) : null;
+      const over = client && (target.x + target.width > client.x + client.width + 1 || target.x < client.x - 1);
+      this.log(`[stage] 同步 mpv（窗口态 · ${why}）→ ${target.x},${target.y} ${target.width}x${target.height}`
+        + (client ? ` · 客户区 x=${client.x} w=${client.width}` : '')
+        + (over ? ' ⚠ 越界！' : ''));
+    }
+  }
+
+  /** 同时摆 mpv 与 HUD（两者必须用同一个矩形，否则 HUD 菜单会对不上画面） */
+  private placeHudAndMpv(target: PhysicalRect): void {
+    if (this.mpvHwnd) {
+      const got = placeWindow(this.mpvHwnd, target);
+      if (got) this.log(`[stage] mpv → ${got.x},${got.y} ${got.width}x${got.height}`);
+    }
+    this.layoutHud();
+  }
+
+  /**
+   * **主窗口全生命周期跟随**（move / resize / maximize / restore / minimize）。
+   *
+   * 真机事故：拖动或缩放主窗后 mpv 不跟，画面停在旧位置（左右露出一条桌面）。
+   * Electron 的 `resize` 事件在拖动过程中会高频触发，所以这里做 60ms 防抖，
+   * 否则每次鼠标移动都 `SetWindowPos` 一次会把 mpv 抖成幻灯片。
+   */
+  bindMainWindowTracking(): void {
+    if (this.trackingBound) return;
+    this.trackingBound = true;
+    const syncSoon = (why: string): void => {
+      if (this.syncTimer) clearTimeout(this.syncTimer);
+      this.syncTimer = setTimeout(() => {
+        this.syncTimer = null;
+        try { this.syncMpvBounds(why); } catch { /* 窗口正在销毁时忽略 */ }
+      }, 60);
+    };
+
+    const onResize = (): void => { syncSoon('resize'); };
+    const onMove = (): void => { syncSoon('move'); };
+    const onMaximize = (): void => { this.wasMaximized = true; syncSoon('maximize'); };
+    const onUnmaximize = (): void => { this.wasMaximized = false; syncSoon('unmaximize'); };
+    const onRestore = (): void => { syncSoon('restore'); };
+
+    /**
+     * **最小化必须把 mpv/HUD 一起藏掉**。
+     * mpv 是独立顶层窗口，主窗最小化时它不会自动跟着最小化 ——
+     * 结果是"主程序缩到任务栏了，画面还浮在桌面上"。
+     */
+    const onMinimize = (): void => {
+      try { this.hud.hideHard(); } catch { /* */ }
+      if (this.mpvHwnd) { try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ } }
+      this.mpvHiddenByMinimize = true;
+    };
+    /**
+     * 恢复：按最新坐标重新显示。
+     * 注意顺序 —— **先摆位再显示**，否则会看到窗口从旧位置"跳"到新位置。
+     */
+    const onRestoreFromMin = (): void => {
+      if (!this.mpvHiddenByMinimize) return;
+      this.mpvHiddenByMinimize = false;
+      this.syncMpvBounds('restore-from-minimize');
+      if (this.mpvHwnd && this.active?.kind === 'mpv') {
+        try { setWindowVisible(this.mpvHwnd, true); } catch { /* */ }
+      }
+      if (this.fullscreen) { try { this.showHud(); } catch { /* */ } }
+    };
+
+    this.main.on('resize', onResize);
+    this.main.on('move', onMove);
+    this.main.on('maximize', onMaximize);
+    this.main.on('unmaximize', onUnmaximize);
+    this.main.on('restore', () => { onRestore(); onRestoreFromMin(); });
+    this.main.on('minimize', onMinimize);
+
+    /**
+     * 主窗自己进出全屏（用户按 F11 / 系统手势）时也要跟随：
+     * 这是"Electron 侧全屏了但我们不知道"的唯一入口，必须收口。
+     */
+    this.main.on('enter-full-screen', () => {
+      if (!this.fullscreen) { this.fullscreen = true; }
+      this.syncMpvBounds('main-enter-full-screen');
+    });
+    this.main.on('leave-full-screen', () => {
+      if (this.fullscreen) { this.fullscreen = false; }
+      this.syncMpvBounds('main-leave-full-screen');
+      this.setHudVisible(this.menuOpen);
+      this.onFullscreen?.(false, this.hud.isVisible());
+    });
+  }
+
+  /**
+   * **重新摆放当前活跃的引擎**（不改矩形，只用现有状态再摆一次）。
+   *
+   * 起播后调用：此时渲染层可能刚好完成一次排版，`videoDip` 也可能刚被量准。
+   * ⚠ **绝不能再喂 `getGeometry().videoDip` 进 `setVideoRect`** ——
+   * 那是本轮事故的第二个根因：`getGeometry()` 在"还没有可信量测"时会返回
+   * `safeVideoDip()`（一个**猜的**盒子），把它送进 `setVideoRect` 就等于
+   * 把猜测**洗成了真实量测**（`videoRectValid=true`），之后所有校验都会被绕过。
+   */
+  async relayoutActive(): Promise<void> {
+    if (this.active?.kind === 'embed') {
+      this.applyEmbedBounds();
+    } else if (this.active?.kind === 'mpv' && this.mpvHwnd) {
+      /**
+       * 窗口态走**裁剪后**的 DIP（`clampForMpv`），与 `syncMpvBounds` 同一口径 ——
+       * 两处若用不同口径，`video-reconfig` 与"起播后重摆"会打架。
+       */
+      if (this.fullscreen) {
+        placeWindow(this.mpvHwnd, this.fullscreenPhysical());
+      } else {
+        const safe = this.clampForMpv(this.videoDip);
+        placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysical());
+      }
+    }
+    this.layoutHud();
+  }
+
+  /** 诊断：是否已拿到可信的视频区量测（起播前置检查用） */
+  hasValidVideoRect(): boolean { return this.videoRectValid; }
+
+  /**
+   * 右侧频道栏开/关（渲染层如实上报）。
+   *
+   * 频道栏一关，舞台就变宽 —— 内嵌视图必须跟着重摆，否则会留下一条黑边
+   * （或者反过来，频道栏展开后视图还压在上面）。
+   */
+  setRailOpen(open: boolean): void {
+    if (this.railOpen === open) return;
+    this.railOpen = open;
+    if (this.active?.kind === 'embed') this.applyEmbedBounds();
+  }
+
+  /** 诊断：当前布局上下文（DIP） */
+  layoutSnapshot(): {
+    contentWidth: number; contentHeight: number; railOpen: boolean;
+    fullscreen: boolean; videoRectValid: boolean;
+    videoDip: { left: number; top: number; width: number; height: number };
+  } {
+    const size = this.main.getContentSize();
+    return {
+      contentWidth: Number(size[0]) || 0,
+      contentHeight: Number(size[1]) || 0,
+      railOpen: this.railOpen,
+      fullscreen: this.fullscreen,
+      videoRectValid: this.videoRectValid,
+      videoDip: {
+        left: this.videoDip.left, top: this.videoDip.top,
+        width: this.videoDip.width, height: this.videoDip.height,
+      },
+    };
+  }
+
   /* ============================================================
      全屏
      ============================================================ */
+
+  /**
+   * **真实 Win32 几何快照**（物理像素）——真机验收的唯一可信来源。
+   *
+   * 全部用 `GetWindowRect` / `GetClientRect` + `ClientToScreen` 读**真实窗口**，
+   * 不用任何 JS 侧缓存：
+   *  · `mpv` 是否真的压进了底栏/侧栏 —— 必须和客户区矩形逐像素比；
+   *  · `hud` 是否真的不可见 —— 必须 `IsWindowVisible`，JS 缓存会脱钩
+   *    （`setVisible(false)` 之后被外部 ShowWindow 唤醒过，缓存仍是 false）。
+   */
+  win32Snapshot(): import('../../shared/ipc-contract').StageWin32Snapshot {
+    const rectOf = (h: bigint | null): { x: number; y: number; width: number; height: number } | null => {
+      if (!h) return null;
+      try {
+        const r = getVisibleBounds(h);
+        return r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
+      } catch { return null; }
+    };
+    const hudHwnd = (() => { try { return this.hud.getHwnd(); } catch { return null; } })();
+    const d = this.currentDisplay();
+    return {
+      ok: !!this.mainHwnd,
+      client: (() => {
+        if (!this.mainHwnd) return null;
+        try {
+          const c = getClientBounds(this.mainHwnd);
+          return c ? { x: c.x, y: c.y, width: c.width, height: c.height } : null;
+        } catch { return null; }
+      })(),
+      mainWindow: rectOf(this.mainHwnd),
+      mpv: rectOf(this.mpvHwnd),
+      mpvVisible: !!this.mpvHwnd && (() => { try { return isWindowVisible(this.mpvHwnd!); } catch { return false; } })(),
+      hud: rectOf(hudHwnd),
+      hudVisible: !!hudHwnd && (() => { try { return isWindowVisible(hudHwnd!); } catch { return false; } })(),
+      scaleFactor: Number(d.scaleFactor) || 1,
+      fullscreen: this.fullscreen,
+      engine: this.active?.kind ?? null,
+    };
+  }
 
   private fullscreenPhysical(): PhysicalRect {
     const d = this.currentDisplay();
@@ -420,8 +904,40 @@ export class StageCoordinator {
    *  · 启动 2.5s 静止计时器 + 80ms 光标轮询
    */
   async setFullscreen(on: boolean): Promise<StageGeometry> {
-    if (this.fullscreen === on) return this.getGeometry();
+    /**
+     * **绝不短路——这是"进全屏退不出来"的核心修复点之一。**
+     *
+     * 旧写法 `if (this.fullscreen === on) return`。问题在于 `this.fullscreen`
+     * 只是个缓存：主窗可能已被系统/用户手势切到全屏（`enter-full-screen`），
+     * 而缓存仍是 false；此时按 Esc 调 `setFullscreen(false)`，缓存判定"本来就没全屏"
+     * 直接 return —— **主窗仍停留在全屏**，而 Esc 也再没有别的出口。
+     * 用户看到的就是"按 Esc、双击都退不出来"。
+     *
+     * 现在的判据是**双源**：缓存 or `main.isFullScreen()`，任一为真就执行完整退出流程。
+     */
+    const actual = this.main.isFullScreen();
+    if (on && this.fullscreen && actual) {
+      // 真·已经全屏：仍然重摆一次（幂等，防 HUD/引擎坐标漂移）
+      this.syncMpvBounds('setFullscreen(true) 幂等重摆');
+      return this.getGeometry();
+    }
+    if (!on && !this.fullscreen && !actual) {
+      // 真·已经不在全屏：不做无用功
+      return this.getGeometry();
+    }
+
     this.fullscreen = on;
+    if (on) {
+      /**
+       * 记录进入前的最大化状态：退全屏时要恢复成"用户原来的样子"。
+       * 直接 `setFullScreen(false)` 会让一个原本最大化的窗口变成普通小窗，
+       * 用户会觉得"退全屏把窗口弄小了"。
+       */
+      try { this.wasMaximized = this.main.isMaximized(); } catch { this.wasMaximized = false; }
+      this.log(`[stage] 全屏 → 开（进入前${this.wasMaximized ? '已最大化' : '普通窗口'}）`);
+    } else {
+      this.log(`[stage] 全屏 → 关（缓存=${this.fullscreen} 实际=${actual}）`);
+    }
 
     try { this.main.setFullScreen(on); } catch (e) { this.log('[stage] setFullScreen 失败: ' + (e as Error).message); }
 
@@ -436,9 +952,27 @@ export class StageCoordinator {
      */
     if (this.active?.kind === 'embed') {
       this.applyEmbedBounds();
+      /**
+       * **央视视图进/退全屏要补刷两次**。
+       *
+       * `applyEmbedBounds()` 全屏时取 `main.getContentSize()` 当"整屏"，
+       * 但 Electron 的 `setFullScreen()` 是异步的：320ms 后
+       * `getContentSize()` 有时**还是窗口尺寸**（真机实测：
+       * 全屏了但视图仍固在 `72,52 1008x752` 的窗口舞台矩形上）。
+       * 这两次补刷直接把"内容区 = 整屏"这个事实重新读一遍再摆。
+       */
+      for (const delay of [60, 200, 420]) {
+        setTimeout(() => {
+          if (this.disposed) return;
+          if (this.active?.kind !== 'embed') return;
+          try { this.applyEmbedBounds(); } catch { /* */ }
+        }, delay);
+      }
+    } else if (this.fullscreen) {
+      if (this.mpvHwnd) placeWindow(this.mpvHwnd, this.fullscreenPhysical());
     } else {
-      const target = on ? this.fullscreenPhysical() : this.videoPhysical();
-      if (this.mpvHwnd) placeWindow(this.mpvHwnd, target);
+      const safe = this.clampForMpv(this.videoDip);
+      if (this.mpvHwnd) placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysical());
     }
     await this.applyLayerOrder();
     this.layoutHud();
@@ -449,6 +983,18 @@ export class StageCoordinator {
       this.stopAutoHide();
       // 退全屏：HUD 只在有菜单时可见
       this.setHudVisible(this.menuOpen);
+      /**
+       * **退全屏必须补刷两次**：Windows 退全屏有 200~400ms 的动画，
+       * 动画期间 `getClientBounds` 拿到的还是全屏尺寸，我们按它算的矩形是错的。
+       * 50ms / 150ms 各补一次，等动画收尾后把 mpv 精确钉回窗口态舞台。
+       * 这两次是**幂等**的（就是再 `placeWindow` 一次），代价可以忽略。
+       */
+      for (const delay of [50, 150]) {
+        setTimeout(() => {
+          if (this.disposed || this.fullscreen) return;
+          try { this.syncMpvBounds(`退全屏补刷 ${delay}ms`); } catch { /* */ }
+        }, delay);
+      }
     }
 
     this.onFullscreen?.(this.fullscreen, this.hud.isVisible());
@@ -471,28 +1017,129 @@ export class StageCoordinator {
   handleKey(input: { key: string; type: string }): void {
     if (input.type !== 'keyDown') return;
     const k = input.key;
-    if (k === 'Escape') {
-      if (this.menuOpen) { this.setMenuOpen(false); return; }
-      if (this.fullscreen) void this.setFullscreen(false);
+    if (k === 'Escape') { this.actEscape(); return; }
+    if (k === 'f' || k === 'F') { this.actToggleFullscreen(); return; }
+    if (k === ' ') { this.actTogglePause(); return; }
+    if (k === 'm' || k === 'M') { this.actToggleMute(); return; }
+    if (k === 'ArrowUp') { this.actVolume(5); return; }
+    if (k === 'ArrowDown') { this.actVolume(-5); return; }
+    if (k === 'ArrowLeft') { this.actSeek(-5); return; }
+    if (k === 'ArrowRight') { this.actSeek(5); return; }
+  }
+
+  /* ============================================================
+     **四层统一的动作方法**（mpv IPC / HUD / 主窗 / 央视视图 全部调这里）
+     ============================================================ */
+
+  /**
+   * `sb-escape` / Esc：**两段语义，绝不误关视频**。
+   *
+   *  ① 菜单开着 → 先关菜单（用户最可能想关的是菜单）；
+   *  ② 在全屏（缓存 or 主窗实际）→ **无条件退全屏**，回到窗口态；
+   *  ③ 窗口态且在播放 → 关闭播放并清缓存、回文件列表。
+   *
+   * 第 ③ 步要交给上层（渲染层有"回网盘目录"的完整闭环：停播 + 清缓存 +
+   * 硬藏 HUD + 恢复浏览位置），所以这里用回调而不是直接 stop。
+   */
+  actEscape(): void {
+    /**
+     * **跨层去重（与双击同一类 bug）**：mpv 的 `ESC` 绑定与主窗
+     * `before-input-event` 会各报一次同一个物理按键。第一下退全屏、
+     * 第二下就落到"关闭播放"分支 —— 用户按一次 Esc 结果视频被关掉。
+     * 冷却窗口与全屏切换共用，语义天然一致（都是"一次物理动作"）。
+     */
+    const now = Date.now();
+    if (now - this.lastEscapeAt < DOUBLE_CLICK_COOLDOWN_MS) {
+      this.log(`[stage] 忽略重复的 Esc（距上次 ${now - this.lastEscapeAt}ms，跨层去重）`);
       return;
     }
-    if (k === 'f' || k === 'F') { void this.setFullscreen(!this.fullscreen); return; }
+    this.lastEscapeAt = now;
+    if (this.menuOpen) { this.setMenuOpen(false); return; }
+    const actual = this.main.isFullScreen();
+    if (this.fullscreen || actual) {
+      void this.setFullscreen(false);
+      return;
+    }
+    /** 窗口态：通知上层"请求关闭播放"（上层负责停播 + 清缓存 + 切页） */
+    this.onRequestClose?.();
+  }
+
+  /**
+   * `sb-toggle-fullscreen` / f / F / 双击：进入或退出全屏（统一真源）。
+   *
+   * **跨输入层去重**：全屏是「切换」语义，两层同时触发就会自己抵消掉
+   * （真机日志：`全屏 → 开` 340ms 后紧接着 `全屏 → 关`）。
+   * 冷却窗口比 mpv 的双击判定窗口（350ms）略宽，保证「同一个双击事件
+   * 被两层各报一次」能被吃掉，同时又不会吞掉用户真正的第二次双击
+   * （人手最快连点也在 400ms 以上）。
+   */
+  actToggleFullscreen(): void {
+    const now = Date.now();
+    if (now - this.lastToggleAt < DOUBLE_CLICK_COOLDOWN_MS) {
+      this.log(`[stage] 忽略重复的全屏切换（距上次 ${now - this.lastToggleAt}ms，跨层去重）`);
+      return;
+    }
+    this.lastToggleAt = now;
+    const next = !(this.fullscreen || this.main.isFullScreen());
+    this.log(`[stage] 切换全屏 → ${next ? '进' : '退'}（来源已收口）`);
+    void this.setFullscreen(next);
+  }
+
+  /**
+   * mpv 墙面单击（`MBTN_LEFT`）：**延迟执行**，给双击让路。
+   *
+   * mpv 在双击的第一下也会发 `MBTN_LEFT`。如果立刻暂停，
+   * 双击就变成「暂停 + 进全屏」，退出时再暂停一次 —— 状态全乱。
+   */
+  actClick(): void {
+    if (this.clickTimer) { clearTimeout(this.clickTimer); this.clickTimer = null; }
+    this.clickTimer = setTimeout(() => {
+      this.clickTimer = null;
+      try { this.actTogglePause(); } catch { /* 已销毁 */ }
+    }, CLICK_DELAY_MS);
+    this.clickTimer.unref?.();
+  }
+
+  /** mpv 墙面双击（`MBTN_LEFT_DBL`）：取消待执行的单击，只做全屏切换 */
+  actDoubleClick(): void {
+    if (this.clickTimer) { clearTimeout(this.clickTimer); this.clickTimer = null; }
+    this.actToggleFullscreen();
+  }
+
+  actTogglePause(): void {
+    if (this.active?.kind === 'mpv') void this.mpv.togglePause();
+    else if (this.fullscreen) this.showHud();   // 内嵌态：让页面自己处理
+  }
+
+  actToggleMute(): void {
+    if (this.active?.kind === 'mpv') void this.mpv.setMuted(!this.mpv.getState().muted);
+  }
+
+  actVolume(delta: number): void {
     if (this.active?.kind === 'mpv') {
-      if (k === ' ') { void this.mpv.togglePause(); return; }
-      if (k === 'm' || k === 'M') {
-        void this.mpv.setMuted(!this.mpv.getState().muted);
-        return;
-      }
-      if (k === 'ArrowUp') { void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, 5)); return; }
-      if (k === 'ArrowDown') { void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, -5)); return; }
+      void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, delta));
+    } else if (this.active?.kind === 'embed' && this.embed) {
+      this.setEmbedVolume(this.embedVolume() + delta);
     }
-    // 内嵌（央视）：音量交给 EmbedEngine（它自己持 0~100）
-    if (this.active?.kind === 'embed' && this.embed) {
-      if (k === 'ArrowUp') { this.embed.setVolume(this.embedVolume() + 5); return; }
-      if (k === 'ArrowDown') { this.embed.setVolume(this.embedVolume() - 5); return; }
+  }
+
+  actSeek(delta: number): void {
+    if (this.active?.kind === 'mpv') void this.mpv.seekBy(delta);
+  }
+
+  /**
+   * `sb-mouse-move`：鼠标在 mpv 画面上移动。
+   * 全屏时把已隐藏的 HUD 立刻叫回来（mpv 是独立窗口，主窗收不到鼠标事件，
+   * 这条 IPC 是**唯一**能在全屏 mpv 上唤醒 HUD 的信号）。
+   */
+  actMouseMove(): void {
+    this.lastMoveAt = Date.now();
+    if (!this.fullscreen) return;
+    if (!this.hud.isVisible()) {
+      this.hud.showNoActivate();
+      this.onHudVisible?.(true);
     }
-    // Space 在内嵌态交给页面（官网播放器自己会暂停/继续）
-    if (this.fullscreen && (k === ' ')) this.showHud();
+    this.armIdleTimer();
   }
 
   private embedVolume(): number {
@@ -653,20 +1300,65 @@ export class StageCoordinator {
 
   private handleScriptMessage(args: string[]): void {
     const cmd = args[0] ?? '';
+    /**
+     * **所有键鼠动作都收口到这一张表**。
+     *
+     * 前缀 `sb-` 是新的统一命名（`sbx-` 是旧名，保留兼容防历史 input.conf 残留）。
+     * 每个分支都只是"调一个动作方法"，真正的语义写在 `actXxx()` 里 ——
+     * 这样 mpv / HUD / 主窗 / 央视视图四层输入走的是**同一份逻辑**，
+     * 不会出现"按 Esc 在主窗里管用、在 mpv 画面上不管用"这种分裂。
+     */
     switch (cmd) {
-      case 'sbx-left-click':
-        void this.mpv.togglePause();
-        // 点击视频也算"用户在场"
-        if (this.fullscreen) this.showHud();
+      case 'sb-escape':
+      case 'sbx-escape':
+        this.actEscape();
         break;
+      case 'sb-toggle-fullscreen':
       case 'sbx-dbl-click':
-        void this.setFullscreen(!this.fullscreen);
+        this.actToggleFullscreen();
         break;
+      /**
+       * **单击 / 双击必须分开**（真机事故）。
+       *
+       * mpv 在双击的第一下**也会**发 `MBTN_LEFT`。旧绑定把单击直接接到暂停，
+       * 于是"双击进全屏"实际执行的是「暂停 + 进全屏」，退出时再暂停一次。
+       * 现在单击延迟 320ms 执行，双击一到就取消它。
+       */
+      case 'sb-click':
+        this.actClick();
+        break;
+      case 'sb-dbl-click':
+        this.actDoubleClick();
+        break;
+      case 'sb-toggle-pause':
+        this.actTogglePause();
+        break;
+      case 'sb-toggle-mute':
+        this.actToggleMute();
+        break;
+      /* 旧命名兼容（上一版 input.conf 里用过） */
+      case 'sbx-left-click':
+        this.actClick();
+        break;
+      case 'sb-seek': {
+        const d = Number(args[1]);
+        if (Number.isFinite(d)) this.actSeek(d);
+        break;
+      }
+      case 'sb-vol': {
+        const d = Number(args[1]);
+        if (Number.isFinite(d)) this.actVolume(d);
+        break;
+      }
+      case 'sb-mouse-move':
+        this.actMouseMove();
+        break;
+      /* 旧命名兼容（上一版 input.conf 里用过） */
       case 'sbx-wheel-up':
-        void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, 5));
+        this.actVolume(5);
         break;
       case 'sbx-wheel-down':
-        void this.mpv.setVolume(adjustVolume(this.mpv.getState().volume, -5));
+        this.actVolume(-5);
         break;
       default:
         break;
@@ -700,6 +1392,42 @@ export class StageCoordinator {
     if (!h) return this.hud.isVisible();
     return isWindowVisible(h);
   }
+
+  /**
+   * **离开播放态时的硬止血：无条件把 HUD 彻底藏掉**。
+   *
+   * 用户实锤：从「直播」切到「网盘」后，视频区原位置留着一个**带 Win11 圆角的
+   * 半透明大矩形**，能透出底下的网盘内容，但框内什么都点不到 —— 那就是
+   * `HudWindow` 没被藏起来。
+   *
+   * 为什么以前会漏：
+   *   · `setEngine(null)` / `live:stop` / `mpv:stop` 三条路各自只停引擎，
+   *     **没有一条负责 HUD** —— HUD 只在 `setMenuOpen(false)` 时被收；
+   *   · 窗口态下 `setMenuOpen(false)` 走 `setHudVisible(false)`，
+   *     而 `setHudVisible()` 第一行是 `if (this.hud.isVisible() === v) return` ——
+   *     `this.hud.isVisible()` 是 **JS 侧缓存**，和 Win32 真实可见性可能已经脱钩
+   *     （被外部 `ShowWindow`、被属主切换、被 DWM 重算打断过），
+   *     一旦脱钩成 `false`，这里就直接 return，**真正的 SW_HIDE 永远不执行**。
+   *
+   * 所以这里不走 `setHudVisible`（它会被缓存短路），而是
+   * **无条件 `hideHard()` + 清菜单态 + 停光标监听**，可重复调用、幂等。
+   */
+  hideHudForIdle(why = ''): void {
+    this.menuOpen = false;
+    this.clearIdleTimer();
+    /**
+     * ⚠ 这里**必须**停光标监听：光标轮询的唯一职责是把全屏 HUD 叫回来，
+     * 而"已经在非播放页了"的时候它会把那块透明窗重新 show 出来 ——
+     * 那正是幽灵框复吸的路径（hideHard 之后 80ms 又被唤醒）。
+     */
+    this.stopCursorWatch();
+    this.hud.hideHard();
+    this.onHudVisible?.(false);
+    if (why) this.log(`[stage] 已硬隐藏 HUD（${why}）`);
+  }
+
+  /** 诊断：HUD 的 Win32 真实可见性（不走 JS 缓存） */
+  isHudReallyVisible(): boolean { return this.isHudVisible(); }
 
   async dispose(): Promise<void> {
     this.disposed = true;

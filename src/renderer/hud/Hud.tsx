@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { FullscreenState, HudSnapshot, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
 import type { MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
+import { HUD_HIT_LAYER_BG } from '../../shared/constants';
 
 /* HUD preload 注入的桥（最小权限） */
 interface HudBridge {
@@ -26,6 +27,8 @@ interface HudBridge {
   cctvQuality(id: string): Promise<{ ok: boolean; label: string; error?: string }>;
   cctvQualities(): Promise<readonly LiveQuality[]>;
   exitFullscreen(): Promise<FullscreenState>;
+  /** Esc：交给主进程 `actEscape()`（菜单 → 全屏 → 关闭播放） */
+  escape(): Promise<void>;
   openMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void>;
   closeMenus(): Promise<void>;
   menuChanged(open: boolean): Promise<void>;
@@ -38,12 +41,29 @@ interface HudBridge {
 }
 
 declare global {
-  interface Window { hud: HudBridge }
+  interface Window {
+    hud: HudBridge;
+    /** HUD preload 暴露的全屏**切换**出口（语义是 toggle，不是 exit） */
+    sbxToggleFullscreen?: () => void;
+  }
 }
 
 type MenuKind = 'speed' | 'quality' | 'audio' | 'subtitle';
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+/**
+ * **命中层底色**：肉眼完全透明，但 alpha 必须非零。
+ *
+ * Windows 的 DWM 对 Electron 透明窗口做逐像素命中测试：`alpha === 0` 的像素
+ * 直接判为「点不中」并把鼠标透给下层窗口。如果这里写 `transparent`，
+ * 全屏时用户在画面区域双击，事件会穿过 HUD 落到下面的 mpv / 央视视图上，
+ * HUD 里那个 `dblclick` 监听**永远收不到** —— 这就是"双击退不出全屏"。
+ *
+ * 0.005 alpha（≈1.3/255）在 8bit 合成里肉眼不可见，却足以让这块区域
+ * 成为可命中的实心像素。与 `HUD_HIT_LAYER_ALPHA` 保持一致。
+ */
+const HIT_BG = HUD_HIT_LAYER_BG;
 
 export function Hud(): JSX.Element {
   const [snap, setSnap] = useState<HudSnapshot | null>(null);
@@ -138,11 +158,16 @@ export function Hud(): JSX.Element {
       if (k === ' ') { e.preventDefault(); void window.hud.togglePause(); return; }
       if (k === 'Escape') {
         e.preventDefault();
-        if (menu) { setMenu(null); return; }
-        if (snap?.fullscreen) void window.hud.exitFullscreen();
+        /**
+         * **Esc 只转给主进程**（`stage:escape` → `actEscape()`）。
+         * 两段语义（菜单 → 全屏 → 关闭播放）只在主进程实现一次，
+         * 这里不做任何本地方向判断 —— 否则同一个 Esc 会被判两遍。
+         */
+        void window.hud.escape();
         return;
       }
-      if (k === 'f' || k === 'F') { e.preventDefault(); void window.hud.exitFullscreen(); return; }
+      /** `f` 是**切换**，不是"退出" */
+      if (k === 'f' || k === 'F') { e.preventDefault(); window.sbxToggleFullscreen?.(); return; }
       if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.setMuted(!(state?.muted ?? false)); return; }
       if (k === 'ArrowLeft') { e.preventDefault(); void window.hud.seekBy(-5); return; }
       if (k === 'ArrowRight') { e.preventDefault(); void window.hud.seekBy(5); return; }
@@ -240,7 +265,7 @@ export function Hud(): JSX.Element {
      ============================================================ */
   if (isFullscreen && live) {
     return (
-      <div style={{ position: 'absolute', inset: 0, background: 'transparent' }}>
+      <div style={{ position: 'absolute', inset: 0, background: HIT_BG }}>
         {/* 顶部：频道名 + 真实分辨率 + 退出 */}
         <div className="hud-top" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <div className="hud-title">{live.channelName}</div>
@@ -348,7 +373,7 @@ export function Hud(): JSX.Element {
   }
 
   return (
-    <div style={{ position: 'absolute', inset: 0, background: 'transparent' }}>
+    <div style={{ position: 'absolute', inset: 0, background: HIT_BG }}>
       {/* ---------- 顶部：片名 + 退出全屏（仅全屏态） ---------- */}
       {isFullscreen ? (
         <div className="hud-top" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>

@@ -17,6 +17,7 @@ import type { HudWindow } from './stage/hud-window';
 import type { QuarkService } from './quark/service';
 import type { LiveService } from './cctv/live-service';
 import { nativeStatus } from './win32/native-window';
+import { rlog, runtimeLogPath } from './log/runtime-log';
 
 export interface IpcContext {
   readonly mainWindow: BrowserWindow;
@@ -63,6 +64,28 @@ export function assertHandlers(): void {
 export function registerIpc(ctx: IpcContext): void {
   const { mainWindow, mpv, stage, mpvExePath, version, log } = ctx;
 
+  /**
+   * **央视画面双击（主通道）**。
+   *
+   * `cctv-preload.ts` 在沙箱里用 `ipcRenderer.send('cctv:dblclick')` 上报，
+   * 这里只注册**一次**（引擎会随切页反复 dispose/start，注册在引擎里会累积成
+   * N 次触发）。`evt.sender` 与当前内嵌视图比对，防止别的 webContents 冒名。
+   *
+   * `ipcMain.on` 不是 invoke 通道，所以不进 `IPC_CHANNELS` 契约表 ——
+   * 它只从 preload 单向发，渲染层没有对应 API。
+   */
+  ipcMain.on('cctv:dblclick', (evt) => {
+    const emb = stage.embedEngine();
+    const wc = emb?.webContents?.();
+    /**
+     * 拿不到 wc（视图还没建/已销毁）时**放行**：
+     * 这时能发来这条消息的只可能是我们自己的 preload（渲染层没有这个 API）。
+     */
+    if (wc && evt.sender !== wc) return;
+    rlog('stage', '央视画面双击 → 切换全屏');
+    try { stage.actToggleFullscreen(); } catch { /* 已销毁 */ }
+  });
+
   /* ---------------- 应用 ---------------- */
   handle('app:info', () => {
     const st = nativeStatus();
@@ -76,11 +99,29 @@ export function registerIpc(ctx: IpcContext): void {
         version: mpv.isReady() ? '' : '',
         ...(st.ok ? {} : { reason: st.reason ?? '' }),
       },
+      /** 日志文件绝对路径（界面「打开日志」用；真机排障一眼定位） */
+      logPath: runtimeLogPath() ?? '',
     };
   });
 
   handle('app:theme', (mode: ThemeMode) => {
     try { mainWindow.webContents.send('evt:theme', mode); } catch { /* */ }
+    /**
+     * **同步切系统标题栏按钮的配色**。
+     * 无边框窗口的 min/max/close 是系统画的，颜色必须由主进程给：
+     * 深色用 `#0B0D12` / `#9CA3AF`，浅色用 `#FFFFFF` / `#4B5563`。
+     * 少了这一步，切到浅色主题时右上角会出现三个"看不见的"按钮。
+     */
+    try {
+      mainWindow.setTitleBarOverlay(
+        mode === 'light'
+          ? { color: '#FFFFFF', symbolColor: '#475569', height: 44 }
+          : { color: '#0B0D12', symbolColor: '#9CA3AF', height: 44 },
+      );
+    } catch (e) {
+      /** 老版本/非 Windows 可能不支持，不影响功能 */
+      log('[ipc] setTitleBarOverlay 失败：' + (e instanceof Error ? e.message : String(e)));
+    }
   });
 
   /* ---------------- 显示器 ---------------- */
@@ -97,6 +138,17 @@ export function registerIpc(ctx: IpcContext): void {
     return stage.setVideoRect(rect).then((r) => (r ? ok(r) : fail(appError('NATIVE', '摆放视频窗口失败'))));
   });
 
+  /**
+   * 频道栏开/关。
+   *
+   * 折叠后舞台会变宽（`--rail-w` 那一条），内嵌视图必须跟着重摆；
+   * 展开时视图**不许**侵入频道栏宽度。渲染层如实上报，主进程不做猜测。
+   */
+  handle('stage:setRailOpen', (open: boolean) => { stage.setRailOpen(!!open); });
+
+  /** 布局诊断（DIP）：内容区 / 频道栏 / 全屏 / 是否已有可信量测 */
+  handle('stage:layoutSnapshot', () => stage.layoutSnapshot());
+
   handle('stage:setFullscreen', (on: boolean) => {
     try {
       const g = stage.setFullscreen(!!on);
@@ -109,6 +161,10 @@ export function registerIpc(ctx: IpcContext): void {
   handle('stage:setEngine', async (kind) => {
     try {
       const got = await stage.setEngine(kind);
+      /** 解绑引擎（null）等于"不在播放"，HUD 必须立刻消失 */
+      if (kind === null) {
+        try { stage.hideHudForIdle('setEngine(null)'); } catch { /* */ }
+      }
       if (kind === 'mpv' && got !== 'mpv') {
         return fail(appError('ENGINE', '播放内核没起来（mpv 启动失败）'));
       }
@@ -129,10 +185,8 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('mpv:load', async (opts) => {
     const r = await stage.play(opts);
-    if (r.ok) {
-      // 起播后立刻把层级/尺寸摆好
-      await stage.setVideoRect(stage.getGeometry().videoDip);
-    }
+    // 起播后重摆现有状态（**不重报矩形**，避免把猜测洗成真实量测）
+    if (r.ok) await afterLiveStarted();
     return r;
   });
 
@@ -145,8 +199,20 @@ export function registerIpc(ctx: IpcContext): void {
    * 都会留在原地 —— 实测就是这么漏的。
    */
   handle('mpv:stop', async () => {
+    /** 停播必须顺带把 HUD 藏掉 —— 否则那块透明窗留在视频区拦鼠标 */
+    try { stage.hideHudForIdle('mpv:stop'); } catch { /* */ }
     await mpv.stop();
+    /**
+     * **关播放 = 真的把 mpv 进程退掉**（不是只 `stop` 留个 `--idle` 空壳）。
+     *
+     * `--idle=yes` 的本意是切集/切画质免重启（这条路径走 `loadfile replace`，
+     * 根本不经过这里）。但用户点了「× 关闭」之后，那个 idle 的 mpv.exe 会
+     * 一直挂在后台直到应用退出 —— 真机验收明确要求"关播后零残留"。
+     * 下次播放走 `load()` 里的 `if (!this.isReady()) start()`，会自动重新拉起。
+     */
+    try { await mpv.dispose(); } catch { /* 已退出 */ }
     if (quark) await quark.stopPlayback();
+    try { stage.hideHudForIdle('mpv:stop 收尾'); } catch { /* */ }
   });
   handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); });
   handle('mpv:togglePause', () => mpv.togglePause());
@@ -164,6 +230,18 @@ export function registerIpc(ctx: IpcContext): void {
     try { await mpv.addSubtitle(filePath); return ok(undefined); }
     catch (e) { return fail(appError('ENGINE', `加载字幕失败：${e instanceof Error ? e.message : String(e)}`)); }
   });
+
+  /* ---------------- 真机验收诊断（只读 mpv 自身状态） ---------------- */
+  handle('mpv:diagProps', async (names: string[]) => mpv.diagGetProps(Array.isArray(names) ? names : []));
+  handle('mpv:diagScreenshot', async (filePath: string) => {
+    const r = await mpv.diagScreenshotToFile(String(filePath || ''));
+    return r.ok
+      ? ok({ path: String(filePath) })
+      : fail(appError('ENGINE', `mpv 截图失败：${r.reason ?? '未知'}`));
+  });
+
+  /* ---------------- stage：真实 Win32 几何（验收用） ---------------- */
+  handle('stage:win32Snapshot', () => stage.win32Snapshot());
 
   /* ---------------- 主界面控制 ---------------- */
   handle('ui:pickLocalVideo', async () => {
@@ -226,9 +304,13 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('quark:logout', async () => { if (quark) await quark.logout(); });
 
-  handle('quark:list', async (fid: string) => {
+  handle('quark:list', async (fid: string, opts?: { force?: boolean }) => {
     if (!quark) return noQuark();
-    return quark.list(fid);
+    /**
+     * `force:true` 跳过 30 秒内存热缓存（「刷新」按钮用）。
+     * 不加这个参数时走缓存 —— 返回上级/来回切目录能瞬间出列表。
+     */
+    return quark.list(fid, opts ?? {});
   });
 
   handle('quark:search', async (kw: string) => {
@@ -261,9 +343,24 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('quark:playFile', async (fid: string) => {
     if (!quark) return noQuark();
+    /**
+     * **点播自有文件必须留痕**。
+     *
+     * 用户实测「点 02.mp4 播不了」时，日志里**一行相关记录都没有** ——
+     * 整条链静默失败，只能靠猜。现在三个关键节点各打一条：
+     * ① 收到请求（fid 前缀足够定位）；② 直链+代理准备结果；③ 起播结果。
+     */
+    log(`[play] 点播网盘文件 → fid=${String(fid).slice(0, 10)}…`);
     const prep = await quark.playOwnFile(fid);
-    if (!prep.ok) return prep;
-    return playPrepared(prep.data);
+    if (!prep.ok) {
+      log(`[play] 直链准备失败：${prep.error.code}/${prep.error.message}`
+        + (prep.error.detail ? `（${prep.error.detail}）` : ''));
+      return prep;
+    }
+    log(`[play] 直链就绪：${prep.data.title}（${(prep.data.episodes[0]?.sizeBytes ?? 0)} B）`);
+    const played = await playPrepared(prep.data);
+    log(`[play] 起播${played.ok ? '成功' : '失败：' + played.error.message}`);
+    return played;
   });
 
   handle('quark:selectEpisode', async (index: number) => {
@@ -318,7 +415,7 @@ export function registerIpc(ctx: IpcContext): void {
     if (!r.ok) return r;
     const loaded = await stage.play({ url: r.data.streamUrl, ...(pos > 0.5 ? { startSec: pos } : {}) });
     if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
-    await stage.setVideoRect(stage.getGeometry().videoDip);
+    await stage.relayoutActive();
     return ok({ quality: r.data.quality, positionSec: pos });
   });
 
@@ -346,7 +443,8 @@ export function registerIpc(ctx: IpcContext): void {
     if (!r.ok) {
       return fail(appError('ENGINE', r.error ?? '播放器起不来'));
     }
-    await stage.setVideoRect(stage.getGeometry().videoDip);
+    // 重摆现有状态（**不重报矩形** —— 那会把猜测洗成真实量测）
+    await stage.relayoutActive();
     // 片名交给 mpv（HUD 顶部显示）
     return ok(prep);
   }
@@ -363,28 +461,127 @@ export function registerIpc(ctx: IpcContext): void {
   const live = ctx.live;
   const noLive = () => fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
 
+  /**
+   * **直播命令串行化**（真机竞态的事故点）。
+   *
+   * `live:playChannel` / `live:stepChannel` / `live:stop` 都是多步异步链：
+   *   play:  setEngine(embed) → 建 WebContentsView → setBounds → load
+   *   stop:  hideNow → mpv.stop → setEngine(null) → embed.dispose()
+   * 两者一旦交错，就会出现这些半成品状态（真机日志实锤）：
+   *   · 视图刚创建就被 `dispose()` → 下一次要靠"从已销毁状态重新启用"；
+   *   · 视图刚 `setVisible(true)` 就被 `hideView()` → 画面区域一片黑，
+   *     但 `videoWidth` 已经读到 1280×720（底栏有分辨率、画面不动）；
+   *   · 自动起播的第 1 台被 3 秒后赶到的 `live:stop` 杀掉。
+   *
+   * 串行化后顺序由调用方决定，不再由调度巧合决定：
+   * 先到的 stop 一定在 play 之前完成，后到的 stop 一定干净地停掉新播放。
+   */
+  let liveChain: Promise<unknown> = Promise.resolve();
+  function liveSerial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = liveChain.then(fn, fn);
+    /** 链本身永远不 reject（否则后续命令全部跳过） */
+    liveChain = run.catch(() => undefined);
+    return run;
+  }
+
   handle('live:catalog', () => (live ? live.catalog() : []));
   handle('live:playMeta', async () => (live ? live.playMeta() : null));
 
   handle('live:playChannel', async (id: string) => {
     if (!live) return noLive();
-    const r = await live.playChannel(String(id || ''));
-    if (r.ok) await afterLiveStarted();
-    return r;
+    /**
+     * 直播起播必须留痕：**至少要能回答"点了之后走到哪一步"**。
+     * 这条链上有 5 个可能失败的点（引擎互斥、视图创建、页面加载、
+     * 隔离注入、播放器初始化），没有日志就只能看到"没反应"。
+     */
+    const t0 = Date.now();
+    rlog('live', `起播请求：${id}`);
+    return liveSerial(async () => {
+      try {
+        const r = await live.playChannel(String(id || ''));
+        if (r.ok) {
+          rlog('live', `起播成功：${r.data.channelName}（${Date.now() - t0}ms，共 ${r.data.total} 台）`);
+          await afterLiveStarted();
+        } else {
+          /** 失败必须既进日志、也弹给用户（绝不静默停在"未选择频道"） */
+          rlog('live', `起播失败：${r.error.message}（${Date.now() - t0}ms）`);
+          try { mainWindow.webContents.send('evt:error', `频道打不开：${r.error.message}`); } catch { /* */ }
+        }
+        return r;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        rlog('live', `起播异常：${msg}（${Date.now() - t0}ms）`);
+        try { mainWindow.webContents.send('evt:error', `频道打不开：${msg}`); } catch { /* */ }
+        return fail(appError('ENGINE', msg));
+      }
+    });
   });
 
   handle('live:stepChannel', async (delta: number) => {
     if (!live) return noLive();
-    const r = await live.stepChannel(Number(delta) || 1);
-    if (r.ok) await afterLiveStarted();
-    return r;
+    return liveSerial(async () => {
+      const r = await live.stepChannel(Number(delta) || 1);
+      if (r.ok) await afterLiveStarted();
+      return r;
+    });
   });
 
   handle('live:stop', async () => {
+    /**
+     * **同步的止血动作留在队列外**（不等前面的 play 跑完）。
+     *
+     * 硬藏 HUD / 立刻隐藏视图是"零成本的让位"，必须抢在一切之前；
+     * 而真正的资源清理（停 mpv、销毁视图）进队列，保证它一定在
+     * 正在进行的那次 play **之后**执行 —— 否则视图刚建好就被拆掉。
+     */
+    try { stage.hideHudForIdle('live:stop'); } catch { /* */ }
+    try { stage.embedEngine()?.hideView?.(); } catch { /* */ }
     if (!live) return noLive();
-    const r = await live.stop();
-    try { await mpv.stop(); } catch { /* */ }
-    return r;
+    return liveSerial(async () => {
+      const r = await live.stop();
+      try { await mpv.stop(); } catch { /* */ }
+      /** 关直播同样要真退进程（理由见 `mpv:stop` 的注释） */
+      try { await mpv.dispose(); } catch { /* */ }
+      try { stage.hideHudForIdle('live:stop 收尾'); } catch { /* */ }
+      return r;
+    });
+  });
+
+  /**
+   * **立刻隐藏**内嵌视图（不销毁）。
+   *
+   * 离开直播页时必须**先**走这一步：`live:stop` 内部要停 mpv、清缓存，
+   * 那条链可能有几百毫秒 —— 这段时间里 `WebContentsView` 仍在原地拦截鼠标，
+   * 用户看到的就是"侧边栏点了没反应"。隐藏是同步的、零成本的止血动作。
+   */
+  handle('live:hideNow', () => {
+    try { stage.embedEngine()?.hideView?.(); } catch { /* */ }
+  });
+
+  /**
+   * **硬隐藏透明 HUD**（与 `live:hideNow` 成对）。
+   *
+   * 切页那一帧里两个原生层都要让开：`WebContentsView`（直播/点播画面）
+   * 与 `HudWindow`（透明浮层）。任何一层留着都会变成"能看见但点不到"的灰框。
+   */
+  handle('stage:hideHud', () => {
+    try { stage.hideHudForIdle('stage:hideHud'); } catch { /* */ }
+  });
+
+  /**
+   * **切换全屏**（四层输入共用出口）。
+   *
+   * 内部走 `actToggleFullscreen()` —— 与 mpv 双击、Esc、F 键
+   * 完全相同的那一个方法。这样无论从哪一层触发，
+   * 全屏状态机只被一个入口推动，不会出现两套状态。
+   */
+  handle('stage:toggleFullscreen', () => {
+    try { stage.actToggleFullscreen(); } catch { /* */ }
+  });
+
+  /** Esc：主窗口与 HUD 两个渲染层共用这一个入口（两段语义只在主进程实现一次） */
+  handle('stage:escape', () => {
+    try { stage.actEscape(); } catch { /* */ }
   });
 
   /** 直播音量（0~100；央视内嵌与 mpv 统一入口） */
@@ -395,14 +592,17 @@ export function registerIpc(ctx: IpcContext): void {
   });
 
   /**
-   * 起播后把视频区重报一次。
+   * 起播后把视频区重摆一次。
    *
-   * 央视内嵌是 `WebContentsView`，它的尺寸由主进程按 `videoDip` 直接设 ——
-   * 但 `videoDip` 可能还是上一次的（用户刚切到直播页还没量过）。
-   * 这里重报一次，保证窗口态画面贴合视频区、不留黑边。
+   * ⚠ **这里绝不能再用 `stage.setVideoRect(stage.getGeometry().videoDip)`**。
+   * `getGeometry()` 在"还没有可信量测"时返回的是 `safeVideoDip()` —— 一个**猜的**盒子
+   * （内容区 - 侧栏 - 顶栏 - 底栏）。把它喂回 `setVideoRect` 会让
+   * `videoRectValid` 变成 true，等于**把猜测洗成了真实量测**，
+   * 之后所有几何校验全部失效（本轮"直播点不动"就是这条链）。
+   * 现在只重摆现有状态，等渲染层自己上报真实矩形。
    */
   async function afterLiveStarted(): Promise<void> {
-    try { await stage.setVideoRect(stage.getGeometry().videoDip); } catch { /* */ }
+    try { await stage.relayoutActive(); } catch { /* */ }
   }
 
   handle('cctv:login', async () => {
@@ -412,6 +612,8 @@ export function registerIpc(ctx: IpcContext): void {
     return r;
   });
   handle('cctv:status', async () => (live ? live.status() : { loggedIn: false, nickname: '', reason: '直播模块没启动' }));
+  /** 登录窗尺寸诊断（只读；窗口通常是 show:false，CDP 量不到） */
+  handle('cctv:loginWindowBox', () => (live ? live.loginWindowBox() : null));
   handle('cctv:logout', async () => {
     if (live) {
       await live.logout();

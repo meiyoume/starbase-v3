@@ -20,7 +20,7 @@ import type { PhysicalRect } from '../../shared/types';
 import { physicalToPlain } from '../../shared/types';
 import {
   SW_HIDE, SW_SHOWNOACTIVATE,
-  configureVideoWindow, findWindowsByPid, setOwner, setWindowVisible,
+  configureVideoWindow, findWindowsByPid, setOwner, setWindowVisible, stripDwmChrome,
 } from '../win32/native-window';
 
 export interface HudWindowOptions {
@@ -29,6 +29,16 @@ export interface HudWindowOptions {
   /** 开发期用 dev server；生产用本地文件 */
   readonly devServerUrl?: string;
   readonly log?: (msg: string) => void;
+  /**
+   * **HUD 层的键盘输入出口**（第二层输入收口）。
+   *
+   * 全屏时鼠标焦点可能落在 HUD 的底部控制条上（它要可点），
+   * 这时按 Esc 的事件**只有 HUD 的 webContents 收得到**。
+   * 不接这一层，用户在 HUD 上按 Esc 就一点反应都没有。
+   */
+  readonly onKey?: (input: { key: string; type: string }) => void;
+  /** HUD 上双击画面 → 切换全屏 */
+  readonly onToggleFullscreen?: () => void;
 }
 
 export class HudWindow {
@@ -73,8 +83,13 @@ export class HudWindow {
       maximizable: false,
       fullscreenable: false,
       focusable: false,
-      // HUD 不需要 DWM 阴影与圆角
+      /**
+       * **Win11 会给无边框透明窗强加一圈系统外框**（圆角 + 1px 边 + 投影）。
+       * 对不透明窗口那是"精致"，对整块透明 HUD 就是**浮在视频上的灰框**。
+       * Electron 侧能关的都关掉，剩下的圆角/边框色由 `stripDwmChrome()` 走 DWM 关。
+       */
       roundedCorners: false,
+      thickFrame: false,
       webPreferences: {
         preload: join(__dirname, '..', '..', 'preload', 'hud-preload.js'),
         contextIsolation: true,
@@ -84,6 +99,55 @@ export class HudWindow {
       },
     });
     this.win = win;
+
+    /**
+     * **HUD 层的键盘输入收口**（主进程侧，比渲染层 DOM 更稳）。
+     *
+     * 为什么必须在主进程听：HUD 底部控制条上有按钮，焦点可能在按钮上；
+     * 渲染层的 `keydown` 会被按钮的默认行为/焦点停靠吃掉。
+     * `before-input-event` 在**事件到达页面之前**触发，收得到全部按键。
+     */
+    win.webContents.on('before-input-event', (_e, input) => {
+      if (input.type !== 'keyDown') return;
+      const key = input.key;
+      /** Alt/Ctrl 组合键不拦（留给系统快捷键） */
+      if (input.alt || input.control || input.meta) return;
+      const norm = key === 'Esc' ? 'Escape' : key;
+      const interesting = ['Escape', 'f', 'F', ' ', 'm', 'M',
+        'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+      if (!interesting.includes(norm)) return;
+      try { this.opts.onKey?.({ key: norm, type: 'keyDown' }); } catch { /* */ }
+    });
+    /**
+     * HUD 上的双击 → 切换全屏。
+     *
+     * 全屏时 HUD 覆盖整块屏（除底部控制条外都是透明的），
+     * 用户在画面上双击时事件其实落在 HUD 上 —— 这是"双击退不出全屏"的
+     * 另一半原因：mpv 在 HUD 之下，收不到这次双击。
+     *
+     * 实现：注入一段**只绑一次**的监听，双击非控制条区域时调 preload 暴露的
+     * `sbxToggleFullscreen()`（HUD preload 里通过 IPC 回到主进程）。
+     * 用 `did-finish-load` 而不是在 create 时同步执行，是因为此时页面还没文档。
+     */
+    win.webContents.on('did-finish-load', () => {
+      void win.webContents.executeJavaScript(`
+        (() => {
+          if (window.__sbxDblBound) return;
+          window.__sbxDblBound = true;
+          document.addEventListener('dblclick', function (e) {
+            var t = e.target;
+            /**
+             * 控制条与控件上的双击不算画面双击：
+             * HUD 的可见部分是 .hud-top（顶栏）/ .hud-bottom（底部控制条）
+             * 和 .hud-menu（弹出菜单），其余全是透明区域 = 视频画面。
+             * 排除它们，避免用户双击「退出全屏」按钮时又被切回全屏（抖动）。
+             */
+            if (t && t.closest && t.closest('.hud-top, .hud-bottom, .hud-menu, button, input, select, textarea, [role="button"]')) return;
+            try { window.sbxToggleFullscreen && window.sbxToggleFullscreen(); } catch (_) {}
+          }, true);
+        })();
+      `, true).catch(() => { /* HUD 可能还没准备好 */ });
+    });
 
     if (this.opts.devServerUrl) {
       await win.loadURL(this.opts.devServerUrl + '/hud/index.html');
@@ -95,6 +159,12 @@ export class HudWindow {
     this.hwnd = this.resolveHudHwnd();
     if (this.hwnd) {
       configureVideoWindow(this.hwnd);
+      /**
+       * **再补一次 DWM 剥离**（并且每次显示前都会补，见 `showNoActivate`）。
+       * Win11 在窗口**首次真正显示**时会重新计算一次非客户区，
+       * 只在创建后设一遍，某些机器上仍会描出圆角边。
+       */
+      stripDwmChrome(this.hwnd);
       this.log('[hud] hwnd=' + String(this.hwnd));
     } else {
       this.log('[hud] ⚠ 拿不到 HWND，HUD 的 SW_HIDE 会退化为 Electron hide()');
@@ -144,8 +214,13 @@ export class HudWindow {
        * HUD 是 **Electron 自己的窗口** → 用 `asClientArea: true`。
        * 实测：Electron frame:false 窗口上 `SetWindowPos(w,h)` 的尺寸会被当成客户区，
        * 读 `GetClientRect` 正好等于请求值（一轮 0px 命中）；用窗口矩形口径会恒差一圈边框。
+       *
+       * **`show: false` 是硬要求**（见 `PlaceOptions.show` 的说明）：
+       * `place()` 会在每次 `layoutHud()` 时被调用，带 `SWP_SHOWWINDOW` 就等于
+       * "每次重排都把 HUD 显示出来"，窗口态会出现一整块不透明黑块压住视频区与底栏。
+       * 可见性只由 `setVisible()` / `hideHard()` / `showNoActivate()` 控制。
        */
-      placeWindow(this.hwnd, rect, undefined, { asClientArea: true });
+      placeWindow(this.hwnd, rect, undefined, { asClientArea: true, show: false });
     }
     return true;
   }
@@ -226,7 +301,11 @@ export class HudWindow {
     try {
       if (!this.win.isVisible()) this.win.showInactive();
     } catch { /* */ }
-    if (this.hwnd) setWindowVisible(this.hwnd, true);
+    if (this.hwnd) {
+      /** 显示时再剥一次：Win11 在窗口首次真正显示时会重算非客户区 */
+      stripDwmChrome(this.hwnd);
+      setWindowVisible(this.hwnd, true);
+    }
     this.visible = true;
   }
 
