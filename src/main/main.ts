@@ -47,12 +47,41 @@ protocol.registerSchemesAsPrivileged([
 /* ============================================================
    路径解析：开发期用源码目录，打包后从 resources 取
    ============================================================ */
+/**
+ * **userData 必须钉死在 `starbase-v3`**。
+ *
+ * 不钉的话打包后它会跟着 `productName` 变成
+ * `%APPDATA%\星幕影院 V3` —— 而旧版目录叫 `%APPDATA%\星幕影院`，
+ * 两者只差一个 " V3"，用户手动清理时极易误删旧版登录态；
+ * 开发态与打包态也会各用一份（登录要重新扫码）。
+ * 钉死后两条路径完全一致：`%APPDATA%\starbase-v3`。
+ */
+app.setPath('userData', join(app.getPath('appData'), 'starbase-v3'));
+
 const APP_ROOT = app.getAppPath();
 const RENDERER_DIR = IS_DEV
   ? join(APP_ROOT, 'src', 'renderer')
   : join(APP_ROOT, 'dist', 'renderer');
 const PRELOAD_MAIN = join(APP_ROOT, 'dist', 'preload', 'index.js');
 const PRELOAD_HUD = join(APP_ROOT, 'dist', 'preload', 'hud-preload.js');
+
+/**
+ * **窗口/任务栏图标**。
+ *
+ * 打包进 asar 后 `assets/icon.png` 在 `app.asar` 内，Electron 的
+ * `nativeImage` 能直接读 asar（走它的虚拟 fs），但为了稳妥也接受
+ * `resources/icon.png`（打包配置会额外塞一份）。
+ */
+function resolveAppIcon(): string | undefined {
+  const candidates = [
+    join(process.resourcesPath ?? '', 'icon.png'),
+    join(APP_ROOT, 'assets', 'icon.png'),
+  ];
+  for (const c of candidates) {
+    if (c && existsSync(c)) return c;
+  }
+  return undefined;
+}
 
 /** mpv.exe：开发期在 assets/mpv，打包后在 resources/mpv */
 function resolveMpvExe(): string {
@@ -230,6 +259,9 @@ function safeHost(url: string): string {
  */
 const HIDE_WINDOWS = process.env['STARBASE_HIDE_WINDOWS'] === '1';
 
+/** 图标解析结果（`undefined` = 用 Electron 内置图标兜底） */
+const appIcon = resolveAppIcon();
+
 async function createMainWindow(): Promise<BrowserWindow> {
   /**
    * **无边框一体化窗口**（Infuse / IINA 那类观感）。
@@ -249,6 +281,7 @@ async function createMainWindow(): Promise<BrowserWindow> {
     minWidth: 1080,
     minHeight: 680,
     show: false,
+    ...(appIcon ? { icon: appIcon } : {}),
     titleBarStyle: 'hidden',
     titleBarOverlay: {
       color: '#FFFFFF',
@@ -323,11 +356,35 @@ function registerAppProtocol(): void {
  */
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
+/**
+ * **单实例锁**：双击两次桌面图标不该起两个进程。
+ *
+ * 第二份进程会走到 `if (!gotLock)` 分支，**立刻退出**；
+ * 已经在跑的那一份收到 `second-instance` 事件，
+ * 把主窗从最小化还原、置顶、抢焦点（用户点图标就是要看到它）。
+ *
+ * ⚠ 必须在 `whenReady()` **之前**取锁：晚了第一份进程已经把 mpv /
+ * HUD / 央视视图全建起来了，第二份再来抢资源（同一个 userData 里
+ * 两套 Chromium 缓存目录）会互相咬。
+ */
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) app.quit();
+
+app.on('second-instance', () => {
+  const w = mainWindow;
+  if (!w || w.isDestroyed()) return;
+  try {
+    if (w.isMinimized()) w.restore();
+    if (!w.isVisible()) w.show();
+    w.focus();
+  } catch { /* 窗口正在销毁，忽略 */ }
+  rlog('main', '第二实例被拦截 → 已唤醒并置顶主窗口');
+});
+
 app.whenReady().then(async () => {
-  /**
-   * **日志必须最先初始化**（后面每一行 logLine 都要写进它）。
-   * 路径：`%APPDATA%/星幕影院 V3/logs/runtime.log`
-   */
+  /** 第二份进程：`app.quit()` 已经发出，这里不再建任何窗口/引擎 */
+  if (!gotSingleInstanceLock) return;
   const logPath = initRuntimeLog(app.getPath('userData'));
   rlog('main', `=== 启动 v${app.getVersion()} · electron ${process.versions.electron} ===`);
   rlog('main', `日志文件：${logPath}`);

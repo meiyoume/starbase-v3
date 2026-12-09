@@ -23,7 +23,9 @@
     "verify:real": "node tools/verify-real.cjs",
     "verify:dblclick": "node tools/_verify-dblclick-real.cjs",
     "verify:mpv-input": "node tools/_verify-mpv-dblclick-real.cjs",
-    "dist": "npm run build && electron-builder --win"
+    "verify:packaged": "node tools/verify-packaged.cjs",
+    "dist": "npm run build && electron-builder --win",
+    "dist:portable": "npm run build && electron-builder --win --config.win.target=zip"
   },
   "dependencies": {
     "koffi": "^3.4.1"
@@ -46,13 +48,20 @@
   },
   "build": {
     "appId": "com.meiyoume.starbase.v3",
-    "productName": "星幕影院 V3",
+    "productName": "Starbase V3",
+    "executableName": "Starbase",
+    "copyright": "Copyright (c) 2026 meiyoume",
+    "extraMetadata": {
+      "description": "Starbase V3 - a clean-architecture desktop cinema"
+    },
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist/**/*",
-      "package.json"
+      "package.json",
+      "!**/*.map"
     ],
     "asarUnpack": [
       "**/node_modules/koffi/**"
@@ -64,22 +73,41 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "assets/icon.png",
+        "to": "icon.png"
       }
     ],
     "win": {
+      "icon": "build/icon.ico",
+      "artifactName": "Starbase-v${version}-Win-${arch}-Portable.${ext}",
       "target": [
         {
           "target": "nsis",
           "arch": [
             "x64"
           ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
         }
       ]
-    },
-    "nsis": {
+    },    "nsis": {
       "oneClick": false,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "星幕影院 V3",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Starbase-v${version}-Win-${arch}-Setup.${ext}"
     }
   }
 }
