@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail } from '../../shared/discover';
 import { CATEGORY_LABEL, DISCOVER_CATEGORIES, DISCOVER_SORTS, SORT_LABEL } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
+import { formatClock as clock } from '../../shared/library';
 import { bridge } from './bridge';
 
 export interface DiscoverPageProps {
@@ -16,6 +17,10 @@ export interface DiscoverPageProps {
   /** 收藏状态变化（让"记录"页同步） */
   readonly onFavoritesChanged?: () => void;
   readonly favoriteIds?: readonly string[];
+  /** 「继续观看」横条用：最近一条观看记录（有才显示） */
+  readonly resume?: { title: string; atSec: number; durationSec: number } | null;
+  /** 点「继续观看」→ 续播 */
+  readonly onResume?: () => void;
 }
 
 /**
@@ -167,7 +172,38 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const posterOf = (it: DiscoverItem): string => posters[it.poster] ?? '';
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-page="discover">
+    /**
+     * ⚠ **`relative` 是必需的，不是装饰**。
+     *
+     * `DetailDrawer` 用 `absolute inset-0` 定位，会去找**最近的定位祖先**。
+     * 少了 `relative`，这个祖先会一路往上找到窗口根节点 ——
+     * 抽屉于是从窗口最顶沿开始铺，**盖到系统的最小化/最大化/关闭按钮上**
+     * （真机实测：右上角 `— □ ×` 压在抽屉标题上）。
+     * 加上之后抽屉严格限制在本页容器内，也就是顶栏下方。
+     */
+    <div className="relative flex h-full min-h-0 flex-col" data-page="discover">
+      {/* ---------------- 继续观看（有记录才显示） ---------------- */}
+      {props.resume ? (
+        <button
+          data-role="resume-bar"
+          className="app-chrome mx-4 mt-2.5 flex shrink-0 items-center gap-3 rounded-xl px-3 py-2 text-left"
+          style={{ background: 'var(--accent-soft)', border: '1px solid var(--accent-line)' }}
+          onClick={() => props.onResume?.()}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" className="shrink-0"
+            style={{ color: 'var(--accent)' }} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M10 8.5l6 3.5-6 3.5z" fill="currentColor" stroke="none" />
+          </svg>
+          <span className="min-w-0 flex-1 truncate text-[12.5px]" style={{ color: 'var(--ink)' }}>
+            继续观看 · {props.resume.title}
+          </span>
+          <span className="shrink-0 text-[11.5px] tabular-nums" style={{ color: 'var(--accent)' }}>
+            {clock(props.resume.atSec)} / {clock(props.resume.durationSec)}
+          </span>
+        </button>
+      ) : null}
+
       {/* ---------------- 顶部：分类 Tab + 排序 ---------------- */}
       <div
         className="app-chrome flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5"
@@ -307,6 +343,16 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
             poster: detail.poster, url: detail.url, votes: 0,
           })}
           onFindInQuark={() => props.onFindInQuark(detail.title)}
+          onSearchWebQuark={() => {
+            /** 用系统浏览器搜「片名 夸克网盘」——用户找到分享链接复制回来即可开播 */
+            const q = encodeURIComponent(`${detail.title} 夸克网盘`);
+            void bridge().invoke('app:openExternal', `https://www.bing.com/search?q=${q}`)
+              .then((r) => {
+                if (r.ok) props.onToast('已在浏览器打开搜索，找到分享链接后复制回来');
+                else props.onToast(r.error.message, 'error');
+              })
+              .catch(() => props.onToast('打开浏览器失败', 'error'));
+          }}
           onAskPaste={() => { props.onAskPasteLink(detail.title); setDetail(null); }}
         />
       ) : null}
@@ -419,6 +465,7 @@ function DetailDrawer(props: {
   onClose: () => void;
   onToggleFav: () => void;
   onFindInQuark: () => void;
+  onSearchWebQuark: () => void;
   onAskPaste: () => void;
 }): JSX.Element {
   const d = props.detail;
@@ -510,7 +557,7 @@ function DetailDrawer(props: {
           {d.duration ? <Field label="片长" value={d.duration} /> : null}
         </div>
 
-        {/* 三个动作按钮 */}
+        {/* 动作按钮 */}
         <div className="shrink-0 space-y-2 border-t p-3" style={{ borderColor: 'var(--line)' }}>
           <button
             data-role="find-in-quark"
@@ -520,26 +567,41 @@ function DetailDrawer(props: {
           >
             在我的网盘中找此片
           </button>
+          {/**
+           * **「去全网搜夸克片源」**：网盘里没有时的下一步。
+           * 用系统浏览器搜「片名 夸克网盘」，用户找到分享链接复制回来，
+           * 顶栏命令条粘一下就开播（配合下面的剪贴板监听，切回来会自动提示）。
+           */}
           <button
-            data-role="ask-paste"
+            data-role="search-web-quark"
             className="w-full rounded-lg px-3 py-2 text-[12.5px] font-medium"
             style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
-            onClick={props.onAskPaste}
+            onClick={props.onSearchWebQuark}
           >
-            粘贴夸克链接看此片
+            去全网搜夸克片源
           </button>
-          <button
-            data-role="detail-fav"
-            data-favorited={props.favorited}
-            className="w-full rounded-lg px-3 py-2 text-[12.5px] font-medium"
-            style={{
-              background: props.favorited ? 'color-mix(in srgb, #f43f5e 12%, transparent)' : 'var(--surface-2)',
-              color: props.favorited ? '#e11d48' : 'var(--ink)',
-            }}
-            onClick={props.onToggleFav}
-          >
-            {props.favorited ? '已收藏' : '收藏'}
-          </button>
+          <div className="flex gap-2">
+            <button
+              data-role="ask-paste"
+              className="min-w-0 flex-1 rounded-lg px-3 py-2 text-[12.5px] font-medium"
+              style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
+              onClick={props.onAskPaste}
+            >
+              粘贴链接开播
+            </button>
+            <button
+              data-role="detail-fav"
+              data-favorited={props.favorited}
+              className="shrink-0 rounded-lg px-3 py-2 text-[12.5px] font-medium"
+              style={{
+                background: props.favorited ? 'color-mix(in srgb, #f43f5e 12%, transparent)' : 'var(--surface-2)',
+                color: props.favorited ? '#e11d48' : 'var(--ink)',
+              }}
+              onClick={props.onToggleFav}
+            >
+              {props.favorited ? '已收藏' : '收藏'}
+            </button>
+          </div>
         </div>
       </aside>
     </div>

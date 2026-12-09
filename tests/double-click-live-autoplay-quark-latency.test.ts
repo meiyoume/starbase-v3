@@ -101,10 +101,27 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
 
     const dbl = stage.indexOf('actDoubleClick(): void {');
     expect(dbl).toBeGreaterThan(-1);
-    const dblBody = stage.slice(dbl, dbl + 500);
+    const dblBody = stage.slice(dbl, dbl + 700);
     /** 双击必须**先取消待执行的单击**，否则双击仍会暂停一次 */
     expect(dblBody).toContain('clearTimeout(this.clickTimer)');
     expect(dblBody).toContain('this.actToggleFullscreen()');
+  });
+
+  it('双击尾随的第三次 MBTN_LEFT 被吞掉（不会在进全屏后自己暂停）', () => {
+    /**
+     * 真机日志实测顺序：`sb-click` → `sb-dbl-click` → `sb-click`。
+     * 第三下是 mpv 双击判定结束后补发的尾随单击；只取消**当时**排队的定时器
+     * 是不够的 —— 它会重新排一个，320ms 后把播放暂停。
+     */
+    const dbl = stage.indexOf('actDoubleClick(): void {');
+    const dblBody = stage.slice(dbl, dbl + 700);
+    expect(dblBody).toContain('this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS');
+
+    const click = stage.indexOf('actClick(): void {');
+    const clickBody = stage.slice(click, click + 900);
+    expect(clickBody).toContain('this.swallowClicksUntil > Date.now()');
+    /** 吞掉时必须有日志，否则下次排障又要靠猜 */
+    expect(clickBody).toContain('双击尾随的单击');
   });
 
   it('跨层双击冷却：两层同时上报时只执行一次（真机抵消事故的修复）', () => {

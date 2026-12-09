@@ -5,7 +5,7 @@
  * 缺一个就**直接报错退出**。这样"界面调了没注册的方法"在启动期就爆，
  * 而不是等用户点下去才 `No handler registered`（旧项目的典型症状）。
  */
-import { BrowserWindow, dialog, ipcMain, app } from 'electron';
+import { BrowserWindow, dialog, ipcMain, app, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult } from '../shared/ipc-contract';
@@ -139,6 +139,25 @@ export function registerIpc(ctx: IpcContext): void {
   /* ---------------- 显示器 ---------------- */
   handle('display:list', () => stage.listDisplays());
 
+  /**
+   * **用系统浏览器打开 https 链接**（发现页「去全网搜夸克片源」用）。
+   *
+   * 白名单只放 https：`shell.openExternal` 是能执行任意协议处理器的口子，
+   * 渲染层一旦能传 `file://` / `javascript:` / 自定义 scheme 就等于拿到本地执行权。
+   * 这里在主进程侧硬校验，不依赖渲染层的自觉。
+   */
+  handle('app:openExternal', async (raw: string) => {
+    const url = String(raw || '');
+    let okUrl = false;
+    try { okUrl = new URL(url).protocol === 'https:'; } catch { okUrl = false; }
+    if (!okUrl) return fail(appError('BAD_INPUT', '只允许打开 https 链接'));
+    try {
+      await shell.openExternal(url);
+      return ok(undefined);
+    } catch (e) {
+      return fail(appError('NATIVE', '打开浏览器失败：' + (e instanceof Error ? e.message : String(e))));
+    }
+  });
   /* ---------------- stage ---------------- */
   handle('stage:geometry', () => stage.getGeometry());
 

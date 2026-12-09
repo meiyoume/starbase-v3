@@ -38,6 +38,13 @@ export interface IpcMap {
   /* ---- 应用 / 环境 ---- */
   'app:info': { args: []; ret: AppInfo };
   'app:theme': { args: [ThemeMode]; ret: void };
+  /**
+   * 用系统默认浏览器打开一个 **https** 链接。
+   *
+   * 只允许 https（主进程侧白名单校验）：渲染层永远不该能借此打开
+   * `file://` / `javascript:` / 自定义协议 —— 那是本地文件读取与命令执行的口子。
+   */
+  'app:openExternal': { args: [string]; ret: Result<void> };
   /* ---- 显示器 ---- */
   'display:list': { args: []; ret: DisplayInfo[] };
 
@@ -300,6 +307,13 @@ export interface StageWin32Snapshot {
   /** mpv 窗口矩形（物理像素；没起播时 null） */
   readonly mpv: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
   readonly mpvVisible: boolean;
+  /**
+   * **当前活跃 mpv 引擎的 PID**（`null` = 没起播 / 已经退出）。
+   *
+   * 验收必须用这个而不是"系统里第一个 mpv.exe"：机器上可能残留别的实例，
+   * 拿错 PID 会让 `WindowFromPoint === mpv` 这条硬断言变成"偶尔对、偶尔错"。
+   */
+  readonly mpvPid: number | null;
   /** HUD 窗口矩形与**真实可见性**（`IsWindowVisible`，不是 JS 缓存） */
   readonly hud: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
   readonly hudVisible: boolean;
@@ -316,6 +330,7 @@ export type IpcChannel = keyof IpcMap;
 export const IPC_CHANNELS: readonly IpcChannel[] = [
   'app:info',
   'app:theme',
+  'app:openExternal',
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',

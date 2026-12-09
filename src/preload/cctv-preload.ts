@@ -26,7 +26,7 @@ import { ipcRenderer } from 'electron';
 /**
  * **Flash 探测禁用**（真正在 `document_start` 时机执行）。
  *
- * 真机根因（`tools/_probe-cctv.cjs` 实测）：央视直播页把
+ * 真机根因（`npm run verify:real` 的央视出画断言实测）：央视直播页把
  * `window.isFlashPlayer` 判成 `true`（Electron 不带 Flash），于是走 Flash 分支，
  * **不初始化 MSE** —— `video` 永远 `readyState=0 / networkState=0 / videoWidth=0`，
  * 而 m3u8 与 `.ts` 请求全是 200（分片在下、播放器不解），

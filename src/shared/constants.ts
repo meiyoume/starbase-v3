@@ -45,6 +45,16 @@ export const CLICK_DELAY_MS = 320;
 export const DOUBLE_CLICK_COOLDOWN_MS = 420;
 
 /**
+ * **双击后吞单击的时长**（ms）。
+ *
+ * mpv 一次物理双击实测会发三次事件：`MBTN_LEFT` → `MBTN_LEFT_DBL` → `MBTN_LEFT`。
+ * 尾随的第三下如果被当成单击，320ms 后就会暂停播放 ——
+ * 用户感知是"双击进全屏，然后视频自己停了"。这里只吞掉紧随其后的单击，
+ * 不影响用户真实的再单击（人手间隔通常 > 500ms）。
+ */
+export const CLICK_SWALLOW_MS = 700;
+
+/**
  * **HUD 透明命中层的底透明度**。
  *
  * Windows 上 Electron `transparent: true` 窗口里 alpha === 0 的区域会被 DWM

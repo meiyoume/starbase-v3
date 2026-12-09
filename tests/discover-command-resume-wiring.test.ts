@@ -200,10 +200,28 @@ describe('发现大厅与记录页接线', () => {
     expect(discover).toContain('onError={() => setBroken(true)}');
   });
 
-  it('三个动作按钮都在', () => {
+  it('详情抽屉四个动作按钮都在（网盘找片 / 全网搜夸克 / 粘贴开播 / 收藏）', () => {
     expect(discover).toContain('在我的网盘中找此片');
-    expect(discover).toContain('粘贴夸克链接看此片');
+    expect(discover).toContain('去全网搜夸克片源');
+    expect(discover).toContain('粘贴链接开播');
     expect(discover).toContain('已收藏');
+  });
+
+  it('「去全网搜夸克片源」用系统浏览器搜「片名 夸克网盘」', () => {
+    const at = discover.indexOf("encodeURIComponent(`${detail.title} 夸克网盘`)");
+    expect(at).toBeGreaterThan(-1);
+    const body = discover.slice(at, at + 500);
+    expect(body).toContain("invoke('app:openExternal'");
+    expect(body).toContain('https://');
+  });
+
+  it('发现页根容器有 relative（否则 absolute 抽屉会盖住系统标题栏按钮）', () => {
+    expect(discover).toContain('relative flex h-full min-h-0 flex-col');
+  });
+
+  it('有观看记录时发现页顶部出现「继续观看」横条', () => {
+    expect(discover).toContain('data-role="resume-bar"');
+    expect(discover).toContain('props.resume ?');
   });
 
   it('分类与排序常驻顶部', () => {

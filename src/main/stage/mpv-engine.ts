@@ -351,8 +351,8 @@ export class MpvEngine {
        * 另一个全屏状态机），紧接着 `StageCoordinator` 再切一次 ——
        * 两套全屏互相打架，用户看到"双击进不去 / 退不出来"。
        *
-       * `--input-builtin-bindings` 是实测出来的证据（见
-       * `tools/_verify-mpv-dblclick-real.cjs` 的「mpv 绑定表」一节）。
+       * `--input-builtin-bindings` 是实测出来的证据（`npm run verify:mpv-input`
+       * 的「mpv 绑定表」一节）。
        */
       '--no-input-builtin-bindings',
       /**
@@ -375,7 +375,23 @@ export class MpvEngine {
       '--input-conf=' + inputPath,
       '--input-ipc-server=' + this.pipePath,
       '--no-config',
-      '--force-window=yes',
+      /**
+       * **`--force-window=no`：抑制"空窗口黑屏期"**（真机黑屏的根治点）。
+       *
+       * 真机实测（桌面级 `CopyFromScreen` 密集采样，现由
+       * `tools/_pixel-gate.cjs` 固化为回归门禁）：
+       *   `+571ms`   mpv 窗口出现（960x540），`vo=true`，**非黑像素 0%**
+       *   `+7888ms`  才首次出现真实画面（非黑 99.89%）
+       *   → **黑窗期 7317ms**，用户看到的就是"进度在走、画面全黑"。
+       *
+       * 原因是 `--force-window=yes` 让 mpv 一启动就建空窗口并显示，
+       * 而 4K HEVC（3840×1608）从拉流到首帧要 7 秒以上，这段窗口是纯黑。
+       * `placeWindow` 又带 `SWP_SHOWWINDOW`，于是空窗口被摆到视频区上。
+       *
+       * 改 `no`：mpv 等 `loadfile` 解出视频后才建窗口 ——
+       * 窗口一出现就是有画面的，不需要改摆位逻辑。
+       */
+      '--force-window=no',
       '--title=星幕影院 V3',
     ];
 

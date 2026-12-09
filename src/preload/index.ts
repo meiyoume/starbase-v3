@@ -20,6 +20,7 @@ import type { IpcArgs, IpcChannel, IpcEventName, IpcEvents, IpcRet } from '../sh
 const CHANNELS: readonly string[] = [
   'app:info',
   'app:theme',
+  'app:openExternal',
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',

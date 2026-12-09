@@ -38,7 +38,29 @@ const NAV_TITLE: Record<NavKey, string> = {
 };
 
 export function App(): JSX.Element {
-  const [nav, setNav] = useState<NavKey>('discover');
+  /**
+   * **启动默认首页**（设置里可选，存在 localStorage）。
+   *
+   * 读不到 / 值非法一律回落 `discover`（发现大厅是默认首页）。
+   * 用惰性初始化，避免首帧先渲染 discover 再跳走（会闪一下）。
+   */
+  const [home, setHomeState] = useState<'discover' | 'quark' | 'live'>(() => {
+    try {
+      const v = window.localStorage.getItem('starbase.home');
+      if (v === 'quark' || v === 'live' || v === 'discover') return v;
+    } catch { /* 隐私模式读不到就用默认 */ }
+    return 'discover';
+  });
+  const setHome = useCallback((h: 'discover' | 'quark' | 'live') => {
+    setHomeState(h);
+    try { window.localStorage.setItem('starbase.home', h); } catch { /* */ }
+  }, []);
+  const [nav, setNav] = useState<NavKey>(home);
+  /**
+   * 剪贴板 effect 需要调 `runCommand`，但后者依赖一大串回调、定义在下面。
+   * 用 ref 间接调用，避免把 `runCommand` 拖进 effect 依赖导致反复重绑。
+   */
+  const runCommandRef = useRef<((text: string) => void) | null>(null);
   /**
    * **默认浅色（白天白）**。
    *
@@ -591,6 +613,9 @@ export function App(): JSX.Element {
     pushToast(`正在豆瓣搜索「${raw}」`);
   }, [clearToasts, onQuarkPlayed, pushToast, pushError]);
 
+  /** 让剪贴板 effect 调到最新的 `runCommand` */
+  runCommandRef.current = (t: string) => { void runCommand(t); };
+
   /** 从发现页/收藏跳去网盘按片名搜索（详情面板动作 1） */
   const findInQuark = useCallback((titleMain: string) => {
     const t = titleMain.trim();
@@ -669,6 +694,26 @@ export function App(): JSX.Element {
     findInQuark(f.title);
   }, [resumeFromHistory, findInQuark]);
 
+  /**
+   * **发现页顶部「继续观看」横条的数据**。
+   *
+   * 取最近一条有实际进度的记录（`percent > 0`）。`librarySeed` 变化时重取，
+   * 所以看完一段回到发现页，横条上的时间点会自动更新。
+   * 记录为空 → `resumeBar` 为 null → 横条不渲染。
+   */
+  const [resumeEntry, setResumeEntry] = useState<HistoryEntry | null>(null);
+  useEffect(() => {
+    void bridge().invoke('library:history')
+      .then((list) => {
+        const top = list.find((h) => h.percent > 0.5 && h.percent < 95) ?? null;
+        setResumeEntry(top);
+      })
+      .catch(() => setResumeEntry(null));
+  }, [librarySeed]);
+  const resumeBar = resumeEntry
+    ? { title: resumeEntry.title, atSec: resumeEntry.currentTime, durationSec: resumeEntry.duration }
+    : null;
+
   /* ---------------- 拖拽视频 ---------------- */
   useEffect(() => {
     const onDrop = (e: DragEvent): void => {
@@ -703,6 +748,44 @@ export function App(): JSX.Element {
       .then((list) => setFavoriteIds(list.map((f) => f.id)))
       .catch(() => { /* 未启用时静默 */ });
   }, [librarySeed]);
+
+  /**
+   * **窗口获焦时识别剪贴板里的夸克分享链接**。
+   *
+   * 典型路径：在浏览器/群里看到「pan.quark.cn/s/xxx」，复制 → 切回软件，
+   * 立刻弹一条「检测到夸克分享链接 / 立即播放」，点一下就开播。
+   *
+   * 三条纪律：
+   *  ① **只在非播放态提示**（`playing` 时不打扰正在看的片子）；
+   *  ② **同一条链接只提示一次**（`lastClipboardRef` 去重，切来切去不会反复弹）；
+   *  ③ 读剪贴板失败一律静默（无权限 / 隐私模式是常态，不能因此报错）。
+   */
+  const lastClipboardRef = useRef<string>('');
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onFocus = (): void => {
+      if (playing) return;
+      void (async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (!text || !/pan\.quark\.cn\/s\//.test(text)) return;
+          const m = text.match(/https?:\/\/pan\.quark\.cn\/s\/[^\s"'，。]+/);
+          if (!m) return;
+          const link = m[0];
+          if (link === lastClipboardRef.current) return;   // 同一条不重复打扰
+          lastClipboardRef.current = link;
+          pushToast('检测到夸克分享链接', 'info', {
+            label: '立即播放',
+            kind: 'resume-restart',
+          });
+          /** Toast 的行内动作走全局单槽；`runCommand` 在后面才定义，用 ref 间接调用 */
+          pushToastActionRef.current = () => { runCommandRef.current?.(link); };
+        } catch { /* 读不到剪贴板就算了 */ }
+      })();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [playing, pushToast]);
 
   /* ---------------- 退出全屏 ---------------- */
   const exitFullscreen = useCallback(async () => {
@@ -903,6 +986,8 @@ export function App(): JSX.Element {
                     .then((list) => setFavoriteIds(list.map((f) => f.id)))
                     .catch(() => { /* */ });
                 }}
+                resume={resumeBar}
+                onResume={() => { if (resumeEntry) void resumeFromHistory(resumeEntry); }}
               />
             ) : nav === 'library' ? (
               <HistoryPage
@@ -918,6 +1003,8 @@ export function App(): JSX.Element {
                 onTheme={setTheme}
                 onToast={pushToast}
                 onOpenLocal={() => void openLocalVideo()}
+                home={home}
+                onHome={(h) => { setHome(h); pushToast(`启动默认首页已设为「${h === 'discover' ? '发现大厅' : h === 'quark' ? '夸克网盘' : '电视台直播'}」`); }}
               />
             ) : (
               <Placeholder

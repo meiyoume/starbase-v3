@@ -20,6 +20,10 @@ shots/
 *.log
 _tmp/
 .tmp/
+# 验收脚本的临时证据（截图 / measurements.json / 采样器 ps1），每次跑完即删
+tmp/
+# 手工复制出来的 Electron 运行时（一次性排障用）
+_run/
 
 # ---- 编辑器 / 系统 ----
 .vscode/

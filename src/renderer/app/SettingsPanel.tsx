@@ -9,7 +9,17 @@ export interface SettingsPanelProps {
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
   /** 选择本地视频播放（顶栏已不再放这个入口，收进这里） */
   readonly onOpenLocal?: () => void;
+  /** 启动默认首页（持久化在 localStorage） */
+  readonly home: 'discover' | 'quark' | 'live';
+  readonly onHome: (h: 'discover' | 'quark' | 'live') => void;
 }
+
+/** 启动默认首页的可选项（顺序即界面顺序） */
+const HOME_OPTIONS: readonly { key: 'discover' | 'quark' | 'live'; label: string; hint: string }[] = [
+  { key: 'discover', label: '发现大厅', hint: '豆瓣热门海报墙（默认）' },
+  { key: 'quark', label: '夸克网盘', hint: '直接看自己的网盘文件' },
+  { key: 'live', label: '电视台直播', hint: '央视 18 台 + 精选卫视' },
+];
 
 const MB = 1024 * 1024;
 /** 上限可选档位（滑杆用，避免用户拖出 3.7GB 这种怪值） */
@@ -214,6 +224,41 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
           </div>
         </section>
       ) : null}
+
+      {/* ---------------- 启动默认首页 ---------------- */}
+      <section className="mb-6">
+        <h2 className="mb-2.5 px-1 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-mute)' }}>
+          启动默认首页
+        </h2>
+        <div className="card grid grid-cols-3 gap-2.5 p-3" style={{ background: 'var(--bg)' }}>
+          {HOME_OPTIONS.map((o) => {
+            const active = props.home === o.key;
+            return (
+              <button
+                key={o.key}
+                data-role="home-option"
+                data-home={o.key}
+                data-active={active}
+                className="rounded-xl border p-3 text-left transition-all"
+                style={{
+                  borderColor: active ? 'var(--accent)' : 'var(--line)',
+                  boxShadow: active ? '0 0 0 2px var(--accent-soft)' : 'none',
+                  background: active ? 'color-mix(in srgb, var(--accent-soft) 40%, transparent)' : 'transparent',
+                }}
+                onClick={() => props.onHome(o.key)}
+              >
+                <div className="text-[13px] font-semibold" style={{ color: active ? 'var(--accent)' : 'var(--ink)' }}>
+                  {o.label}
+                </div>
+                <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>{o.hint}</div>
+              </button>
+            );
+          })}
+        </div>
+        <div className="mt-1.5 px-1 text-[11px]" style={{ color: 'var(--ink-mute)' }}>
+          下次启动时直接进这一页；播放中不会被自动跳走
+        </div>
+      </section>
 
       {/* ---------------- 夸克播放缓存（设计稿：分组行卡片） ---------------- */}
       <section className="mb-6">

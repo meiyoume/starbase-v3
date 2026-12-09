@@ -23,6 +23,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
 const { Cdp, waitTargets, sleep } = require('./_cdp.cjs');
+const { runPixelGate, minimizeOccluders, restoreOccluders } = require('./_pixel-gate.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'tmp', 'verify-real');
@@ -378,20 +379,33 @@ function note(k, v) { data[k] = v; }
   ok('主窗口 HWND 已定位', mainHwnd !== 0n, `hwnd=${mainHwnd}`);
 
   /**
-   * 真实键鼠前把主窗压到最上层（用户已授权抢焦点）。
+   * 真实键鼠前把主窗提到前台（用户已授权抢焦点）。
    *
-   * 只调 `SetForegroundWindow` 不可靠：后台进程常被前台锁拒绝，
-   * 而 `mouse_event` 是**按屏幕坐标打到最上层窗口**的 ——
-   * 真机实测：窗口被 Chrome/模拟器压住时，双击全落到了别的程序上。
+   * ⚠ **绝不能用 `HWND_TOPMOST`**。真机实测（本轮）：mpv 是主窗的 owned 窗口，
+   * 一旦主窗变成 topmost，非 topmost 的 mpv 反而被压到主窗**下面** ——
+   * `WindowFromPoint` 直接命中 `electron.exe` 的 `Chrome_RenderWidgetHostHWND`，
+   * 桌面采样拍到黑底舞台，看着像"黑屏回归"，其实是测试自己把层级搞坏了。
+   * 只做 `SW_RESTORE` + `SetForegroundWindow`：owned 窗口会随 owner 一起上浮。
    */
   const focusMain = async () => {
     if (!mainHwnd) return;
     try {
-      ps(`[W]::ShowWindow(${mainHwnd}, 9) | Out-Null; [W]::SetWindowPos(${mainHwnd}, [IntPtr](-1), 0,0,0,0, 0x43) | Out-Null; [W]::SetForegroundWindow(${mainHwnd}) | Out-Null; Write-Output '{"ok":true}'`);
+      ps(`[W]::ShowWindow(${mainHwnd}, 9) | Out-Null; [W]::SetForegroundWindow(${mainHwnd}) | Out-Null; Write-Output '{"ok":true}'`);
     } catch { /* 提不上就按现状跑，断言会如实失败 */ }
     await sleep(300);
   };
   await focusMain();
+
+  /**
+   * **把桌面上的"别人的大窗口"临时收起来**（结束时原样还原）。
+   * 真机实测：左上角常驻网易 `GameViewer` 远程桌面窗口（0,0 1707x960），
+   * 它会盖住视频区中心 —— `WindowFromPoint` / `SendInput` / `CopyFromScreen`
+   * 三条断言会一起"假失败"，看着像产品缺陷。只最小化，不 kill 不改设置。
+   */
+  const platformOccluders = minimizeOccluders([proc.pid]);
+  note('occludersMinimized', platformOccluders);
+  console.log('  [DIAG] 桌面干扰窗口：'
+    + (platformOccluders.length ? '已临时最小化 → ' + platformOccluders.join(' ; ') : '无'));
 
   const snap = async () => cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000);
   const fsState = async () => cli.eval("window.star.invoke('ui:fullscreenState')", true, 15000);
@@ -732,12 +746,27 @@ function note(k, v) { data[k] = v; }
   /* ---------- 真实系统级双击：央视进/退全屏 ---------- */
   section('③ 真实鼠标双击（SendInput）：央视进/退全屏');
   {
+    /**
+     * ⚠ **双击前必须先把主窗从最小化拉回来，并且重新取客户区**。
+     *
+     * 真机实测（本轮）：`focusMain()` 里的 `SetWindowPos(HWND_TOPMOST)` 序列
+     * 在某些时刻会让窗口短暂处于最小化态，`stage:win32Snapshot` 这时回
+     * `client = -32000,-32000 237x39` —— 算出来的"屏幕中心"在屏幕外，
+     * `SendInput` 双击就打到桌面/别的程序上，全屏断言必然失败。
+     * 这不是产品缺陷，是**取样时机**问题，必须在断言前还原并等几何稳定。
+     */
     await focusMain();
-    const s = await snap();
-    const c = s && s.client;
+    let c = null;
+    for (let i = 0; i < 12; i++) {
+      const s0 = await snap();
+      if (s0 && s0.client && s0.client.width > 400 && s0.client.x > -10000) { c = s0.client; break; }
+      await focusMain();
+      await sleep(400);
+    }
     const cx = c ? Math.round(c.x + c.width / 2) : 0;
     const cy = c ? Math.round(c.y + c.height / 2) : 0;
-    ok('能算出屏幕中心坐标', cx > 0 && cy > 0, `${cx},${cy}`);
+    ok('能算出屏幕中心坐标', cx > 0 && cy > 0,
+      c ? `${cx},${cy}（客户区 ${c.x},${c.y} ${c.width}x${c.height}）` : '(客户区无效，主窗仍是最小化)');
 
     const before = await fsState();
     await focusMain();
@@ -854,16 +883,22 @@ function note(k, v) { data[k] = v; }
     clicked ? (clicked.name || clicked.reason) : '(没找到)');
   note('quarkClicked', clicked);
 
-  /** 等 mpv 起播：vo-configured / pause / time-pos 推进 */
+  /** 等 mpv 起播：vo-configured / pause / time-pos 推进
+   *
+   * ⚠ **等待窗口必须是 45 秒量级**。`--force-window=no` 之后 mpv 要解出第一帧
+   * 才建窗口，4K HEVC（3840x1608）从夸克直链拉流到首帧，真机实测 20 秒级
+   * （修复前的 7 秒是"已经建了空窗口"，不是"已经有画面"）。
+   * 旧版只等 15 秒，会把"还在解码"误判成"起播失败"。
+   */
   let props = null;
   let readyMs = 0;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     props = await cli.eval(
       "window.star.invoke('mpv:diagProps', ['vo-configured','pause','time-pos','width','height','video-format','idle-active'])",
       true, 15000).catch(() => null);
     readyMs += 500;
-    if (props && props['vo-configured'] === true && props['pause'] === false
-        && typeof props['time-pos'] === 'number') break;
+    const tp = props && typeof props['time-pos'] === 'number' ? props['time-pos'] : NaN;
+    if (props && props['vo-configured'] === true && props['pause'] === false && Number.isFinite(tp)) break;
     await sleep(500);
   }
   ok('夸克：vo-configured=true 且 pause=false',
@@ -871,9 +906,40 @@ function note(k, v) { data[k] = v; }
     props
       ? (props['vo-configured'] && typeof props['vo-configured'] === 'object'
         ? `mpv 未连接：${JSON.stringify(props['vo-configured']).slice(0, 120)}`
-        : `vo=${props['vo-configured']} pause=${props['pause']} fmt=${props['video-format']} ${props['width']}x${props['height']}`)
+        : `vo=${props['vo-configured']} pause=${props['pause']} fmt=${JSON.stringify(props['video-format'])} ${JSON.stringify(props['width'])}x${JSON.stringify(props['height'])}（等 ${readyMs}ms）`)
       : '(无)');
   note('quarkPropsAtReady', props);
+
+  /**
+   * **推进判定前必须先确认"确实在播、且没被误触暂停"**。
+   *
+   * 真机实测（本轮）：`focusMain()` 用 `SetWindowPos(HWND_TOPMOST)` 提窗口时，
+   * 上一段残留的鼠标事件会被 mpv 收到并合成 `sb-dbl-click` ——
+   * 日志里能直接看到 `sb-click` → `sb-dbl-click` → `[progress] 已保存（暂停）`，
+   * 于是 time-pos 在两次采样之间纹丝不动，断言误判成"没在播"。
+   * 这里先确保 `pause=false`（需要就发一次 setPaused(false)），再开始计时。
+   *
+   * ⚠ 还有第二种冻结：**续播 seek 中**。历史记录里躺着上一轮测试写下的
+   * `currentTime`，于是每次开播都从那里 seek，4K HEVC 重新拉流要十几秒，
+   * 期间 `pause=false` 但 `time-pos` 不动、`screenshot-to-file` 也是黑的。
+   * 所以这里必须**等到 time-pos 真正开始推进**再计时，而不是只看 pause。
+   */
+  let progressing = false;
+  let prevTp = NaN;
+  for (let i = 0; i < 40; i++) {
+    const st = await cli.eval(
+      "window.star.invoke('mpv:state').then((r) => JSON.stringify(r))", true, 12000,
+    ).then((x) => { try { return JSON.parse(x); } catch { return null; } }).catch(() => null);
+    if (st && st.paused === true) {
+      await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 12000).catch(() => null);
+    }
+    const t = st && typeof st.positionSec === 'number' ? st.positionSec : NaN;
+    if (Number.isFinite(t) && Number.isFinite(prevTp) && t > prevTp + 0.35) { progressing = true; break; }
+    if (Number.isFinite(t)) prevTp = t;
+    await sleep(700);
+  }
+  ok('播放态已确认（在播、未暂停、time-pos 已在推进）', progressing,
+    Number.isFinite(prevTp) ? `最后观测 time-pos=${prevTp.toFixed(2)}s` : '(读不到 time-pos)');
 
   const tpStart = props && typeof props['time-pos'] === 'number' ? props['time-pos'] : 0;
   await sleep(3300);
@@ -882,8 +948,9 @@ function note(k, v) { data[k] = v; }
     true, 15000).catch(() => null);
   const tpEnd = props2 && typeof props2['time-pos'] === 'number' ? props2['time-pos'] : 0;
   const tpAdv = +(tpEnd - tpStart).toFixed(2);
-  ok('夸克：3 秒内 time-pos 真实递增 >= 2.0s', tpAdv >= 2.0, `${tpStart}s → ${tpEnd}s，推进 ${tpAdv}s`);
-  note('quarkTimePos', { start: tpStart, end: tpEnd, advanced: tpAdv, width: props && props.width, height: props && props.height });
+  ok('夸克：3 秒内 time-pos 真实递增 >= 2.0s', tpAdv >= 2.0,
+    `${tpStart}s → ${tpEnd}s，推进 ${tpAdv}s（pause=${props2 ? props2['pause'] : '?'}）`);
+  note('quarkTimePos', { start: tpStart, end: tpEnd, advanced: tpAdv, width: props && props.width, height: props && props.height, pauseAtEnd: props2 && props2['pause'] });
 
   /** mpv 真实渲染帧导出 → 非黑像素 */
   const framePath = path.join(OUT, 'mpv-frame.png');
@@ -899,6 +966,30 @@ function note(k, v) { data[k] = v; }
       d0 ? `非黑 ${d0.nonBlackPct}% · 平均亮度 ${d0.avgLum}` : '(分析失败)');
     note('mpvFramePixels', d0);
   }
+
+  /**
+   * **真实桌面像素门禁**（阶段六新增的硬门禁）。
+   *
+   * 上面那条是 `screenshot-to-file`（解码器自证），测不出"窗口被压住 / 空窗口期"。
+   * 这里补两条互不依赖的桌面级证据：
+   *   · `WindowFromPoint(视频中心)` 的 PID 必须就是 mpv.exe；
+   *   · 桌面 `CopyFromScreen` 采到的非黑 > 5%、亮度 > 12，连采 3 次都成立。
+   * 判定点在 `time-pos >= 12s`（避开片头黑场）。
+   */
+  section('④-b 真实桌面像素门禁：WindowFromPoint + CopyFromScreen');
+  if (mainHwnd) await focusMain();
+  const gate = await runPixelGate({
+    cli,
+    outDir: OUT,
+    /** focusMain 用的 HWND 是 BigInt；采样器只要十进制串 */
+    mainHwnd: mainHwnd ? mainHwnd.toString() : '',
+    minTp: 12,
+    step: 6,
+    tag: 'real',
+    appPid: proc.pid ? String(proc.pid) : '',
+  });
+  for (const c of gate.checks) ok(c.name, c.cond, c.detail);
+  note('pixelGate', gate.data);
 
   /* ---------- 真实几何 + 真实截屏防遮挡 ---------- */
   section('⑤ 几何审计：mpv 不压侧栏 / 不压底栏 / HUD 不可见');
@@ -962,12 +1053,24 @@ function note(k, v) { data[k] = v; }
   /* ---------- 真实双击：mpv 进/退全屏 ---------- */
   section('⑥ 真实鼠标双击（SendInput）：mpv 进/退全屏');
   {
+    /**
+     * 同 ③：双击前先确认主窗没被最小化，并把 window-state 阶段的 mpv 矩形重新取一次。
+     * 最小化时 `snapshot.mpv` 仍是最后一次摆位的缓存值，配合 `client=-32000`
+     * 会算出屏幕外的坐标，双击直接落空。
+     */
     await focusMain();
-    const s = await snap();
-    const m = s && s.mpv;
+    let m = null;
+    let s = null;
+    for (let i = 0; i < 12; i++) {
+      s = await snap();
+      if (s && s.client && s.client.width > 400 && s.client.x > -10000 && s.mpv) { m = s.mpv; break; }
+      await focusMain();
+      await sleep(400);
+    }
     const cx = m ? Math.round(m.x + m.width / 2) : 0;
     const cy = m ? Math.round(m.y + m.height / 2) : 0;
-    ok('mpv 画面中心坐标', cx > 0 && cy > 0, `${cx},${cy}`);
+    ok('mpv 画面中心坐标', cx > 0 && cy > 0,
+      m ? `${cx},${cy}（mpv ${m.x},${m.y} ${m.width}x${m.height}）` : '(mpv 矩形/客户区无效)');
 
     await focusMain();
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
@@ -1011,12 +1114,22 @@ function note(k, v) { data[k] = v; }
     const s = await snap();
     const m = s && s.mpv;
     if (m) {
-      /** 先回到全屏（双击），再用 Escape 退 */
-      await focusMain();
-      ps(`[W]::DblClick(${Math.round(m.x + m.width / 2)}, ${Math.round(m.y + m.height / 2)}); Write-Output '{"ok":true}'`);
-      await sleep(1200);
-      const inFs = await fsState();
-      ok('已重新进入全屏（准备测 Escape）', !!(inFs && inFs.fullscreen));
+      /** 先回到全屏（双击），再用 Escape 退。
+       *  双击可能落在"刚切回窗口态还没稳定"的那一帧上，所以**重试**：
+       *  每次先取一次当前 mpv 矩形（窗口态 vs 全屏都要正确取点），再双击。 */
+      let inFs = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await focusMain();
+        const sNow = await snap();
+        const mNow = sNow && sNow.mpv ? sNow.mpv : m;
+        if (sNow && sNow.fullscreen === true) { inFs = { fullscreen: true }; break; }
+        ps(`[W]::DblClick(${Math.round(mNow.x + mNow.width / 2)}, ${Math.round(mNow.y + mNow.height / 2)}); Write-Output '{"ok":true}'`);
+        await sleep(1400);
+        inFs = await fsState();
+        if (inFs && inFs.fullscreen) break;
+      }
+      ok('已重新进入全屏（准备测 Escape）', !!(inFs && inFs.fullscreen),
+        `fullscreen=${inFs && inFs.fullscreen}`);
       if (inFs && inFs.fullscreen) {
         /**
          * **不能用 `ShowWindow(h, 9)` 抢前台。**
@@ -1094,21 +1207,48 @@ Write-Output '{"ok":true}'
     const s = await snap();
     ok('关闭后 HUD 真实不可见', !!s && s.hudVisible === false, `hudVisible=${s && s.hudVisible}`);
 
-    /** 回列表后可点：点一次目录里的第一行，确认界面有反应 */
-    const clickable = await cli.eval(`(() => {
-      const all = Array.from(document.querySelectorAll('*'));
-      const target = all.find((e) => {
-        const own = Array.from(e.childNodes).some((n) => n.nodeType === 3 && /\\.mp4/i.test(n.textContent || ''));
-        return own && e.getBoundingClientRect().width > 60;
-      });
-      return !!target;
-    })()`, true, 10000);
-    ok('回到网盘列表（.mp4 行仍在，界面可用）', clickable === true);
+    /**
+     * 回列表后可点：**轮询**等网盘列表回来再判。
+     *
+     * 关闭播放是异步的：`mpv:stop` 要等进程退出，React 才把 `nav` 切回网盘页，
+     * 而网盘页可能还要重新拉一次列表（缓存没命中时 1~3 秒）。
+     * 取一次瞬时值就判死会把"还在加载"误报成"界面不可用"。
+     */
+    let listState = null;
+    let clickable = false;
+    for (let i = 0; i < 20; i++) {
+      listState = await cli.eval(`(() => {
+        const all = Array.from(document.querySelectorAll('*'));
+        const target = all.find((e) => {
+          const own = Array.from(e.childNodes).some((n) => n.nodeType === 3 && /\\.mp4/i.test(n.textContent || ''));
+          return own && e.getBoundingClientRect().width > 60;
+        });
+        const nav = document.querySelector('[data-page="quark"], [data-role="quark-list"]');
+        return {
+          ok: !!target,
+          hasNav: !!nav,
+          crumb: (document.querySelector('[data-crumb-fid]') || {}).textContent || '',
+          bodyHead: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 160),
+        };
+      })()`, true, 10000).catch(() => null);
+      clickable = !!(listState && listState.ok);
+      if (clickable) break;
+      await sleep(700);
+    }
+    note('quarkListAfterClose', listState);
+    ok('回到网盘列表（.mp4 行仍在，界面可用）', clickable === true,
+      clickable ? '' : (listState ? `页面=${listState.bodyHead}` : '(采样失败)'));
   }
 
   /* ---------- 收尾 ---------- */
   await killAll();
   await sleep(800);
+
+  /** 还原被临时最小化的系统窗口（不留任何副作用） */
+  if (platformOccluders.length) {
+    restoreOccluders(platformOccluders);
+    console.log('  [DIAG] 已还原桌面干扰窗口：' + platformOccluders.join(' ; '));
+  }
 
   /** 最终零残留确认 */
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }

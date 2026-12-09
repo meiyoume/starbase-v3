@@ -17,7 +17,7 @@
 import { BrowserWindow, screen, type BrowserWindow as BW } from 'electron';
 import { type DipRect, type DisplayInfo, type EngineKind, type PhysicalRect,
   type PlaybackState, type StageGeometry, dipRect, physicalRect } from '../../shared/types';
-import { CLICK_DELAY_MS, DOUBLE_CLICK_COOLDOWN_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
+import { CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
   HUD_CURSOR_POLL_MS, HUD_IDLE_HIDE_MS } from '../../shared/constants';
 import { HudWindow, readHwndFromBuffer } from './hud-window';
 import { MpvEngine } from './mpv-engine';
@@ -141,6 +141,15 @@ export class StageCoordinator {
    * 期间若来了双击就取消。
    */
   private clickTimer: NodeJS.Timeout | null = null;
+  /**
+   * **双击后吞单击的截止时间戳**（毫秒）。
+   *
+   * mpv 一次物理双击会发 `MBTN_LEFT` → `MBTN_LEFT_DBL` → `MBTN_LEFT` 三次事件
+   * （真机日志实测）。`actDoubleClick` 只能取消**当时**已排队的那个定时器，
+   * 尾随的第三下会重新排一个，320ms 后把播放暂停 —— 用户感知为
+   * "双击进全屏后视频自己停了"。这个时间戳在双击判定窗口内直接吞掉单击。
+   */
+  private swallowClicksUntil = 0;
   /**
    * **全局双击冷却**（跨输入层去重）。
    *
@@ -489,8 +498,12 @@ export class StageCoordinator {
     if (this.active?.kind === 'mpv') {
       const pid = this.mpv.getPid();
       if (pid !== null) {
-        // mpv 刚起来时窗口要等一会儿才有
-        for (let i = 0; i < 12 && !this.mpvHwnd; i++) {
+        /**
+         * mpv 窗口何时出现取决于解码速度（4K HEVC 首帧要 7~9 秒），
+         * 所以这里**最多等 12 秒**（每 120ms 一轮）。等不到也不阻塞，
+         * 由 `video-reconfig` / `file-loaded` 事件的 `syncMpvBounds` 兜住。
+         */
+        for (let i = 0; i < 100 && !this.mpvHwnd; i++) {
           this.mpvHwnd = findWindowByPid(pid);
           if (!this.mpvHwnd) await sleep(120);
         }
@@ -507,9 +520,34 @@ export class StageCoordinator {
          * **再剥一次"可撑大"的样式位**：`WS_THICKFRAME` 让窗口具备可改变尺寸的
          * 边框语义，宽屏片 reconfig 时 mpv 会据此重算客户区、把窗口拉宽。
          * 幂等，重复调用无害。
+         *
+         * ⚠ 诊断开关 `STARBASE_NO_FRAMECHANGE=1`：跳过这次样式强改，
+         * 用来判定 `SWP_FRAMECHANGED` 是否打坏了 DXGI swapchain（黑屏排查用）。
          */
-        stripResizableFrame(this.mpvHwnd);
-        if (this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
+        if (process.env['STARBASE_NO_FRAMECHANGE'] !== '1') stripResizableFrame(this.mpvHwnd);
+        /**
+         * ⚠ 诊断开关 `STARBASE_NO_OWNER=1`：不绑 owner 链，
+         * 用来判定“被主窗压住”这条假设（黑屏排查用）。
+         */
+        if (process.env['STARBASE_NO_OWNER'] !== '1' && this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
+
+        /**
+         * **窗口刚出现时必须立刻摆位**（`--force-window=no` 的配套）。
+         *
+         * 改成 `--force-window=no` 后，mpv 是"解出第一帧才建窗口"，
+         * 建窗口那一刻它按视频原始尺寸（4K → 2560x1072）铺开，
+         * 而我们下一次 `syncMpvBounds` 可能还没排到 —— 真机实测能差一整帧以上，
+         * 表现为"刚起播时画面比视频区大一圈、随后才缩回去"。
+         * 这里在**发现新窗口的第一时间**就按当前模式摆一次，不等下一个事件。
+         */
+        const want = this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+        try {
+          const got = placeWindow(this.mpvHwnd, want);
+          if (got && (got.width !== want.width || got.height !== want.height)) {
+            /** 摆位没命中（典型是视频尺寸刚变），补一次 */
+            placeWindow(this.mpvHwnd, want);
+          }
+        } catch { /* 摆位失败留给后续 syncMpvBounds */ }
       }
     } else if (this.mpvHwnd) {
       // 非 mpv 模式：把残留的 mpv 窗口藏起来并解绑（不 hide 的话它会压住内嵌画面）
@@ -901,6 +939,11 @@ export class StageCoordinator {
     };
     const hudHwnd = (() => { try { return this.hud.getHwnd(); } catch { return null; } })();
     const d = this.currentDisplay();
+    /** 引擎 PID：验收用它做 `WindowFromPoint === mpv` 的锚点，避免拿错实例 */
+    const enginePid = (() => {
+      if (this.active?.kind !== 'mpv') return null;
+      try { return this.mpv.getPid(); } catch { return null; }
+    })();
     return {
       ok: !!this.mainHwnd,
       client: (() => {
@@ -913,6 +956,7 @@ export class StageCoordinator {
       mainWindow: rectOf(this.mainHwnd),
       mpv: rectOf(this.mpvHwnd),
       mpvVisible: !!this.mpvHwnd && (() => { try { return isWindowVisible(this.mpvHwnd!); } catch { return false; } })(),
+      mpvPid: enginePid,
       hud: rectOf(hudHwnd),
       hudVisible: !!hudHwnd && (() => { try { return isWindowVisible(hudHwnd!); } catch { return false; } })(),
       scaleFactor: Number(d.scaleFactor) || 1,
@@ -1123,8 +1167,19 @@ export class StageCoordinator {
    *
    * mpv 在双击的第一下也会发 `MBTN_LEFT`。如果立刻暂停，
    * 双击就变成「暂停 + 进全屏」，退出时再暂停一次 —— 状态全乱。
+   *
+   * ⚠ **双击会带到三次 `MBTN_LEFT` 事件**（真机日志实测顺序：
+   * `sb-click` → `sb-dbl-click` → `sb-click`，第三下是 mpv 双击判定结束后
+   * 补发的尾随单击）。只在 `actDoubleClick` 里取消**一个**定时器不够：
+   * 尾随那一下会再排一个，320ms 后 `actTogglePause` 照旧执行 ——
+   * 用户看到的就是"双击进全屏，然后视频自己暂停了"。
+   * 所以双击后开一个 `CLICK_SWALLOW_MS` 的吞单击窗口。
    */
   actClick(): void {
+    if (this.swallowClicksUntil > Date.now()) {
+      this.log('[stage] 忽略双击尾随的单击（吞单击窗口内）');
+      return;
+    }
     if (this.clickTimer) { clearTimeout(this.clickTimer); this.clickTimer = null; }
     this.clickTimer = setTimeout(() => {
       this.clickTimer = null;
@@ -1136,6 +1191,8 @@ export class StageCoordinator {
   /** mpv 墙面双击（`MBTN_LEFT_DBL`）：取消待执行的单击，只做全屏切换 */
   actDoubleClick(): void {
     if (this.clickTimer) { clearTimeout(this.clickTimer); this.clickTimer = null; }
+    /** 吞掉双击判定窗口内随后补发的单击（见 `actClick` 注释） */
+    this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS;
     this.actToggleFullscreen();
   }
 
