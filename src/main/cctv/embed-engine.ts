@@ -94,6 +94,9 @@ export interface EmbedEngineOptions {
   /** 隔离脚本就绪回调（验收用；拿到完整 stats） */
   readonly onReady?: (info: {
     hasVideo: boolean; hiddenOverlays: number; hiddenSiblings: number; softKept: number;
+    /** 央视服务端限播（时段/版权）；只报告事实，不做任何绕过 */
+    restricted?: boolean;
+    restrictionText?: string;
   }) => void;
   /**
    * 被重定向离开直播页时回调（真实落点 URL）。
@@ -799,15 +802,19 @@ export class EmbedEngine implements MediaEngine {
       }
       const after = await this.callIsolator<{
         hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
+        restricted?: boolean; restrictionText?: string;
       }>('stats');
       this.log(`[embed] 隔离脚本注入完成（${why}，doc#${this.docSeq}${fresh ? ' 首次' : ' 复检'}）：`
         + `video=${after?.hasVideo ? 'Y' : 'n'} 隐藏兄弟=${after?.hiddenSiblings ?? '?'} `
-        + `浮层=${after?.hiddenOverlays ?? '?'} 软保留=${after?.softKept ?? '?'}`);
+        + `浮层=${after?.hiddenOverlays ?? '?'} 软保留=${after?.softKept ?? '?'}`
+        + (after?.restricted ? ` 限播=${after.restrictionText ?? 'Y'}` : ''));
       this.opts.onReady?.({
         hasVideo: !!after?.hasVideo,
         hiddenOverlays: after?.hiddenOverlays ?? 0,
         hiddenSiblings: after?.hiddenSiblings ?? 0,
         softKept: after?.softKept ?? 0,
+        restricted: !!after?.restricted,
+        ...(after?.restrictionText ? { restrictionText: after.restrictionText } : {}),
       });
       /**
        * **隔离脚本确认有 video → 立刻撤黑底护罩**。

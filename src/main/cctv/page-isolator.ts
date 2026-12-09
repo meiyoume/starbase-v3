@@ -1058,8 +1058,45 @@
      ⑥ 主隔离流程（幂等，可重复调用）
      ============================================================ */
 
+  /**
+   * **央视服务端版权/时段限播检测**（只读，不做任何伪造请求）。
+   *
+   * 真机实测（`tools/_vdn.cjs`，干净 Chrome UA 直连）：
+   *   vdn 接口回 `{"status":"20","tip_msg":"抱歉，该视频暂时无法播放","play":"0"}`
+   * 页面里对应显示 `#error_msg_player`：
+   *   「由于播出安排变更，暂不支持播放该时段内容」
+   *
+   * 这里只**如实报告**这个事实（给界面决定要不要自动换台），
+   * 绝不尝试绕过（伪造 UA/Referer/签名骗过排期校验是另一类改动）。
+   */
+  var RESTRICTION_PATTERNS = /暂不支持播放该时段内容|暂时无法播放|由于播出安排变更/;
+
+  function detectRestriction(doc: Document): { restricted: boolean; text: string } {
+    try {
+      var box = doc.querySelector('#error_msg_player');
+      if (box) {
+        var txt = (box.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && RESTRICTION_PATTERNS.test(txt)) {
+          return { restricted: true, text: txt.slice(0, 120) };
+        }
+      }
+      /** 兜底：有些页面把提示放在别处（`.error-msg` / `.player-tip`） */
+      var alt = doc.querySelector('.error-msg, .player-tip, .error_tip');
+      if (alt) {
+        var t2 = (alt.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t2 && RESTRICTION_PATTERNS.test(t2)) {
+          return { restricted: true, text: t2.slice(0, 120) };
+        }
+      }
+      return { restricted: false, text: '' };
+    } catch (e) {
+      return { restricted: false, text: '' };
+    }
+  }
+
   var lastStats = {
     hiddenSiblings: 0, hiddenOverlays: 0, softKept: 0, pinned: false, hasVideo: false,
+    restricted: false, restrictionText: '',
   };
 
   function isolate(): typeof lastStats {
@@ -1076,7 +1113,11 @@
     if (!video) {
       var frameEl = findMainFrameEl(doc);
       if (!frameEl) {
-        lastStats = { hiddenSiblings: 0, hiddenOverlays: 0, softKept: 0, pinned: false, hasVideo: false };
+        var rg = detectRestriction(doc);
+        lastStats = {
+          hiddenSiblings: 0, hiddenOverlays: 0, softKept: 0, pinned: false, hasVideo: false,
+          restricted: rg.restricted, restrictionText: rg.text,
+        };
         return lastStats;
       }
       var fChain = collectChain(frameEl, doc);
@@ -1093,9 +1134,11 @@
       liftShield(doc);
       var fh = hideNonKeepSiblings(fChain, fKeep, fQ.path, doc);
       var fo = hideFloatingOverlays(fKeep, fQ.path, doc);
+      var frg = detectRestriction(doc);
       lastStats = {
         hiddenSiblings: fh.hidden, hiddenOverlays: fo, softKept: fh.soft + fQ.path.size,
         pinned: true, hasVideo: false,
+        restricted: frg.restricted, restrictionText: frg.text,
       };
       return lastStats;
     }
@@ -1136,12 +1179,15 @@
     kickPlay(video, 'isolate');
     startHealWatch(doc);
 
+    var rg2 = detectRestriction(doc);
     lastStats = {
       hiddenSiblings: hs.hidden,
       hiddenOverlays: ho,
       softKept: hs.soft,
       pinned: true,
       hasVideo: true,
+      restricted: rg2.restricted,
+      restrictionText: rg2.text,
     };
     return lastStats;
   }

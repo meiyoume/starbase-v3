@@ -487,6 +487,8 @@ export class QuarkService {
         ok: true, index: 0, total: 1, title: fileName,
         episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
         streamUrl: dl.link.url,
+        /** ⚠ **必须回传 fid**：断点续播的 `historyId` 靠它去重（否则所有文件共用 `quark|`） */
+        fid,
         qualities,
       });
     }
@@ -510,6 +512,8 @@ export class QuarkService {
       ok: true, index: 0, total: 1, title: fileName,
       episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
       streamUrl: url,
+      /** 同上：续播去重键必须有 fid */
+      fid,
       qualities,
     });
   }
@@ -728,6 +732,13 @@ export class QuarkService {
       episodes: res.episodes,
       streamUrl,
       qualities,
+      /**
+       * **续播去重键**：分享视频用 `shareKey`（重新解析要它），
+       * 同时带上当前这一集的 `fid` 便于精确匹配。
+       */
+      fid: cloudFid,
+      /** `ShareResolution` 只有 `shareId`（分享 pwd_id），它才是重新解析的稳定键 */
+      shareKey: res.shareId ?? '',
     });
   }
 

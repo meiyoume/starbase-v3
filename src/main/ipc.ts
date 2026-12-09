@@ -16,6 +16,11 @@ import { StageCoordinator } from './stage/stage-coordinator';
 import type { HudWindow } from './stage/hud-window';
 import type { QuarkService } from './quark/service';
 import type { LiveService } from './cctv/live-service';
+import type { DiscoverService } from './discover/service';
+import type { LibraryStore } from './library/store';
+import type { ProgressTracker } from './library/progress';
+import { decideResume, formatClock } from '../shared/library';
+import { historyId } from './library/store';
 import { nativeStatus } from './win32/native-window';
 import { rlog, runtimeLogPath } from './log/runtime-log';
 
@@ -28,6 +33,12 @@ export interface IpcContext {
   readonly quark?: QuarkService;
   /** 直播服务（阶段 3）：央视 18 台 + 精选卫视 + 自定义源 */
   readonly live?: LiveService;
+  /** 发现大厅（阶段 4）：豆瓣热门 + 搜索 + 海报代理 */
+  readonly discover?: DiscoverService;
+  /** 观看记录 / 我的收藏（阶段 4） */
+  readonly library?: LibraryStore;
+  /** 进度自动保存器（阶段 4） */
+  readonly progress?: ProgressTracker;
   readonly mpvExePath: string;
   readonly version: string;
   readonly log: (msg: string) => void;
@@ -63,6 +74,7 @@ export function assertHandlers(): void {
 
 export function registerIpc(ctx: IpcContext): void {
   const { mainWindow, mpv, stage, mpvExePath, version, log } = ctx;
+  const { discover, library, progress } = ctx;
 
   /**
    * **央视画面双击（主通道）**。
@@ -211,6 +223,12 @@ export function registerIpc(ctx: IpcContext): void {
      * 下次播放走 `load()` 里的 `if (!this.isReady()) start()`，会自动重新拉起。
      */
     try { await mpv.dispose(); } catch { /* 已退出 */ }
+    /**
+     * **必须同时让协调器忘掉窗口句柄**：进程都没了，它缓存的那个 HWND 是死的。
+     * 不清掉的话，下次起播时 `applyLayerOrder()` 会以为窗口还在，
+     * 新窗口既不被摆位也不配样式（真机表现：关了再续播，画面跑偏）。
+     */
+    try { stage.forgetMpvWindow(); } catch { /* */ }
     if (quark) await quark.stopPlayback();
     try { stage.hideHudForIdle('mpv:stop 收尾'); } catch { /* */ }
   });
@@ -431,22 +449,74 @@ export function registerIpc(ctx: IpcContext): void {
    */
   handle('quark:streamUrl', () => (quark ? quark.currentStreamUrl() : null));
 
-  /** 把"准备好 URL"的结果送给播放器，并返回带 streamUrl 的结果 */
+  /**
+   * 把"准备好 URL"的结果送给播放器，并返回带 streamUrl 的结果。
+   *
+   * **续播在这里统一处理**（不只是夸克网盘，分享视频也走这条）：
+   *   起播前按 `historyId` 查记录 → `decideResume` 判定 → 带着 `startSec`
+   *   交给 mpv（`stage.play` 内部走 `loadfile` + seek）→ 起播成功后
+   *   立刻 `progress.begin()` 开始追踪。
+   *
+   * 为什么判定放主进程：渲染层要么拿不到 `duration`（还没起播），
+   * 要么得自己再实现一遍阈值 —— 两边口径一旦不一致，就会出现
+   * "提示已续播但实际从头播"的割裂。
+   */
   async function playPrepared(prep: SharePlayResult): Promise<Result<SharePlayResult>> {
     if (!prep.streamUrl) {
       return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
     }
     const t0 = Date.now();
-    log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）`);
-    const r = await stage.play({ url: prep.streamUrl });
+    /**
+     * **续播判定**。分享视频用 `shareKey`（重新解析用），网盘文件用 `fid`。
+     * `dirFid` 留空（夸克 PlayResult 里没有稳定的父目录 id）。
+     */
+    const sourceType = prep.shareKey ? 'quark-share' : 'quark';
+    const hId = historyId({
+      sourceType,
+      fid: prep.fid, shareKey: prep.shareKey,
+    });
+    let startSec = 0;
+    let resumeHint: { resume: boolean; atSec: number; percent: number; currentTime: number; duration: number; reason: 'too-early' | 'finished' | 'invalid' | '' } =
+      { resume: false, atSec: 0, percent: 0, currentTime: 0, duration: 0, reason: '' };
+    if (library) {
+      const h = library.getHistory(hId);
+      if (h) {
+        const d = decideResume(h.currentTime, h.duration);
+        resumeHint = {
+          resume: d.action === 'resume',
+          atSec: d.action === 'resume' ? d.atSec : 0,
+          percent: h.percent,
+          currentTime: h.currentTime,
+          duration: h.duration,
+          reason: d.action === 'resume' ? '' : d.reason,
+        };
+        if (d.action === 'resume') {
+          startSec = d.atSec;
+          log(`[play] 断点续播：${prep.title} 从 ${formatClock(d.atSec)} 继续（${h.percent}%）`);
+        } else {
+          log(`[play] 从头播放：${prep.title}（${d.reason}，上次 ${h.currentTime.toFixed(0)}s/${h.duration.toFixed(0)}s）`);
+        }
+      }
+    }
+    log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
+    const r = await stage.play({ url: prep.streamUrl, ...(startSec > 0 ? { startSec } : {}) });
     log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
     if (!r.ok) {
       return fail(appError('ENGINE', r.error ?? '播放器起不来'));
     }
+    /** 起播成功 → 开始追踪进度（切换播放会先 flush 上一条） */
+    try {
+      progress?.begin({
+        title: prep.title,
+        sourceType,
+        fid: prep.fid,
+        shareKey: prep.shareKey ?? '',
+      });
+    } catch { /* 追踪失败不影响播放 */ }
     // 重摆现有状态（**不重报矩形** —— 那会把猜测洗成真实量测）
     await stage.relayoutActive();
-    // 片名交给 mpv（HUD 顶部显示）
-    return ok(prep);
+    // 片名交给 mpv（HUD 顶部显示）+ 续播信息回传界面
+    return ok({ ...prep, resumeHint });
   }
 
   /* ---------------- 直播（阶段 3） ---------------- */
@@ -542,6 +612,7 @@ export function registerIpc(ctx: IpcContext): void {
       try { await mpv.stop(); } catch { /* */ }
       /** 关直播同样要真退进程（理由见 `mpv:stop` 的注释） */
       try { await mpv.dispose(); } catch { /* */ }
+      try { stage.forgetMpvWindow(); } catch { /* 句柄已失效 */ }
       try { stage.hideHudForIdle('live:stop 收尾'); } catch { /* */ }
       return r;
     });
@@ -650,6 +721,69 @@ export function registerIpc(ctx: IpcContext): void {
     : { mounted: false, pageUrl: '', engineKind: null, isolatorLoaded: false,
       hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, currentChannel: '' }));
 
+  /* ============================================================
+     阶段 4：发现大厅（豆瓣）
+     ============================================================ */
+  const noDiscover = () => fail(appError('UNKNOWN', '发现大厅未启用。'));
+  handle('discover:list', async (cat, sort, start, opts2) => (discover
+    ? discover.list(cat, sort, Number(start) || 0, opts2 ?? {})
+    : noDiscover()));
+  handle('discover:search', async (q) => (discover ? discover.search(String(q || '')) : noDiscover()));
+  handle('discover:detail', async (id, posterHint) => (discover
+    ? discover.detail(String(id || ''), String(posterHint || ''))
+    : noDiscover()));
+  handle('discover:poster', async (u) => (discover ? discover.poster(String(u || '')) : noDiscover()));
+  handle('discover:posters', async (urls) => (discover
+    ? discover.posters(Array.isArray(urls) ? urls.map(String) : [])
+    : {}));
+  handle('discover:stats', () => (discover
+    ? discover.stats()
+    : { mem: 0, posters: 0, details: 0, diskDir: null }));
+
+  /* ============================================================
+     阶段 4：观看记录 / 我的收藏
+     ============================================================ */
+  const noLib = () => fail(appError('UNKNOWN', '观影记录未启用。'));
+  handle('library:history', () => (library ? library.listHistory() : []));
+  handle('library:upsertHistory', (input) => (library
+    ? library.upsertHistory(input)
+    : ({ ...input, id: input.id ?? '', percent: 0, updatedAt: 0 })));
+  handle('library:removeHistory', (id) => (library ? library.removeHistory(String(id || '')) : false));
+  handle('library:clearHistory', () => (library ? library.clearHistory() : 0));
+  /**
+   * 起播前的续播提示。
+   *
+   * 阈值判定在 `shared/library.ts` 的 `decideResume`（纯函数，已单测），
+   * 这里只负责把记录翻出来。
+   */
+  handle('library:resumeHint', (id) => {
+    const none = { resume: false, atSec: 0, percent: 0, currentTime: 0, duration: 0, reason: 'invalid' as const };
+    if (!library) return none;
+    const h = library.getHistory(String(id || ''));
+    if (!h) return none;
+    const d = decideResume(h.currentTime, h.duration);
+    return {
+      resume: d.action === 'resume',
+      atSec: d.action === 'resume' ? d.atSec : 0,
+      percent: h.percent,
+      currentTime: h.currentTime,
+      duration: h.duration,
+      reason: d.action === 'resume' ? ('' as const) : d.reason,
+    };
+  });
+  handle('library:favorites', () => (library ? library.listFavorites() : []));
+  handle('library:addFavorite', (input) => (library
+    ? library.addFavorite(input)
+    : ({ ...input, id: input.id ?? '', updatedAt: 0 })));
+  handle('library:removeFavorite', (id) => (library ? library.removeFavorite(String(id || '')) : false));
+  handle('library:toggleFavorite', (input) => (library
+    ? library.toggleFavorite(input)
+    : { favorited: false, entry: null }));
+  handle('library:stats', () => (library
+    ? library.stats()
+    : { history: 0, favorites: 0, dir: '' }));
+  handle('library:trackingId', () => (progress ? progress.currentId() : null));
+
   function snapshot(): HudSnapshot {
     const g = stage.getGeometry();
     const st = mpv.getState();
@@ -720,6 +854,14 @@ function both(ctx: IpcContext, evt: string, payload: unknown): void {
 export function pushState(ctx: IpcContext): void {
   let s: PlaybackState;
   try { s = ctx.mpv.getState(); } catch { return; }
+  /**
+   * **进度自动保存的唯一注入点**。
+   *
+   * mpv 的状态本来就以 ~4Hz 经这里推给界面，进度保存挂在这里是零成本的；
+   * 10 秒节流与"暂停立刻存"的判定都在 `ProgressTracker` 里（已单测）。
+   * 放在 `both()` 之前 —— 界面刷新不该等落盘。
+   */
+  try { ctx.progress?.onState(s); } catch { /* 存进度失败不能影响播放 */ }
   both(ctx, evtName('state'), s);
 }
 

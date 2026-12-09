@@ -300,6 +300,90 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const playRef = useRef(play);
   playRef.current = play;
 
+  /**
+   * **首次自动起播 + 限播顺延**。
+   *
+   * 央视有些频道在某些时段会被服务端限制（版权/排期），页面显示
+   * 「由于播出安排变更，暂不支持播放该时段内容」。这时：
+   *   · **自动起播**（用户没选）→ 顺延试下一台，成功后白话提示
+   *     「CCTV-1 当前时段限播，已自动切换至 XX 台」
+   *   · **用户手动点该台** → **停在原地如实展示**提示（尊重用户选择，
+   *     绝不偷偷换台 —— 那会让用户以为自己点错了）
+   *
+   * 限播判定只读 `live:embedDiag().restricted`（隔离脚本如实上报），
+   * 不做任何伪造请求去绕排期校验。
+   */
+  const autoPlayWithFallback = useCallback(async (list: LiveChannel[]) => {
+    const avail = list.filter((c) => c.available);
+    if (avail.length === 0) { await playRef.current(list[0]!); return; }
+
+    /** 自动起播最多试 3 台，避免极端情况下无限顺延 */
+    const maxTry = Math.min(3, avail.length);
+    for (let i = 0; i < maxTry; i++) {
+      const ch = avail[i]!;
+      await playRef.current(ch);
+      /** 央视才可能有服务端限播；卫视/自定义源没有这个提示 */
+      if (ch.kind !== 'cctv') return;
+      /** 给页面一点时间把限播提示渲染出来（真实官网脚本较慢） */
+      const limited = await waitForRestriction(ch.id, 6000);
+      /**
+       * ⚠ 这里判断的是 **`.restricted` 字段**，不是对象本身。
+       * 写成 `if (!limited) return` 会恒为假（对象永远 truthy）——
+       * 真机后果：每个台起播 1 秒就被强杀换台，连 CCTV-1/2/3 能播的都被掐掉。
+       */
+      if (!limited.restricted) return;
+
+      const next = avail[i + 1];
+      if (!next) {
+        /** 没有下一台：**保留当前画面**，让限播提示如实留在界面上，不黑屏 */
+        props.onToast(
+          `${ch.name} 当前时段限播，其余频道也没能起播。${limited.text ? '（' + limited.text + '）' : ''}`,
+          'error',
+        );
+        return;
+      }
+      // 限播：停掉当前台，试下一台
+      try { await bridge().invoke('live:stop'); } catch { /* */ }
+      props.onToast(`${ch.name} 当前时段限播，已自动切换至 ${next.name}`);
+    }
+  }, [props]);
+
+  /**
+   * 轮询 `live:embedDiag()` 等限播提示出现。
+   *
+   * 为什么不用固定 sleep：真实官网从 `load` 到渲染出 `#error_msg_player`
+   * 的耗时波动很大（实测 0.8s 到 4s+），固定等会让正常台白白多等几秒。
+   */
+  const waitForRestriction = useCallback(async (
+    channelId: string,
+    timeoutMs: number,
+  ): Promise<{ restricted: boolean; text: string }> => {
+    const deadline = Date.now() + timeoutMs;
+    /** 连续两次（约 0.8s）都读到限播才算数：播放器初始化瞬间的错误文本会闪一下 */
+    let hits = 0;
+    while (Date.now() < deadline) {
+      try {
+        const d = await bridge().invoke('live:embedDiag');
+        if (d && d.restricted) {
+          hits++;
+          if (hits >= 2) {
+            props.onToast(`央视提示：${d.restrictionText || '该频道当前时段限播'}`);
+            return { restricted: true, text: d.restrictionText ?? '' };
+          }
+        } else {
+          hits = 0;
+          /** 已经在出画面 → 没有限播，立刻结束等待 */
+          if (d && d.hasVideo && d.currentChannel === channelId) {
+            const playing = await bridge().invoke('live:playMeta').catch(() => null);
+            if (playing && (playing.videoWidth ?? 0) > 0) return { restricted: false, text: '' };
+          }
+        }
+      } catch { /* 主进程还没就绪 */ }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    return { restricted: false, text: '' };
+  }, [props]);
+
   useEffect(() => {
     if (autoStartedRef.current) return;
     const list = catalogRef.current;
@@ -316,7 +400,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
     const raf = window.requestAnimationFrame(() => {
       if (!alive) return;
       if (busyRef.current) return;        // 一帧之内用户已手动点台
-      void playRef.current(list.find((c) => c.available) ?? list[0]!);
+      void autoPlayWithFallback(list);
     });
     return () => { alive = false; window.cancelAnimationFrame(raf); };
     /**

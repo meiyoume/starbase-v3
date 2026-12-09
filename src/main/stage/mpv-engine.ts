@@ -682,13 +682,70 @@ export class MpvEngine {
       this.titleCache = url;
 
       if (opts.startSec && opts.startSec > 0) {
-        await sleep(220);
-        try { await this.seek(opts.startSec); } catch { /* 直播不支持 seek */ }
+        /**
+         * **断点续播的 seek 必须等 `file-loaded`。**
+         *
+         * 旧写法是固定 `sleep(220)` 再 seek —— 对 920MB 的 4K 片，
+         * 220ms 时 mpv 还没把容器解出足够索引，`seek` 直接被丢掉，
+         * 画面从 0 开始播（真机实测：记录里存着 42.4s，续播只到 15.7s，
+         * 差值就是"起播到测试读取之间自然播放的时间"）。
+         *
+         * 现在等事件 + 800ms 让索引稳定，再 seek 一次并向 mpv 核对
+         * 落点；对不上就重试一次。超时（8s）兜底，绝不把起播卡死。
+         */
+        const seekOk = await this.seekAfterLoaded(opts.startSec, 8000);
+        if (!seekOk) this.log(`[mpv] 续播 seek 未确认（目标 ${opts.startSec.toFixed(1)}s），已尽力重试`);
       }
       return { ok: true };
     } catch (e) {
       return { ok: false, error: `mpv 起播失败：${e instanceof Error ? e.message : String(e)}` };
     }
+  }
+
+  /**
+   * **等容器真就绪再 seek**（断点续播专用）。
+   *
+   * 为什么不能只等 `file-loaded` 事件：我们在 `await loadfile` 之后才注册监听，
+   * 事件可能**已经过去**；而 `duration` 只有容器解析出来才有值 ——
+   * 用它当"就绪"信号既不会漏，也不依赖事件时序。
+   *
+   * 三步：
+   *  ① 轮询 `duration > 0`（容器就绪，最多等 `timeoutMs`）
+   *  ② 再静置 800ms 让 demuxer 补索引（920MB 的 4K/HEVC 实测需要）
+   *  ③ seek 后读回 `time-pos` 核对落点（±3s 内算成功），不对就重试一次
+   *
+   * @returns 是否能把播放头放到目标位置附近
+   */
+  private async seekAfterLoaded(targetSec: number, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+
+    /** ① 容器就绪 */
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        const d = Number(await this.getProp('duration'));
+        if (Number.isFinite(d) && d > 0) { ready = true; break; }
+      } catch { /* 属性还没就绪 */ }
+      await sleep(120);
+    }
+    if (!ready) return false;
+
+    /** ② 索引静置 */
+    await sleep(800);
+
+    /** ③ seek + 核对（两次机会） */
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { await this.seek(targetSec); } catch { return false; }
+      for (let i = 0; i < 12; i++) {
+        await sleep(250);
+        try {
+          const pos = Number(await this.getProp('time-pos'));
+          if (Number.isFinite(pos) && Math.abs(pos - targetSec) <= 3) return true;
+        } catch { /* 读到瞬时失败就再试 */ }
+      }
+      this.log(`[mpv] 续播 seek 第 ${attempt + 1} 次没落在 ${targetSec.toFixed(1)}s，重试`);
+    }
+    return false;
   }
 
   async stop(): Promise<void> {

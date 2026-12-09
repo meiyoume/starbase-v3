@@ -62,6 +62,7 @@ export class LiveService {
   /** 最近一次隔离统计（诊断/验收用；由 embed 的 onReady 回调回填） */
   private lastIsolateStats = {
     hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, softKept: 0,
+    restricted: false, restrictionText: '',
   };
 
   constructor(opts: LiveServiceOptions) {
@@ -511,12 +512,17 @@ export class LiveService {
   }
 
   /** 记录隔离统计（由 EmbedEngine 的 onReady 回调注入） */
-  noteIsolateStats(s: { hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean; softKept?: number }): void {
+  noteIsolateStats(s: {
+    hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean; softKept?: number;
+    restricted?: boolean; restrictionText?: string;
+  }): void {
     this.lastIsolateStats = {
       hiddenSiblings: s.hiddenSiblings,
       hiddenOverlays: s.hiddenOverlays,
       hasVideo: s.hasVideo,
       softKept: s.softKept ?? 0,
+      restricted: !!s.restricted,
+      restrictionText: s.restrictionText ?? '',
     };
   }
 
@@ -541,6 +547,9 @@ export class LiveService {
       viewVisible: e.isViewVisible?.() ?? false,
       ...(bounds ? { viewBounds: bounds } : {}),
       softKept: this.lastIsolateStats.softKept ?? 0,
+      restricted: !!this.lastIsolateStats.restricted,
+      ...(this.lastIsolateStats.restrictionText
+        ? { restrictionText: this.lastIsolateStats.restrictionText } : {}),
     } as LiveEmbedDiag;
   }
 }

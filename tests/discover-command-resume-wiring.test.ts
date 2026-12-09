@@ -1,0 +1,297 @@
+/**
+ * L1 单测：**顶栏命令条双模分流 + 央视限播自动顺延 + 发现大厅接入点**。
+ *
+ * 这组全是**静态断言**（读源码），因为它们是"接线是否正确"的问题：
+ * 逻辑在 App/LivePage 里，靠渲染测试成本太高，而接线错一次就是
+ * "粘链接不播了"或"自动起播永远卡在 CCTV-1"。
+ */
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const ROOT = join(__dirname, '..');
+const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+
+function codeOnly(src: string): string {
+  return src.split('\n')
+    .filter((l) => {
+      const t = l.trim();
+      return !t.startsWith('*') && !t.startsWith('//') && !t.startsWith('/*');
+    })
+    .join('\n');
+}
+
+/* ============================================================
+   ① 顶栏命令条：链接 vs 关键词
+   ============================================================ */
+
+describe('顶栏命令条双模分流', () => {
+  const app = codeOnly(read('src/renderer/app/App.tsx'));
+
+  it('夸克分享链接仍然直接开播（老行为一行不改）', () => {
+    const at = app.indexOf('const runCommand = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 2200);
+    expect(body).toMatch(/pan\\\.quark\\\.cn\\\/s\\\//);
+    expect(body).toContain("invoke('quark:playShare'");
+    expect(body).toContain("setNav('quark')");
+  });
+
+  it('普通关键词 → 切到发现大厅搜索（不再盲目搜网盘）', () => {
+    const at = app.indexOf('const runCommand = useCallback');
+    const body = app.slice(at, at + 2200);
+    expect(body).toContain('setDiscoverSearchSeed(raw)');
+    expect(body).toContain("setNav('discover')");
+    /** 旧行为（关键词 → 直接 setQuarkSearchSeed）必须消失 */
+    expect(body).not.toContain('setQuarkSearchSeed(raw)');
+  });
+
+  it('链接判定在关键词分支之前（顺序错了链接会被当搜索词）', () => {
+    const at = app.indexOf('const runCommand = useCallback');
+    const body = app.slice(at, at + 2200);
+    const linkIdx = body.indexOf('pan\\.quark\\.cn');
+    const discoverIdx = body.indexOf("setNav('discover')");
+    expect(linkIdx).toBeGreaterThan(-1);
+    expect(discoverIdx).toBeGreaterThan(linkIdx);
+  });
+
+  it('发现页收到 searchSeed 后用完即清（不会反复重搜）', () => {
+    expect(app).toContain('onSearchSeedUsed');
+  });
+
+  it('详情面板「在我的网盘中找此片」走 findInQuark', () => {
+    const at = app.indexOf('const findInQuark = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 700);
+    expect(body).toContain('setQuarkSearchSeed(t)');
+    expect(body).toContain("setNav('quark')");
+  });
+
+  it('详情面板「粘贴夸克链接」聚焦命令条并给提示', () => {
+    const at = app.indexOf('const askPasteLink = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 600);
+    expect(body).toContain('[data-role="command-bar"]');
+    expect(body).toContain('focus()');
+  });
+});
+
+/* ============================================================
+   ② 央视限播自动顺延
+   ============================================================ */
+
+describe('直播：限播自动顺延', () => {
+  const live = codeOnly(read('src/renderer/app/LivePage.tsx'));
+
+  it('自动起播走 autoPlayWithFallback，而不是直接 play 第一台', () => {
+    expect(live).toContain('autoPlayWithFallback');
+    const at = live.indexOf('autoStartedRef.current = true');
+    expect(at).toBeGreaterThan(-1);
+    const body = live.slice(at, at + 900);
+    expect(body).toContain('autoPlayWithFallback(list)');
+    expect(body).not.toContain('playRef.current(list.find');
+  });
+
+  it('只对央视做顺延（卫视/自定义没有服务端限播）', () => {
+    const at = live.indexOf('const autoPlayWithFallback');
+    const body = live.slice(at, at + 1800);
+    expect(body).toContain("if (ch.kind !== 'cctv') return;");
+  });
+
+  it('顺延有上限（最多 3 台），不会无限试', () => {
+    const at = live.indexOf('const autoPlayWithFallback');
+    const body = live.slice(at, at + 1800);
+    expect(body).toMatch(/maxTry\s*=\s*Math\.min\(3,/);
+  });
+
+  it('限播判定只读 embedDiag().restricted（不做任何伪造请求绕过）', () => {
+    const at = live.indexOf('const waitForRestriction');
+    expect(at).toBeGreaterThan(-1);
+    const body = live.slice(at, at + 1200);
+    expect(body).toContain("invoke('live:embedDiag')");
+    expect(body).toContain('d.restricted');
+  });
+
+  it('切换成功给白话提示「已自动切换至 XX 台」', () => {
+    const at = live.indexOf('const autoPlayWithFallback');
+    const body = live.slice(at, at + 1800);
+    expect(body).toContain('当前时段限播，已自动切换至');
+  });
+
+  it('用户手动点台**不触发顺延**（尊重用户选择）', () => {
+    /** 手动路径是 onClick={() => void play(c)}，不能变成 autoPlayWithFallback */
+    expect(live).toMatch(/onClick=\{\(\) => void play\(c\)\}/);
+  });
+});
+
+describe('央视限播检测（隔离脚本 + 服务层透传）', () => {
+  const iso = read('src/main/cctv/page-isolator.ts');
+
+  it('隔离脚本识别三种官方措辞', () => {
+    expect(iso).toContain('暂不支持播放该时段内容');
+    expect(iso).toContain('暂时无法播放');
+    expect(iso).toContain('由于播出安排变更');
+  });
+
+  it('只读页面提示，不构造任何伪造请求', () => {
+    const at = iso.indexOf('function detectRestriction');
+    expect(at).toBeGreaterThan(-1);
+    const body = iso.slice(at, at + 1400);
+    expect(body).toContain('querySelector');
+    /** 绝不允许出现伪造 header / 改 UA 去骗排期校验 */
+    expect(body).not.toMatch(/fetch\(|XMLHttpRequest|User-Agent/);
+  });
+
+  it('stats 带回 restricted（界面据此决定换台）', () => {
+    expect(iso).toContain('restricted: rg.restricted');
+    expect(iso).toContain('restrictionText: rg.text');
+  });
+
+  const svc = read('src/main/cctv/live-service.ts');
+  it('LiveService 把 restricted 透传到 embedDiag', () => {
+    expect(svc).toContain('restricted: !!this.lastIsolateStats.restricted');
+  });
+});
+
+/* ============================================================
+   ③ 发现大厅 / 记录页接线
+   ============================================================ */
+
+describe('发现大厅与记录页接线', () => {
+  const app = codeOnly(read('src/renderer/app/App.tsx'));
+
+  it('nav=discover 渲染 DiscoverPage', () => {
+    expect(app).toContain("nav === 'discover'");
+    expect(app).toContain('<DiscoverPage');
+  });
+
+  it('nav=library 渲染 HistoryPage', () => {
+    expect(app).toContain("nav === 'library'");
+    expect(app).toContain('<HistoryPage');
+  });
+
+  it('记录页整行点击 → resumeFromHistory（一键续播）', () => {
+    expect(app).toContain('resumeFromHistory');
+    const at = app.indexOf('const resumeFromHistory');
+    const body = app.slice(at, at + 2000);
+    expect(body).toContain("invoke('quark:playFile'");
+    expect(body).toContain("invoke('quark:playShare'");
+    expect(body).toContain('decideResume');
+  });
+
+  it('续播 Toast 带「从头播放」行内动作', () => {
+    const at = app.indexOf('const onQuarkPlayed');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 1400);
+    expect(body).toContain('继续播放');
+    expect(body).toContain("label: '从头播放'");
+    expect(body).toContain('resume-restart');
+  });
+
+  const discover = codeOnly(read('src/renderer/app/DiscoverPage.tsx'));
+  it('海报走主进程代理（不直接 <img src=https://img*.doubanio.com>）', () => {
+    expect(discover).toContain("invoke('discover:posters'");
+    /** 图片 src 必须来自代理回来的 data: URL 映射 */
+    expect(discover).toContain('posters[it.poster]');
+  });
+
+  it('海报失败有降级封面（不是破图）', () => {
+    expect(discover).toContain('showFallback');
+    expect(discover).toContain('onError={() => setBroken(true)}');
+  });
+
+  it('三个动作按钮都在', () => {
+    expect(discover).toContain('在我的网盘中找此片');
+    expect(discover).toContain('粘贴夸克链接看此片');
+    expect(discover).toContain('已收藏');
+  });
+
+  it('分类与排序常驻顶部', () => {
+    expect(discover).toContain('DISCOVER_CATEGORIES.map');
+    expect(discover).toContain('DISCOVER_SORTS.map');
+  });
+
+  const lib = codeOnly(read('src/renderer/app/HistoryPage.tsx'));
+  it('清空记录需要二次确认', () => {
+    expect(lib).toContain('confirmClear');
+    expect(lib).toContain('确定清空全部记录');
+  });
+
+  it('记录行有蓝色进度条与「已看 / 总长」', () => {
+    expect(lib).toContain('已看 {formatClock(h.currentTime)}');
+    expect(lib).toContain("background: 'var(--accent)'");
+  });
+});
+
+/* ============================================================
+   ④ 主进程：海报代理带正确 Referer
+   ============================================================ */
+
+describe('豆瓣海报代理（防盗链）', () => {
+  const svc = read('src/main/discover/service.ts');
+
+  it('请求图床时带 `Referer: https://movie.douban.com/`', () => {
+    expect(svc).toContain('DOUBAN_REFERER');
+    expect(svc).toContain("Referer: DOUBAN_REFERER");
+    expect(svc).toContain("const DOUBAN_REFERER = 'https://movie.douban.com/'");
+  });
+
+  it('返回 data: URL（渲染层无需再发请求，也就绕开了防盗链）', () => {
+    expect(svc).toContain('data:${mime};base64,');
+  });
+
+  it('只代理豆瓣图床（不当开放代理）', () => {
+    expect(svc).toContain('isDoubanImage(u)');
+  });
+
+  it('豆瓣接口请求也带 Referer + 浏览器 UA', () => {
+    expect(svc).toMatch(/Referer: DOUBAN_REFERER/);
+    expect(svc).toContain('Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
+  });
+
+  it('403/418 归类为限流而不是"连不上"（给用户白话提示）', () => {
+    expect(svc).toContain('r.data.status === 403 || r.data.status === 418');
+  });
+
+  it('30 分钟缓存：磁盘 + 内存双层', () => {
+    expect(svc).toContain('cacheFresh(cached, this.now())');
+    expect(svc).toContain('readDisk(key)');
+    expect(svc).toContain('writeDisk(key');
+  });
+});
+
+/* ============================================================
+   ⑤ 主进程：续播判定与追踪接入
+   ============================================================ */
+
+describe('主进程续播接线', () => {
+  const ipc = read('src/main/ipc.ts');
+
+  it('playPrepared 里做续播判定并带 startSec 给 mpv', () => {
+    const at = ipc.indexOf('async function playPrepared');
+    expect(at).toBeGreaterThan(-1);
+    const body = ipc.slice(at, at + 2600);
+    expect(body).toContain('decideResume');
+    expect(body).toContain('startSec');
+    expect(body).toContain('historyId');
+  });
+
+  it('起播成功后开始追踪进度', () => {
+    const at = ipc.indexOf('async function playPrepared');
+    const body = ipc.slice(at, at + 2600);
+    expect(body).toContain('progress?.begin');
+  });
+
+  it('pushState 是进度保存的唯一注入点（不额外轮询）', () => {
+    const at = ipc.indexOf('export function pushState');
+    expect(at).toBeGreaterThan(-1);
+    const body = ipc.slice(at, at + 600);
+    expect(body).toContain('ctx.progress?.onState(s)');
+  });
+
+  it('mpv:stop / live:stop 都真退进程（零残留）', () => {
+    expect(ipc).toContain('try { await mpv.dispose(); }');
+    const stopCount = (ipc.match(/await mpv\.dispose\(\)/g) ?? []).length;
+    expect(stopCount).toBeGreaterThanOrEqual(2);
+  });
+});

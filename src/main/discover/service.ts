@@ -1,0 +1,384 @@
+﻿/**
+ * **发现大厅数据服务**（主进程）。
+ *
+ * 三件事：
+ *  ① 真实豆瓣公开接口（主进程直连，带标准浏览器 UA/Referer）
+ *  ② 30 分钟本地磁盘 + 内存双层缓存（避免频繁请求被豆瓣限流）
+ *  ③ **海报代理**：豆瓣图床有防盗链 —— 实测（tools/_probe-douban2.cjs）
+ *     `Referer: https://movie.douban.com/` → 200
+ *     无 Referer → **418**
+ *     `Referer: https://evil.example.com/` → **403**
+ *     所以浏览器里直接 `<img src="https://img3.doubanio.com/...">` 从我们的
+ *     `star://app` 页面里加载一定 418/403 裂图，`referrerPolicy="no-referrer"`
+ *     只会让它变成 418（不是"能出图"）。唯一解是**主进程代理**：主进程带正确
+ *     Referer 取回字节，再以 `data:` 或本地临时文件给渲染层。
+ *     这里选 `data:` —— 无临时文件、无残留、也能走缓存。
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { RateLimitedHttpClient } from '../net/http-client';
+import type { Result } from '../../shared/types';
+import { appError, fail, ok } from '../../shared/types';
+import {
+  type CacheEntry, type DiscoverCategory, type DiscoverItem, type DiscoverSort, type DiscoverSubjectDetail,
+  CHART_TYPE, CATEGORY_TAG, categoryType, cacheFresh, isDoubanImage, mergeUnique,
+  normalizePoster, parseChartTopList, parseSearchSubjects, parseSubjectAbstract, parseSuggest,
+  sortItems,
+} from './types';
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const DOUBAN_REFERER = 'https://movie.douban.com/';
+const SEARCH_LIMIT = 24;
+const POSTER_CONCURRENCY = 4;
+/**
+ * 海报磁盘缓存版本号。
+ *
+ * 写进文件名，**改坏过的缓存自然失效** —— 不需要让用户去手动清目录。
+ * v1 时代用 `text`（UTF-8 解码）当字节源，存下来的 base64 是损坏的，
+ * 升级到 v2 后旧文件直接不再命中。
+ */
+const POSTER_CACHE_VERSION = 2;
+
+/**
+ * 粗验 `data:image/...;base64,...` 是否真的是一张图。
+ *
+ * 只看前缀是不够的：损坏的 base64 前缀依然合法（历史 bug）。
+ * 这里解出前 12 个字节，比对 JPEG / PNG / GIF / WebP 的魔数。
+ */
+export function isPlausibleImageDataUrl(dataUrl: string): boolean {
+  const m = /^data:image\/[a-z0-9.+-]+;base64,([A-Za-z0-9+/=]+)/i.exec(dataUrl.trim());
+  if (!m) return false;
+  let head: Buffer;
+  try {
+    head = Buffer.from(m[1]!.slice(0, 24), 'base64');
+  } catch {
+    return false;
+  }
+  if (head.length < 4) return false;
+  /** JPEG: FF D8 FF */
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return true;
+  /** PNG: 89 50 4E 47 0D 0A 1A 0A */
+  if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) return true;
+  /** GIF: 47 49 46 38 */
+  if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38) return true;
+  /** WebP: 52 49 46 46 ... 57 45 42 50 */
+  if (head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46) return true;
+  return false;
+}
+
+export interface DiscoverPage {
+  readonly items: readonly DiscoverItem[];
+  /** 是否还有下一页（豆瓣 search_subjects 靠 page_start 翻页） */
+  readonly hasMore: boolean;
+  /** 本次实际用的 page_start（渲染层下次拿它 + items.length） */
+  readonly nextStart: number;
+  /** 命中缓存时为 true（真机验收要能区分"真的拉到了"和"读的缓存"） */
+  readonly cached: boolean;
+}
+
+export interface DiscoverServiceOptions {
+  /** 缓存目录（userData 下）；不给就只用内存 */
+  readonly cacheDir?: string;
+  readonly http?: RateLimitedHttpClient;
+  readonly now?: () => number;
+  /** 注入 fetch（测试用） */
+  readonly fetchImpl?: typeof fetch;
+  readonly log?: (line: string) => void;
+}
+
+interface DiskCache {
+  readonly at: number;
+  readonly items: readonly DiscoverItem[];
+}
+
+export class DiscoverService {
+  private readonly http: RateLimitedHttpClient;
+  private readonly now: () => number;
+  private readonly cacheDir: string | null;
+  private readonly log: (line: string) => void;
+  private readonly mem = new Map<string, CacheEntry<readonly DiscoverItem[]>>();
+  private readonly detailMem = new Map<string, CacheEntry<DiscoverSubjectDetail>>();
+  /** 海报 data: URL 缓存（同一张图不重复取） */
+  private readonly posterMem = new Map<string, CacheEntry<string>>();
+
+  constructor(opts: DiscoverServiceOptions = {}) {
+    this.now = opts.now ?? (() => Date.now());
+    this.cacheDir = opts.cacheDir ?? null;
+    this.log = opts.log ?? (() => { /* 静默 */ });
+    this.http = opts.http ?? new RateLimitedHttpClient({
+      gapSameHostMs: 320,
+      maxConcurrencyPerHost: 2,
+      fetchImpl: opts.fetchImpl,
+    });
+    if (this.cacheDir) {
+      try { mkdirSync(this.cacheDir, { recursive: true }); } catch { /* 已存在 */ }
+    }
+  }
+
+  /* ---------------- 分类列表 ---------------- */
+
+  async list(
+    cat: DiscoverCategory,
+    sort: DiscoverSort,
+    start = 0,
+    opts: { force?: boolean } = {},
+  ): Promise<Result<DiscoverPage>> {
+    const key = `${cat}|${sort}|${start}`;
+    const cached = this.mem.get(key);
+    if (!opts.force && cacheFresh(cached, this.now())) {
+      return ok({ items: cached!.value, hasMore: cached!.value.length >= SEARCH_LIMIT, nextStart: start + cached!.value.length, cached: true });
+    }
+    /** 翻页时优先用磁盘缓存（重启后仍生效） */
+    if (!opts.force) {
+      const disk = this.readDisk(key);
+      if (disk && cacheFresh(disk, this.now())) {
+        this.mem.set(key, disk);
+        return ok({ items: disk.value, hasMore: disk.value.length >= SEARCH_LIMIT, nextStart: start + disk.value.length, cached: true });
+      }
+    }
+
+    const fetched = cat === 'top' ? await this.fetchChart(cat, sort) : await this.fetchSearch(cat, sort, start);
+    if (!fetched.ok) return fetched;
+
+    this.mem.set(key, { at: this.now(), value: fetched.data });
+    this.writeDisk(key, fetched.data);
+    return ok({ items: fetched.data, hasMore: fetched.data.length >= SEARCH_LIMIT, nextStart: start + fetched.data.length, cached: false });
+  }
+
+  private async fetchSearch(cat: DiscoverCategory, sort: DiscoverSort, start: number): Promise<Result<readonly DiscoverItem[]>> {
+    const tag = CATEGORY_TAG[cat];
+    const type = categoryType(cat);
+    const url = `https://movie.douban.com/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&page_limit=${SEARCH_LIMIT}&page_start=${start}`;
+    const r = await this.requestJson(url);
+    if (!r.ok) return r;
+    const items = parseSearchSubjects(r.data);
+    /** 搜索接口不带年份/地区/主演 —— 用详情接口补太贵（24 条 = 24 次请求）。
+     *  这里只做排序，缺失字段由详情面板按需补。 */
+    return ok(sortItems(items, sort));
+  }
+
+  /**
+   * 豆瓣高分：走 `chart/top_list`（真·按评分排序）。
+   *
+   * 为什么不用 `search_subjects?tag=豆瓣高分`：实测那个 tag 返回的是杂乱热门片，
+   * 根本不是高分片（`tools/_probe-douban2.cjs` 验证）。
+   */
+  private async fetchChart(cat: DiscoverCategory, sort: DiscoverSort): Promise<Result<readonly DiscoverItem[]>> {
+    const type = cat === 'anime' ? 'anime' : 'movie';
+    const code = CHART_TYPE[type];
+    const url = `https://movie.douban.com/j/chart/top_list?type=${code}&interval_id=100:90&action=&start=0&limit=${SEARCH_LIMIT}`;
+    const r = await this.requestJson(url);
+    if (!r.ok) return r;
+    const items = parseChartTopList(r.data);
+    return ok(sortItems(items, sort));
+  }
+
+  /* ---------------- 搜索 ---------------- */
+
+  async search(query: string): Promise<Result<readonly DiscoverItem[]>> {
+    const q = query.trim();
+    if (!q) return fail(appError('BAD_INPUT', '搜索词不能为空。'));
+    const key = `search|${q}`;
+    const cached = this.mem.get(key);
+    if (cacheFresh(cached, this.now())) return ok(cached!.value);
+
+    /** 先走 suggest（最快、字段最干净） */
+    const sug = await this.requestJson(`https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`);
+    if (sug.ok) {
+      const items = parseSuggest(sug.data);
+      if (items.length) {
+        this.mem.set(key, { at: this.now(), value: items });
+        return ok(items);
+      }
+    }
+    /** suggest 空 → 退回 search_subjects（按 tag 检索） */
+    const fb = await this.requestJson(
+      `https://movie.douban.com/j/search_subjects?type=movie&tag=${encodeURIComponent(q)}&page_limit=${SEARCH_LIMIT}&page_start=0`,
+    );
+    if (!fb.ok) return fail(fb.error);
+    const items = mergeUnique(parseSearchSubjects(fb.data));
+    this.mem.set(key, { at: this.now(), value: items });
+    return ok(items);
+  }
+
+  /* ---------------- 详情 ---------------- */
+
+  async detail(id: string, posterHint = ''): Promise<Result<DiscoverSubjectDetail>> {
+    const sid = String(id || '').trim();
+    if (!/^\d+$/.test(sid)) return fail(appError('BAD_INPUT', '豆瓣条目 id 不合法。'));
+    const cached = this.detailMem.get(sid);
+    if (cacheFresh(cached, this.now())) return ok(cached!.value);
+
+    const r = await this.requestJson(`https://movie.douban.com/j/subject_abstract?subject_id=${sid}`);
+    if (!r.ok) return fail(r.error);
+    const d = parseSubjectAbstract(r.data, posterHint);
+    if (!d) return fail(appError('UNKNOWN', '豆瓣没有返回这个条目的详情。'));
+    const withPoster = { ...d, poster: normalizePoster(d.poster || posterHint) };
+    this.detailMem.set(sid, { at: this.now(), value: withPoster });
+    return ok(withPoster);
+  }
+
+  /* ---------------- 海报代理 ---------------- */
+
+  /**
+   * 取一张海报，返回 `data:image/...;base64,...`。
+   *
+   * 关键点：**必须带 `Referer: https://movie.douban.com/`**，
+   * 否则豆瓣图床返回 418（空 Referer）或 403（错误 Referer）。
+   */
+  async poster(url: string): Promise<Result<string>> {
+    const u = normalizePoster(String(url || ''));
+    if (!u) return fail(appError('BAD_INPUT', '海报地址为空。'));
+    if (!isDoubanImage(u)) return fail(appError('BAD_INPUT', '只代理豆瓣图床。'));
+
+    const hit = this.posterMem.get(u);
+    if (cacheFresh(hit, this.now(), 6 * 60 * 60 * 1000)) return ok(hit!.value);
+
+    /** 磁盘缓存：海报是不变资源，存 base64 文本即可 */
+    const diskKey = `poster-v${POSTER_CACHE_VERSION}-${hashName(u)}`;
+    const diskPath = this.cacheDir ? join(this.cacheDir, diskKey + '.txt') : '';
+    if (diskPath && existsSync(diskPath)) {
+      try {
+        const txt = readFileSync(diskPath, 'utf8').trim();
+        /**
+         * ⚠ **必须校验真解码**，不能只看 `data:image/` 前缀。
+         *
+         * 早期版本用 `text`（UTF-8 解码）当字节源，写出的 base64 是**损坏的**，
+         * 但前缀依然合法 —— 于是坏缓存被永久命中，`<img>` 100% 裂图，
+         * 且怎么改代码都不恢复。这里解码前几个字节验图片魔数：
+         * JPEG `FF D8 FF`、PNG `89 50 4E 47`、WebP `RIFF....WEBP`。
+         */
+        if (txt.startsWith('data:image/') && isPlausibleImageDataUrl(txt)) {
+          this.posterMem.set(u, { at: this.now(), value: txt });
+          return ok(txt);
+        }
+        /** 坏缓存直接删掉，让它重取 */
+        try { unlinkSync(diskPath); } catch { /* */ }
+      } catch { /* 坏了就重取 */ }
+    }
+
+    const r = await this.http.request(u, { headers: { Referer: DOUBAN_REFERER, Accept: 'image/*' } });
+    if (!r.ok) return fail(r.error);
+    if (r.data.status !== 200) {
+      return fail(appError('NETWORK', `豆瓣图床返回 ${r.data.status}（海报取不到）。`));
+    }
+    const mime = (r.data.headers['content-type'] || 'image/jpeg').split(';')[0]!.trim();
+    /**
+     * ⚠ **必须用 `rawBytes`，不能用 `text`。**
+     *
+     * `text` 是 UTF-8 解码结果：JPEG 里大量 >0x7F 的字节会被替换成 U+FFFD，
+     * 转回 base64 就是一堆无效编码 —— 真机症状是"代理成功但 `<img>` 全裂"。
+     */
+    const b64 = Buffer.from(r.data.rawBytes).toString('base64');
+    if (!b64) return fail(appError('NETWORK', '豆瓣图床返回了空内容。'));
+    const dataUrl = `data:${mime};base64,${b64}`;
+    this.posterMem.set(u, { at: this.now(), value: dataUrl });
+    if (diskPath) writeAtomic(diskPath, dataUrl);
+    return ok(dataUrl);
+  }
+
+  /** 批量取海报（限并发，避免一把打爆图床） */
+  async posters(urls: readonly string[]): Promise<Record<string, string>> {
+    const uniq = [...new Set(urls.map(normalizePoster).filter(Boolean))];
+    const out: Record<string, string> = {};
+    for (let i = 0; i < uniq.length; i += POSTER_CONCURRENCY) {
+      const batch = uniq.slice(i, i + POSTER_CONCURRENCY);
+      const rs = await Promise.all(batch.map((u) => this.poster(u).catch(() => null)));
+      rs.forEach((r, j) => {
+        const u = batch[j]!;
+        if (r && r.ok) out[u] = r.data;
+      });
+    }
+    return out;
+  }
+
+  /** 诊断：当前缓存条目数（真机验收/排障用） */
+  stats(): { mem: number; posters: number; details: number; diskDir: string | null } {
+    return { mem: this.mem.size, posters: this.posterMem.size, details: this.detailMem.size, diskDir: this.cacheDir };
+  }
+
+  /* ---------------- 内部 ---------------- */
+
+  private async requestJson(url: string): Promise<Result<unknown>> {
+    const r = await this.http.request(url, {
+      headers: {
+        'User-Agent': UA,
+        Referer: DOUBAN_REFERER,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+      },
+    });
+    if (!r.ok) return fail(r.error);
+    if (r.data.status === 403 || r.data.status === 418) {
+      return fail(appError('RATE_LIMITED', '豆瓣暂时拒绝了我们的请求，请稍后再试。',
+        `HTTP ${r.data.status}（豆瓣风控）`));
+    }
+    if (r.data.status !== 200) {
+      return fail(appError('NETWORK', `豆瓣返回 ${r.data.status}。`, url.slice(0, 100)));
+    }
+    try {
+      const text = r.data.text.trim();
+      const parsed: unknown = JSON.parse(text);
+      return ok(parsed);
+    } catch (e) {
+      this.log(`[discover] JSON 解析失败：${(e as Error).message}`);
+      return fail(appError('UNKNOWN', '豆瓣返回的内容不是有效 JSON（可能被风控拦截）。'));
+    }
+  }
+
+  private diskPathOf(key: string): string | null {
+    if (!this.cacheDir) return null;
+    return join(this.cacheDir, `list-${hashName(key)}.json`);
+  }
+
+  private readDisk(key: string): CacheEntry<readonly DiscoverItem[]> | null {
+    const p = this.diskPathOf(key);
+    if (!p || !existsSync(p)) return null;
+    try {
+      const raw = JSON.parse(readFileSync(p, 'utf8')) as DiskCache;
+      if (!raw || typeof raw.at !== 'number' || !Array.isArray(raw.items)) return null;
+      return { at: raw.at, value: raw.items };
+    } catch {
+      /** 损坏就删掉，别让它一直拖慢**/
+      try { unlinkSync(p); } catch { /* */ }
+      return null;
+    }
+  }
+
+  private writeDisk(key: string, items: readonly DiscoverItem[]): void {
+    const p = this.diskPathOf(key);
+    if (!p) return;
+    const payload: DiskCache = { at: this.now(), items };
+    writeAtomic(p, JSON.stringify(payload));
+  }
+}
+
+/* ============================================================
+   工具
+   ============================================================ */
+
+/** 稳定的短文件名 hash（避免 key 里的 `|` 等字符进文件名） */
+function hashName(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/**
+ * **原子写**：先写 `.tmp` 再 `rename`。
+ *
+ * 直接 `writeFileSync` 到目标路径，进程在写一半时被杀会留下半截 JSON ——
+ * 下次启动读到就是坏的。rename 在同一分区上是原子的，要么旧要么新。
+ */
+export function writeAtomic(filePath: string, content: string): void {
+  const tmp = `${filePath}.tmp`;
+  try {
+    writeFileSync(tmp, content, 'utf8');
+    renameSync(tmp, filePath);
+  } catch {
+    try { unlinkSync(tmp); } catch { /* */ }
+  }
+}

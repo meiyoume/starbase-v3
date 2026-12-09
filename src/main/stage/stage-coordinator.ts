@@ -858,7 +858,40 @@ export class StageCoordinator {
    *  · `hud` 是否真的不可见 —— 必须 `IsWindowVisible`，JS 缓存会脱钩
    *    （`setVisible(false)` 之后被外部 ShowWindow 唤醒过，缓存仍是 false）。
    */
+  /**
+   * **忘掉缓存的 mpv 窗口句柄**。
+   *
+   * 必须在 `mpv:stop` 里 `mpv.dispose()` **之后**调用。原因：
+   * `dispose()` 把 mpv 进程整个退掉，但协调器里的 `mpvHwnd` 还指着
+   * **那个已死的窗口**。下一次 `applyLayerOrder()` 看到 `mpvHwnd` 非空
+   * 就跳过 `findWindowByPid()`，于是**新起的 mpv 窗口永远不会被摆位、
+   * 也不会被配上 TOOLWINDOW/NOACTIVATE 样式** —— 真机表现为
+   * "关了再续播，画面跑到别处 / 诊断接口回 `mpv: null`"。
+   */
+  forgetMpvWindow(): void {
+    this.mpvHwnd = null;
+  }
+
   win32Snapshot(): import('../../shared/ipc-contract').StageWin32Snapshot {
+    /**
+     * **自愈：句柄丢了或已经死了就现找一个。**
+     *
+     * `mpvHwnd` 平时由 `applyLayerOrder()` 在重排时填充。但"关播 → 再起播"
+     * 这条路径上窗口是**新建的**：如果缓存里还留着上一个进程的句柄，
+     * 光判 `!this.mpvHwnd` 是不够的（非空但已死）。这里用
+     * `getVisibleBounds()` 做一次存活探测，失败就按 PID 重找。
+     */
+    if (this.active?.kind === 'mpv') {
+      const alive = this.mpvHwnd
+        ? (() => { try { return getVisibleBounds(this.mpvHwnd!) !== null; } catch { return false; } })()
+        : false;
+      if (!alive) {
+        try {
+          const pid = this.mpv.getPid();
+          if (pid !== null) this.mpvHwnd = findWindowByPid(pid);
+        } catch { /* 拿不到就保持 null */ }
+      }
+    }
     const rectOf = (h: bigint | null): { x: number; y: number; width: number; height: number } | null => {
       if (!h) return null;
       try {

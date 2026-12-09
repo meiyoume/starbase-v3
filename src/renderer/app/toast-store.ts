@@ -31,7 +31,7 @@ export interface ToastItem {
    * 所以登录失效这类提示必须自带一个「立即扫码登录」，
    * 不能让用户自己去猜该点哪里。
    */
-  readonly action?: { readonly label: string; readonly kind: 'quark-login' | 'cctv-login' };
+  readonly action?: { readonly label: string; readonly kind: 'quark-login' | 'cctv-login' | 'resume-restart' };
 }
 
 export interface ToastState {

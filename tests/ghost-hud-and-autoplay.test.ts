@@ -188,12 +188,19 @@ describe('进入直播页自动起播第 1 个频道', () => {
     expect(live).toMatch(/catalog\.length/);
     const at = live.indexOf('if (autoStartedRef.current) return;');
     expect(at).toBeGreaterThan(-1);
-    const body = live.slice(at, at + 1000);
+    const body = live.slice(at, at + 1400);
     // 只放行一次
     expect(body).toMatch(/autoStartedRef\.current = true/);
-    // 挑第一个 available 的台，兜底取第 0 个
-    expect(body).toMatch(/find\(\(c\) => c\.available\) \?\? list\[0\]/);
-    expect(body).toMatch(/playRef\.current/);
+    /**
+     * 阶段 4 起，自动起播改走 `autoPlayWithFallback`（内部自己挑
+     * `available` 的台，并在央视限播时顺延到下一台），
+     * 所以断言的是"交给它 + 它内部确实挑了 available 的台"。
+     */
+    expect(body).toMatch(/autoPlayWithFallback\(list\)/);
+    const fallbackAt = live.indexOf('const autoPlayWithFallback');
+    expect(fallbackAt).toBeGreaterThan(-1);
+    expect(live.slice(fallbackAt, fallbackAt + 800)).toMatch(/filter\(\(c\) => c\.available\)/);
+    expect(live).toMatch(/playRef\.current/);
   });
 
   it('已有画面或正在起播时不自动播（不打断用户手动切台）', () => {

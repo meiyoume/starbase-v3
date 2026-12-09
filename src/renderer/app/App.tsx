@@ -9,6 +9,10 @@ import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
 import { QuarkPage } from './QuarkPage';
 import { LivePage } from './LivePage';
+import { DiscoverPage } from './DiscoverPage';
+import { HistoryPage } from './HistoryPage';
+import type { HistoryEntry, FavoriteEntry } from '../../shared/library';
+import { decideResume, formatClock } from '../../shared/library';
 import { formatErrorMessage, isAuthError } from '../../shared/format-error';
 import {
   EMPTY_TOAST_STATE, TOAST_TTL_MS,
@@ -74,6 +78,12 @@ export function App(): JSX.Element {
   /** 当前 nav 的最新值（给异步回调读，避免闭包读到旧值） */
   const navRef = useRef<NavKey>(nav);
   navRef.current = nav;
+  /** 发现页的搜索词（顶栏命令条输入普通片名时塞进来） */
+  const [discoverSearchSeed, setDiscoverSearchSeed] = useState('');
+  /** 记录页刷新种子（收藏/记录变化时 +1） */
+  const [librarySeed, setLibrarySeed] = useState(0);
+  /** 收藏 id 集合（发现页心形按钮据此显示已收藏） */
+  const [favoriteIds, setFavoriteIds] = useState<readonly string[]>([]);
 
   /**
    * **关闭播放的转发 ref**。
@@ -84,6 +94,10 @@ export function App(): JSX.Element {
    * 用 ref 转发既避免了这个顺序问题，又不会让键盘监听每次重建。
    */
   const closePlaybackRef = useRef<() => void>(() => { /* 待挂载后填 */ });
+  /** Toast 行内动作的转发 ref（`resume-restart` 等非登录类动作） */
+  const pushToastActionRef = useRef<(() => void) | null>(null);
+  /** 央视登录（LivePage 内部负责，这里留转发口给 Toast 动作） */
+  const openCctvLoginRef = useRef<() => Promise<void>>(async () => { /* 待挂载 */ });
 
   const clearToasts = useCallback(() => {
     if (toastTimer.current !== null) {
@@ -413,6 +427,10 @@ export function App(): JSX.Element {
    */
   const onQuarkPlayed = useCallback((r: {
     title: string; episodes: readonly ShareEpisode[]; index: number; total: number;
+    resumeHint?: {
+      resume: boolean; atSec: number; percent: number;
+      currentTime: number; duration: number; reason: 'too-early' | 'finished' | 'invalid' | '';
+    };
   }) => {
     setPlaying(true);
     setTitle(r.title);
@@ -421,7 +439,19 @@ export function App(): JSX.Element {
     setLiveMeta(null);
     setTimeout(() => { void reportVideoRect(); }, 260);
     setTimeout(() => { void reportVideoRect(); }, 700);
-  }, [reportVideoRect]);
+    /**
+     * **续播提示**：用户要求「已从 MM:SS 继续播放」+ 一个可点的「从头播放」。
+     * `action.kind` 由 Toast 渲染层分派（`resume-restart` 会真的 seek 到 0）。
+     */
+    const h = r.resumeHint;
+    if (h && h.resume) {
+      pushToast(`已从 ${formatClock(h.atSec)} 继续播放`, 'info', { label: '从头播放', kind: 'resume-restart' });
+      pushToastActionRef.current = () => { void bridge().invoke('mpv:seek', 0).catch(() => { /* */ }); };
+    } else if (h && h.reason === 'finished') {
+      pushToast('上次已看完，这次从头开始');
+    }
+    setLibrarySeed((n) => n + 1);
+  }, [reportVideoRect, pushToast]);
 
   /**
    * **0ms 进入舞台**（点击即响应，不等网络）。
@@ -521,11 +551,21 @@ export function App(): JSX.Element {
     }
   }, [clearToasts, pushToast]);
 
-  /** 顶部全局粘贴「粘贴即看 / 搜索」 */
+  /**
+   * **顶栏命令条的双模分流**。
+   *
+   *  ① 夸克分享链接（`pan.quark.cn/s/` 或任何 http(s)）→ **保持原有"回车直接开播"**
+   *  ② 普通片名关键词 → **自动切到发现大厅展示搜索结果**（阶段 4 新增）
+   *     同时在发现页给一个「搜我的网盘」出口，不强迫用户改习惯
+   *
+   * 为什么普通词不再直接搜网盘：夸克的文件名搜索对中文片名的召回很差
+   * （实测「流浪地球」在文件名模糊匹配下经常 0 结果），先用豆瓣找到准确片名，
+   * 再带着准确片名去网盘搜，命中率高得多。
+   */
   const runCommand = useCallback(async (text: string) => {
     const raw = text.trim();
     if (!raw) return;
-    /** 夸克分享链接 → 直接开播；其它文本 → 当作网盘搜索词 */
+    /** ① 链接 → 直接开播（原有行为，一行都不改） */
     if (/pan\.quark\.cn\/s\//.test(raw) || /^https?:\/\//i.test(raw)) {
       try {
         setNav('quark');
@@ -543,11 +583,91 @@ export function App(): JSX.Element {
       }
       return;
     }
-    setNav('quark');
+    /** ② 普通关键词 → 发现大厅搜索 */
     clearToasts();
-    setQuarkSearchSeed(raw);
     setGlobalPaste('');
-  }, [clearToasts, onQuarkPlayed, pushToast]);
+    setDiscoverSearchSeed(raw);
+    setNav('discover');
+    pushToast(`正在豆瓣搜索「${raw}」`);
+  }, [clearToasts, onQuarkPlayed, pushToast, pushError]);
+
+  /** 从发现页/收藏跳去网盘按片名搜索（详情面板动作 1） */
+  const findInQuark = useCallback((titleMain: string) => {
+    const t = titleMain.trim();
+    if (!t) return;
+    clearToasts();
+    setNav('quark');
+    setQuarkSearchSeed(t);
+    pushToast(`正在网盘搜索「${t}」`);
+  }, [clearToasts, pushToast]);
+
+  /** 详情面板动作 2：聚焦顶栏命令条并提示粘贴 */
+  const askPasteLink = useCallback(() => {
+    const el = document.querySelector<HTMLInputElement>('[data-role="command-bar"]');
+    if (el) { el.focus(); el.select(); }
+    pushToast('把这部片的夸克分享链接粘贴到顶部命令条，回车即可播放');
+  }, [pushToast]);
+
+  /**
+   * **从记录页一键续播**。
+   *
+   * 三条来源各自走最合适的入口：
+   *   · `quark`       → `quark:playFile(fid)`（主进程内部已做续播判定与 seek）
+   *   · `quark-share` → `quark:playShare({ rawText: shareKey })`（重新解析）
+   *   · `local`       → `mpv:load` + 起播后 seek
+   *
+   * 不在这里重算阈值 —— 主进程 `playPrepared` 已经统一判定（`decideResume`）。
+   */
+  const resumeFromHistory = useCallback(async (h: HistoryEntry) => {
+    clearToasts();
+    const want = decideResume(h.currentTime, h.duration);
+    const at = want.action === 'resume' ? want.atSec : 0;
+    try {
+      if (h.sourceType === 'local' && h.filePath) {
+        await playLocal(h.filePath, h.title);
+        if (at > 0) {
+          window.setTimeout(() => {
+            void bridge().invoke('mpv:seek', at).catch(() => { /* */ });
+            pushToast(`已从 ${formatClock(at)} 继续播放`, 'info', { label: '从头播放', kind: 'resume-restart' });
+          }, 900);
+        }
+        pushToast(`正在播放 ${h.title}`);
+        return;
+      }
+      setNav('quark');
+      enterStagePending(h.title);
+      const r = h.sourceType === 'quark-share' && h.shareKey
+        ? await bridge().invoke('quark:playShare', { rawText: h.shareKey })
+        : await bridge().invoke('quark:playFile', h.fid);
+      if (!r.ok) {
+        leaveStagePending();
+        pushToast(r.error.message, 'error');
+        return;
+      }
+      settleStagePending();
+      onQuarkPlayed({
+        title: r.data.title, episodes: r.data.episodes,
+        index: r.data.index, total: r.data.total,
+        ...(r.data.resumeHint ? { resumeHint: r.data.resumeHint } : {}),
+      });
+    } catch (e) {
+      leaveStagePending();
+      pushError(e);
+    }
+  }, [clearToasts, enterStagePending, leaveStagePending, playLocal, onQuarkPlayed, pushError, pushToast, settleStagePending]);
+
+  /** 收藏卡片点击：能直接续播就续播，否则带去网盘搜 */
+  const resumeFromFavorite = useCallback(async (f: FavoriteEntry) => {
+    if (f.fid || f.shareKey || f.filePath) {
+      await resumeFromHistory({
+        id: f.id, title: f.title, sourceType: f.sourceType,
+        fid: f.fid, filePath: f.filePath, dirFid: f.dirFid, shareKey: f.shareKey,
+        currentTime: 0, duration: 0, percent: 0, poster: f.poster, updatedAt: f.updatedAt,
+      });
+      return;
+    }
+    findInQuark(f.title);
+  }, [resumeFromHistory, findInQuark]);
 
   /* ---------------- 拖拽视频 ---------------- */
   useEffect(() => {
@@ -576,6 +696,13 @@ export function App(): JSX.Element {
       window.removeEventListener('dragover', onOver);
     };
   }, [playLocal, pushToast]);
+
+  /* ---------------- 收藏 id（发现页心形状态） ---------------- */
+  useEffect(() => {
+    void bridge().invoke('library:favorites')
+      .then((list) => setFavoriteIds(list.map((f) => f.id)))
+      .catch(() => { /* 未启用时静默 */ });
+  }, [librarySeed]);
 
   /* ---------------- 退出全屏 ---------------- */
   const exitFullscreen = useCallback(async () => {
@@ -762,6 +889,29 @@ export function App(): JSX.Element {
                   onLoginClick={() => void openQuarkLogin()}
                 />
               )
+            ) : nav === 'discover' ? (
+              <DiscoverPage
+                onToast={pushToast}
+                onFindInQuark={findInQuark}
+                onAskPasteLink={askPasteLink}
+                searchSeed={discoverSearchSeed}
+                onSearchSeedUsed={() => setDiscoverSearchSeed('')}
+                favoriteIds={favoriteIds}
+                onFavoritesChanged={() => {
+                  setLibrarySeed((n) => n + 1);
+                  void bridge().invoke('library:favorites')
+                    .then((list) => setFavoriteIds(list.map((f) => f.id)))
+                    .catch(() => { /* */ });
+                }}
+              />
+            ) : nav === 'library' ? (
+              <HistoryPage
+                onToast={pushToast}
+                reloadSeed={librarySeed}
+                onResume={(h) => { void resumeFromHistory(h); }}
+                onResumeFavorite={(f) => { void resumeFromFavorite(f); }}
+                onFindInQuark={findInQuark}
+              />
             ) : nav === 'settings' ? (
               <SettingsPanel
                 theme={theme}
@@ -799,7 +949,13 @@ export function App(): JSX.Element {
             {t.action ? (
               <button
                 className="toast-action"
-                onClick={() => { void openQuarkLogin(); }}
+                data-action-kind={t.action.kind}
+                onClick={() => {
+                  /** 登录类走原有出口；其它动作走 ref 里注册的回调 */
+                  if (t.action!.kind === 'quark-login') { void openQuarkLogin(); return; }
+                  if (t.action!.kind === 'cctv-login') { void openCctvLoginRef.current(); return; }                  pushToastActionRef.current?.();
+                  clearToasts();
+                }}
               >
                 {t.action.label}
               </button>

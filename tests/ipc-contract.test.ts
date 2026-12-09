@@ -18,9 +18,9 @@ describe('IPC 契约', () => {
     expect(set.size).toBe(IPC_CHANNELS.length);
   });
 
-  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:/live:/cctv:）', () => {
+  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:/live:/cctv:/discover:/library:）', () => {
     /** 通道名的字母段允许带数字（如 `stage:win32Snapshot`） */
-    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv):[a-zA-Z0-9]+$/.test(c));
+    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv|discover|library):[a-zA-Z0-9]+$/.test(c));
     expect(bad).toEqual([]);
   });
 
@@ -83,7 +83,8 @@ describe('IPC 契约', () => {
     const ipcSrc = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
     expect(ipcSrc).toMatch(/function both\([\s\S]{0,300}mainWindow\.webContents\.send[\s\S]{0,200}hud\.send/);
     for (const fn of ['pushState', 'pushFullscreen', 'pushHudVisible', 'pushError']) {
-      expect(ipcSrc).toMatch(new RegExp(`export function ${fn}\\([^)]*\\)[\\s\\S]{0,220}both\\(ctx,`));
+      /** 窗口放宽到 700：`pushState` 里加了进度保存的注入点，还在 both() 之前 */
+      expect(ipcSrc).toMatch(new RegExp(`export function ${fn}\\([^)]*\\)[\\s\\S]{0,700}both\\(ctx,`));
     }
   });
 

@@ -62,6 +62,13 @@ export interface HttpResponse {
   readonly setCookies: readonly string[];
   readonly text: string;
   readonly bytes: number;
+  /**
+   * **原始响应字节**（二进制安全）。
+   *
+   * 图床 / 字体 / 任何非文本资源必须用它：`text` 是 UTF-8 解码结果，
+   * 对二进制会把非法字节换成 U+FFFD，数据不可逆地损坏。
+   */
+  readonly rawBytes: Uint8Array;
   readonly url: string;
 }
 
@@ -220,6 +227,15 @@ export class RateLimitedHttpClient {
         setCookies,
         text: new TextDecoder('utf-8').decode(buf),
         bytes: buf.byteLength,
+        /**
+         * **原始字节**（图床等二进制响应必须用它）。
+         *
+         * `text` 走的是 UTF-8 解码 —— 对 JPEG/PNG 会把非法字节换成 U+FFFD，
+         * 之后再 `Buffer.from(text, 'latin1')` 拿回来的是**已损坏的数据**
+         * （真机实测：海报代理回来的 data: URL 全是替换字符，`<img>` 永远裂图）。
+         * 这里直接把 `arrayBuffer` 的字节存一份，二进制路径不经过任何字符集转换。
+         */
+        rawBytes: buf,
         // **最终响应地址**（重定向之后）—— 相对地址必须以它为基准，
         // 旧项目因为用请求前地址当基准，一个 bug 打掉 22 个央视频道里的 19 个。
         url: res.url || parsed.toString(),

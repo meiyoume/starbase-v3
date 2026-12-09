@@ -471,7 +471,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
               }}
             />
             {searchHits ? (
-              <button className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-mute)' }}
+              <button data-role="search-clear" className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-mute)' }}
                 onClick={() => { setSearchHits(null); setKw(''); }}>清除</button>
             ) : null}
           </label>
@@ -545,6 +545,8 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
             return (
               <span key={c.fid} className="flex min-w-0 items-center gap-1">
                 <button
+                  data-crumb-fid={c.fid}
+                  data-role="crumb"
                   className="max-w-[190px] truncate rounded px-1 py-0.5 transition-colors"
                   style={{ color: last ? 'var(--ink)' : 'var(--ink-soft)', fontWeight: last ? 600 : 400 }}
                   onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}

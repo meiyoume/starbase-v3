@@ -1,0 +1,286 @@
+﻿/**
+ * **观看记录 / 我的收藏 的本地持久化**（`userData/library/`）。
+ *
+ * 三条硬要求：
+ *  ① **原子写**：先写 `.tmp` 再 rename。进程被杀时最多丢掉最后一次写入，
+ *     绝不会留下半截 JSON（下次启动读到坏文件 = 用户记录全没，这是最伤的）。
+ *  ② **损坏兜底**：JSON 解析失败时把坏文件改名成 `.corrupt-<时间戳>` 保留证据，
+ *     然后从空列表继续 —— 不崩、不静默丢弃、也给用户留了人工恢复的可能。
+ *  ③ **确定性去重**：`id` 由 `sourceType + 唯一业务键` 拼成，
+ *     同一个文件被点播一百次也只有一条记录。
+ *
+ * 全部 IO 走注入的 fs 接口（`LibraryStoreOptions.fs`），
+ * 这样 `npm test` 里可以用内存假 fs 覆盖"损坏 / 并发 / 上限"等分支，
+ * 不碰真实磁盘。
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
+import { HISTORY_LIMIT, percentOf } from '../../shared/library';
+
+export type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
+export { formatClock, percentOf, decideResume, RESUME_MAX_PERCENT, RESUME_MIN_SEC } from '../../shared/library';
+
+export interface LibraryStoreOptions {
+  /** userData 目录（会建 `library/` 子目录） */
+  readonly userDataDir: string;
+  readonly now?: () => number;
+  readonly log?: (line: string) => void;
+  /** 注入 fs（测试用）；默认用 node:fs */
+  readonly fs?: FsLike;
+  /** 观看记录上限，默认 200 */
+  readonly historyLimit?: number;
+}
+
+/** 最小 fs 面（只声明真正用到的，测试里好造假） */
+export interface FsLike {
+  existsSync(p: string): boolean;
+  mkdirSync(p: string, opts?: { recursive?: boolean }): unknown;
+  readFileSync(p: string, enc: 'utf8'): string;
+  writeFileSync(p: string, data: string, enc: 'utf8'): void;
+  renameSync(a: string, b: string): void;
+  unlinkSync(p: string): void;
+}
+
+const NODE_FS: FsLike = {
+  existsSync, mkdirSync,
+  readFileSync: (p, enc) => readFileSync(p, enc),
+  writeFileSync: (p, d, enc) => { writeFileSync(p, d, enc); },
+  renameSync, unlinkSync,
+};
+
+/**
+ * 生成稳定主键。
+ *
+ * 优先级：`filePath`（本地）→ `shareKey`（分享）→ `fid`（网盘）。
+ * 用 `|` 分隔，形状固定，便于单测断言。
+ */
+export function historyId(input: {
+  sourceType: SourceType; fid?: string; filePath?: string; shareKey?: string;
+}): string {
+  const pick = input.sourceType === 'local'
+    ? (input.filePath || '')
+    : (input.shareKey || input.fid || '');
+  return `${input.sourceType}|${pick}`;
+}
+
+/* ============================================================
+   存储
+   ============================================================ */
+
+export class LibraryStore {
+  private readonly dir: string;
+  private readonly historyPath: string;
+  private readonly favPath: string;
+  private readonly now: () => number;
+  private readonly fs: FsLike;
+  private readonly log: (line: string) => void;
+  private readonly limit: number;
+  private history: HistoryEntry[] = [];
+  private favorites: FavoriteEntry[] = [];
+  private loaded = false;
+
+  constructor(opts: LibraryStoreOptions) {
+    this.dir = join(opts.userDataDir, 'library');
+    this.historyPath = join(this.dir, 'history.json');
+    this.favPath = join(this.dir, 'favorites.json');
+    this.now = opts.now ?? (() => Date.now());
+    this.fs = opts.fs ?? NODE_FS;
+    this.log = opts.log ?? (() => { /* 静默 */ });
+    this.limit = Math.max(1, opts.historyLimit ?? HISTORY_LIMIT);
+  }
+
+  /** 懒加载（第一次访问才读盘，构造不开 IO） */
+  private ensure(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    this.history = this.readList<HistoryEntry>(this.historyPath, 'history');
+    this.favorites = this.readList<FavoriteEntry>(this.favPath, 'favorites');
+  }
+
+  /**
+   * 读列表 + 损坏兜底。
+   *
+   * 坏文件不删（改名保留证据），因为用户可能想人工抢救；
+   * 改名失败才删，避免每次启动都重复解析同一坏文件。
+   */
+  private readList<T>(p: string, label: string): T[] {
+    try {
+      if (!this.fs.existsSync(p)) return [];
+      const txt = this.fs.readFileSync(p, 'utf8');
+      if (!txt.trim()) return [];
+      const parsed: unknown = JSON.parse(txt);
+      if (!Array.isArray(parsed)) {
+        this.quarantine(p, label, '不是数组');
+        return [];
+      }
+      return parsed.filter((x): x is T => !!x && typeof x === 'object');
+    } catch (e) {
+      this.quarantine(p, label, (e as Error).message);
+      return [];
+    }
+  }
+
+  private quarantine(p: string, label: string, why: string): void {
+    const bad = `${p}.corrupt-${this.now()}`;
+    try {
+      this.fs.renameSync(p, bad);
+      this.log(`[library] ${label} 损坏（${why}），已备份到 ${bad}`);
+    } catch {
+      try { this.fs.unlinkSync(p); } catch { /* */ }
+      this.log(`[library] ${label} 损坏（${why}），备份失败已删除`);
+    }
+  }
+
+  private write(p: string, data: unknown): void {
+    const tmp = `${p}.tmp`;
+    try {
+      this.fs.mkdirSync(this.dir, { recursive: true });
+      this.fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+      this.fs.renameSync(tmp, p);
+    } catch (e) {
+      try { this.fs.unlinkSync(tmp); } catch { /* */ }
+      this.log(`[library] 写入失败：${(e as Error).message}`);
+    }
+  }
+
+  /* ---------------- 观看记录 ---------------- */
+
+  listHistory(): HistoryEntry[] {
+    this.ensure();
+    return [...this.history].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  getHistory(id: string): HistoryEntry | null {
+    this.ensure();
+    return this.history.find((h) => h.id === id) ?? null;
+  }
+
+  /**
+   * 写入/更新一条记录。
+   *
+   * 同 id **替换**而不是追加（去重的唯一实现点）；
+   * 超过上限时**按 updatedAt 淘汰最旧的**，而不是简单截断尾部 ——
+   * 因为列表是无序维护的，截断会误删刚看过的。
+   */
+  upsertHistory(input: Omit<HistoryEntry, 'id' | 'percent' | 'updatedAt'> & { id?: string }): HistoryEntry {
+    this.ensure();
+    const id = input.id ?? historyId(input);
+    const pct = percentOf(input.currentTime, input.duration);
+    const entry: HistoryEntry = {
+      id,
+      title: input.title,
+      sourceType: input.sourceType,
+      fid: input.fid ?? '',
+      filePath: input.filePath ?? '',
+      dirFid: input.dirFid ?? '',
+      shareKey: input.shareKey ?? '',
+      currentTime: Math.max(0, Number(input.currentTime) || 0),
+      duration: Math.max(0, Number(input.duration) || 0),
+      percent: pct,
+      poster: input.poster ?? '',
+      updatedAt: this.now(),
+    };
+    const at = this.history.findIndex((h) => h.id === id);
+    if (at >= 0) this.history[at] = entry;
+    else this.history.unshift(entry);
+
+    if (this.history.length > this.limit) {
+      this.history.sort((a, b) => b.updatedAt - a.updatedAt);
+      this.history = this.history.slice(0, this.limit);
+    }
+    this.write(this.historyPath, this.history);
+    return entry;
+  }
+
+  removeHistory(id: string): boolean {
+    this.ensure();
+    const before = this.history.length;
+    this.history = this.history.filter((h) => h.id !== id);
+    if (this.history.length === before) return false;
+    this.write(this.historyPath, this.history);
+    return true;
+  }
+
+  clearHistory(): number {
+    this.ensure();
+    const n = this.history.length;
+    this.history = [];
+    this.write(this.historyPath, this.history);
+    return n;
+  }
+
+  /* ---------------- 我的收藏 ---------------- */
+
+  listFavorites(): FavoriteEntry[] {
+    this.ensure();
+    return [...this.favorites].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  isFavorite(id: string): boolean {
+    this.ensure();
+    return this.favorites.some((f) => f.id === id);
+  }
+
+  /** 加收藏（幂等：已存在则只刷新 updatedAt 与元信息） */
+  addFavorite(input: Omit<FavoriteEntry, 'id' | 'updatedAt'> & { id?: string }): FavoriteEntry {
+    this.ensure();
+    const id = input.id ?? favoriteIdOf(input);
+    const entry: FavoriteEntry = {
+      id,
+      title: input.title,
+      subjectId: input.subjectId ?? '',
+      poster: input.poster ?? '',
+      score: Number(input.score) || 0,
+      year: input.year ?? '',
+      sourceType: input.sourceType ?? 'quark',
+      fid: input.fid ?? '',
+      filePath: input.filePath ?? '',
+      dirFid: input.dirFid ?? '',
+      shareKey: input.shareKey ?? '',
+      updatedAt: this.now(),
+    };
+    const at = this.favorites.findIndex((f) => f.id === id);
+    if (at >= 0) this.favorites[at] = entry;
+    else this.favorites.unshift(entry);
+    this.write(this.favPath, this.favorites);
+    return entry;
+  }
+
+  removeFavorite(id: string): boolean {
+    this.ensure();
+    const before = this.favorites.length;
+    this.favorites = this.favorites.filter((f) => f.id !== id);
+    if (this.favorites.length === before) return false;
+    this.write(this.favPath, this.favorites);
+    return true;
+  }
+
+  /** 收藏 / 取消收藏切换（界面心形按钮直接用） */
+  toggleFavorite(input: Omit<FavoriteEntry, 'id' | 'updatedAt'> & { id?: string }): { favorited: boolean; entry: FavoriteEntry | null } {
+    this.ensure();
+    const id = input.id ?? favoriteIdOf(input);
+    if (this.isFavorite(id)) {
+      this.removeFavorite(id);
+      return { favorited: false, entry: null };
+    }
+    return { favorited: true, entry: this.addFavorite({ ...input, id }) };
+  }
+
+  /** 诊断（真机验收/排障） */
+  stats(): { history: number; favorites: number; dir: string } {
+    this.ensure();
+    return { history: this.history.length, favorites: this.favorites.length, dir: this.dir };
+  }
+}
+
+/** 收藏主键：豆瓣条目优先，其次业务键 */
+export function favoriteIdOf(input: {
+  subjectId?: string; sourceType?: SourceType; fid?: string; filePath?: string; shareKey?: string;
+}): string {
+  if (input.subjectId) return `douban|${input.subjectId}`;
+  return historyId({
+    sourceType: input.sourceType ?? 'quark',
+    fid: input.fid, filePath: input.filePath, shareKey: input.shareKey,
+  });
+}

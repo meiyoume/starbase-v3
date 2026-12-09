@@ -22,6 +22,9 @@ import { LiveService } from './cctv/live-service';
 import { initNative, nativeStatus } from './win32/native-window';
 import { RateLimitedHttpClient, isLoopback } from './net/http-client';
 import { QuarkService } from './quark/service';
+import { DiscoverService } from './discover/service';
+import { LibraryStore } from './library/store';
+import { ProgressTracker } from './library/progress';
 import { assertHandlers, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
 import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
@@ -460,6 +463,28 @@ app.whenReady().then(async () => {
     }
   }
 
+  /**
+   * 发现大厅 + 观影记录（阶段 4）：**必须在 registerIpc 之前建好**。
+   *
+   * 两者都不做启动期网络请求（懒加载）：豆瓣接口在用户第一次打开"发现"页
+   * 才拉，海报在列表返回后才按需代理 —— 保证冷启动零外网依赖，
+   * 也让 `npm run audit:offline` 的"0 非本地建连"继续成立。
+   */
+  let discover: DiscoverService | null = null;
+  let library: LibraryStore | null = null;
+  let progress: ProgressTracker | null = null;
+  try {
+    discover = new DiscoverService({
+      cacheDir: join(app.getPath('userData'), 'discover-cache'),
+      log: logLine,
+    });
+    library = new LibraryStore({ userDataDir: app.getPath('userData'), log: logLine });
+    progress = new ProgressTracker({ store: library, log: logLine });
+    logLine(`[main] 观影记录目录：${library.stats().dir}`);
+  } catch (e) {
+    console.error('[main] 发现大厅/记录初始化失败: ' + (e instanceof Error ? e.message : String(e)));
+  }
+
   const ipcCtx: IpcContext = {
     mainWindow,
     mpv,
@@ -467,6 +492,9 @@ app.whenReady().then(async () => {
     hud,
     ...(quark ? { quark } : {}),
     ...(live ? { live } : {}),
+    ...(discover ? { discover } : {}),
+    ...(library ? { library } : {}),
+    ...(progress ? { progress } : {}),
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,

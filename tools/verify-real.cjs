@@ -61,6 +61,7 @@ public class W {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
   [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
@@ -376,16 +377,21 @@ function note(k, v) { data[k] = v; }
   }
   ok('主窗口 HWND 已定位', mainHwnd !== 0n, `hwnd=${mainHwnd}`);
 
-  /** 把主窗口提到前台（用户已授权抢焦点） */
-  if (mainHwnd) {
-    ps(`
-$h = [IntPtr]${mainHwnd}
-[W]::ShowWindow($h, 9) | Out-Null
-[W]::SetForegroundWindow($h) | Out-Null
-Write-Output '{"ok":true}'
-`);
-    await sleep(700);
-  }
+  /**
+   * 真实键鼠前把主窗压到最上层（用户已授权抢焦点）。
+   *
+   * 只调 `SetForegroundWindow` 不可靠：后台进程常被前台锁拒绝，
+   * 而 `mouse_event` 是**按屏幕坐标打到最上层窗口**的 ——
+   * 真机实测：窗口被 Chrome/模拟器压住时，双击全落到了别的程序上。
+   */
+  const focusMain = async () => {
+    if (!mainHwnd) return;
+    try {
+      ps(`[W]::ShowWindow(${mainHwnd}, 9) | Out-Null; [W]::SetWindowPos(${mainHwnd}, [IntPtr](-1), 0,0,0,0, 0x43) | Out-Null; [W]::SetForegroundWindow(${mainHwnd}) | Out-Null; Write-Output '{"ok":true}'`);
+    } catch { /* 提不上就按现状跑，断言会如实失败 */ }
+    await sleep(300);
+  };
+  await focusMain();
 
   const snap = async () => cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000);
   const fsState = async () => cli.eval("window.star.invoke('ui:fullscreenState')", true, 15000);
@@ -424,7 +430,7 @@ Write-Output '{"ok":true}'
   note('cctvUrl', cctvTarget ? cctvTarget.url : '');
 
   if (!cctvTarget) { await killAll(); process.exit(1); }
-  const cctv = await Cdp.connect(cctvTarget.webSocketDebuggerUrl);
+  let cctv = await Cdp.connect(cctvTarget.webSocketDebuggerUrl);
   await cctv.send('Runtime.enable');
   /**
    * **抓央视自身的网络与控制台**。
@@ -495,7 +501,41 @@ Write-Output '{"ok":true}'
     }
     return null;
   })()`;
-  const probeVideo = () => tryEval(cctv, probeVideoExpr, { tries: 2, timeoutMs: 20000 });
+  /**
+   * **重绑央视 target**。
+   *
+   * 阶段 4 起，直播页在"首次自动起播遇到限播"时会**顺延换台**：
+   * 内部是 `live:stop`（销毁 WebContentsView）+ `live:playChannel`（重建）。
+   * 旧 target 的 WebSocket 会随之失效，原来那个 `cctv` 句柄就**永远等不到回复**
+   * —— 真机实测整轮验收直接挂死 10 分钟以上。
+   *
+   * 所以每次探测前先探活：旧句柄还能 `Runtime.enable` 就继续用，
+   * 否则重新 `json/list` 找当前那个 tv.cctv.com 目标并重连。
+   */
+  let lastRebindAt = 0;
+  const ensureCctv = async () => {
+    try {
+      await cctv.send('Runtime.enable', {}, 3000);
+      return cctv;
+    } catch { /* 句柄已死，重绑 */ }
+    /** 重绑不至于每 100ms 一次 */
+    if (Date.now() - lastRebindAt < 500) return cctv;
+    lastRebindAt = Date.now();
+    const list = await listTargets();
+    const t = list.find((x) => /tv\.cctv\.com/i.test(x.url || ''));
+    if (!t) return cctv;
+    try {
+      const c = await Cdp.connect(t.webSocketDebuggerUrl);
+      await c.send('Runtime.enable', {}, 5000);
+      try { cctv.close(); } catch { /* */ }
+      cctv = c;
+      cctvTarget = t;
+      console.log('  [DIAG] 央视 target 已重绑：' + String(t.url).slice(0, 80));
+    } catch { /* 重连失败就沿用旧句柄 */ }
+    return cctv;
+  };
+
+  const probeVideo = async () => tryEval(await ensureCctv(), probeVideoExpr, { tries: 1, timeoutMs: 6000 });
 
   /** 全链路探测：所有 target（含子帧 OOPIF）里只要有一个 video 在播就算 */
   const probeAllTargets = async () => {
@@ -506,7 +546,7 @@ Write-Output '{"ok":true}'
       try {
         c = await Cdp.connect(t.webSocketDebuggerUrl);
         await c.send('Runtime.enable');
-        const r = await tryEval(c, probeVideoExpr, { tries: 1, timeoutMs: 12000 });
+        const r = await tryEval(c, probeVideoExpr, { tries: 1, timeoutMs: 4000 });
         if (r) return { ...r, from: t.url.slice(0, 70) };
       } catch { /* 忽略 */ } finally {
         try { c?.close(); } catch { /* */ }
@@ -515,9 +555,18 @@ Write-Output '{"ok":true}'
     return null;
   };
 
+  /**
+   * 等真实起播（**总预算 30 秒**）。
+   *
+   * ⚠ 不能用"固定 30 轮 × 每次可能 20s"的写法：一旦 target 被重建，
+   * 旧句柄的每次 eval 都要等到超时，30 轮能把整轮验收拖到十分钟以上
+   * （真机实测就是这么挂住的）。这里改成**按墙钟截止**，
+   * 配合上面 `ensureCctv()` 的短超时 + 自动重绑。
+   */
   let v1 = null;
   let waited = 0;
-  for (let i = 0; i < 30; i++) {
+  const probeDeadline = Date.now() + 30_000;
+  while (Date.now() < probeDeadline) {
     v1 = await probeVideo().catch(() => null);
     if (!v1) v1 = await probeAllTargets().catch(() => null);
     waited += 500;
@@ -526,7 +575,7 @@ Write-Output '{"ok":true}'
     await sleep(500);
   }
   /** 先取一次服务端限制状态（决定后面断言的口径） */
-  const diagEarly = await tryEval(cctv, `(() => {
+  const diagEarly = await tryEval(await ensureCctv(), `(() => {
     const e = document.querySelector('#error_msg_player');
     return { errorBox: e ? (e.textContent || '').trim().slice(0, 120) : null };
   })()`, { tries: 1, timeoutMs: 12000 }).catch(() => ({ errorBox: null }));
@@ -572,7 +621,7 @@ Write-Output '{"ok":true}'
    * （实测 cctv 页会这么干），但只要没槽位就说明用户看不到滚动条，
    * 而那正是用户报的问题。
    */
-  const scrollInfo = await tryEval(cctv, `(() => {
+  const scrollInfo = await tryEval(await ensureCctv(), `(() => {
     const de = document.documentElement;
     const st = getComputedStyle(de);
     const bs = getComputedStyle(document.body);
@@ -590,7 +639,7 @@ Write-Output '{"ok":true}'
     scrollInfo ? `gutter=${scrollInfo.gutterW}x${scrollInfo.gutterH} overflow-y=${scrollInfo.deOverflowY} scrollH=${scrollInfo.scrollH} clientH=${scrollInfo.clientH}` : '(无)');
 
   /** **真实页面诊断**：列出**所有** video（隔离脚本可能找错那个） */
-  const diag = await tryEval(cctv, `(() => {
+  const diag = await tryEval(await ensureCctv(), `(() => {
     const vids = Array.from(document.querySelectorAll('video')).map((v, i) => {
       const r = v.getBoundingClientRect();
       let vis = true; let why = '';
@@ -654,6 +703,7 @@ Write-Output '{"ok":true}'
     + JSON.stringify(conLog.slice(0, 12)).slice(0, 1200));
 
   /** 央视画面像素：截主窗口，取视频区 */
+  await focusMain();
   const s1 = await snap();
   note('cctvSnapshot', s1);
   ok('央视窗口态：HUD 真实不可见（不压界面）',
@@ -682,6 +732,7 @@ Write-Output '{"ok":true}'
   /* ---------- 真实系统级双击：央视进/退全屏 ---------- */
   section('③ 真实鼠标双击（SendInput）：央视进/退全屏');
   {
+    await focusMain();
     const s = await snap();
     const c = s && s.client;
     const cx = c ? Math.round(c.x + c.width / 2) : 0;
@@ -689,6 +740,7 @@ Write-Output '{"ok":true}'
     ok('能算出屏幕中心坐标', cx > 0 && cy > 0, `${cx},${cy}`);
 
     const before = await fsState();
+    await focusMain();
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
     await sleep(1200);
     const afterIn = await fsState();
@@ -704,6 +756,7 @@ Write-Output '{"ok":true}'
       isoIn && isoIn.viewBounds ? `${isoIn.viewBounds.x},${isoIn.viewBounds.y} ${isoIn.viewBounds.width}x${isoIn.viewBounds.height}` : '(无)');
 
     await sleep(400);
+    await focusMain();
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
     await sleep(1200);
     const afterOut = await fsState();
@@ -849,6 +902,13 @@ Write-Output '{"ok":true}'
 
   /* ---------- 真实几何 + 真实截屏防遮挡 ---------- */
   section('⑤ 几何审计：mpv 不压侧栏 / 不压底栏 / HUD 不可见');
+  /**
+   * 量几何前先把窗口从「最小化 / 被别的程序压住」拉回来：
+   * 最小化时 `GetClientRect` 会给出 -32000,-32000 / 237x39 这种假值，
+   * 几何断言会全盘误判（真机实测）。
+   */
+  await focusMain();
+  await sleep(500);
   const gs = await snap();
   note('quarkSnapshot', gs);
   ok('拿得到主窗客户区与 mpv 矩形', !!(gs && gs.client && gs.mpv),
@@ -902,12 +962,14 @@ Write-Output '{"ok":true}'
   /* ---------- 真实双击：mpv 进/退全屏 ---------- */
   section('⑥ 真实鼠标双击（SendInput）：mpv 进/退全屏');
   {
+    await focusMain();
     const s = await snap();
     const m = s && s.mpv;
     const cx = m ? Math.round(m.x + m.width / 2) : 0;
     const cy = m ? Math.round(m.y + m.height / 2) : 0;
     ok('mpv 画面中心坐标', cx > 0 && cy > 0, `${cx},${cy}`);
 
+    await focusMain();
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
     await sleep(1100);
     const sIn = await snap();
@@ -925,6 +987,7 @@ Write-Output '{"ok":true}'
     const m2 = s2 && s2.mpv;
     const cx2 = m2 ? Math.round(m2.x + m2.width / 2) : Math.round((s2 && s2.client ? s2.client.x + s2.client.width / 2 : cx));
     const cy2 = m2 ? Math.round(m2.y + m2.height / 2) : Math.round((s2 && s2.client ? s2.client.y + s2.client.height / 2 : cy));
+    await focusMain();
     ps(`[W]::DblClick(${cx2}, ${cy2}); Write-Output '{"ok":true}'`);
     await sleep(1500);
     const sOut = await snap();
@@ -949,6 +1012,7 @@ Write-Output '{"ok":true}'
     const m = s && s.mpv;
     if (m) {
       /** 先回到全屏（双击），再用 Escape 退 */
+      await focusMain();
       ps(`[W]::DblClick(${Math.round(m.x + m.width / 2)}, ${Math.round(m.y + m.height / 2)}); Write-Output '{"ok":true}'`);
       await sleep(1200);
       const inFs = await fsState();

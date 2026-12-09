@@ -23,6 +23,12 @@ import type {
   TrackType,
   Volume,
 } from './types';
+import type {
+  DiscoverCategory, DiscoverItem, DiscoverListPage, DiscoverSort, DiscoverSubjectDetail,
+} from './discover';
+import type {
+  FavoriteEntry, FavoriteInput, HistoryEntry, HistoryUpsertInput, ResumeHint,
+} from './library';
 
 /* ============================================================
    通道 → 入参 / 出参 的唯一映射
@@ -204,10 +210,41 @@ export interface IpcMap {
   'live:captureFrame': { args: []; ret: Result<{ pngBase64: string; width: number; height: number }> };
   /** 诊断：内嵌视图的诊断态（有没有挂载 / 页面 URL / 隔离脚本是否注入） */
   'live:embedDiag': { args: []; ret: LiveEmbedDiag };
+
+  /* ---- 发现大厅（豆瓣）---- */
+  /** 分类列表（带 30 分钟缓存；`force` 跳过缓存） */
+  'discover:list': {
+    args: [DiscoverCategory, DiscoverSort, number, ({ force?: boolean } | undefined)?];
+    ret: Result<DiscoverListPage>;
+  };
+  /** 关键词搜索 */
+  'discover:search': { args: [string]; ret: Result<readonly DiscoverItem[]> };
+  /** 条目详情（主演 / 简介 / 地区 / 时长） */
+  'discover:detail': { args: [string, string]; ret: Result<DiscoverSubjectDetail> };
+  /** 海报代理（返回 `data:image/...;base64,...`，绕开豆瓣防盗链） */
+  'discover:poster': { args: [string]; ret: Result<string> };
+  /** 批量海报代理（限并发 4） */
+  'discover:posters': { args: [string[]]; ret: Record<string, string> };
+  /** 缓存诊断（真机验收用） */
+  'discover:stats': { args: []; ret: { mem: number; posters: number; details: number; diskDir: string | null } };
+
+  /* ---- 观影记录 / 我的收藏 ---- */
+  'library:history': { args: []; ret: readonly HistoryEntry[] };
+  'library:upsertHistory': { args: [HistoryUpsertInput]; ret: HistoryEntry };
+  'library:removeHistory': { args: [string]; ret: boolean };
+  'library:clearHistory': { args: []; ret: number };
+  /** 起播前问一句"这条要不要续播"（阈值判定在主进程，界面只管执行） */
+  'library:resumeHint': { args: [string]; ret: ResumeHint };
+  'library:favorites': { args: []; ret: readonly FavoriteEntry[] };
+  'library:addFavorite': { args: [FavoriteInput]; ret: FavoriteEntry };
+  'library:removeFavorite': { args: [string]; ret: boolean };
+  'library:toggleFavorite': { args: [FavoriteInput]; ret: { favorited: boolean; entry: FavoriteEntry | null } };
+  'library:stats': { args: []; ret: { history: number; favorites: number; dir: string } };
+  /** 诊断：当前正在追踪进度的 id（真机验收断言"确实在记录"） */
+  'library:trackingId': { args: []; ret: string | null };
 }
 
-/** 内嵌视图诊断信息（验收 + 真机排障共用） */
-export interface LiveEmbedDiag {
+/** 内嵌视图诊断信息（验收 + 真机排障共用） */export interface LiveEmbedDiag {
   readonly mounted: boolean;
   readonly pageUrl: string;
   readonly engineKind: string | null;
@@ -223,6 +260,16 @@ export interface LiveEmbedDiag {
   readonly viewBounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
   /** 硬隐藏 / 软保留（看不见但保布局）的节点数 */
   readonly softKept?: number;
+  /**
+   * **央视服务端限播**（时段/版权）。
+   *
+   * 只如实报告，不做任何绕过 —— 真机实测 vdn 接口对干净 Chrome UA 同样回
+   * `{"status":"20","play":"0"}`，页面显示「由于播出安排变更，暂不支持播放该时段内容」。
+   * 界面据此在"首次自动起播"时顺延到下一台；用户手动点该台时保持停留。
+   */
+  readonly restricted?: boolean;
+  /** 限播原文（界面提示用） */
+  readonly restrictionText?: string;
 }
 
 /** 布局快照（DIP）——真机排"视图位置不对"时一眼看出主进程以为的舞台在哪 */
@@ -339,6 +386,25 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'live:pickSourceFile',
   'live:captureFrame',
   'live:embedDiag',
+  /* ---- 发现大厅（阶段 4）---- */
+  'discover:list',
+  'discover:search',
+  'discover:detail',
+  'discover:poster',
+  'discover:posters',
+  'discover:stats',
+  /* ---- 观看记录 / 我的收藏（阶段 4）---- */
+  'library:history',
+  'library:upsertHistory',
+  'library:removeHistory',
+  'library:clearHistory',
+  'library:resumeHint',
+  'library:favorites',
+  'library:addFavorite',
+  'library:removeFavorite',
+  'library:toggleFavorite',
+  'library:stats',
+  'library:trackingId',
 ] as const;
 
 /* ============================================================
@@ -666,9 +732,25 @@ export interface SharePlayResult {
   readonly width?: number;
   readonly height?: number;
   /** 画质选项（原画 + 转码档） */
-  readonly qualities?: readonly { readonly id: string; readonly label: string }[];
+  readonly qualities?: readonly { readonly id: string; label: string }[];
   /** 白话失败原因 */
   readonly error?: string;
+  /** 本次起播的业务键（续播/去重用）：网盘文件 fid */
+  readonly fid?: string;
+  /** 分享链接原始文本（分享视频续播要重新解析） */
+  readonly shareKey?: string;
+  /**
+   * **断点续播结果**（主进程判定后回传，界面据它弹 Toast）。
+   * 没记录时缺省（`resume: false`）。
+   */
+  readonly resumeHint?: {
+    readonly resume: boolean;
+    readonly atSec: number;
+    readonly percent: number;
+    readonly currentTime: number;
+    readonly duration: number;
+    readonly reason: 'too-early' | 'finished' | 'invalid' | '';
+  };
 }
 
 /** 缓存运行时统计（播放页/HUD 显示） */
