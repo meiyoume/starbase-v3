@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PanResource, PanSearchResult, PanSourceConfig } from '../../shared/discover';
+import { sortPanResources } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
 
@@ -175,10 +176,17 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
 
   const gap = props.compact ? 'gap-1.5' : 'gap-2';
   const dead = props.deadIds ?? [];
+  /**
+   * **渲染前重排**（v3.1.1）：有效/高清/较新优先，已失效沉底。
+   *
+   * 公共源按发布时间倒序返回，同一批被取消的分享常连着排在最前面
+   * （真机实测「伟大的长征」前 5 条有 4 条死链）。不排的话用户每次都从死链开始点。
+   */
+  const ordered = sortPanResources(result.items, dead);
 
   return (
     <div className={`flex flex-col ${gap} ${props.compact ? 'p-0.5' : 'p-3'}`} data-role="pan-result-list">
-      {result.items.map((it) => {
+      {ordered.map((it) => {
         const isDead = dead.includes(it.shareId);
         return (
         <div

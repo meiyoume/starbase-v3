@@ -69,7 +69,16 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
   await cli.send('Runtime.enable');
   await sleep(3000);
 
-  const mainHwnd = mainHwndOf('electron');
+  /**
+   * ⚠ 冷启动时主窗可能还没建好（真机实测偶发 `hwnd=0`，
+   * 紧接着 CDP 一起超时——窗口还没显示出来）。
+   * 这里最多等 20 秒，而不是一次性取。
+   */
+  let mainHwnd = mainHwndOf('electron');
+  for (let i = 0; i < 20 && (!mainHwnd || mainHwnd === '0'); i++) {
+    await sleep(1000);
+    mainHwnd = mainHwndOf('electron');
+  }
   note('mainHwnd', mainHwnd);
   ok('主窗 HWND 已定位', !!mainHwnd && mainHwnd !== '0', `hwnd=${mainHwnd}`);
   const occluded = minimizeOccluders([String(proc.pid || '')]);
@@ -108,11 +117,19 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
   })()`, true, 15000);
   ok('点「搜盘」按钮', clickedGo === true);
 
-  /** 等结果（最长 30 秒；搜盘源实测 1.4~5.8s） */
+  /**
+   * 等结果（最长 70 秒）。
+   *
+   * ⚠ **上游公共接口有分钟级频控**（真机实测：相隔 2 分 45 秒的两次运行，
+   * 第一次返回 35 条、第二次 0 条；同一台机直接 curl 上游却是 38 条 ——
+   * 说明是「短时间多次搜索」被拒，不是产品或源坏了）。
+   * 30 秒窗口太短，会把频控误判成产品缺陷，所以放宽到 70 秒。
+   * 超过 70 秒仍为空才判失败，并在明细里注明疑似频控。
+   */
   let panItems = [];
   let panStats = null;
   let waited = 0;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 140; i++) {
     await sleep(500);
     waited += 500;
     const st = await cli.eval(`(() => {
@@ -245,7 +262,39 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
     return { ok: true, shareId: id };
   })()`, true, 15000);
 
-  /** 单次点击最多等 150 秒：自动换源最多 5 条 × 每条解析十几秒 */
+  /**
+   * **v3.1.1 硬断言：点播放必须切到完整 PlayerStage（不许浮窗）**
+   *
+   * 真机事故（用户手测截图）：点「直接播放」后 mpv 变成一个浮在发现大厅
+   * 与详情抽屉上的裸窗口 —— 没有播放顶栏/底栏、关不掉、左侧导航还在「发现」。
+   * 坐标铁证：mpv.top = 117（= 顶栏 52 DIP × 1.5 附近），
+   * 而正常 PlayerStage 是 52 + 44 = 96 DIP → 物理 183。
+   *
+   * 这里一次点击后同时校验四件事，任何一条不过都不许交付。
+   */
+  const checkStageMounted = async () => {
+    const dom = await cli.eval(`(() => {
+      const drawer = document.querySelector('[data-role="detail-drawer"]');
+      const page = document.querySelector('[data-page="discover"]');
+      /** PlayerStage 的独占特征：底部控制栏 + 顶部「关闭」按钮 */
+      const closeBtn = Array.from(document.querySelectorAll('button'))
+        .find((b) => (b.textContent || '').trim() === '关闭');
+      const backBtn = Array.from(document.querySelectorAll('button'))
+        .find((b) => /返回发现|返回网盘|返回记录|^返回$/.test((b.textContent || '').trim()));
+      const prog = document.querySelector('[data-role="player-progress"], input[type="range"]');
+      return {
+        drawerGone: !drawer,
+        discoverGone: !page,
+        hasClose: !!closeBtn,
+        hasBack: !!backBtn,
+        backText: backBtn ? (backBtn.textContent || '').trim() : '',
+        hasProgress: !!prog,
+      };
+    })()`, true, 15000).catch(() => null);
+    return dom || {};
+  };
+
+  /** 单次点击最多等 150 秒：自动换源最多 8 条 × 每条解析十几秒 */
   const waitPlay = async (limitMs) => {
     const t0 = Date.now();
     while (Date.now() - t0 < limitMs) {
@@ -263,13 +312,35 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
     /**
      * 抽屉里没有行 = 上游限流导致的空态（上一节已断言过），
      * 此时不是"点击失败"，而是**没有可点的行**，直接进降级路径。
+     *
+     * v3.1.1：第一次点击成功后会**立即关闭抽屉并切到 PlayerStage**
+     * （这正是本次修复的核心），所以第 2 次点击找不到抽屉块是
+     * **预期状态**，不是失败 —— 直接进降级路径（顶部列表点播）。
      */
     if (!played || !played.ok) {
       if (!drawerItems.length) break;
+      if (k > 0 && /no drawer block/.test(String(played && played.reason))) {
+        console.log('  [DIAG] 抽屉已在第 1 次点击后按设计关闭 → 进降级路径（顶部列表）');
+        break;
+      }
       ok(`第 ${k + 1} 次点击「直接播放」`, false, played ? played.reason : '(无)');
       break;
     }
     ok(`第 ${k + 1} 次点击「直接播放」`, true, played.shareId || '');
+
+    /**
+     * **点击后 1.5 秒内就必须看到 PlayerStage**（切页是同步的，
+     * 不该等网络/起播）。这一步专门抓 v3.1.0 的"浮窗"回归。
+     */
+    await sleep(1500);
+    const stageDom = await checkStageMounted();
+    note('stageDom', stageDom);
+    ok('① 点播放后详情抽屉已消失', stageDom.drawerGone === true, JSON.stringify(stageDom));
+    ok('② PlayerStage 已挂载（有「关闭」+ 返回按钮 + 进度条，且发现页已卸载）',
+      stageDom.hasClose === true && stageDom.hasBack === true && stageDom.discoverGone === true,
+      `close=${stageDom.hasClose} back=${stageDom.backText || '-'} discoverGone=${stageDom.discoverGone} progress=${stageDom.hasProgress}`);
+    ok('③ 返回按钮文案是「返回发现」（按来源页显示）',
+      /返回发现/.test(String(stageDom.backText || '')), stageDom.backText || '(空)');
 
     const st = await waitPlay(150000);
     if (st) { mpvReady = true; note('mpvProps', st); }
@@ -358,32 +429,82 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
     for (const c of gate.checks) ok(c.name, c.cond, c.detail);
     note('pixelGate', gate.data);
 
-    /** 几何：不压侧栏 / 底栏 */
+    /** 几何：不压侧栏 / 不压播放标题栏 / 不压底栏 */
     const snap = await cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000).catch(() => null);
     if (snap && snap.client && snap.mpv && snap.client.width > 400) {
       const sc = snap.scaleFactor || 1;
       const c = snap.client; const m = snap.mpv;
       ok('mpv 不压左侧导航栏', m.x >= c.x + Math.floor(72 * sc), `mpv.left=${m.x} >= ${c.x + Math.floor(72 * sc)}`);
+      /**
+       * **v3.1.1 关键硬断言**：mpv.top 必须让开「顶栏 52 + 播放标题栏 44」。
+       *
+       * v3.1.0 的浮窗事故里 `mpv.top = 117`，正是只让了顶栏 52（×1.5≈78，
+       * 再加客户区 y=39 → 117），说明 PlayerStage 的 44px 播放标题栏根本没挂载。
+       * 正常值应为 `c.y + (52+44) × scale` = 39 + 144 = 183。
+       */
+      const minTop = c.y + Math.floor((52 + 44) * sc);
+      ok(`mpv.top 让开播放标题栏（>= ${minTop}，严禁 117 那种跳过标题栏的坐标）`,
+        m.y >= minTop, `mpv.top=${m.y} >= ${minTop}（= client.y ${c.y} + (52+44)×${sc}）`);
       ok('mpv 不压底部控制栏', m.y + m.height <= c.y + c.height - Math.floor(56 * sc) + 2,
         `mpv.bottom=${m.y + m.height} <= ${c.y + c.height - Math.floor(56 * sc)}`);
-      note('geometry', { client: c, mpv: m, scale: sc });
+      note('geometry', { client: c, mpv: m, scale: sc, minTop });
     } else {
       ok('拿得到主窗客户区与 mpv 矩形', false, snap ? `client=${!!snap.client} mpv=${!!snap.mpv}` : '(无)');
     }
 
-    section('⑤ 关闭播放 → 零残留 mpv.exe');
-    await cli.eval("window.star.invoke('mpv:stop')", true, 30000).catch(() => null);
+    section('⑤ 真实点击「× 关闭」→ 回发现大厅 + 零残留 mpv.exe');
+    /**
+     * **v3.1.1 硬断言 ④**：不用 `mpv:stop` 走捷径，而是**真实点击播放页的
+     * 「× 关闭」按钮**，验证整条闭环：
+     *   停播 → 清缓存 → 硬藏 HUD → 退全屏 → 回发现大厅（保留搜索词与结果）。
+     * v3.1.0 的浮窗根本没有这个按钮可点，所以这条同时也是"舞台真的挂载了"的证明。
+     */
+    const clickedClose = await cli.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('button'))
+        .find((b) => (b.textContent || '').trim() === '关闭');
+      if (!btn) return { ok: false, reason: 'no close button' };
+      btn.click();
+      return { ok: true };
+    })()`, true, 15000).catch(() => null);
+    ok('④-1 真实点到了播放页「× 关闭」按钮', !!(clickedClose && clickedClose.ok),
+      clickedClose ? (clickedClose.reason || '已点击') : '(无)');
+
+    /** 等回到发现大厅 + mpv 进程退出 */
+    let backOk = false;
     let left = 9;
-    for (let i = 0; i < 40; i++) {
-      left = Number((await cli.eval(`(() => true)()`, true, 5000).catch(() => null), 0)) || 0;
+    for (let i = 0; i < 60; i++) {
+      await sleep(400);
       try {
         const out = execFileSync('tasklist', ['/nh', '/fo', 'csv'], { encoding: 'utf8', windowsHide: true });
         left = out.split(/\r?\n/).filter((ln) => /^"mpv\.exe"/i.test(ln.trim())).length;
       } catch { left = 0; }
-      if (left === 0) break;
-      await sleep(400);
+      const dom = await cli.eval(`(() => {
+        const page = document.querySelector('[data-page="discover"]');
+        const stage = Array.from(document.querySelectorAll('button'))
+          .some((b) => (b.textContent || '').trim() === '关闭');
+        return { discover: !!page, stage };
+      })()`, true, 12000).catch(() => null);
+      /** 发现页回来了、播放舞台的「关闭」按钮消失了 */
+      if (dom && dom.discover === true && dom.stage === false && left === 0) { backOk = true; break; }
     }
-    ok('关闭后 mpv.exe 干净退出', left === 0, `剩余 ${left}`);
+    ok('④-2 关闭后回到发现大厅（发现页重新挂载、播放舞台已卸载）', backOk,
+      `discover=on · mpv 剩余 ${left}`);
+    ok('④-3 关闭后 mpv.exe 进程数归零', left === 0, `剩余 ${left}`);
+
+    /**
+     * 返回后搜索词与结果要在（用户关了播放不该丢刚才找的片）。
+     * v3.1.1：`DiscoverPage` 随 `nav` 切换会卸载，靠 App 的
+     * `discoverSnap` 快照恢复搜索词 + 结果列表 —— 这里实测输入框内容。
+     */
+    const kept = await cli.eval(`(() => {
+      const inp = document.querySelector('[data-role="pan-search-input"]');
+      const rows = document.querySelectorAll('[data-role="pan-result-list"] [data-share-id]').length;
+      return { hasInput: !!inp, value: inp ? inp.value : '', rows };
+    })()`, true, 10000).catch(() => null);
+    note('afterClose', { kept, left, backOk });
+    ok('④-4 关闭后回到发现大厅仍保留搜索词与结果（不丢现场）',
+      !!(kept && kept.hasInput && String(kept.value || '').trim().length > 0),
+      kept ? `输入框=「${kept.value}」· 结果 ${kept.rows} 条` : '(无)');
   }
 
   try { cli.close(); } catch { /* */ }

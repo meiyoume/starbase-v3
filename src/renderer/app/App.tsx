@@ -9,7 +9,9 @@ import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
 import { QuarkPage } from './QuarkPage';
 import { LivePage } from './LivePage';
-import { DiscoverPage } from './DiscoverPage';
+import { DiscoverPage, type DiscoverPageSnapshot, type PlayPanRequest } from './DiscoverPage';
+import { isRealDeadShare } from '../../shared/discover';
+import type { PanResource } from '../../shared/discover';
 import { HistoryPage } from './HistoryPage';
 import type { HistoryEntry, FavoriteEntry } from '../../shared/library';
 import { decideResume, formatClock } from '../../shared/library';
@@ -102,6 +104,41 @@ export function App(): JSX.Element {
   navRef.current = nav;
   /** 发现页的搜索词（顶栏命令条输入普通片名时塞进来） */
   const [discoverSearchSeed, setDiscoverSearchSeed] = useState('');
+  /**
+   * **进入播放前的来源页**（v3.1.1）。
+   *
+   * 为什么必须有：v3.1.0 里从发现页点播放只是起播了 mpv，
+   * `nav` 仍是 `discover` → PlayerStage 没挂载 → mpv 变成浮在海报墙上的
+   * 无顶栏/无底栏/关不掉的悬浮窗。现在每次进播放都记录来源，
+   * 「← 返回…」按钮文案与「关闭/Esc 后回哪一页」都由它决定。
+   */
+  const [playOrigin, setPlayOrigin] = useState<'quark' | 'discover' | 'library'>('quark');
+  const playOriginRef = useRef<'quark' | 'discover' | 'library'>('quark');
+  playOriginRef.current = playOrigin;
+  /**
+   * **已知失效的 shareId**（v3.1.1：从 DiscoverPage 提升到 App）。
+   *
+   * 为什么提升：起播（含自动换源）现在由 App 做，失效标记必须由同一层持有；
+   * 而且 DiscoverPage 会随 `nav` 切换卸载，放它自己的 state 会丢。
+   * 只在**上游真的回失效错误码**时写入 —— 正常起播的链接绝不进这个集合
+   * （v3.1.0 手测的「正在正常起播却被标已失效」就是这个集合被误写导致的）。
+   */
+  const panDeadRef = useRef<readonly string[]>([]);
+  const [panDead, setPanDead] = useState<readonly string[]>([]);
+  /**
+   * **发现页状态快照**（v3.1.1）。
+   *
+   * 点播时 `nav` 切到 `quark`，`DiscoverPage` 被卸载 —— 搜索词与结果列表
+   * 都会丢。用户明确要求"关掉播完回发现大厅，保留刚才的搜索词与结果"，
+   * 所以由 App 存一份，重新挂载时传回去。
+   */
+  const [discoverSnap, setDiscoverSnap] = useState<DiscoverPageSnapshot | null>(null);
+  const markPanDead = useCallback((ids: readonly string[]) => {
+    if (!ids.length) return;
+    const next = [...new Set([...panDeadRef.current, ...ids])];
+    panDeadRef.current = next;
+    setPanDead(next);
+  }, []);
   /** 记录页刷新种子（收藏/记录变化时 +1） */
   const [librarySeed, setLibrarySeed] = useState(0);
   /** 收藏 id 集合（发现页心形按钮据此显示已收藏） */
@@ -422,6 +459,7 @@ export function App(): JSX.Element {
 
   const playLocal = useCallback(async (filePath: string, name: string) => {
     try {
+      setPlayOrigin('quark');
       setNav('quark');
       setPlaying(true);
       setTitle(name);
@@ -454,6 +492,8 @@ export function App(): JSX.Element {
       currentTime: number; duration: number; reason: 'too-early' | 'finished' | 'invalid' | '';
     };
   }) => {
+    /** 从网盘/顶栏链接起播 → 返回落点是网盘（v3.1.1 来源页） */
+    setPlayOrigin('quark');
     setPlaying(true);
     setTitle(r.title);
     setEpisodes(r.episodes);
@@ -548,7 +588,7 @@ export function App(): JSX.Element {
   }, []);
 
   /** 键盘 effect 里通过 ref 调它（避免 TDZ，见 closePlaybackRef 的说明） */
-  closePlaybackRef.current = () => { void backToQuark(); };
+  /** ⚠ 实际赋值在 `exitPlaybackToOrigin` 定义之后（手机顺序：必须先有函数） */
 
   /**
    * **直接拉起夸克扫码登录**（Toast 动作 / 状态栏按钮共用同一个出口）。
@@ -616,6 +656,135 @@ export function App(): JSX.Element {
   /** 让剪贴板 effect 调到最新的 `runCommand` */
   runCommandRef.current = (t: string) => { void runCommand(t); };
 
+  /**
+   * **发现页点「直接播放」→ 走完整播放舞台闭环**（v3.1.1 的核心修复）。
+   *
+   * v3.1.0 的严重缺陷：发现页自己调 `quark:playShare` 起播，但 `nav` 还是
+   * `'discover'` → `PlayerStage` 从未挂载 → `stageRef` 为 null →
+   * 渲染层从不上报舞台矩形 → 主进程只能走 `safeVideoDip()`（top=52）→
+   * mpv 变成一个**浮在海报墙/抽屉上、没有播放顶栏与底栏、ESC 也关不掉**的窗口。
+   *
+   * 现在的顺序（每一步都必须同步发生，不能被 await 拖住）：
+   *  ① `setPlayOrigin('discover')` —— 记来源，供「← 返回发现」与关闭后回跳；
+   *  ② `setNav('quark')` + `setPlaying(true)` + `setParsing(true)`
+   *     —— **第一帧就挂载 PlayerStage**，`stageRef` 立即有值；
+   *  ③ 抽屉由 DiscoverPage 卸载（`nav` 已不是 discover），无需额外指令；
+   *  ④ 再异步起播（带自动换源）。渲染层 `reportVideoRect` 会在 120/260/700ms
+   *     连续上报，mpv 窗口一出现就被摆到 `top = 52+44` 的舞台矩形里。
+   */
+  const startPanPlayback = useCallback(async (req: PlayPanRequest) => {
+    const { item, pool, knownDead } = req;
+    setPlayOrigin('discover');
+    setNav('quark');
+    setPlaying(true);
+    setParsing(true);
+    setTitle(item.title);
+    setEpisodes([]);
+    setEpIndex(0);
+    setLiveMeta(null);
+    clearToasts();
+    /** 舞台挂载后立刻开始上报矩形（与 enterStagePending 同一套节奏） */
+    setTimeout(() => { void reportVideoRect(); }, 60);
+    setTimeout(() => { void reportVideoRect(); }, 200);
+
+    /**
+     * **自动换源**（沿用 v3.1.0 的判定，但移到了 App 这一层，
+     * 这样"关抽屉 + 切舞台"永远是第一步，不会被起播耗时拖住）。
+     */
+    const MAX_TRIES = 8;
+    const startAt = Math.max(0, pool.findIndex((x) => x.shareId === item.shareId));
+    const order: PanResource[] = [];
+    for (let k = 0; k < pool.length; k++) order.push(pool[(startAt + k) % pool.length]!);
+
+    const tried: string[] = [];
+    const dead: string[] = [];
+    let lastErr = '';
+    for (const cand of order) {
+      if (tried.length >= MAX_TRIES) break;
+      if (tried.includes(cand.shareId)) continue;
+      /** 已知失效跳过（用户点的那条除外 —— 那是他在「再试一次」） */
+      if (knownDead.includes(cand.shareId) && cand.shareId !== item.shareId) continue;
+      tried.push(cand.shareId);
+      if (tried.length > 1) pushToast(`这条片源用不了，正在换第 ${tried.length} 条…`);
+      try {
+        const rawText = cand.password ? `${cand.url} 提取码：${cand.password}` : cand.url;
+        const r = await bridge().invoke('quark:playShare', { rawText, fast: true });
+        if (r.ok) {
+          setParsing(false);
+          setTitle(r.data.title || cand.title);
+          setEpisodes(r.data.episodes);
+          setEpIndex(r.data.index);
+          setTimeout(() => { void reportVideoRect(); }, 260);
+          setTimeout(() => { void reportVideoRect(); }, 700);
+          pushToast('已开始播放');
+          setLibrarySeed((n) => n + 1);
+          /** 中途确认失效的登记到 App 层（下次搜到会沉底，且不再重试） */
+          markPanDead(dead);
+          /** ⚠ 成功时不把"没试过的"或"被跳过的"算失效 —— 只记 dead 里真正失败的 */
+          return;
+        }
+        if (r.error.code !== 'BAD_INPUT') {
+          lastErr = r.error.message;
+          break;
+        }
+        /**
+         * **只有"真的失效/真的没视频"才登记为死链**（v3.1.1 修复误标）。
+         *
+         * 判据来自主进程 `looksLikeDeadShare`：只有上游回
+         * `41012 好友已取消了分享` / `41031` / 裸 404 时才转成 BAD_INPUT
+         * （见 `api.ts` 的 shareToken）。而"分享里没有可播视频"虽然也是
+         * BAD_INPUT，但它**不代表链接失效** —— 用户看到的「已失效」标签
+         * 必须只给真失效，否则正在正常起播的链接也会被标死。
+         */
+        if (isRealDeadShare(r.error)) dead.push(cand.shareId);
+      } catch (e) {
+        lastErr = formatErrorMessage(e);
+        break;
+      }
+    }
+    /** 全部失败 → 退出舞台、回发现页并说明原因（绝不留一个黑舞台） */
+    setParsing(false);
+    setPlaying(false);
+    setEpisodes([]);
+    setEpIndex(0);
+    setNav('discover');
+    markPanDead(dead);
+    pushToast(lastErr || `这 ${tried.length} 条片源都打不开，换个片名再搜一次`, 'error');
+  }, [clearToasts, markPanDead, pushToast, reportVideoRect]);
+
+  /**
+   * **退出播放并回到来源页**（顶部「← 返回…」/「× 关闭」/ Esc 共用）。
+   *
+   * 与 `backToQuark` 的差别只有落点：这里按 `playOrigin` 决定回 discover 还是 quark，
+   * 停播/清缓存/硬藏 HUD/退全屏四件事完全一致。
+   */
+  const exitPlaybackToOrigin = useCallback(async () => {
+    const origin = playOriginRef.current;
+    const b = bridge();
+    /** 先同步硬藏 HUD（零成本止血），再停播 */
+    void b.invoke('stage:hideHud').catch(() => { /* */ });
+    try { await b.invoke('mpv:stop'); } catch { /* */ }
+    try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
+    try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
+    setPlaying(false);
+    setParsing(false);
+    setEpIndex(0);
+    /** 落点：发现页要保留它的搜索词与结果 —— DiscoverPage 的 state 随卸载丢失，
+     *  所以把搜索词通过 seed 传回去（结果会在它自动重搜时回来）。 */
+    if (origin === 'discover') {
+      setNav('discover');
+    } else if (origin === 'library') {
+      setNav('library');
+      setLibrarySeed((n) => n + 1);
+    } else {
+      setNav('quark');
+    }
+    setLibrarySeed((n) => n + 1);
+  }, []);
+
+  /** 让键盘 Esc /「× 关闭」/ evt:closePlayback 都回到**来源页**（v3.1.1） */
+  closePlaybackRef.current = () => { void exitPlaybackToOrigin(); };
+
   /** 从发现页/收藏跳去网盘按片名搜索（详情面板动作 1） */
   const findInQuark = useCallback((titleMain: string) => {
     const t = titleMain.trim();
@@ -643,8 +812,13 @@ export function App(): JSX.Element {
    *
    * 不在这里重算阈值 —— 主进程 `playPrepared` 已经统一判定（`decideResume`）。
    */
-  const resumeFromHistory = useCallback(async (h: HistoryEntry) => {
+  const resumeFromHistory = useCallback(async (
+    h: HistoryEntry,
+    /** 从哪一页点的续播（决定「← 返回…」与关闭后的落点） */
+    from: 'quark' | 'discover' | 'library' = 'library',
+  ) => {
     clearToasts();
+    setPlayOrigin(from);
     const want = decideResume(h.currentTime, h.duration);
     const at = want.action === 'resume' ? want.atSec : 0;
     try {
@@ -675,6 +849,8 @@ export function App(): JSX.Element {
         index: r.data.index, total: r.data.total,
         ...(r.data.resumeHint ? { resumeHint: r.data.resumeHint } : {}),
       });
+      /** `onQuarkPlayed` 会把来源设成 quark，这里按实际来源页覆盖回来 */
+      setPlayOrigin(from);
     } catch (e) {
       leaveStagePending();
       pushError(e);
@@ -950,8 +1126,14 @@ export function App(): JSX.Element {
                   onExitFullscreen={() => void exitFullscreen()}
                   onToast={pushToast}
                   onOpenLocal={() => void openLocalVideo()}
-                  onBack={() => void backToQuark()}
-                  onClose={() => void backToQuark()}
+                  /**
+                   * v3.1.1：返回/关闭都回到**来源页** ——
+                   * 从发现大厅进来的就回发现大厅（不是踢去网盘），
+                   * 从网盘进来的维持原行为。
+                   */
+                  onBack={() => void exitPlaybackToOrigin()}
+                  onClose={() => void exitPlaybackToOrigin()}
+                  origin={playOrigin}
                   local={episodes.length === 0}
                   episodes={episodes}
                   epIndex={epIndex}
@@ -987,7 +1169,15 @@ export function App(): JSX.Element {
                     .catch(() => { /* */ });
                 }}
                 resume={resumeBar}
-                onResume={() => { if (resumeEntry) void resumeFromHistory(resumeEntry); }}
+                onResume={() => { if (resumeEntry) void resumeFromHistory(resumeEntry, 'discover'); }}
+                /** v3.1.1：发现页点「直接播放」→ 由 App 切到完整 PlayerStage */
+                onPlayPan={(req) => { void startPanPlayback(req); }}
+                /** 跨页面共享的失效标记（起播失败/换源时登记） */
+                knownDead={panDead}
+                onPanDead={(ids) => markPanDead(ids)}
+                /** 切去播放页前记住搜索词与结果，回来原样恢复 */
+                snapshot={discoverSnap}
+                onSnapshot={(s) => setDiscoverSnap(s)}
               />
             ) : nav === 'library' ? (
               <HistoryPage

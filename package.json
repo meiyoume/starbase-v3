@@ -1,6 +1,6 @@
 {
   "name": "starbase-v3",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "private": true,
   "description": "星幕影院 V3 —— 干净架构重建",
   "main": "dist/main/main.js",
@@ -24,8 +24,8 @@
     "verify:dblclick": "node tools/_verify-dblclick-real.cjs",
     "verify:mpv-input": "node tools/_verify-mpv-dblclick-real.cjs",
     "verify:packaged": "node tools/verify-packaged.cjs",
-    "dist": "npm run build && node tools/_patch-app-builder.cjs && electron-builder --win",
-    "dist:portable": "npm run build && node tools/_patch-app-builder.cjs && electron-builder --win --config.win.target=zip"
+    "dist": "npm run build && node tools/_patch-app-builder.cjs && node tools/_patch-electronwin.cjs && electron-builder --win",
+    "dist:portable": "npm run build && node tools/_patch-app-builder.cjs && node tools/_patch-electronwin.cjs && electron-builder --win --config.win.target=zip"
   },
   "dependencies": {
     "koffi": "^3.4.1"

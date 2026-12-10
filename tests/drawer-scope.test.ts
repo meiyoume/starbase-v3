@@ -55,8 +55,15 @@ describe('抽屉组件作用域封闭（panDead 崩溃防回归）', () => {
 
   it('DiscoverPage 里确实存在这些 state（判定基础成立）', () => {
     const names = discoverStateNames(discover!.body);
-    expect(names).toContain('panDead');
     expect(names).toContain('drawerPan');
+    expect(names).toContain('panResult');
+    /**
+     * ⚠ v3.1.1 起 `panDead` **不再是 DiscoverPage 的 state**：
+     * 它被提升到 App（起播/换源也在 App 层做，且切页会卸载 DiscoverPage）。
+     * 结构上仍要保证抽屉拿的是 props 而不是自由变量。
+     */
+    expect(names).not.toContain('panDead');
+    expect(discover!.body).toContain('props.knownDead');
   });
 
   it('DetailDrawer **绝不能**直接引用 DiscoverPage 的 state（必须走 props）', () => {

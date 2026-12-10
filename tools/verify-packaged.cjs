@@ -277,7 +277,16 @@ function readRuntimeLog(tailBytes = 200000) {
     cctvTarget ? String(cctvTarget.url).slice(0, 90) : '(没有)');
   if (cctvTarget) note('cctvUrl', cctvTarget.url);
 
-  /** preload 是否挂上：`window.__SBX_DBLCLICK_PRELOAD__` 由 cctv-preload 注入 */
+  /**
+   * preload 是否挂上：`window.__sbxFlashKilled` 由 `cctv-preload.ts` 在
+   * `document_start` 写入（禁用 Flash 探测的副作用哨兵）。
+   *
+   * ⚠ 原来这里探的是 `__SBX_PRELOAD__` / `__sbxDblclickBound` —— **源码里根本
+   * 不存在这两个名字**，所以 `preloadOk` 恒为 false，断言只能靠 `iso.hasVideo`
+   * 兜底；一旦央视在限播时段（页面上没有 `<video>`），就误判成「preload 没随包」。
+   * 现在探真哨兵，再加 `ipcRenderer` 侧不可观察的兜底：`__sbxFlashKilled` 只可能
+   * 由本 preload 写入（页面脚本不会写这个私有名），命中即证明 preload 已执行。
+   */
   let preloadOk = false;
   let isoDiag = null;
   if (cctvTarget) {
@@ -285,7 +294,9 @@ function readRuntimeLog(tailBytes = 200000) {
     try {
       cctv = await Cdp.connect(cctvTarget.webSocketDebuggerUrl);
       await cctv.send('Runtime.enable');
-      preloadOk = await cctv.eval('!!window.__SBX_PRELOAD__ || !!(window.__sbxDblclickBound)', true, 8000).catch(() => false);
+      preloadOk = await cctv.eval(
+        '!!window.__sbxFlashKilled || window.isFlashPlayer === false', true, 8000,
+      ).catch(() => false);
     } catch { /* 连不上就后面用 embedDiag 兜 */ }
     try { cctv?.close(); } catch { /* */ }
   }

@@ -63,13 +63,32 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
  *      是固定列表而不是搜索；接进来只会让用户搜「流浪地球」看到别的片）；
  *   ③ 能稳定返回真实 `pan.quark.cn/s/...`。
  *
- * 只有 `so.252035.xyz` 三条全过（5/5 关键词，18~95 条，1.4~5.8s）。
+ * 只有 `so.252035.xyz` 三条全过（5/5 关键词，18~96 条，0.4~5.8s）。
  * 其余候选的实测结论：
  *   · `yingso.fun` / `zhuiju.us` / `kkso.net` 首页 → Cloudflare challenge；
  *   · `pansou.de` / `haisou.cc` / `pan.funletu.com` / `www.pandashi8.com`
  *     → 空壳 SPA，HTML 与 SSR 数据块里都没有搜索结果（客户端渲染）；
  *   · 另扫了 26 个可能的 PanSou 公共实例域名，全部 0 条 / 连不上 / 404/405。
- * 所以默认只放这 1 个；要更多源用「搜盘源」弹窗加自定义 PanSou 兼容接口。
+ *
+ * **v3.1.1 复检（2026-12-10，要求"突破纯 HTML 限制再挖一轮"）**：
+ * 这轮不信 HTML 直觉，改抓真实 XHR + 反查前端 bundle，逐条有证据：
+ *   · `haisou.cc`（Nuxt）：用 CDP 加载 `/s/{片名}` 抓真实请求，只打
+ *     `/api/v2/configuration|stats|users/me` 三个账号类接口，**没有任何搜索请求**，
+ *     页面 title 直接是「分享不可用」；手试 `/api/v2/search`、`/api/search`、
+ *     POST 变体 → 全 404。
+ *   · `pan.funletu.com`（Next）：`/api/search|/api/s|/api/so` 全 404；
+ *     CDP 加载 `/search?q=` 时页面**跳转到 fireoa.com / geekerline.com 营销页**。
+ *   · `pansou.app` / `pansou.us`：首页真实可达，但 `/api/search` 分别 503/404，
+ *     CDP 抓不到任何搜索 XHR（`pansou.us` 全程只有 1 个文档请求，纯静态落地页）。
+ *   · `pansou.ink` / `pansou.top`：`{"code":200,"data":{"total_result":0,"items":[]}}`
+ *     —— HTTP 200 但**恒空**，是假 API；换 8 种参数组合仍恒空。
+ *   · `kkso.net` 复测确认：6 个不同关键词（含不存在的片名）**返回完全相同的
+ *     40 条**、`total_result` 恒为 6998 → 确实忽略关键词，淘汰判定正确。
+ *   · 另扫 24 个新域名（pansou.club/pro/sbs/cc/icu/xyz/site/link/one、panso.net、
+ *     pansearch.top/cloud/me/wiki/guru/fun/live/online/today 等）→ 连不上/404/空壳。
+ * 结论：**当前网络可达范围内，`so.252035.xyz` 是唯一真实可用的公共源**。
+ * 不为了凑数接假 API（恒空接口会让用户看到"0 条"却以为产品坏了）。
+ * 要更多源用「搜盘源」弹窗加自定义 PanSou 兼容接口。
  */
 export const DEFAULT_PAN_SOURCES: readonly PanSourceConfig[] = [
   {

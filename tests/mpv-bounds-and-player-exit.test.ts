@@ -121,24 +121,44 @@ describe('播放器退出闭环：× 关闭 / ← 返回 / Esc', () => {
     expect(player.slice(at, at + 400)).toMatch(/M6 6l12 12M18 6L6 18/);
   });
 
-  it('「← 返回网盘」有边框与悬停底色（不是淡灰文字）', () => {
-    const at = player.indexOf("props.local ? '返回' : '返回网盘'");
+  it('「← 返回…」有边框与悬停底色（不是淡灰文字）', () => {
+    /** v3.1.1：文案由 backLabel 决定（返回网盘 / 返回发现 / 返回记录 / 返回） */
+    const at = player.indexOf('{backLabel}');
     expect(at).toBeGreaterThan(-1);
     const block = player.slice(Math.max(0, at - 1200), at);
     expect(block).toMatch(/borderColor: 'var\(--line\)'/);
     expect(block).toMatch(/var\(--surface-hover\)/);
   });
 
-  it('顶部按钮文案随来源切换：本地视频显示「返回」', () => {
-    expect(player).toMatch(/props\.local \? '返回' : '返回网盘'/);
+  it('顶部按钮文案随来源切换（v3.1.1：网盘/发现/记录/本地各不相同）', () => {
+    expect(player).toMatch(/props\.local \? '返回'/);
+    expect(player).toMatch(/props\.origin === 'discover' \? '返回发现'/);
+    expect(player).toMatch(/props\.origin === 'library' \? '返回记录'/);
+    expect(player).toMatch(/'返回网盘'/);
   });
 
-  it('App 把 onClose 和 onBack 都接到 backToQuark（同一条闭环）', () => {
-    const at = app.indexOf('onBack={() => void backToQuark()}');
+  it('App 把 onClose 和 onBack 都接到 exitPlaybackToOrigin（回来源页的同一条闭环）', () => {
+    /**
+     * v3.1.1：不再恒回网盘 —— 从发现大厅起播就回发现大厅。
+     * 落点由 `playOrigin` 决定，但停播四件套仍在同一个函数里（下一条用例断言）。
+     */
+    const at = app.indexOf('onBack={() => void exitPlaybackToOrigin()}');
     expect(at).toBeGreaterThan(-1);
-    const block = app.slice(at, at + 260);
-    expect(block).toMatch(/onClose=\{\(\) => void backToQuark\(\)\}/);
+    const block = app.slice(at, at + 300);
+    expect(block).toMatch(/onClose=\{\(\) => void exitPlaybackToOrigin\(\)\}/);
+    expect(block).toMatch(/origin=\{playOrigin\}/);
     expect(block).toMatch(/local=\{episodes\.length === 0\}/);
+  });
+
+  it('exitPlaybackToOrigin 同样包含停播 + 清缓存 + 退全屏 + 硬藏 HUD 四件事', () => {
+    const at = app.indexOf('const exitPlaybackToOrigin');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 1200);
+    expect(body).toMatch(/stage:hideHud/);
+    expect(body).toMatch(/mpv:stop/);
+    expect(body).toMatch(/quark:cleanLocal/);
+    expect(body).toMatch(/stage:setFullscreen/);
+    expect(body).toMatch(/setPlaying\(false\)/);
   });
 
   it('backToQuark 包含停播 + 清缓存 + 退全屏 + 硬藏 HUD 四件事', () => {
@@ -177,9 +197,10 @@ describe('播放器退出闭环：× 关闭 / ← 返回 / Esc', () => {
     expect(body).toMatch(/onRequestClose\?\.\(\)/);
   });
 
-  it('Esc 通过 ref 转发（避免 TDZ：backToQuark 定义在键盘 effect 之后）', () => {
+  it('Esc 通过 ref 转发（避免 TDZ：落点函数定义在键盘 effect 之后）', () => {
     expect(app).toMatch(/const closePlaybackRef = useRef<\(\) => void>/);
-    expect(app).toMatch(/closePlaybackRef\.current = \(\) => \{ void backToQuark\(\); \}/);
+    /** v3.1.1：Esc 也回**来源页**，不再是恒回网盘 */
+    expect(app).toMatch(/closePlaybackRef\.current = \(\) => \{ void exitPlaybackToOrigin\(\); \}/);
   });
 });
 

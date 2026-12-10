@@ -170,20 +170,12 @@ export function parsePansou(raw: unknown, source: string): PanResource[] {
   return out;
 }
 
-/** 按发布时间倒序（新资源优先），没有时间的排后面但保持原序 */
-export function sortPanResources(items: readonly PanResource[]): PanResource[] {
-  const idx = new Map<string, number>();
-  items.forEach((it, i) => idx.set(it.shareId, i));
-  return [...items].sort((a, b) => {
-    const ta = Date.parse(a.publishedAt);
-    const tb = Date.parse(b.publishedAt);
-    const va = Number.isFinite(ta) ? ta : -Infinity;
-    const vb = Number.isFinite(tb) ? tb : -Infinity;
-    if (va !== vb) return vb - va;
-    /** 时间相同/都缺失时保持源顺序（稳定排序） */
-    return (idx.get(a.shareId) ?? 0) - (idx.get(b.shareId) ?? 0);
-  });
-}
+/**
+ * 结果排序 —— **已迁到 `shared/discover.ts`**（`sortPanResources`），
+ * 因为渲染层也要用它（发现页结果列表按"有效/高清优先、失效沉底"重排）。
+ * 这里重新导出，保持主进程既有调用点不变。
+ */
+export { sortPanResources } from '../../shared/discover';
 
 /* ============================================================
    源配置校验（纯函数）

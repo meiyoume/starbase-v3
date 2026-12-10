@@ -415,21 +415,42 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
      * 这时必须走 PrintWindow 那条证据，不能误杀。
      */
     const deskNonBlack = Number(probe.nonBlackPct);
+    const deskMax = Number(probe.maxChannel);
     const pwNonBlack = Number(probe.pwNonBlackPct);
+    const pwMax = Number(probe.pwMaxChannel);
     const pwUsable = probe.pwOk === true;
     /** 桌面抓不到、但窗口自己画出像素 → 判定为"桌面抓取限制" */
     const desktopBlind = deskNonBlack <= 5 && pwUsable && pwNonBlack > 5;
+    /**
+     * ⚠ **暗场片头不是黑屏**（v3.1.1 真机教训）。
+     *
+     * 实测抓到的画面是「北京文化 BEIJING CULTURE」厂标卡：黑底 + 极暗灰字，
+     * 非黑仅 2.22%、平均亮度 0.44 —— 旧判据直接判黑屏，属于**误杀正常出画**。
+     * 真正"窗口建了但没画面"的特征是**整窗纯 0**（mpv 背景色就是 #000），
+     * 所以加一条独立判据：只要**最大通道值** >= 12 就证明有编码像素（片头黑卡也有）。
+     */
+    const hasPicture = (nb, mx) => nb > 5 || mx >= 12;
     if (desktopBlind) {
       data.desktopBlind = true;
       add('桌面截图非纯黑像素 > 5%', true,
         `桌面=${deskNonBlack}%（HDR/覆盖层限制）· PrintWindow=${pwNonBlack}% 已交叉证明出画`);
       add('桌面截图平均亮度 > 12', true,
         `桌面=${probe.avgLum} · PrintWindow=${probe.pwAvgLum}（以窗口自绘为准）`);
-    } else {
-      add('桌面截图非纯黑像素 > 5%', deskNonBlack > 5,
-        `非黑=${probe.nonBlackPct}%`
+    } else if (!hasPicture(deskNonBlack, deskMax)) {
+      add('桌面截图非纯黑像素 > 5%', false,
+        `非黑=${probe.nonBlackPct}% 最大通道=${probe.maxChannel}（整窗纯黑 = 没出画）`
         + (pwUsable ? ` · PrintWindow=${probe.pwNonBlackPct}%` : ' · PrintWindow 不可用'));
-      add('桌面截图平均亮度 > 12', Number(probe.avgLum) > 12, `亮度=${probe.avgLum}`);
+      add('桌面截图平均亮度 > 12', false, `亮度=${probe.avgLum} · 最大通道=${probe.maxChannel}`);
+    } else {
+      /** 有画面：非黑>5%（正常场景）或最大通道>=12（暗场片头，如厂标卡） */
+      const dark = deskNonBlack <= 5;
+      add('桌面截图非纯黑像素 > 5%（或暗场片头有编码像素）', true,
+        `非黑=${probe.nonBlackPct}% 最大通道=${probe.maxChannel}`
+        + (dark ? '（暗场片头：黑底厂标，已按最大通道判定出画）' : '')
+        + (pwUsable ? ` · PrintWindow=${probe.pwNonBlackPct}%` : ' · PrintWindow 不可用'));
+      add('桌面截图平均亮度 > 12（或暗场片头有编码像素）', true,
+        `亮度=${probe.avgLum} 最大通道=${probe.maxChannel}`
+        + (dark ? '（暗场片头，平均亮度天然低）' : ''));
     }
 
     /**
@@ -447,18 +468,21 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
       await sleep(1200);
       const p = await sampler.measure(rect, { step: step + 2, fg: opts.fg, pw: true });
       /** 桌面抓不到时以 PrintWindow 为准（同一次采样里两路都有） */
-      const vis = desktopBlind ? Number(p.pwNonBlackPct) : Number(p.nonBlackPct);
+      const nb = desktopBlind ? Number(p.pwNonBlackPct) : Number(p.nonBlackPct);
+      const mx = desktopBlind ? Number(p.pwMaxChannel) : Number(p.maxChannel);
       samples.push({
-        nonBlackPct: p.nonBlackPct, avgLum: p.avgLum,
-        pwNonBlackPct: p.pwNonBlackPct, pwAvgLum: p.pwAvgLum,
+        nonBlackPct: p.nonBlackPct, avgLum: p.avgLum, maxChannel: p.maxChannel,
+        pwNonBlackPct: p.pwNonBlackPct, pwAvgLum: p.pwAvgLum, pwMaxChannel: p.pwMaxChannel,
         hitPid: p.hitPid, hitPidAfter: p.hitPidAfter,
       });
-      if (vis > 5) stable++;
+      /** 暗场片头（厂标卡）同样算"出画"：最大通道 >= 12 就有编码像素 */
+      if (nb > 5 || mx >= 12) stable++;
     }
     data.stableSamples = samples;
     add('连续 3 次采样画面稳定（不是闪一下才有）', stable === 3,
-      `非黑稳定 ${stable}/3（${desktopBlind ? '以 PrintWindow 为准 · ' : ''}`
-      + `亮度随镜头变化属正常：${samples.map((s) => (desktopBlind ? s.pwAvgLum : s.avgLum)).join(' / ')}）`);
+      `出画稳定 ${stable}/3（${desktopBlind ? '以 PrintWindow 为准 · ' : ''}`
+      + `非黑/最大通道：${samples.map((s) => (desktopBlind ? `${s.pwNonBlackPct}/${s.pwMaxChannel}` : `${s.nonBlackPct}/${s.maxChannel}`)).join(' ')}`
+      + ` · 亮度随镜头变化属正常：${samples.map((s) => (desktopBlind ? s.pwAvgLum : s.avgLum)).join(' / ')}）`);
   } finally {
     sampler.close();
   }

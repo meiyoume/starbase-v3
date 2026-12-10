@@ -200,11 +200,29 @@ describe('发现大厅与记录页接线', () => {
     expect(discover).toContain('onError={() => setBroken(true)}');
   });
 
-  it('详情抽屉动作按钮齐全（v3.1.0：搜夸克片源为主按钮）', () => {
+  it('详情抽屉动作按钮齐全（v3.1.1：主按钮 + 三列紧凑小按钮）', () => {
+    /** 主操作仍是「搜夸克片源」，独占一行 */
     expect(discover).toContain('搜夸克片源');
+    /**
+     * v3.1.1 把另外 3 个动作压成三列小按钮（原来 4 个大宽按钮竖排吃半个抽屉，
+     * 下面只剩 ~1 条搜盘结果）。文案缩短，但 `title` 保留完整语义。
+     */
+    expect(discover).toContain('网盘中找');
     expect(discover).toContain('在我的网盘中找此片');
-    expect(discover).toContain('粘贴链接开播');
+    expect(discover).toContain('粘贴开播');
+    expect(discover).toContain('粘贴夸克分享链接开播');
     expect(discover).toContain('已收藏');
+  });
+
+  it('抽屉动作区是 3 列紧凑网格，结果区占满剩余高度可滚动', () => {
+    expect(discover).toContain('grid-cols-3');
+    expect(discover).toContain('data-role="drawer-pan-block"');
+    expect(discover).toContain('overflow-y-auto');
+  });
+
+  it('抽屉提供「看全部 N 条」出口（跳到全宽结果页）', () => {
+    expect(discover).toContain('data-role="drawer-pan-see-all"');
+    expect(discover).toContain('看全部');
   });
 
   it('抽屉内搜盘用当前片名调 discover:panSearch，且不预加载（点开才请求）', () => {

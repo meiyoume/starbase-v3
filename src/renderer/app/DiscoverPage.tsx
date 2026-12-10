@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail, PanResource, PanSearchResult } from '../../shared/discover';
-import { CATEGORY_LABEL, DISCOVER_CATEGORIES, DISCOVER_SORTS, SORT_LABEL } from '../../shared/discover';
+import type { DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail, PanResource, PanSearchResult, PanSourceStat } from '../../shared/discover';
+import {
+  CATEGORY_LABEL, DISCOVER_CATEGORIES, DISCOVER_SORTS, SORT_LABEL,
+  cleanDoubanTitle, searchKeywordCandidates, sortPanResources,
+} from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
 import { formatClock as clock } from '../../shared/library';
 import { bridge } from './bridge';
@@ -22,6 +25,54 @@ export interface DiscoverPageProps {
   readonly resume?: { title: string; atSec: number; durationSec: number } | null;
   /** 点「继续观看」→ 续播 */
   readonly onResume?: () => void;
+  /**
+   * **在发现页点「直接播放」**（v3.1.1）。
+   *
+   * 必须由 App 处理，因为切换播放舞台是 App 的状态机职责：
+   * 关抽屉 → `nav='quark'` + `playing=true`（挂载 PlayerStage）→ 起播 → 记录来源页。
+   * 本组件自己起播会导致 mpv 浮在发现页上、没有播放顶栏与底栏、关不掉
+   * （v3.1.0 手测的严重缺陷）。
+   */
+  readonly onPlayPan?: (req: PlayPanRequest) => void;
+  /**
+   * **已知失效的 shareId**（由 App 持有，跨页面共享）。
+   *
+   * v3.1.0 把它放在本组件 state 里，导致两个问题：
+   *  ① 切到播放页再回来就丢失；
+   *  ② 起播逻辑在 App 层无法登记/读取同一个集合。
+   * 现在只作为**只读输入**，写入统一走 `onPanDead`。
+   */
+  readonly knownDead?: readonly string[];
+  /** 登记新增的失效 shareId（App 做去重与持久化） */
+  readonly onPanDead?: (ids: readonly string[]) => void;
+  /**
+   * **页面状态快照（v3.1.1）**。
+   *
+   * 从发现大厅点播 → `nav` 切到 `quark` → 本组件被**卸载**，state 全丢。
+   * 用户关掉播放回来必须还在刚才的搜索结果上（这是明确的产品要求），
+   * 所以把搜索词/结果/搜索模式提到 App 里存一份，重新挂载时原样恢复。
+   */
+  readonly snapshot?: DiscoverPageSnapshot | null;
+  readonly onSnapshot?: (s: DiscoverPageSnapshot) => void;
+}
+
+/** 发现页需要跨挂载保留的状态（只存可序列化的展示数据） */
+export interface DiscoverPageSnapshot {
+  readonly panKw: string;
+  readonly panResult: PanSearchResult | null;
+  readonly query: string;
+  readonly resultTab: 'pan' | 'douban';
+}
+
+/** 发现页发起播盘的请求（App 据此走完整舞台闭环） */
+export interface PlayPanRequest {
+  readonly item: PanResource;
+  /** 候选池（自动换源用） */
+  readonly pool: readonly PanResource[];
+  /** 已知失效的 shareId（换源时跳过） */
+  readonly knownDead: readonly string[];
+  /** 来源页（App 记录，供「← 返回发现」） */
+  readonly origin: 'discover';
 }
 
 /**
@@ -50,14 +101,29 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const [detail, setDetail] = useState<DiscoverSubjectDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   /** 搜索模式（关键词）——非空时覆盖分类列表 */
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(props.snapshot?.query ?? '');
+  /**
+   * **搜索结果双 Tab**（v3.1.1）、`pan` = 全网夸克片源（能直接播），`douban` = 豆瓣影片（海报墙）。
+   *
+   * ⚠ **默认值必须是 `douban`，不能是 `pan`**：
+   * 从侧栏点进「发现」时既没有搜盘结果也没有搜盘态，
+   * 若默认落 `pan`，下面 `resultTab === 'pan' && (panResult || panLoading || panError)`
+   * 为假 → 落到空态分支 → **海报墙整块不渲染**（成品验收实测 `卡片数=0`）。
+   * 只有顶栏命令条送搜索词进来（`searchSeed` effect / 一键直搜）才主动切到 `pan`。
+   */
+  const [resultTab, setResultTab] = useState<'pan' | 'douban'>(props.snapshot?.resultTab ?? 'douban');
+  /**
+   * `runPanSearch` 定义在后面，但 seed effect 要调它 → 用 ref 间接调用，
+   * 避免把整个组件拖成 TDZ 顺序敏感。
+   */
+  const runPanSearchRef = useRef<((kw: string) => void) | null>(null);
   const reqSeq = useRef(0);
 
   /* ---- v3.1.0：公共夸克搜盘 ---- */
   /** 搜盘输入框内容（与豆瓣搜索 `query` 分开：两者是不同数据源） */
-  const [panKw, setPanKw] = useState('');
+  const [panKw, setPanKw] = useState(props.snapshot?.panKw ?? '');
   /** 非 null 表示正在显示搜盘结果视图 */
-  const [panResult, setPanResult] = useState<PanSearchResult | null>(null);
+  const [panResult, setPanResult] = useState<PanSearchResult | null>(props.snapshot?.panResult ?? null);
   const [panLoading, setPanLoading] = useState(false);
   const [panError, setPanError] = useState('');
   const [sourcesOpen, setSourcesOpen] = useState(false);
@@ -67,8 +133,13 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const [drawerPanError, setDrawerPanError] = useState('');
   const panSeq = useRef(0);
   const drawerPanSeq = useRef(0);
-  /** 点过但没能起播的分享（已失效 / 没视频），行上标「已失效」避免反复点死链 */
-  const [panDead, setPanDead] = useState<readonly string[]>([]);
+  /**
+   * **已知失效标记**：由 App 持有并作为只读输入传入（v3.1.1）。
+   *
+   * 放在本组件 state 里会被"切到播放页再回来"清空，而 App 层的起播/换源
+   * 又需要读同一个集合 → 必须提升。写入统一走 `props.onPanDead`。
+   */
+  const panDead = props.knownDead ?? [];
 
   const loadPosters = useCallback(async (list: readonly DiscoverItem[]) => {
     const urls = list.map((x) => x.poster).filter(Boolean);
@@ -135,12 +206,51 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cat, sort]);
 
-  /** 顶栏命令条送来的搜索词 */
+  /**
+   * **挂载时上报快照（v3.1.1）**：切去播放页前由 App 记住这些状态，
+   * 关掉播放回到发现大厅时原样恢复（搜索词 + 结果列表 + 当前 Tab）。
+   */
+  useEffect(() => {
+    props.onSnapshot?.({ panKw, panResult, query, resultTab });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panKw, panResult, query, resultTab]);
+
+  /**
+   * **恢复快照后补拉豆瓣列表**：`panResult` 能原样还原（纯内存数据），
+   * 但豆瓣海报墙是分页请求的结果，不重新拉就是空列表 ——
+   * 用户切到「豆瓣影片」Tab 会看到空白，看起来像丢了结果。
+   */
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current) return;
+    const seed = (props.snapshot?.query ?? '').trim();
+    if (!seed) return;
+    restoredRef.current = true;
+    void runSearch(seed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * 顶栏命令条送来的搜索词（v3.1.1：**同时搜豆瓣与搜盘**）。
+   *
+   * v3.1.0 只搜豆瓣 —— 用户从顶栏输片名进来，看到的是海报墙，
+   * 完全不知道下面还有可播的夸克片源。现在一次入口双路开搜，
+   * 并用 `resultTab` 突出「全网夸克片源」。
+   */
   useEffect(() => {
     const seed = (props.searchSeed ?? '').trim();
     if (!seed) return;
     setQuery(seed);
     void runSearch(seed);
+    /**
+     * 搜盘也用**清洗后的片名**（`懦夫 Coward (2026)` → `懦夫`），
+     * 命中率显著更高；同时把输入框填上，用户能继续手改。
+     */
+    const kw = cleanDoubanTitle(seed) || seed;
+    setPanKw(kw);
+    runPanSearchRef.current?.(kw);
+    /** 默认落在「夸克片源」Tab —— 用户搜片的第一诉求是"能不能看" */
+    setResultTab('pan');
     props.onSearchSeedUsed?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.searchSeed]);
@@ -202,6 +312,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const runPanSearch = useCallback(async (kwRaw: string, force = false) => {
     const kw = kwRaw.trim();
     if (!kw) return;
+    /** 在执行搜索时切到「夸克片源」Tab（否则结果存在却不显示） */
+    setResultTab('pan');
     const seq = ++panSeq.current;
     setPanKw(kw);
     setPanLoading(true);
@@ -219,82 +331,85 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       if (seq === panSeq.current) setPanLoading(false);
     }
   }, []);
+  /** 让 seed effect（定义在上面）能调到最新实现 */
+  runPanSearchRef.current = (kw: string) => { void runPanSearch(kw); };
 
   /**
-   * 一键起播：**直连 `quark:playShare`**（与顶栏粘链接开播同一条链）。
+   * **在发现页点「直接播放」= 交给 App 走完整舞台闭环**（v3.1.1 重构点）。
    *
-   * 为什么不用 `quark:playFile`：搜到的资源是**分享链接**，不是用户网盘里的文件；
-   * 走 `playShare` 主进程会自己转存/解析出一条可播直链。
+   * ⚠ v3.1.0 的致命缺陷：这里直接 `quark:playShare` 起播，但 `nav` 仍是 `'discover'`
+   * → `PlayerStage` 从未挂载 → `stageRef` 为 null → 渲染层从不上报舞台矩形
+   * → 主进程只能走 `safeVideoDip()` 兜底（top=52），mpv 变成一个
+   * **浮在海报墙/抽屉上、没有播放顶栏与底栏、关不掉的悬浮窗**。
+   *
+   * 现在：`props.onPlayPan` 由 App 提供，它负责
+   *  ① 立刻关抽屉  ② 切到 PlayerStage（`nav='quark'`, `playing=true`）
+   *  ③ 带自动换源地起播  ④ 记录来源页供「← 返回发现」使用。
+   * 本组件**不再自己发 `quark:playShare`**。
    */
-  const playPan = useCallback(async (item: PanResource, pool?: readonly PanResource[]) => {
-    /**
-     * **自动换源**（v3.1.0 真机闭环的关键）。
-     *
-     * 实测（匿名调夸克 `sharepage/token` 即可复现）：
-     *  · 「流浪地球」搜出 35 条，前 24 条里 20 条还活着（code=0）；
-     *  · 「伟大的长征」前 5 条里 4 条回 `404 code=41012 好友已取消了分享`。
-     * 用户点一次「直接播放」只得到一句"已失效"，等于让他一条条手点死链。
-     * 所以 `BAD_INPUT`（资源本身不行）时**在同一次点击内自动往下换**，
-     * 最多试 5 条并向后回绕一圈；限流 / 登录失效 / 网络这类环境错误
-     * 立刻停手，不冤枉资源也不白烧频控。
-     */
-    const MAX_TRIES = 8;
-    const queue = pool && pool.length ? pool : [item];
-    const startAt = Math.max(0, queue.findIndex((x) => x.shareId === item.shareId));
-    const order: PanResource[] = [];
-    for (let k = 0; k < queue.length; k++) order.push(queue[(startAt + k) % queue.length]!);
-
-    const tried: string[] = [];
-    for (const cand of order) {
-      if (tried.length >= MAX_TRIES) break;
-      if (tried.includes(cand.shareId)) continue;
-      /**
-       * **已知死链/没有视频的直接跳过**（用户点的那条除外 —— 那是「再试一次」）。
-       *
-       * 为什么必须跳：搜索结果按发布时间倒序，同一批被取消的分享
-       * 往往**连着排在一起**（真机实测「伟大的长征」前 5 条有 4~5 条同属一批死链）。
-       * 不跳的话 8 次机会全花在这几个连续死链上，命中率极低。
-       */
-      if (panDead.includes(cand.shareId) && cand.shareId !== item.shareId) continue;
-      tried.push(cand.shareId);
-      props.onToast(tried.length === 1
-        ? `正在打开《${cand.title}》…`
-        : `这条片源用不了，正在换第 ${tried.length} 条…`);
-      try {
-        /** 有提取码要一起给主进程（解析分享需要它） */
-        const rawText = cand.password ? `${cand.url} 提取码：${cand.password}` : cand.url;
-        /**
-         * **快速模式**：搜盘给的多数是大合集，完整展开要几十次限速请求
-         * （真机实测 2 分钟没出画）。`fast` 让它拿到第一个可播视频就起播。
-         */
-        const r = await bridge().invoke('quark:playShare', { rawText, fast: true });
-        if (r.ok) { props.onToast('已开始播放'); return; }
-        /**
-         * **只有 BAD_INPUT 才算"这条资源不行"**（已失效 / 只有广告文档），
-         * 标记到行上并继续换下一条；其它错误是环境问题，立刻停手。
-         */
-        if (r.error.code !== 'BAD_INPUT') { props.onToast(r.error.message, 'error'); return; }
-        setPanDead((prev) => (prev.includes(cand.shareId) ? prev : [...prev, cand.shareId]));
-      } catch (e) {
-        props.onToast(formatErrorMessage(e), 'error');
-        return;
-      }
+  const requestPlay = useCallback((item: PanResource, pool?: readonly PanResource[]) => {
+    const list = pool && pool.length ? pool : [item];
+    if (!props.onPlayPan) {
+      /** 没有接线时明确告知，绝不自己起播（那正是 v3.1.0 的坑） */
+      props.onToast('播放舞台未就绪，请重开应用再试', 'error');
+      return;
     }
-    props.onToast(`这 ${tried.length} 条片源都打不开，换个片名再搜一次`, 'error');
+    props.onPlayPan({
+      item,
+      pool: list,
+      /** 点过但失败的，交给 App 的换源逻辑跳过 */
+      knownDead: panDead,
+      /** 从哪个页面发起的（App 据此决定返回按钮文案与落点） */
+      origin: 'discover',
+    });
   }, [props, panDead]);
 
-  /** 抽屉内搜盘：用当前详情标题去搜 */
+  /**
+   * **抽屉内搜盘：先清洗片名，<3 条再补搜合并**（v3.1.1）。
+   *
+   * 真机对比（公共源 `so.252035.xyz`）：
+   *   · `黑球 La bola negra (2026)` → **0 条**
+   *   · 清洗成 `黑球` → 5~30 条
+   * 所以先用 `cleanDoubanTitle` 的纯净中文名搜；不足 3 条才依次用
+   * 原英文名/完整标题补搜（上游约 12 秒 1 次，必须省着用）。
+   */
   const runDrawerPan = useCallback(async (title: string) => {
-    const kw = title.trim();
-    if (!kw) return;
+    const cands = searchKeywordCandidates(title);
+    if (!cands.length) return;
     const seq = ++drawerPanSeq.current;
     setDrawerPanLoading(true);
     setDrawerPanError('');
+
+    /** 按 shareId 合并去重，保持先到先得（第 1 个候选的结果优先） */
+    const merged = new Map<string, PanResource>();
+    const stats: PanSourceStat[] = [];
+    let lastQuery = cands[0]!;
+
     try {
-      const r = await bridge().invoke('discover:panSearch', kw);
-      if (seq !== drawerPanSeq.current) return;
-      if (r.ok) setDrawerPan(r.data);
-      else { setDrawerPanError(r.error.message); setDrawerPan(null); }
+      for (let i = 0; i < cands.length; i++) {
+        const kw = cands[i]!;
+        lastQuery = kw;
+        const r = await bridge().invoke('discover:panSearch', kw);
+        if (seq !== drawerPanSeq.current) return;
+        if (r.ok) {
+          for (const it of r.data.items) if (!merged.has(it.shareId)) merged.set(it.shareId, it);
+          stats.push(...r.data.sources);
+        } else if (i === 0) {
+          /** 第一个候选就失败（限流/网络）→ 直接把原因显示出来 */
+          setDrawerPanError(r.error.message);
+          setDrawerPan(null);
+          return;
+        }
+        /** 已经够 3 条就不补搜，省上游配额 */
+        if (merged.size >= 3) break;
+      }
+      const items = sortPanResources([...merged.values()]);
+      setDrawerPan({
+        query: lastQuery,
+        items,
+        sources: stats,
+        cached: false,
+      });
     } catch (e) {
       if (seq !== drawerPanSeq.current) return;
       setDrawerPanError(formatErrorMessage(e));
@@ -355,15 +470,82 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         onOpenSources={() => setSourcesOpen(true)}
       />
 
-      {/* ---------------- 搜盘结果视图（覆盖海报墙） ---------------- */}
-      {panResult || panLoading || panError ? (
+      {/*
+        ---------------- 搜索结果双 Tab（v3.1.1） ----------------
+        从顶栏命令条搜片名进来时，同时开搜豆瓣与夸克片源，
+        用两个 Tab 明确分开：Tab 上直接带条数，用户一眼看到"有几条能播"。
+      */}
+      {panResult || panLoading || panError || query ? (
+        <div className="app-chrome flex shrink-0 items-center gap-1.5 px-4 py-2" data-role="result-tabs">
+          <button
+            data-role="tab-pan"
+            data-active={resultTab === 'pan'}
+            className="rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition-colors"
+            style={{
+              background: resultTab === 'pan' ? 'var(--accent)' : 'var(--surface-2)',
+              color: resultTab === 'pan' ? '#fff' : 'var(--ink-soft)',
+              border: '1px solid ' + (resultTab === 'pan' ? 'var(--accent)' : 'var(--line)'),
+            }}
+            onClick={() => setResultTab('pan')}
+          >
+            全网夸克片源（{panResult ? panResult.items.length : panLoading ? '…' : 0} 条）
+          </button>
+          {/*
+            **一键直搜**（v3.1.1）：搜盘还没跑过时（只有豆瓣搜了），
+            Tab 上显示「一键直搜」而不是空条数 —— 点了就用清洗后的片名开搜，
+            用户不用自己找按钮。
+          */}
+          {!panResult && !panLoading ? (
+            <button
+              data-role="tab-pan-search"
+              className="rounded-lg px-2 py-1 text-[11.5px]"
+              style={{ background: 'var(--surface-2)', color: 'var(--accent)', border: '1px solid var(--accent-line)' }}
+              title="用清洗后的片名搜夸克网盘（命中率更高）"
+              onClick={() => {
+                const kw = cleanDoubanTitle(panKw || query) || (panKw || query);
+                setPanKw(kw);
+                setResultTab('pan');
+                void runPanSearch(kw);
+              }}
+            >一键直搜</button>
+          ) : null}
+          <button
+            data-role="tab-douban"
+            data-active={resultTab === 'douban'}
+            className="rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition-colors"
+            style={{
+              background: resultTab === 'douban' ? 'var(--accent)' : 'var(--surface-2)',
+              color: resultTab === 'douban' ? '#fff' : 'var(--ink-soft)',
+              border: '1px solid ' + (resultTab === 'douban' ? 'var(--accent)' : 'var(--line)'),
+            }}
+            onClick={() => setResultTab('douban')}
+          >
+            豆瓣影片（{items.length} 条）
+          </button>
+          <div className="flex-1" />
+          {resultTab === 'douban' && query ? (
+            <button
+              className="rounded-lg px-2.5 py-1.5 text-[12px]"
+              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
+              onClick={() => { setQuery(''); setItems([]); setPanResult(null); setPanError(''); }}
+            >‹ 返回热门海报墙</button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/*
+        搜盘结果视图：**只有真有搜盘数据（结果/加载中/错误）时才显示**。
+        `resultTab === 'pan'` 但没有数据时不走这里 —— 落到下面的海报墙，
+        否则从侧栏进发现页会看到整块空白（成品验收实测 `卡片数=0`）。
+      */}
+      {resultTab === 'pan' && (panResult || panLoading || panError) ? (
         <div className="flex min-h-0 flex-1 flex-col" data-page="pan-results">
           <div className="flex shrink-0 items-center gap-2 px-4 py-2">
             <button
               data-role="pan-back"
               className="rounded-lg px-2.5 py-1.5 text-[12px]"
               style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
-              onClick={() => { setPanResult(null); setPanError(''); }}
+              onClick={() => { setPanResult(null); setPanError(''); setResultTab('douban'); }}
             >‹ 返回热门海报墙</button>
             <span className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
               搜「{panResult?.query || panKw}」· {panResult ? panResult.items.length : 0} 条
@@ -386,7 +568,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               result={panResult}
               loading={panLoading}
               error={panError}
-              onPlay={(it) => void playPan(it, panResult?.items)}
+              onPlay={(it) => requestPlay(it, panResult?.items)}
               onToast={props.onToast}
               deadIds={panDead}
               onRetry={() => void runPanSearch(panKw, true)}
@@ -394,6 +576,13 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
           </div>
         </div>
       ) : (
+        /**
+         * 兜底分支 = 豆瓣海报墙。
+         *
+         * 包括两种进入方式：`resultTab === 'douban'`（用户切 Tab），
+         * 以及 `resultTab === 'pan'` 但还没有搜盘数据（刚进发现页）——
+         * 两种都该看到海报墙，绝不显示空白。
+         */
         <>
       {/* ---------------- 顶部：分类 Tab + 排序 ---------------- */}
       <div
@@ -542,8 +731,23 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
             loading: drawerPanLoading,
             error: drawerPanError,
             onSearch: () => void runDrawerPan(detail.title),
-            onPlay: (it) => void playPan(it, drawerPan?.items),
+            onPlay: (it) => requestPlay(it, drawerPan?.items),
             deadIds: panDead,
+            /**
+             * 「切到全宽结果页查看全部 N 条」：把抽屉结果搬到顶部结果视图，
+             * 抽屉关掉，用户看到完整列表（不用在 420px 宽里挤）。
+             */
+            onSeeAll: drawerPan
+              ? () => {
+                const r = drawerPan;
+                closeDetail();
+                setPanKw(r.query);
+                setPanResult(r);
+                setPanError('');
+              }
+              : undefined,
+            /** 清洗后的关键词（让用户知道实际搜的是哪个词） */
+            cleanKw: cleanDoubanTitle(detail.title),
           }}
           onAskPaste={() => { props.onAskPasteLink(detail.title); setDetail(null); }}
         />
@@ -669,6 +873,10 @@ function DetailDrawer(props: {
     readonly onPlay: (item: PanResource) => void;
     /** 点过但没能起播的分享（行上标「已失效」） */
     readonly deadIds: readonly string[];
+    /** 「切到全宽结果页查看全部 N 条」 */
+    readonly onSeeAll?: () => void;
+    /** 清洗后的检索词（让用户知道实际搜的是什么） */
+    readonly cleanKw?: string;
   };
   onAskPaste: () => void;
 }): JSX.Element {
@@ -764,9 +972,13 @@ function DetailDrawer(props: {
           {d.duration ? <Field label="片长" value={d.duration} /> : null}
         </div>
 
-        {/* 动作按钮 */}
-        <div className="shrink-0 space-y-2 border-t p-3" style={{ borderColor: 'var(--line)' }}>
-          {/* v3.1.0：主按钮「搜夸克片源」——直接在抽屉下方展开可播资源 */}
+        {/*
+          动作按钮（v3.1.1 重排）：
+          ① 「搜夸克片源」独占一行（主操作，要够显眼）；
+          ② 其余 3 个改成**两列紧凑小按钮**——v3.1.0 是 4 个大宽按钮竖排，
+             吃掉大半个抽屉，下面只剩 ~1 条结果可露。
+        */}
+        <div className="shrink-0 border-t p-3" style={{ borderColor: 'var(--line)' }}>
           <button
             data-role="drawer-pan-search"
             className="w-full rounded-lg px-3 py-2 text-[12.5px] font-medium"
@@ -778,66 +990,82 @@ function DetailDrawer(props: {
           >
             {props.pan.loading ? '正在搜全网夸克片源…' : '搜夸克片源'}
           </button>
-          <button
-            data-role="find-in-quark"
-            className="w-full rounded-lg px-3 py-2 text-[12.5px] font-medium"
-            style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
-            onClick={props.onFindInQuark}
-          >
-            在我的网盘中找此片
-          </button>
-          <div className="flex gap-2">
+          <div className="mt-2 grid grid-cols-3 gap-1.5">
+            <button
+              data-role="find-in-quark"
+              className="truncate rounded-lg px-1.5 py-1.5 text-[11.5px]"
+              style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
+              onClick={props.onFindInQuark}
+              title="在我的网盘中找此片"
+            >网盘中找</button>
             <button
               data-role="ask-paste"
-              className="min-w-0 flex-1 rounded-lg px-3 py-2 text-[12.5px] font-medium"
+              className="truncate rounded-lg px-1.5 py-1.5 text-[11.5px]"
               style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
               onClick={props.onAskPaste}
-            >
-              粘贴链接开播
-            </button>
+              title="粘贴夸克分享链接开播"
+            >粘贴开播</button>
             <button
               data-role="detail-fav"
               data-favorited={props.favorited}
-              className="shrink-0 rounded-lg px-3 py-2 text-[12.5px] font-medium"
+              className="truncate rounded-lg px-1.5 py-1.5 text-[11.5px]"
               style={{
                 background: props.favorited ? 'color-mix(in srgb, #f43f5e 12%, transparent)' : 'var(--surface-2)',
                 color: props.favorited ? '#e11d48' : 'var(--ink)',
               }}
               onClick={props.onToggleFav}
-            >
-              {props.favorited ? '已收藏' : '收藏'}
-            </button>
+            >{props.favorited ? '已收藏' : '收藏'}</button>
           </div>
         </div>
 
-        {/* v3.1.0：抽屉内嵌搜盘结果（展开后常驻在动作区下方） */}
+        {/*
+          抽屉内嵌搜盘结果（v3.1.1：把下方整块空间留给列表）。
+          可滚动区域占满剩余高度，默认能露出 5~6 条；顶部给「看全部 N 条」。
+        */}
         {panOpened ? (
           <div
             data-role="drawer-pan-block"
-            className="shrink-0 border-t px-3 pb-3 pt-2"
-            style={{ borderColor: 'var(--line)', maxHeight: '46%', overflowY: 'auto' }}
+            className="flex min-h-0 flex-1 flex-col border-t px-3 pb-3 pt-2"
+            style={{ borderColor: 'var(--line)' }}
           >
-            <div className="mb-1.5 flex items-center gap-2">
+            <div className="mb-1.5 flex shrink-0 flex-wrap items-center gap-1.5">
               <span className="text-[11.5px]" style={{ color: 'var(--ink-soft)' }}>
-                {props.pan.result ? `找到 ${props.pan.result.items.length} 条可播资源` : '搜夸克片源'}
+                {props.pan.result
+                  ? `${props.pan.result.items.length} 条可播资源`
+                  : props.pan.loading ? '正在搜索…' : '搜夸克片源'}
               </span>
+              {props.pan.cleanKw ? (
+                <span className="truncate text-[10.5px]" style={{ color: 'var(--ink-mute)' }} title={`检索词：${props.pan.cleanKw}`}>
+                  · {props.pan.cleanKw}
+                </span>
+              ) : null}
               <div className="flex-1" />
+              {props.pan.result && props.pan.result.items.length > 0 && props.pan.onSeeAll ? (
+                <button
+                  data-role="drawer-pan-see-all"
+                  className="rounded px-1.5 py-0.5 text-[11px]"
+                  style={{ color: 'var(--accent)' }}
+                  onClick={props.pan.onSeeAll}
+                >看全部 {props.pan.result.items.length} 条 ›</button>
+              ) : null}
               <button
                 className="rounded px-1.5 py-0.5 text-[11px]"
                 style={{ color: 'var(--ink-mute)' }}
                 onClick={() => setPanOpened(false)}
               >收起</button>
             </div>
-            <PanResultList
-              result={props.pan.result}
-              loading={props.pan.loading}
-              error={props.pan.error}
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <PanResultList
+                result={props.pan.result}
+                loading={props.pan.loading}
+                error={props.pan.error}
               onPlay={props.pan.onPlay}
               onToast={() => { /* 抽屉内不额外弹 Toast，主区域已有提示 */ }}
               deadIds={props.pan.deadIds}
               compact
               onRetry={props.pan.onSearch}
             />
+            </div>
           </div>
         ) : null}
       </aside>

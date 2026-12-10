@@ -26,8 +26,23 @@ export interface PlayerStageProps {
    * 与 `onBack` 是同一条闭环：停播 → 清缓存 → 硬藏 HUD → 回网盘目录浏览。
    */
   readonly onClose?: () => void;
-  /** 当前是本地视频（顶部按钮显示「返回」而不是「返回网盘」） */
+  /**
+   * 当前是本地视频（顶部按钮显示「返回」而不是「返回网盘」）。
+   *
+   * ⚠ **只在没有 `origin` 时才参与文案判定**（v3.1.1）：
+   * App 传的是 `episodes.length === 0`，而搜盘起播在解析完成前
+   * `episodes` 恒为空 —— 若让 `local` 抢先，从发现大厅点播会显示「返回」
+   * 而不是「返回发现」（真机验收抓到的实际表现）。
+   */
   readonly local?: boolean;
+  /**
+   * **进入播放前的来源页**（v3.1.1）。
+   *
+   * `discover` → 顶部按钮显示「← 返回发现」，点它 / 「× 关闭」/ Esc
+   * 都回发现大厅（保留搜索词与结果列表）；`library` → 「← 返回记录」。
+   * 不传或 `quark` 时沿用原来的「← 返回网盘」。
+   */
+  readonly origin?: 'quark' | 'discover' | 'library';
   /** 剧集/同目录影片（抽屉内容） */
   readonly episodes?: readonly ShareEpisode[];
   readonly epIndex?: number;
@@ -70,6 +85,17 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const ready = !!state?.ready;
   const episodes = props.episodes ?? [];
   const showRail = props.rightOpen && episodes.length > 1;
+  /**
+   * 顶部返回按钮的文案/提示：按来源页区分（v3.1.1）。
+   * 用户在发现大厅找到片子，点进去看，回来当然回发现大厅 —— 不是"网盘"。
+   */
+  const backLabel = props.origin === 'discover' ? '返回发现'
+    : props.origin === 'library' ? '返回记录'
+      : props.local ? '返回'
+        : '返回网盘';
+  const backTitle = props.origin === 'discover' ? '返回发现大厅（保留刚才的搜索与结果）'
+    : props.origin === 'library' ? '返回观看记录'
+      : '返回网盘（保留刚才浏览的位置）';
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -82,7 +108,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           borderBottom: '1px solid var(--line)',
         }}
       >
-        {/* 左：清晰的「← 返回网盘」按钮 + 加粗片名 */}
+        {/* 左：清晰的「← 返回网盘 / 返回发现 / 返回记录」按钮 + 加粗片名 */}
         <button
           className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors"
           style={{
@@ -92,14 +118,14 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           }}
           onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
           onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--bg)'; }}
-          title="返回网盘（保留刚才浏览的位置）"
+          title={backTitle}
           onClick={() => props.onBack?.()}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
             stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
             <path d="M15 6l-6 6 6 6" />
           </svg>
-          {props.local ? '返回' : '返回网盘'}
+          {backLabel}
         </button>
 
         <div

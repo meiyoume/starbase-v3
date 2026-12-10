@@ -98,7 +98,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     # 4K HDR 走 D3D11 flip model 时，画面进的是硬件覆盖层，GDI CopyFromScreen 拿到全黑，
     # 但用户眼睛看到的是正常画面。用 PrintWindow(PW_RENDERFULLCONTENT) 再取一份：
     #   两者都黑 → 真黑屏；PrintWindow 有像素 → 只是桌面抓不到，不能判产品失败。
-    $pwOk = $false; $pwNonBlack = 0; $pwMean = 0.0
+    # step 必须在 PrintWindow 循环之前定义：原来定义在下面，
+    # 导致 pw 分支里 py += null 永远不前进 -- 一旦 PrintWindow 成功就是死循环。
+    $step = [int]$r.step; if ($step -le 0) { $step = 4 }
+    $pwOk = $false; $pwNonBlack = 0; $pwMean = 0.0; $pwMax = 0
     if ($hitPid -ne 0 -and "$($r.pw)" -eq '1') {
       try {
         $hwin = [Px]::At($cx, $cy)
@@ -109,14 +112,19 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           $pwOk = [Px]::PrintWindow($hwin, $hdc, 2)
           $pg.ReleaseHdc($hdc)
           $pg.Dispose()
-          $n = 0; $s2 = 0.0; $t2 = 0
+          $n = 0; $s2 = 0.0; $t2 = 0; $mx2 = 0
           for ($py = 0; $py -lt $hh; $py += $step) {
             for ($px = 0; $px -lt $w; $px += $step) {
               $c = $pb.GetPixel($px, $py)
-              $s2 += (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B); $t2++
+              $lum2 = (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+              $s2 += $lum2; $t2++
+              if ($c.R -gt $mx2) { $mx2 = $c.R }
+              if ($c.G -gt $mx2) { $mx2 = $c.G }
+              if ($c.B -gt $mx2) { $mx2 = $c.B }
               if ($c.R -gt 8 -or $c.G -gt 8 -or $c.B -gt 8) { $n++ }
             }
           }
+          $pwMax = $mx2
           $pwNonBlack = if ($t2 -gt 0) { [math]::Round(100.0 * $n / $t2, 2) } else { 0 }
           $pwMean = if ($t2 -gt 0) { [math]::Round($s2 / $t2, 2) } else { 0 }
           if ("$($r.pwout)" -ne '') { $pb.Save($r.pwout, [System.Drawing.Imaging.ImageFormat]::Png) }
@@ -124,12 +132,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         }
       } catch { $pwOk = $false }
     }
-    $nonBlack = 0; $sum = 0.0; $total = 0
-    $step = [int]$r.step; if ($step -le 0) { $step = 4 }
+    $nonBlack = 0; $sum = 0.0; $total = 0; $maxc = 0
     for ($py = 0; $py -lt $hh; $py += $step) {
       for ($px = 0; $px -lt $w; $px += $step) {
         $c = $bmp.GetPixel($px, $py)
         $sum += (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B); $total++
+        if ($c.R -gt $maxc) { $maxc = $c.R }
+        if ($c.G -gt $maxc) { $maxc = $c.G }
+        if ($c.B -gt $maxc) { $maxc = $c.B }
         if ($c.R -gt 8 -or $c.G -gt 8 -or $c.B -gt 8) { $nonBlack++ }
       }
     }
@@ -147,10 +157,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       hitPidAfter = [Px]::PidAt($cx, $cy)
       nonBlackPct = [math]::Round(100.0 * $nonBlack / [math]::Max(1,$total), 2)
       avgLum = [math]::Round($sum / [math]::Max(1,$total), 2)
+      # 最大通道值：区分「纯黑窗口（0）」与「暗场画面（厂标/片头有像素）」的关键判据
+      maxChannel = $maxc
       # PrintWindow 交叉取证（只有请求时才做）：两者都黑才是真黑屏
       pwOk = $pwOk
       pwNonBlackPct = $pwNonBlack
       pwAvgLum = $pwMean
+      pwMaxChannel = $pwMax
     }
     [Console]::Out.WriteLine(($res | ConvertTo-Json -Compress))
   } catch {

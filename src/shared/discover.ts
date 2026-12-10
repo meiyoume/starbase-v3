@@ -149,3 +149,144 @@ export const PAN_BADGE_RULES = [
 /** 徽章标签联合类型（从规则表推导，避免维护两份字面量） */
 export type PanBadgeLabel = (typeof PAN_BADGE_RULES)[number]['label'];
 
+/* ============================================================
+   豆瓣标题 → 搜盘关键词（v3.1.1）
+   ============================================================ */
+
+/** 中日韩统一表意文字（含扩展 A 与兼容区） */
+const CJK_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+/**
+ * **结果排序**（v3.1.1：有效/高清/较新优先，失效沉底）。
+ *
+ * 排序键（依次比较）：
+ *  ① 已失效（点过且确认打不开）沉底；
+ *  ② 清晰度档位：原盘 > 4K > 蓝光 > 1080P > 720P > 无标注；
+ *  ③ 发布时间倒序；
+ *  ④ 源顺序（稳定排序）。
+ *
+ * 为什么必须显式排失效：公共源按发布时间倒序返回，同一批被取消的分享
+ * 经常连着排在最前面（真机实测「伟大的长征」前 5 条有 4 条死链）。
+ */
+export function sortPanResources(
+  items: readonly PanResource[],
+  deadIds: readonly string[] = [],
+): PanResource[] {
+  const idx = new Map<string, number>();
+  items.forEach((it, i) => idx.set(it.shareId, i));
+  const dead = new Set(deadIds);
+  const qualityRank = (it: PanResource): number => {
+    const b = it.badges;
+    if (b.includes('原盘')) return 5;
+    if (b.includes('4K')) return 4;
+    if (b.includes('蓝光')) return 3;
+    if (b.includes('1080P')) return 2;
+    if (b.includes('720P')) return 1;
+    return 0;
+  };
+  return [...items].sort((a, b) => {
+    const da = dead.has(a.shareId) ? 1 : 0;
+    const db = dead.has(b.shareId) ? 1 : 0;
+    if (da !== db) return da - db;
+    const qa = qualityRank(a);
+    const qb = qualityRank(b);
+    if (qa !== qb) return qb - qa;
+    const ta = Date.parse(a.publishedAt);
+    const tb = Date.parse(b.publishedAt);
+    const va = Number.isFinite(ta) ? ta : -Infinity;
+    const vb = Number.isFinite(tb) ? tb : -Infinity;
+    if (va !== vb) return vb - va;
+    return (idx.get(a.shareId) ?? 0) - (idx.get(b.shareId) ?? 0);
+  });
+}
+
+/**
+ * **这一条错误是否代表"分享真的失效了"**（v3.1.1，防误标「已失效」）。
+ *
+ * 主进程把两类情况都归进了 `BAD_INPUT`：
+ *   · 分享被取消/过期（`code=41012`「好友已取消了分享」/ `41031` / 裸 404）—— **真失效**；
+ *   · 分享还能打开但里面没有可播视频（纯文档/纯广告）—— **链接是活的**。
+ *
+ * 用户手测发现的误标就是这两类被混为一谈：视频明明起播了，
+ * 结果行却被打上「已失效」。所以「已失效」标签只认第一类。
+ *
+ * 判据与主进程 `looksLikeDeadShare` 完全一致（都看 detail/message 里的码）。
+ */
+export function isRealDeadShare(err: { code: string; message: string; detail?: string }): boolean {
+  if (err.code !== 'BAD_INPUT') return false;
+  const s = `${err.detail ?? ''} ${err.message}`;
+  /** 明确的失效业务码 */
+  if (/41012|41031/.test(s)) return true;
+  /** 裸 404（响应体没带业务码）：路径对但分享没了 */
+  if (/status=404|HTTP 404|返回 404/.test(s)) return true;
+  /** "分享里没有可播视频" → 链接活着，只是内容不是视频 */
+  return false;
+}
+
+/**
+ * 末尾年份括号：`(2026)` / `（2026）` / `[2026]` / `【2026】`。
+ * ⚠ 不带 `g` 旗标：带 g 的正则对象有 `lastIndex` 状态，
+ * 一旦将来有人拿它 `.test()` 就会在两次调用间抖动。
+ */
+const YEAR_TAIL_RE = /\s*[(（[【]\s*(?:19|20)\d{2}\s*[)）\]】]\s*$/;
+
+/**
+ * **把豆瓣标题清洗成适合搜盘的纯中文片名**（纯函数，主进程/渲染层共用）。
+ *
+ * 为什么必须有：豆瓣标题长这样 ——
+ *   `懦夫 Coward (2026)` / `黑球 La bola negra (2026)` /
+ *   `花样年华 In the Mood for Love (2000)` / `庆余年 第二季 (2024)`
+ * 直接拿去搜盘，公共源的关键词匹配会**整体命中失败**（真机实测：
+ * 「黑球 La bola negra (2026)」0 条，清洗成「黑球」后 5~30 条）。
+ *
+ * 清洗顺序（不可颠倒）：
+ *  ① 去零宽/方向控制字符（豆瓣偶有）；
+ *  ② 去末尾年份括号；
+ *  ③ 去「第X季」「Season N」「S1」这类季数后缀；
+ *  ④ 若有中文：从第一个中文字符开始，并切掉中文之后紧跟的外文尾巴
+ *     → `花样年华 In the Mood for Love` 得 `花样年华`；
+ *  ⑤ 收尾去掉首尾标点/连接号，压空白。
+ *
+ * ⚠ **纯英文片名原样返回**（`Oppenheimer` 保持不动）—— 不在这里猜"够不够短"，
+ * 由调用方（`searchKeywordCandidates`）决定补搜策略。
+ */
+export function cleanDoubanTitle(raw: string): string {
+  let s = String(raw || '');
+  s = s.replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '');
+  /** 年份括号可能连写两层（`某某 (2024) (2025)`），循环剥到没有为止 */
+  for (let i = 0; i < 3 && YEAR_TAIL_RE.test(s); i++) s = s.replace(YEAR_TAIL_RE, '');
+  s = s.replace(/\s*(?:第\s*[一二三四五六七八九十百\d]+\s*季|Season\s*\d+|S\d{1,2})\s*$/gi, '');
+  if (CJK_RE.test(s)) {
+    const first = s.search(CJK_RE);
+    if (first > 0) s = s.slice(first);
+    /** 中文 + 空格 + 外文尾巴 → 只留中文那段 */
+    const tail = s.match(/^(.*?[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])\s+[A-Za-z\u00C0-\u024F].*$/);
+    if (tail && tail[1]) s = tail[1];
+  }
+  s = s.replace(/^[\s:：·\-—–_]+/g, '').replace(/[\s:：·\-—–_]+$/g, '');
+  return s.replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * **一次搜索要用的关键词候选**（去重、保序）。
+ *
+ * 第 1 个是"最可能有结果"的清洗名，后面是补搜用的原英文名/完整标题。
+ * 调用方约定：**先用第 1 个搜，结果 < 3 条时才依次追加后面的候选**，
+ * 合并去重 —— 既提高命中率又不多烧上游配额（公共源实测约 12 秒 1 次）。
+ */
+export function searchKeywordCandidates(rawTitle: string): string[] {
+  const raw = String(rawTitle || '').trim();
+  const out: string[] = [];
+  const push = (v: string): void => {
+    const t = v.trim();
+    if (!t || t.length > 60) return;
+    if (out.some((x) => x.toLowerCase() === t.toLowerCase())) return;
+    out.push(t);
+  };
+  push(cleanDoubanTitle(raw));
+  /** 补搜候选：不带年份括号的完整标题（保留英文副标题） */
+  push(raw.replace(/\s*[(（[【]\s*(?:19|20)\d{2}\s*[)）\]】]\s*$/g, '').trim());
+  push(raw);
+  return out;
+}
+
+
