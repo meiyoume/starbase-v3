@@ -1,6 +1,7 @@
 import type { JSX } from 'react';
+import { useEffect, useState } from 'react';
 import type { PlaybackState } from '../../shared/types';
-import type { LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
+import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
 import { useOptimisticBool } from './use-optimistic';
@@ -110,6 +111,101 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const backTitle = props.origin === 'discover' ? '返回发现大厅（保留刚才的搜索与结果）'
     : props.origin === 'library' ? '返回观看记录'
       : '返回网盘（保留刚才浏览的位置）';
+
+  /* ============================================================
+     v3.3.0：画质档位（真能切、看得见、有反馈）
+     ============================================================ */
+
+  /**
+   * 夸克画质档位 + 当前档。
+   *
+   * **轮询 + 事件双通道**：
+   *  · `quark:playMeta` 轮询 2.5s —— 覆盖"起播时只有原画、转码档后到"的场景
+   *    （后台 `file/v2/play` 补拉完成后列表会从 1 项变成 N 项）；
+   *  · `evt:quarkQuality` 事件 —— 到货那一刻立刻刷新，不等下一次轮询。
+   */
+  const [qc, setQc] = useState<{
+    qualities: readonly { id: string; label: string }[];
+    selected: string;
+  }>({ qualities: [], selected: 'original' });
+  useEffect(() => {
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      try {
+        const m = await bridge().invoke('quark:playMeta');
+        if (!alive || !m) return;
+        setQc({ qualities: m.qualities, selected: m.selectedQuality });
+      } catch { /* 没在播夸克 */ }
+    };
+    void tick();
+    const t = window.setInterval(() => { void tick(); }, 2500);
+    const off = bridge().on('evt:quarkQuality', (u) => {
+      if (!alive) return;
+      setQc({ qualities: u.qualities, selected: u.selectedQuality });
+    });
+    return () => { alive = false; window.clearInterval(t); try { off(); } catch { /* */ } };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** 当前档的中文名（原画就显示「原画」） */
+  const curQualityLabel = (() => {
+    if (!qc.qualities.length) return localQualityLabel(state);
+    const hit = qc.qualities.find((q) => q.id === qc.selected);
+    if (!hit) return '原画';
+    /** 「原画（会员直链）」太长，底栏只留「原画」 */
+    return hit.label.replace(/（.*?）/g, '');
+  })();
+
+  /**
+   * **挑一个"流畅档"**：优先 1080P → 720P → 最低的一档。
+   *
+   * 为什么不选 480P：1080P/720P 在这个场景（4K 原盘卡顿）已经是
+   * "能流畅播 + 还看得清"的平衡点；再低用户会立刻觉得糊。
+   * 若已经在流畅档，则返回 null —— 按钮文案变成「切回原画」。
+   */
+  const smoothTarget = (() => {
+    const others = qc.qualities.filter((q) => q.id !== 'original');
+    if (!others.length) return null;
+    const find = (re: RegExp): { id: string; label: string } | undefined =>
+      others.find((q) => re.test(q.label));
+    return find(/1080|超清/) ?? find(/720|高清/) ?? others[others.length - 1] ?? null;
+  })();
+  /** 当前是否已在某个转码档（是 → 按钮变成「切回原画」） */
+  const onTranscode = qc.selected !== 'original' && qc.qualities.length > 1;
+
+  const [switching, setSwitching] = useState('');
+  /**
+   * **中央瞬态「播放/暂停」图标**（v3.3.0）。
+   *
+   * 状态真正翻转就浮一次（320ms 后开始淡出、520ms 移除），
+   * 每次点击画面 / 按空格 / 点底栏按钮都会有反馈。
+   */
+  const [pauseFlash, setPauseFlash] = useState<{ paused: boolean; on: boolean } | null>(null);
+  useEffect(() => {
+    const paused = !!state?.paused;
+    setPauseFlash({ paused, on: true });
+    const t1 = window.setTimeout(() => setPauseFlash((f) => (f ? { ...f, on: false } : f)), 320);
+    const t2 = window.setTimeout(() => setPauseFlash(null), 520);
+    return () => { window.clearTimeout(t1); window.clearTimeout(t2); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state?.paused]);
+
+  const switchQuality = async (id: string, label: string): Promise<void> => {
+    if (switching) return;
+    setSwitching(label);
+    props.onToast(`正在切换至 ${label}…`);
+    try {
+      const r = await bridge().invoke('quark:setQuality', id);
+      if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
+      setQc((old) => ({ ...old, selected: r.data.quality }));
+      props.onToast(`已切换至 ${label}（从 ${fmt(r.data.positionSec)} 继续）`);
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSwitching('');
+    }
+  };
+
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -258,11 +354,39 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                 </div>
               </div>
             ) : null}
+
+            {/*
+              **中央瞬态「播放/暂停」图标**（v3.3.0）。
+              每次状态真正翻转就浮一次，450ms 自动淡出，`pointerEvents:none` 不拦点击。
+              ⚠ 它画在舞台里、mpv 之下 —— 窗口态 mpv 会盖住它。这是刻意的：
+              窗口态点画面走 mpv 自己的 `MBTN_LEFT`，视觉反馈由底栏图标承担；
+              中央图标主要服务"全屏 HUD"那一路（HUD 里另有一份）。
+              这里保留是为了加载态与内嵌态也能有反馈。
+            */}
+            {pauseFlash ? (
+              <div
+                data-role="stage-pause-flash"
+                className="pointer-events-none absolute inset-0 grid place-items-center"
+              >
+                <div
+                  className="grid place-items-center rounded-full"
+                  style={{
+                    width: 84, height: 84,
+                    background: 'rgba(12,14,18,.62)',
+                    border: '1px solid rgba(255,255,255,.16)',
+                    boxShadow: '0 10px 40px rgba(0,0,0,.45)',
+                    color: '#fff', fontSize: 34, lineHeight: 1,
+                    opacity: pauseFlash.on ? 1 : 0,
+                    transform: pauseFlash.on ? 'scale(1)' : 'scale(.86)',
+                    transition: 'opacity .18s ease, transform .18s ease',
+                  }}
+                >{pauseFlash.paused ? '❚❚' : '▶'}</div>
+              </div>
+            ) : null}
           </div>
         </div>
 
-        {/* 选集抽屉：与直播右栏同一套材质 */}
-        {showRail ? (
+        {/* 选集抽屉：与直播右栏同一套材质 */}        {showRail ? (
           <aside
             className="app-chrome flex w-[260px] shrink-0 flex-col"
             style={{ borderLeft: '1px solid var(--line)', background: 'var(--surface)' }}
@@ -320,7 +444,11 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
         />
 
         <div className="flex items-center gap-1">
-          <button className="btn btn-ghost h-8 w-8 px-0" title="播放/暂停"
+          <button
+            className="btn btn-ghost h-8 px-0"
+            title="播放/暂停 (空格)"
+            data-role="play-pause-btn"
+            style={{ width: 36, minWidth: 36, minHeight: 32 }}
             onClick={() => {
               /** 0ms 翻转图标，IPC 在后台跑（不 await） */
               pausedUI.toggle();
@@ -377,24 +505,65 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           {/* HUD 菜单入口（走 HUD：mpv 是原生窗口，会盖住主窗口 HTML） */}
           <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="倍速"
             onClick={() => void openMenu('speed')}>{fmtSpeed(state?.speed ?? 1)}</button>
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="画质"
-            onClick={() => void openMenu('quality')}>画质</button>
           {/*
-            **4K 降档轻提示**（v3.2.0）。
-            4K REMUX / DV HDR 原盘码率可达 60~90 Mbps，网络跟不上时会持续缓冲。
-            这时在「画质」旁给一个轻量小徽章，一键切到转码流畅档。
-            判据：分辨率 ≥ 2500 宽（2K/4K）且已卡过（`stalled` 由外部传入）——
-            非卡不打扰（不主动劝用户降画质）。
+            **画质按钮**：直接显示当前档位名（v3.3.0）。
+            原来写死「画质」—— 用户根本不知道自己现在看的是哪一档。
+            只有 1 档时标「·单档」，点开菜单会明确说明"该影片暂无转码档"。
+          */}
+          <button
+            className="btn btn-ghost h-8 px-2 text-[11.5px]"
+            data-role="quality-btn"
+            data-selected={qc.selected}
+            title={qc.qualities.length > 1
+              ? `当前 ${curQualityLabel}（共 ${qc.qualities.length} 档）`
+              : '画质（该影片只有原画一档）'}
+            onClick={() => void openMenu('quality')}
+          >
+            {curQualityLabel}{qc.qualities.length <= 1 ? '·单档' : ''}
+          </button>
+          {/*
+            **「切流畅档」= 真的切一跳，不是打开菜单**（v3.3.0 核心修复）。
+            真机反馈："点不点都没区别"—— 旧实现只是 `openMenu('quality')`，
+            而菜单里只有「原画」一项，用户点了自然什么都没发生。
+            现在：直接调 `quark:setQuality` 切到 1080P/720P 转码档并续播。
+            没有转码档时按钮灰置，点击给出明确中文提示（绝不静默）。
           */}
           {bigBitrate ? (
             <button
               data-role="quality-suggest"
               className="btn h-8 rounded-lg px-2 text-[11px] font-medium"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--accent-line)' }}
-              title="当前是超高清原盘，卡顿时可一键切流畅档"
-              onClick={() => void openMenu('quality')}
-            >切流畅档</button>
+              style={{
+                background: 'var(--accent-soft)',
+                color: 'var(--accent)',
+                border: '1px solid var(--accent-line)',
+                opacity: switching ? 0.6 : 1,
+              }}
+              title={onTranscode
+                ? '切回原画（最高画质）'
+                : smoothTarget
+                  ? `切到 ${smoothTarget.label} 流畅档并续播`
+                  : '该影片暂无夸克转码流畅档'}
+              onClick={() => {
+                if (switching) return;
+                if (onTranscode) { void switchQuality('original', '原画'); return; }
+                if (!smoothTarget) {
+                  props.onToast('该影片暂无夸克转码流畅档，仅支持原画', 'error');
+                  return;
+                }
+                void switchQuality(smoothTarget.id, smoothTarget.label);
+              }}
+            >{switching ? '切换中…' : onTranscode ? '切回原画' : '切流畅档'}</button>
           ) : null}
+          {/*
+            **「增强」入口**（v3.3.0）：补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR。
+            弹窗画在 HUD 上（mpv 原生窗口会盖住这一层）。
+          */}
+          <button
+            className="btn btn-ghost h-8 px-2 text-[11.5px]"
+            data-role="enhance-btn"
+            title="画面增强（Windows 丝滑补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR）"
+            onClick={() => void openMenu('enhance')}
+          >增强</button>
           <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="音轨"
             onClick={() => void openMenu('audio')}>音轨</button>
           <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="字幕"
@@ -425,7 +594,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
 /* ---------------- 小工具 ---------------- */
 
-async function openMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void> {
+async function openMenu(kind: HudMenuKind): Promise<void> {
   await bridge().invoke('ui:openHudMenu', {
     kind, anchorDip: { left: 0, top: 0, width: 0, height: 0 } as never,
   });

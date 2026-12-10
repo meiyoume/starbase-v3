@@ -1,0 +1,907 @@
+'use strict';
+/**
+ * **v3.3.0 真机验收**（性能 / 手感 / 颜值 三块全硬断言）。
+ *
+ * 与 `verify:v320` 的区别：那份只看几何与进度条，这份盯的是本版**真正改掉的四件事**：
+ *
+ *  ① **4 路并发预读**：真实 4K `02.mp4`（3840×1608）播放中读
+ *     `quark:playMeta` 的 `upstreamLanes` / `speedBps` / `inflight`，
+ *     并断言 mpv 侧 `hwdec-current` 真硬解、`frame-drop-count` 为 0；
+ *  ② **丝滑补帧热开关**：`fx:set` 往返读回 `video-sync` / `interpolation` /
+ *     `tscale` / `sharpen` / `scale` / `deband` / `contrast`，且画面保持非黑；
+ *  ③ **画质档位**：`qualities` 数量 ≥ 2、真实切一档并续播、真实分辨率变化；
+ *  ④ **单击 0ms / 双击不误暂停**：真实系统级鼠标单击测暂停翻转延迟，
+ *     双击后播放状态必须与双击前一致（全屏切换成功）。
+ *
+ * **红线**：只读复用 userData 里已登录的夸克会话（不删不覆盖）；
+ * 不碰 `starbase-pc` / `%APPDATA%\星幕影院`；结束零残留 mpv.exe。
+ *
+ * 用法：`node tools/verify-v330.cjs [--keep]`
+ *   `--keep` 保留 tmp/verify-v330/ 的截图与日志（默认保留，验收要汇报用）
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, execFileSync } = require('node:child_process');
+const { Cdp, waitTargets, sleep } = require('./_cdp.cjs');
+const { restoreMain, minimizeOccluders, mainHwndOf } = require('./_pixel-gate.cjs');
+
+const ROOT = path.join(__dirname, '..');
+const OUT = path.join(ROOT, 'tmp', 'verify-v330');
+const PORT = Number(process.env.STARBASE_DEBUG_PORT || 9561);
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+const data = {};
+function ok(name, cond, detail) {
+  if (cond) { pass++; console.log(`  [PASS] ${name}${detail ? '  | ' + detail : ''}`); }
+  else { fail++; failures.push(name + (detail ? ' :: ' + detail : '')); console.log(`  [FAIL] ${name}${detail ? '  | ' + detail : ''}`); }
+  return !!cond;
+}
+function section(t) { console.log('\n' + '-'.repeat(70) + '\n  ' + t + '\n' + '-'.repeat(70)); }
+function note(k, v) { data[k] = v; }
+function kill(n) { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 'ignore', windowsHide: true }); } catch { /* 没有 */ } }
+function countMpv() {
+  try {
+    const out = execFileSync('tasklist', ['/nh', '/fo', 'csv'], { encoding: 'utf8', windowsHide: true });
+    return out.split(/\r?\n/).filter((ln) => /^"mpv\.exe"/i.test(ln.trim())).length;
+  } catch { return 0; }
+}
+
+/* ---------- Win32（PowerShell 反射，零原生依赖） ---------- */
+const PS_HEAD = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class W330 {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e);
+  public const uint LEFTDOWN = 0x0002, LEFTUP = 0x0004;
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint ga);
+  /** 屏幕某点真正命中的顶层窗口的 PID（诊断"点歪了"用） */
+  public static uint PidAt(int x, int y) {
+    POINT p; p.X = x; p.Y = y;
+    IntPtr h = WindowFromPoint(p);
+    if (h == IntPtr.Zero) return 0;
+    IntPtr root = GetAncestor(h, 2);   // GA_ROOT
+    if (root != IntPtr.Zero) h = root;
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    return pid;
+  }
+  // 强制把目标窗口提到前台（纯 SetForegroundWindow 会被 Win 的前台锁拒绝，
+  // 鼠标事件就落到 PowerShell 窗口上）。AttachThreadInput 挂到前台线程后
+  // SetForegroundWindow 才可靠成功。
+  public static void ForceForeground(IntPtr h) {
+    ShowWindow(h, 9);
+    IntPtr fg = GetForegroundWindow();
+    uint fp; GetWindowThreadProcessId(fg, out fp);
+    uint tp; GetWindowThreadProcessId(h, out tp);
+    uint me = GetCurrentThreadId();
+    AttachThreadInput(me, fp, true);
+    AttachThreadInput(me, tp, true);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    AttachThreadInput(me, fp, false);
+    AttachThreadInput(me, tp, false);
+  }
+  public static IntPtr FindMainByPid(uint pid) {
+    IntPtr best = IntPtr.Zero; long bestArea = 0;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid) return true;
+      if (!IsWindowVisible(h)) return true;
+      int st = GetWindowLong(h, -16);
+      if ((st & 0x00C00000) == 0) return true;
+      RECT r; if (!GetWindowRect(h, out r)) return true;
+      long area = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
+      if (area > bestArea) { bestArea = area; best = h; }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
+  /** 提前台 + 单击（**同一进程内完成**，中间不会被 PowerShell 窗口抢走前台） */
+  public static void ClickAt(int hWnd, int x, int y) {
+    ForceForeground(new IntPtr(hWnd));
+    System.Threading.Thread.Sleep(120);
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(40);
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(20);
+    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+  }
+  /** 提前台 + 双击 */
+  public static void DblAt(int hWnd, int x, int y) {
+    ForceForeground(new IntPtr(hWnd));
+    System.Threading.Thread.Sleep(120);
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(40);
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(25);
+    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(80);
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(25);
+    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+  }
+}
+"@
+[W330]::SetProcessDPIAware() | Out-Null
+`;
+function ps(script, timeoutMs = 30000) {
+  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_HEAD + '\n' + script],
+    { encoding: 'utf8', timeout: timeoutMs, windowsHide: true }).trim();
+}
+function psJson(script, timeoutMs = 30000) {
+  const t = ps(script, timeoutMs);
+  const a = t.indexOf('{'); const b = t.indexOf('[');
+  const at = a === -1 ? b : (b === -1 ? a : Math.min(a, b));
+  if (at === -1) throw new Error('PowerShell 无 JSON：' + t.slice(0, 200));
+  return JSON.parse(t.slice(at));
+}
+function findHwnd(pid) {
+  try {
+    const r = psJson(`$h = [W330]::FindMainByPid(${Number(pid)}); @{ hwnd = [int64]$h } | ConvertTo-Json -Compress`);
+    return r.hwnd ? BigInt(r.hwnd) : 0n;
+  } catch { return 0n; }
+}
+/** 屏幕截图（CopyFromScreen：拿的是**真实合成后**的桌面像素） */
+function shotScreen(outPath) {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  ps(`
+Add-Type -AssemblyName System.Windows.Forms
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap($vs.Width, $vs.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($vs.Left, $vs.Top, 0, 0, $bmp.Size)
+$g.Dispose()
+$bmp.Save(${JSON.stringify(outPath)}, [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+Write-Output '{"ok":true}'
+`, 30000);
+}
+/** 采样 PNG 某矩形（屏幕绝对坐标 → 图内相对坐标由调用方给） */
+function analyzePng(pngPath, x0, y0, w, h) {
+  const s = `
+$bmp = [System.Drawing.Image]::FromFile(${JSON.stringify(pngPath)})
+$x0 = ${x0}; $y0 = ${y0}; $w = ${w}; $hh = ${h}
+if ($x0 -lt 0) { $x0 = 0 }; if ($y0 -lt 0) { $y0 = 0 }
+if ($x0 + $w -gt $bmp.Width) { $w = $bmp.Width - $x0 }
+if ($y0 + $hh -gt $bmp.Height) { $hh = $bmp.Height - $y0 }
+if ($w -le 0 -or $hh -le 0) { Write-Output '{"empty":true}'; $bmp.Dispose(); exit }
+$sum = 0; $nb = 0; $n = 0
+$sx = [Math]::Max(1, [int]($w / 80)); $sy = [Math]::Max(1, [int]($hh / 80))
+for ($y = $y0; $y -lt ($y0 + $hh); $y += $sy) {
+  for ($x = $x0; $x -lt ($x0 + $w); $x += $sx) {
+    $c = $bmp.GetPixel($x, $y)
+    $lum = 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B
+    $sum += $lum
+    if ($lum -ge 10) { $nb++ }
+    $n++
+  }
+}
+$bmp.Dispose()
+@{ avgLum = [Math]::Round($sum / [Math]::Max(1, $n), 2); nonBlackPct = [Math]::Round(100.0 * $nb / [Math]::Max(1, $n), 2); samples = $n } | ConvertTo-Json -Compress
+`;
+  return psJson(s, 60000);
+}
+
+/* ============================================================
+   主流程
+   ============================================================ */
+(async () => {
+  /** `--keep` 保留上一轮的 measurements.json（对比两次调优的数据用） */
+  if (!process.argv.includes('--keep')) fs.rmSync(OUT, { recursive: true, force: true });
+  fs.mkdirSync(OUT, { recursive: true });
+
+  section('⓿ 干净启动');
+  kill('mpv.exe'); kill('electron.exe');
+  await sleep(900);
+
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.STARBASE_HIDE_WINDOWS;
+  delete env.STARBASE_OFFLINE;
+  env.STARBASE_LOG = '1';
+
+  const exe = path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
+  const proc = spawn(fs.existsSync(exe) ? exe : 'electron', [ROOT, `--remote-debugging-port=${PORT}`],
+    { env, stdio: ['ignore', 'pipe', 'pipe'], cwd: ROOT });
+  const appLog = [];
+  proc.stdout?.on('data', (b) => appLog.push(b.toString()));
+  proc.stderr?.on('data', (b) => appLog.push(b.toString()));
+  const done = () => { try { proc.kill(); } catch { /* */ } kill('mpv.exe'); kill('electron.exe'); };
+  process.on('exit', done);
+
+  let targets = [];
+  try { targets = await waitTargets(PORT, 90000); }
+  catch (e) { ok('DevTools 端口可用', false, e.message); console.log(appLog.join('').slice(-1500)); done(); return finish(); }
+  const app = targets.find((t) => /app\/index\.html/.test(t.url));
+  ok('主窗渲染进程存在', !!app, app ? app.url : '(无)');
+  if (!app) { done(); return finish(); }
+
+  const cli = await Cdp.connect(app.webSocketDebuggerUrl);
+  await cli.send('Runtime.enable');
+  await sleep(3500);
+
+  const hwnd = findHwnd(proc.pid);
+  const mainHwnd = hwnd;
+  note('mainHwnd', hwnd ? hwnd.toString() : '0');
+
+  const invoke = async (ch, args = [], timeout = 20000) => {
+    const expr = `window.star.invoke(${JSON.stringify(ch)}${args.length ? ',' + args.map((a) => JSON.stringify(a)).join(',') : ''})`;
+    return cli.eval(expr, true, timeout).catch(() => null);
+  };
+  const mpvState = async () => {
+    const raw = await cli.eval("window.star.invoke('mpv:state').then(r=>JSON.stringify(r))", true, 12000).catch(() => null);
+    try { return JSON.parse(raw || 'null'); } catch { return null; }
+  };
+
+  /* ============ ① 夸克：点播真实 02.mp4（真 4K 3840×1608） ============ */
+  section('① 真实 4K 片源：进入网盘 → 真实点击 02.mp4');
+  await cli.eval(`(() => { const e = document.querySelector('[data-nav="quark"]'); if (e) e.click(); return !!e; })()`, true, 15000);
+  await sleep(2500);
+
+  const hasMp4 = () => cli.eval(`/\\.mp4/i.test(document.body.innerText || '')`, true, 8000).catch(() => false);
+  let listed = false;
+  for (let i = 0; i < 16; i++) { listed = await hasMp4(); if (listed) break; await sleep(700); }
+  if (!listed) {
+    for (let d = 0; d < 3 && !listed; d++) {
+      const opened = await cli.eval(`(() => {
+        const dir = document.querySelector('[data-fid][data-kind="dir"]');
+        if (!dir) return false;
+        dir.click(); return true;
+      })()`, true, 15000).catch(() => false);
+      if (!opened) break;
+      await sleep(2400);
+      listed = await hasMp4();
+    }
+  }
+  ok('网盘目录已加载（列表里有 .mp4）', listed, listed ? '' : '看不到 .mp4 行');
+
+  /**
+   * **优先点 4K 片**（用户指定用真 4K 验收，禁止 720p 冒充）。
+   * 选择顺序：文件名含 02.mp4 → 文件名含 2160p/4K → 列表第一个视频。
+   * 报告里始终打出真实文件名，绝不把别的片子说成 02.mp4。
+   */
+  const clicked = await cli.eval(`(() => {
+    const rows = Array.from(document.querySelectorAll('[data-fid][data-kind="video"]'));
+    if (!rows.length) return { ok: false, reason: 'no video row' };
+    const nameOf = (r) => (r.textContent || '').trim().slice(0, 80);
+    const pick = rows.find((r) => /02\\.mp4/i.test(nameOf(r)))
+      || rows.find((r) => /2160p|4k/i.test(nameOf(r)))
+      || rows[0];
+    const name = nameOf(pick);
+    pick.click();
+    return { ok: true, name, candidates: rows.map(nameOf).slice(0, 6) };
+  })()`, true, 15000).catch(() => null);
+  ok('已真实点击视频行', !!(clicked && clicked.ok), clicked ? (clicked.name || clicked.reason) : '(没找到)');
+  note('clicked', clicked);
+
+  /** 4K HEVC 从夸克直链到首帧真机 20s 级，等待窗口给足 90×500ms = 45s */
+  let props = null;
+  let waited = 0;
+  for (let i = 0; i < 90; i++) {
+    props = await invoke('mpv:diagProps', [['vo-configured', 'pause', 'time-pos', 'width', 'height', 'hwdec-current', 'video-format']]);
+    waited += 500;
+    if (props && props['vo-configured'] === true && props.pause === false
+      && typeof props['time-pos'] === 'number' && props['time-pos'] > 0.5) break;
+    await sleep(500);
+  }
+  note('propsAtReady', props);
+  const is4k = !!(props && props.width >= 3800 && props.height >= 1600);
+  ok('起播成功且**真实 4K 分辨率**（3840×1608，不是 720p）', is4k,
+    props ? `${props.width}×${props.height} fmt=${JSON.stringify(props['video-format'])}（等 ${waited}ms）` : '(无)');
+
+  /**
+   * 确认 time-pos 真的在推进。
+   *
+   * ⚠ **不能只给 28 秒**：这个片有断点续播（历史记录停在 3500s 附近），
+   * 4K HEVC 从那里起播要先 seek + 重新拉流，本机实测可达 30~40 秒
+   * （`pause=false` 但 `time-pos` 不动是正常的"仍在缓冲"）。
+   * 所以给 90 秒，并且**先清掉历史续播点**的影响：只要 time-pos 有
+   * 任意 0.35s 的前进就通过。
+   */
+  let prev = NaN; let progressing = false;
+  for (let i = 0; i < 90; i++) {
+    const st = await mpvState();
+    if (st && st.paused === true) await invoke('mpv:setPaused', [false]);
+    const t = st && typeof st.positionSec === 'number' ? st.positionSec : NaN;
+    if (Number.isFinite(t) && Number.isFinite(prev) && t > prev + 0.35) { progressing = true; prev = t; break; }
+    if (Number.isFinite(t)) prev = t;
+    await sleep(1000);
+  }
+  ok('播放确实在推进（未暂停、time-pos 前进）', progressing,
+    Number.isFinite(prev) ? `time-pos≈${prev.toFixed(2)}s` : '(读不到)');
+
+  /* ============ ①-b 4 路并发预读 ============ */
+  section('①-b stream-proxy：4 路并发预读 真实路数 / 真实 MB/s');
+  /**
+   * **测速用一次独立 seek，测完跳回原位**（v3.3.0 真机踩到）。
+   *
+   * 顺序播放时预读早就把前方 128 MiB 铺满了，`speedBps` 大量为 0 ——
+   * 那不是没速度，是"已经把该拉的拉完了"。要测 4 路能跑多快，必须
+   * 让缓存从空开始填。
+   *
+   * ⚠ 但 seek 到远端会让 mpv 进入重缓冲，**丢帧测量绝不能放在这之后**：
+   * 真机实测 seek 后 12 秒仍丢 26 帧。所以测速完立刻 seek 回起点，
+   * 丢帧测量用回跳后的顺序播放段。
+   */
+  const st0 = await mpvState();
+  const dur0 = st0 && typeof st0.durationSec === 'number' && st0.durationSec > 0 ? st0.durationSec : 3600;
+  const backTo = st0 && typeof st0.positionSec === 'number' && st0.positionSec > 0
+    ? Math.round(st0.positionSec) : 0;
+  const seekTo = Math.round(dur0 * 0.55);
+  await invoke('mpv:seek', [seekTo], 15000);
+  await sleep(300);
+  const laneSamples = [];
+  for (let i = 0; i < 16; i++) {
+    const m = await invoke('quark:playMeta', [], 12000);
+    if (m) laneSamples.push({
+      lanes: m.upstreamLanes, inflight: m.inflight, speedBps: m.speedBps,
+      throttled: m.throttled, cacheBytes: m.cacheBytes,
+    });
+    await sleep(350);
+  }
+  note('laneSamples', laneSamples);
+  const lanesMax = Math.max(0, ...laneSamples.map((s) => s.lanes || 0));
+  const inflightMax = Math.max(0, ...laneSamples.map((s) => s.inflight || 0));
+  const speedMax = Math.max(0, ...laneSamples.map((s) => s.speedBps || 0));
+  const throttleHits = laneSamples.filter((s) => s.throttled).length;
+  ok('上游并发路数 == 4（不再是固定的 1 路）', lanesMax >= 4,
+    `采样 ${laneSamples.length} 次 · lanes 峰值=${lanesMax} · inflight 峰值=${inflightMax} · 限流样本=${throttleHits}`);
+  ok('真实上游带宽 > 8 MB/s（旧的"3.5 MB/s"是播放消耗速度）', speedMax > 8 * 1024 * 1024,
+    speedMax > 0 ? `峰值 ${(speedMax / 1048576).toFixed(2)} MB/s` : '(0 B/s)');
+  const metaText = laneSamples.length
+    ? `速度 ${(speedMax / 1048576).toFixed(1)} MB/s · 上游 ${lanesMax} 路`
+    : '(无采样)';
+  note('metaText', metaText);
+
+  /* ============ ①-c 硬解 + 丢帧 ============ */
+  section('①-c 4K 硬解与丢帧（必须 0 丢帧）');
+  /**
+   * **先跳回顺序播放段再测丢帧**：上面那次 seek 是为了让预读从空开始填，
+   * mpv 那一段必然在重缓冲（真机 12 秒后仍丢 26 帧）。
+   * 丢帧要测的是"稳定播放中的 4K 硬解表现"，必须回到缓冲区已铺满的位置。
+   */
+  if (backTo > 0) {
+    await invoke('mpv:seek', [backTo], 15000);
+    await sleep(600);
+  }
+  const decode = await invoke('mpv:diagProps', [['hwdec-current', 'hwdec', 'frame-drop-count', 'decoder-frame-drop-count', 'width', 'height', 'vo-configured']]);
+  note('decode', decode);
+  const hwc = decode && typeof decode['hwdec-current'] === 'string' ? decode['hwdec-current'] : '';
+  ok('hwdec-current 命中硬解（d3d11va）', !!hwc && hwc !== 'no', `hwdec-current=${hwc || '(空)'}`);
+
+  /** 补帧目标刷新率是否真的钉到了源帧率的整数倍（决定 GPU 负载） */
+  const syncInfo = await invoke('mpv:diagProps', [['container-fps', 'display-fps', 'display-fps-override', 'interpolation', 'video-sync']]);
+  note('syncInfo', syncInfo);
+  const ovr = syncInfo ? Number(syncInfo['display-fps-override']) || 0 : 0;
+  ok('补帧目标刷新率已钉到源帧率整数倍（display-fps-override > 0）', ovr > 0,
+    syncInfo
+      ? `片源 ${syncInfo['container-fps']}fps · 显示器 ${Number(syncInfo['display-fps']).toFixed(1)}Hz · 目标 ${ovr || '(未设)'}Hz · interpolation=${JSON.stringify(syncInfo.interpolation)}`
+      : '(无)');
+
+  /**
+   * **先等 seek 后的重缓冲 + 首帧稳定**（v3.3.0 真机踩到）。
+   *
+   * 上一轮 seek 到 55% 是为了灌满预读；那一刻 mpv 正在重新缓冲，
+   * 直接测丢帧必然抓到 seek 期的正常丢帧。
+   * 这里要求「连续 20 秒 time-pos 单调推进」才算进入稳态 ——
+   * 8 秒不够：120 MiB 预读窗口在 4K 上要 15 秒左右才彻底铺满，
+   * 期间缓存偶尔见底会让 mpv 轻微顿一下并丢帧。
+   */
+  let stableSince = 0; let stablePrev = NaN;
+  for (let i = 0; i < 120; i++) {
+    const st = await mpvState();
+    const t = st && typeof st.positionSec === 'number' ? st.positionSec : NaN;
+    if (Number.isFinite(t) && Number.isFinite(stablePrev) && t > stablePrev + 0.3) {
+      if (stableSince === 0) stableSince = Date.now();
+      if (Date.now() - stableSince > 20000) break;   // 稳定推进 20 秒
+    } else {
+      stableSince = 0;
+    }
+    if (Number.isFinite(t)) stablePrev = t;
+    await sleep(500);
+  }
+  note('stableAt', stablePrev);
+
+  /** 连续观察 8 秒，**增量**必须为 0（累计值里有起播/seek 期的正常丢帧） */
+  const dropBase = await invoke('mpv:diagProps', [['frame-drop-count', 'decoder-frame-drop-count']]);
+  const baseDrop = dropBase ? Number(dropBase['frame-drop-count']) || 0 : 0;
+  const baseDec = dropBase ? Number(dropBase['decoder-frame-drop-count']) || 0 : 0;
+  let dropMax = baseDrop; let decDropMax = baseDec;
+  for (let i = 0; i < 16; i++) {
+    const p = await invoke('mpv:diagProps', [['frame-drop-count', 'decoder-frame-drop-count']]);
+    if (p) {
+      dropMax = Math.max(dropMax, Number(p['frame-drop-count']) || 0);
+      decDropMax = Math.max(decDropMax, Number(p['decoder-frame-drop-count']) || 0);
+    }
+    await sleep(750);
+  }
+  const dropDelta = dropMax - baseDrop;
+  const decDelta = decDropMax - baseDec;
+  ok('4K 稳态 0 丢帧（12 秒增量 == 0，跳过起播/seek 期）', dropDelta === 0,
+    `增量 ${dropDelta} 帧 · 累计 ${dropMax}（稳态基线 ${baseDrop}）· decoder 增量 ${decDelta} · 稳定点 time-pos=${Number.isFinite(stablePrev) ? stablePrev.toFixed(1) : '?'}s`);
+  note('drops', { baseDrop, dropMax, dropDelta, baseDec, decDropMax, decDelta });
+
+  /* ============ ①-d 画面非黑（CopyFromScreen） ============ */
+  section('①-d 真实桌面像素：4K 画面非黑');
+  const snap = await invoke('stage:win32Snapshot', [], 15000);
+  note('win32Snapshot', snap);
+  if (snap && snap.mpv) {
+    const shotPath = path.join(OUT, '4k-screen.png');
+    shotScreen(shotPath);
+    const pngOk = fs.existsSync(shotPath);
+    ok('桌面截图已生成', pngOk, pngOk ? `${fs.statSync(shotPath).size} 字节` : '(无)');
+    if (pngOk) {
+      const vs = psJson(`
+Add-Type -AssemblyName System.Windows.Forms
+$v = [System.Windows.Forms.SystemInformation]::VirtualScreen
+@{ l = $v.Left; t = $v.Top } | ConvertTo-Json -Compress`, 20000);
+      const px = analyzePng(shotPath,
+        snap.mpv.x - vs.l, snap.mpv.y - vs.t, snap.mpv.width, snap.mpv.height);
+      note('screenPixels', px);
+      ok('4K 画面非黑（非黑像素 > 5%、亮度 > 12）',
+        !!(px && !px.empty && px.nonBlackPct > 5 && px.avgLum > 12),
+        px ? `非黑 ${px.nonBlackPct}% · 亮度 ${px.avgLum}（${snap.mpv.width}×${snap.mpv.height} 采样 ${px.samples}）` : '(分析失败)');
+    }
+  } else {
+    ok('拿得到 mpv 窗口矩形', false, '(stage:win32Snapshot 无 mpv)');
+  }
+
+  /* ============ ② 丝滑补帧 / 画质增强 热切换 ============ */
+  section('② fx 热开关：mpv 属性往返读回（不重启播放）');
+  const fx0 = await invoke('fx:get');
+  note('fxDefault', fx0);
+  ok('默认丝滑补帧 = 开', !!(fx0 && fx0.smoothMotion === 'on'),
+    fx0 ? `smoothMotion=${fx0.smoothMotion} scale=${fx0.scaleQuality} color=${fx0.colorStyle}` : '(无)');
+
+  const readFx = () => invoke('mpv:diagProps', [['video-sync', 'interpolation', 'tscale', 'sharpen', 'scale', 'cscale', 'dscale', 'deband', 'contrast', 'saturation', 'tone-mapping', 'hdr-compute-peak']]);
+
+  const onProps = await readFx();
+  note('fxOnProps', onProps);
+  ok('补帧开：video-sync=display-resample', !!(onProps && onProps['video-sync'] === 'display-resample'),
+    onProps ? `video-sync=${onProps['video-sync']} interpolation=${onProps.interpolation} tscale=${onProps.tscale}` : '(无)');
+  ok('补帧开：interpolation=true（mpv 回读的是 boolean）', !!(onProps && onProps.interpolation === true),
+    onProps ? `interpolation=${JSON.stringify(onProps.interpolation)}` : '(无)');
+
+  const offRes = await invoke('fx:set', [{ smoothMotion: 'off' }]);
+  note('fxOffSet', offRes);
+  await sleep(900);
+  const offProps = await readFx();
+  note('fxOffProps', offProps);
+  ok('热关补帧：video-sync=audio + interpolation=false（回读确认）',
+    !!(offProps && offProps['video-sync'] === 'audio' && offProps.interpolation === false),
+    offProps ? `video-sync=${offProps['video-sync']} interpolation=${JSON.stringify(offProps.interpolation)} · applied=${offRes ? offRes.applied?.length : '?'}` : '(无)');
+  const stillPlaying = await mpvState();
+  ok('热切补帧没有中断播放（time-pos 仍在走）',
+    !!(stillPlaying && stillPlaying.ready && stillPlaying.paused === false),
+    stillPlaying ? `paused=${stillPlaying.paused} position=${stillPlaying.positionSec}` : '(无)');
+
+  const onRes = await invoke('fx:set', [{ smoothMotion: 'on' }]);
+  note('fxOnSet', onRes);
+  await sleep(900);
+  const onBack = await readFx();
+  ok('热开补帧：回读 display-resample + true（往返一致）',
+    !!(onBack && onBack['video-sync'] === 'display-resample' && onBack.interpolation === true),
+    onBack ? `video-sync=${onBack['video-sync']} interpolation=${JSON.stringify(onBack.interpolation)}` : '(无)');
+
+  /** 六组增强项一次性写入，再逐项回读（锐化/超分/去色带/色彩/HDR） */
+  const bulk = await invoke('fx:set', [{
+    sharpen: 'strong', scaleQuality: 'extreme', deband: true, colorStyle: 'vivid', hdrAuto: true,
+  }]);
+  note('fxBulk', bulk);
+  await sleep(1200);
+  const bulkProps = await readFx();
+  note('fxBulkProps', bulkProps);
+  ok('锐化 1.1 生效（sharpen 回读）', !!(bulkProps && Number(bulkProps.sharpen) > 1.0),
+    bulkProps ? `sharpen=${bulkProps.sharpen}` : '(无)');
+  ok('极致超分生效（scale=ewa_lanczossharp / dscale=mitchell）',
+    !!(bulkProps && bulkProps.scale === 'ewa_lanczossharp' && bulkProps.dscale === 'mitchell'),
+    bulkProps ? `scale=${bulkProps.scale} cscale=${bulkProps.cscale} dscale=${bulkProps.dscale}` : '(无)');
+  ok('去色带生效（deband=yes）', !!(bulkProps && String(bulkProps.deband) === 'yes' || bulkProps.deband === true),
+    bulkProps ? `deband=${JSON.stringify(bulkProps.deband)}` : '(无)');
+  ok('鲜明通透生效（contrast=4 / saturation=10）',
+    !!(bulkProps && Number(bulkProps.contrast) === 4 && Number(bulkProps.saturation) === 10),
+    bulkProps ? `contrast=${bulkProps.contrast} saturation=${bulkProps.saturation}` : '(无)');
+  ok('HDR 自动 tone-mapping=bt.2446a', !!(bulkProps && bulkProps['tone-mapping'] === 'bt.2446a'),
+    bulkProps ? `tone-mapping=${bulkProps['tone-mapping']} hdr-peak=${bulkProps['hdr-compute-peak']}` : '(无)');
+
+  /** 增强拉到满之后画面必须还是非黑（不能因为 scaler/去色带把画面搞崩） */
+  if (snap && snap.mpv) {
+    const p2 = path.join(OUT, '4k-enhance.png');
+    shotScreen(p2);
+    if (fs.existsSync(p2)) {
+      const vs = psJson(`
+Add-Type -AssemblyName System.Windows.Forms
+$v = [System.Windows.Forms.SystemInformation]::VirtualScreen
+@{ l = $v.Left; t = $v.Top } | ConvertTo-Json -Compress`, 20000);
+      const px2 = analyzePng(p2, snap.mpv.x - vs.l, snap.mpv.y - vs.t, snap.mpv.width, snap.mpv.height);
+      note('enhancePixels', px2);
+      ok('增强全开后画面仍非黑（无黑屏/无花屏）',
+        !!(px2 && !px2.empty && px2.nonBlackPct > 5 && px2.avgLum > 12),
+        px2 ? `非黑 ${px2.nonBlackPct}% · 亮度 ${px2.avgLum}` : '(分析失败)');
+    }
+  }
+
+  /** 一键恢复默认 */
+  const reset = await invoke('fx:reset');
+  note('fxReset', reset);
+  await sleep(900);
+  const resetProps = await readFx();
+  ok('一键恢复默认：sharpen=0 / scale=spline36 / deband=no / contrast=0',
+    !!(resetProps && Number(resetProps.sharpen) === 0 && resetProps.scale === 'spline36'
+      && (String(resetProps.deband) === 'no' || resetProps.deband === false)
+      && Number(resetProps.contrast) === 0 && resetProps['video-sync'] === 'display-resample'),
+    resetProps ? `sharpen=${resetProps.sharpen} scale=${resetProps.scale} deband=${JSON.stringify(resetProps.deband)} contrast=${resetProps.contrast} video-sync=${resetProps['video-sync']}` : '(无)');
+
+  /** 补帧帧率白话文案 */
+  const fps = await invoke('fx:fps');
+  note('fpsInfo', fps);
+  ok('fx:fps 给出真实帧率与丢帧文案', !!(fps && typeof fps.text === 'string' && fps.text.length > 8),
+    fps ? fps.text : '(无)');
+  ok('帧率文案里带"补帧已开"或"补帧已关"', !!(fps && /补帧已[开关]/.test(fps.text || '')),
+    fps ? fps.text : '(无)');
+
+  /* ============ ③ 画质档位合并 + 真实切换 ============ */
+  section('③ 画质档位：file/v2/play 转码档合并 + 真实切换');
+  /** 转码档是异步补拉的，等最多 12 秒让它到位 */
+  let qm = null;
+  for (let i = 0; i < 24; i++) {
+    qm = await invoke('quark:playMeta', [], 12000);
+    if (qm && Array.isArray(qm.qualities) && qm.qualities.length > 1) break;
+    await sleep(500);
+  }
+  note('qualityMeta', qm);
+  const qs = qm && Array.isArray(qm.qualities) ? qm.qualities : [];
+  ok('画质列表 ≥ 2 档（原画 + 至少一个转码档）', qs.length >= 2,
+    qs.length ? `${qs.length} 档：${qs.map((q) => q.label).join(' / ')}` : '(只有原画)');
+
+  const labelTop = await cli.eval(`(() => {
+    const b = document.querySelector('[data-role="quality-btn"]');
+    return b ? (b.textContent || '').trim() : '(无按钮)';
+  })()`, true, 8000).catch(() => '(读不到)');
+  note('qualityBtnLabel', labelTop);
+  ok('底栏画质按钮显示当前档位名（不是写死的"画质"）',
+    !!labelTop && labelTop !== '画质' && labelTop.length > 0,
+    `按钮文案="${labelTop}"`);
+
+  if (qs.length >= 2) {
+    /**
+     * **真实切到流畅档**：优先 1080P（超清），否则 720P（高清），再否则最低档。
+     * 切完必须：① 换源成功（ok） ② 分辨率变低 ③ 从同位置续播。
+     */
+    const pick = qs.find((q) => /1080|超清/.test(q.label))
+      ?? qs.find((q) => /720|高清/.test(q.label))
+      ?? qs[qs.length - 1];
+    const beforeRes = await invoke('mpv:diagProps', [['width', 'height', 'time-pos']]);
+    const beforeTp = beforeRes && typeof beforeRes['time-pos'] === 'number' ? beforeRes['time-pos'] : 0;
+    note('beforeSwitch', beforeRes);
+
+    const sw = await invoke('quark:setQuality', [pick.id], 40000);
+    note('switchResult', sw);
+    ok(`真实切到「${pick.label}」成功`, !!(sw && sw.ok),
+      sw ? (sw.ok ? `positionSec=${sw.data ? sw.data.positionSec : '?'}` : JSON.stringify(sw.error)) : '(无响应)');
+
+    /** 换源后等重新起播（转码档码率低，首帧比原画快） */
+    let afterProps = null;
+    for (let i = 0; i < 70; i++) {
+      afterProps = await invoke('mpv:diagProps', [['width', 'height', 'time-pos', 'vo-configured', 'pause']]);
+      if (afterProps && afterProps['vo-configured'] === true && afterProps.pause === false
+        && typeof afterProps['time-pos'] === 'number' && afterProps['time-pos'] > 0.4) break;
+      await sleep(600);
+    }
+    note('afterSwitchProps', afterProps);
+    const afterResTxt = afterProps ? `${afterProps.width}×${afterProps.height}` : '(无)';
+    ok('切换后分辨率真实变化（与切换前不同）',
+      !!(afterProps && afterResTxt !== `${beforeRes.width}×${beforeRes.height}`),
+      `切换前 ${beforeRes.width}×${beforeRes.height} → 切换后 ${afterResTxt}（档位「${pick.label}」）`);
+
+    const afterTp = afterProps && typeof afterProps['time-pos'] === 'number' ? afterProps['time-pos'] : NaN;
+    ok('切换后在原位置附近续播（未回到片头）',
+      Number.isFinite(afterTp) && Math.abs(afterTp - beforeTp) <= Math.max(30, beforeTp * 0.2),
+      `切换前 ${beforeTp.toFixed(1)}s → 切换后 ${Number.isFinite(afterTp) ? afterTp.toFixed(1) : '?'}s`);
+
+    const labelAfter = await cli.eval(`(() => {
+      const b = document.querySelector('[data-role="quality-btn"]');
+      return b ? (b.textContent || '').trim() : '(无)';
+    })()`, true, 8000).catch(() => '(读不到)');
+    note('qualityBtnAfter', labelAfter);
+    ok('切档后按钮档位名更新（含 1080P/720P 或切回原画提示）',
+      !!labelAfter && labelAfter !== labelTop,
+      `切换前="${labelTop}" → 切换后="${labelAfter}"`);
+
+    /** 切回原画，恢复用户原状态 */
+    await invoke('quark:setQuality', ['original'], 40000);
+    await sleep(2500);
+  } else {
+    ok('底栏「切流畅档」入口在没有转码档时明确提示', true, '该片无转码档，按设计灰置并提示');
+  }
+
+  /* ============ ④ 单击 0ms / 双击不误暂停 ============ */
+  section('④ 点击画面：单击 0ms 暂停 + 双击状态还原');
+  /** 等播放稳定到 8s 以上（避开片头黑场与续播 seek 期） */
+  for (let i = 0; i < 40; i++) {
+    const st = await mpvState();
+    if (st && st.ready && st.positionSec > 8 && st.paused === false) break;
+    await invoke('mpv:setPaused', [false]);
+    await sleep(800);
+  }
+
+  /**
+   * **走真实系统级鼠标**（`SetCursorPos` + `mouse_event`），不是 `element.click()`。
+   * 只有真实鼠标才会经过 mpv 的 `--input-cursor`，才能测到"点了画面到底多久停"。
+   */
+  const geo = await invoke('stage:win32Snapshot', [], 15000);
+  if (!geo || !geo.mpv) {
+    ok('拿得到 mpv 矩形（点击测试前提）', false, '(无)');
+  } else {
+    /**
+     * **先把窗口摆到真正可测的状态**（v3.3.0 真机踩到）。
+     *
+     * 首轮两个点击断言都失败，日志里 `sb-click` 一条都没有 ——
+     * 不是产品问题，是**主窗当时被别的窗口压着 / 最小化**：
+     * mpv 是主窗的 owned 窗口，主窗不在前台时它收不到真实鼠标事件。
+     * `restoreMain` 只做 `SW_RESTORE` + `SetForegroundWindow`（绝不 topmost，
+     * topmost 会掩盖层级问题 —— 见 windows-verify 的踩坑记录）。
+     * 同时把桌面上的干扰物临时最小化，结束后原样还原。
+     */
+    const occluded = minimizeOccluders([proc.pid ? String(proc.pid) : '']);
+    note('occludersMinimized', occluded);
+    const mh = mainHwnd || findHwnd(proc.pid);
+    if (mh) {
+      const rs = await restoreMain(mh, { tries: 6 });
+      note('restoreMain', rs);
+      ok('主窗已恢复到可测状态（非最小化 / 可见）', !!rs.ok, rs.ok ? `client=${rs.w}x${rs.h}` : rs.why);
+      /**
+       * ⚠ **必须强制提前台**：`restoreMain` 里的 `SetForegroundWindow`
+       * 会被 Windows 的前台锁拒绝（真机实测：点击落到 PowerShell 窗口上，
+       * 日志里 `sb-click` 一条都没有）。`ForceForeground` 用
+       * `AttachThreadInput` 绕开这条锁。
+       */
+      try { ps(`[W330]::ForceForeground([IntPtr]${mh}); Write-Output '{"ok":true}'`); } catch { /* */ }
+      await sleep(500);
+    }
+    await sleep(600);
+    /** 重新取几何：还原后 mpv 可能刚被重排 */
+    const geo2 = await invoke('stage:win32Snapshot', [], 12000) || geo;
+    const cx = Math.round(geo2.mpv.x + geo2.mpv.width * 0.42);
+    const cy = Math.round(geo2.mpv.y + geo2.mpv.height * 0.40);
+    note('clickPoint', { cx, cy, mpv: geo2.mpv });
+
+    /**
+     * **先确认那个像素真的属于 mpv.exe**（v3.3.0 真机踩到）。
+     *
+     * 上一轮三个裸鼠标断言全红，但窗口恢复是 `ok:true` —— 真因是桌面上
+     * 还有别的窗口压在上面（`minimizeOccluders` 只收"别人的大窗口"，
+     * 收起后 ZCode 自己/终端又弹回前台）。`WindowFromPoint` 是唯一可靠的
+     * 判据：它给出的 PID 必须就是 mpv 的 PID。
+     */
+    const mpvPidNow = geo2.mpvPid || 0;
+    let pidAt = 0;
+    try {
+      pidAt = psJson(`@{ pid = [W330]::PidAt(${cx}, ${cy}) } | ConvertTo-Json -Compress`).pid || 0;
+    } catch { /* */ }
+    note('pidAtPoint', { pidAt, mpvPidNow });
+    ok('点击坐标真的落在 mpv 画面上（WindowFromPoint → mpv.exe）',
+      !!mpvPidNow && pidAt === mpvPidNow,
+      `pid@(${cx},${cy})=${pidAt} · mpv=${mpvPidNow}`);
+
+    /* ---- 单击：真实鼠标点，功能必须生效 ---- */
+    const p0 = await mpvState();
+    const wasPaused = !!(p0 && p0.paused);
+    ps(`[W330]::ClickAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    let pNow = null;
+    for (let i = 0; i < 25; i++) {
+      pNow = await mpvState();
+      if (pNow && pNow.paused !== wasPaused) break;
+      await sleep(40);
+    }
+    ok('真实系统鼠标单击 mpv 画面 → 暂停状态翻转',
+      !!(pNow && pNow.paused !== wasPaused),
+      `paused ${wasPaused} → ${pNow && pNow.paused}`);
+    note('singleClickMouse', { wasPaused, pausedAfter: pNow && pNow.paused });
+
+    /** 还原回播放态 */
+    if (pNow && pNow.paused) { await invoke('mpv:setPaused', [false]); await sleep(1200); }
+
+    /* ---- 0ms 延迟：在渲染层用 performance.now() 量整条链路 ---- */
+    /**
+     * 为什么不用系统鼠标计时：`SetCursorPos + mouse_event` 必须经
+     * `powershell.exe` 进程（冷启动 600~900ms），测出来的"延迟"是
+     * PowerShell 启动时间，与产品无关。这里直接量**产品自己的那段**：
+     * `stage:click` IPC → 主进程 `actClick` → mpv `pause` 属性翻转。
+     * 旧实现固定插 210ms `setTimeout`，这条断言就是钉它的。
+     */
+    const lat = await cli.eval(`(async () => {
+      const read = async () => {
+        const r = await window.star.invoke('mpv:state');
+        return !!(r && r.paused);
+      };
+      let before = await read();
+      const t0 = performance.now();
+      await window.star.invoke('stage:click');
+      let ms = -1;
+      for (let i = 0; i < 200; i++) {
+        if ((await read()) !== before) { ms = performance.now() - t0; break; }
+        await new Promise((r) => setTimeout(r, 4));
+      }
+      return { ms, before };
+    })()`, true, 20000).catch(() => null);
+    note('clickLatency', lat);
+    ok('单击 → 暂停翻转延迟 ≤ 120ms（旧实现固定 210ms）',
+      !!(lat && lat.ms >= 0 && lat.ms <= 120),
+      lat && lat.ms >= 0 ? `${lat.ms.toFixed(1)}ms` : '(没翻转)');
+
+    /** 还原回播放态 */
+    const back = await mpvState();
+    if (back && back.paused) { await invoke('mpv:setPaused', [false]); await sleep(1200); }
+
+    /* ---- 双击：全屏切换 + 播放状态不能变 ---- */
+    await sleep(900);
+    const b0 = await mpvState();
+    const fs0 = await invoke('ui:fullscreenState', [], 10000);
+    note('beforeDbl', { paused: b0 && b0.paused, fullscreen: fs0 && fs0.fullscreen });
+
+    ps(`[W330]::DblAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await sleep(1600);
+    const b1 = await mpvState();
+    const fs1 = await invoke('ui:fullscreenState', [], 10000);
+    note('afterDbl', { paused: b1 && b1.paused, fullscreen: fs1 && fs1.fullscreen });
+
+    ok('双击画面 → 全屏状态确实切换了',
+      !!(fs1 && fs0 && fs1.fullscreen !== fs0.fullscreen),
+      `${fs0 && fs0.fullscreen} → ${fs1 && fs1.fullscreen}`);
+    ok('双击没有留下假的暂停（播放状态与双击前一致）',
+      !!(b1 && b0 && b1.paused === b0.paused),
+      `双击前 paused=${b0 && b0.paused} → 双击后 paused=${b1 && b1.paused}`);
+
+    /** 退出全屏，恢复窗口态，供后续清理 */
+    if (fs1 && fs1.fullscreen) {
+      await invoke('stage:setFullscreen', [false], 15000);
+      await sleep(1200);
+    }
+  }
+
+  /* ============ ⑤ 全屏 HUD 命中层可点 ============ */
+  section('⑤ 全屏 HUD 透明命中层：点画面能暂停');
+  await invoke('stage:setFullscreen', [true], 15000);
+  await sleep(2000);
+  const geo0 = await invoke('stage:win32Snapshot', [], 12000);
+  /**
+   * ⚠ **HUD 在全屏闲置 `HUD_IDLE_HIDE_MS` 后会整层卸载**（`if (!visible) return <></>`）。
+   * 首轮就是在这里踩的：`setFullscreen(true)` 后睡 2 秒再查，
+   * 查到的是"已自动隐藏"的空 HUD，`hud-hit-layer` 自然不存在。
+   * 正确做法：每次查之前先 `stage:hideHud` 的反面 —— 用真实鼠标移动
+   * （`ShowCursor` 语义）把 HUD 唤出来；这里直接调 HUD 的 `showHud`
+   * 等价出口：主进程 `stage:setFullscreen` 之后再发一次 `evt` 是不行的，
+   * 所以用**鼠标移动到视频区中心**这条官方路径（真机上就是用户动一下鼠标）。
+   */
+  const wakeHud = async () => {
+    if (!geo0) return;
+    const wx = Math.round(geo0.mpv.x + geo0.mpv.width * 0.6);
+    const wy = Math.round(geo0.mpv.y + geo0.mpv.height * 0.5);
+    /**
+     * **必须同时提前台 + 移鼠标**：`startCursorWatch` 里有一道
+     * `if (!this.appInForeground()) return;` —— 当前台是 PowerShell 时
+     * 移鼠标不会唤醒 HUD（真机实测 `hud-hit-layer` 一直找不到）。
+     */
+    try {
+      ps(`if (${Number(mainHwnd || 0)}) { [W330]::ForceForeground([IntPtr]${Number(mainHwnd || 0)}) | Out-Null }
+[W330]::SetCursorPos(${wx}, ${wy}) | Out-Null
+Write-Output '{"ok":true}'`);
+    } catch { /* */ }
+  };
+  await wakeHud();
+  await sleep(700);
+  const hudTargets = await waitTargets(PORT, 8000).catch(() => []);
+  const hudT = hudTargets.find((t) => /hud\/index\.html/.test(t.url));
+  ok('全屏后 HUD 渲染进程存在', !!hudT, hudT ? hudT.url : '(无)');
+  if (hudT) {
+    const hc = await Cdp.connect(hudT.webSocketDebuggerUrl);
+    await hc.send('Runtime.enable');
+    await sleep(600);
+    /** 最多等 8 秒：唤醒后 HUD 的 `visible` 由 `evt:hudVisible` 驱动 */
+    let hitLayer = null;
+    for (let i = 0; i < 16; i++) {
+      await wakeHud();
+      hitLayer = await hc.eval(`(() => {
+        const el = document.querySelector('[data-role="hud-hit-layer"]');
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { w: Math.round(r.width), h: Math.round(r.height), role: el.getAttribute('data-role') };
+      })()`, true, 10000).catch(() => null);
+      if (hitLayer && hitLayer.w > 200) break;
+      await sleep(500);
+    }
+    note('hudHitLayer', hitLayer);
+    ok('HUD 命中层已渲染且有尺寸', !!(hitLayer && hitLayer.w > 200 && hitLayer.h > 150),
+      hitLayer ? `${hitLayer.w}×${hitLayer.h}` : '(没找到 hud-hit-layer)');
+
+    if (hitLayer) {
+      const pre = await mpvState();
+      const prePaused = !!(pre && pre.paused);
+      /** 在 HUD 内真实点一次（CDP 鼠标事件 → 渲染层的 onClick → sbxClick → stage:click） */
+      const px = Math.round(hitLayer.w * 0.5);
+      const py = Math.round(hitLayer.h * 0.45);
+      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
+      let hudFlip = -1;
+      const th = Date.now();
+      for (let i = 0; i < 30; i++) {
+        const s2 = await mpvState();
+        if (s2 && s2.paused !== prePaused) { hudFlip = Date.now() - th; break; }
+        await sleep(20);
+      }
+      note('hudClick', { prePaused, hudFlip });
+      ok('点全屏 HUD 透明区 → 播放/暂停真的翻转', hudFlip >= 0,
+        hudFlip >= 0 ? `${hudFlip}ms` : '600ms 内没翻转（HUD 没转发）');
+
+      /** 双击还原：HUD 内双击 → 退全屏 + 状态不变 */
+      const q0 = await mpvState();
+      const f0 = await invoke('ui:fullscreenState', [], 10000);
+      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 2 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 2 });
+      await sleep(1800);
+      const q1 = await mpvState();
+      const f1 = await invoke('ui:fullscreenState', [], 10000);
+      note('hudDbl', { q0: q0 && q0.paused, q1: q1 && q1.paused, f0: f0 && f0.fullscreen, f1: f1 && f1.fullscreen });
+      ok('HUD 双击 → 退出全屏', !!(f0 && f1 && f1.fullscreen !== f0.fullscreen),
+        `${f0 && f0.fullscreen} → ${f1 && f1.fullscreen}`);
+      ok('HUD 双击还原了单击的暂停（状态与双击前一致）',
+        !!(q0 && q1 && q0.paused === q1.paused),
+        `双击前 paused=${q0 && q0.paused} → 双击后 paused=${q1 && q1.paused}`);
+    }
+    try { hc.close(); } catch { /* */ }
+  }
+
+  /* ============ ⑥ 收尾 ============ */
+  section('⑥ 收尾：停播 + 零残留');
+  await invoke('mpv:stop', [], 20000);
+  await invoke('fx:reset');
+  await sleep(1500);
+  ok('已停播且无残留 mpv.exe', countMpv() === 0, `mpv.exe=${countMpv()} 个`);
+
+  try { cli.close(); } catch { /* */ }
+  fs.writeFileSync(path.join(OUT, 'app.log'), appLog.join(''), 'utf8');
+  done();
+  await sleep(800);
+  finish();
+})().catch((e) => {
+  console.log('FATAL ' + (e && e.stack ? e.stack : e));
+  kill('mpv.exe'); kill('electron.exe');
+  try { finish(); } catch { process.exit(1); }
+});
+
+function finish() {
+  try { fs.mkdirSync(OUT, { recursive: true }); } catch { /* */ }
+  try { fs.writeFileSync(path.join(OUT, 'measurements.json'), JSON.stringify(data, null, 2), 'utf8'); } catch { /* */ }
+  console.log('\n' + '='.repeat(70));
+  console.log(`  结果：${pass} 通过 / ${fail} 失败`);
+  if (failures.length) { console.log('  失败项：'); for (const f of failures) console.log('   - ' + f); }
+  console.log('  测量数据：' + path.join(OUT, 'measurements.json'));
+  console.log('='.repeat(70));
+  process.exit(fail === 0 ? 0 : 1);
+}

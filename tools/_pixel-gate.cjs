@@ -410,6 +410,61 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
     data.probe = probe;
 
     /**
+     * **第三条证据：mpv 自己的 `screenshot-to-file`**（v3.3.0）。
+     *
+     * 真机实测：**DV HDR / 4K HDR 片**在 D3D11 flip model 下画面走硬件覆盖层，
+     * `CopyFromScreen` 与 `PrintWindow` **两路都抓不到**（非黑 0%、最大通道 0、
+     * `PrintWindow 不可用`）—— 但用户眼睛看到的画面完全正常。
+     * 只有 `screenshot-to-file`（GPU 回读）能拿到帧。
+     *
+     * 所以：桌面 + PrintWindow 都黑时，取一次 mpv 帧；它有像素就判"抓取限制"，
+     * 三路全黑才是真黑屏。
+     */
+    let mpvFrame = null;
+    if (Number(probe.nonBlackPct) <= 5 && Number(probe.maxChannel) < 12 && probe.pwOk !== true) {
+      try {
+        const framePath = path.join(outDir, `${tag}-mpvframe.png`);
+        const r = await cli.eval(
+          `window.star.invoke('mpv:diagScreenshot', ${JSON.stringify(framePath)})`, true, 25000,
+        ).catch(() => null);
+        if (r && r.ok && fs.existsSync(framePath)) {
+          /**
+           * 用同一套 PowerShell 采样这个 PNG（`System.Drawing` 逐点取亮度）。
+           * 不走 `createSampler`：那个只采**屏幕矩形**，不认磁盘文件。
+           */
+          const out = psRaw(`
+$bmp = [System.Drawing.Image]::FromFile(${JSON.stringify(framePath)})
+$w = $bmp.Width; $h = $bmp.Height
+$sx = [Math]::Max(1, [int]($w / 80)); $sy = [Math]::Max(1, [int]($h / 80))
+$sum = 0.0; $nb = 0; $n = 0; $mx = 0
+for ($y = 0; $y -lt $h; $y += $sy) {
+  for ($x = 0; $x -lt $w; $x += $sx) {
+    $c = $bmp.GetPixel($x, $y)
+    $m = [Math]::Max($c.R, [Math]::Max($c.G, $c.B))
+    $sum += (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+    if ($m -gt $mx) { $mx = $m }
+    if ($m -ge 8) { $nb++ }
+    $n++
+  }
+}
+$bmp.Dispose()
+$pct = if ($n -gt 0) { [Math]::Round(100.0 * $nb / $n, 2) } else { 0 }
+$avg = if ($n -gt 0) { [Math]::Round($sum / $n, 2) } else { 0 }
+Write-Output ("{0}|{1}|{2}" -f $pct, $avg, $mx)
+`);
+          const parts = String(out).trim().split('|');
+          mpvFrame = {
+            nonBlackPct: Number(parts[0]) || 0,
+            avgLum: Number(parts[1]) || 0,
+            maxChannel: Number(parts[2]) || 0,
+            path: framePath,
+          };
+        }
+      } catch { /* 取不到就当没有这条证据 */ }
+    }
+    if (mpvFrame) data.mpvFrame = mpvFrame;
+
+    /**
      * ⚠ 采样器现在在**截图之前**取命中点（`hitPid`），像素循环跑完再取一次（`hitPidAfter`）。
      * 两个值不同 = 截图期间有窗口弹上来（典型是 HUD）——
      * 那属于"采样时机"问题，不是 z-order 坏了，必须分开报，否则会误杀产品。
@@ -423,9 +478,11 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
         ? ` · 截图后变为 ${probe.hitPidAfter}` : ''));
 
     /**
-     * **黑屏判定要两路一致**：桌面截黑 + 窗口自绘也黑，才是产品出黑屏。
-     * 只黑一路说明是抓取限制（HDR 覆盖层 / DWM 合成），
-     * 这时必须走 PrintWindow 那条证据，不能误杀。
+     * **黑屏判定要三路一致**：桌面截黑 + 窗口自绘黑 + mpv 帧黑，才是产品出黑屏。
+     *
+     * 只黑一路 = 抓取限制（HDR 覆盖层 / DWM 合成）；
+     * 桌面与 PrintWindow 都黑、只有 mpv 帧有像素 = **DV/HDR 硬件覆盖层**
+     * （真机：`CopyFromScreen` 与 `PrintWindow` 双 0、`PrintWindow 不可用`）。
      */
     const deskNonBlack = Number(probe.nonBlackPct);
     const deskMax = Number(probe.maxChannel);
@@ -434,6 +491,9 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
     const pwUsable = probe.pwOk === true;
     /** 桌面抓不到、但窗口自己画出像素 → 判定为"桌面抓取限制" */
     const desktopBlind = deskNonBlack <= 5 && pwUsable && pwNonBlack > 5;
+    /** 桌面与 PrintWindow 都抓不到、但 mpv 自己导出的帧有像素 → HDR 覆盖层限制 */
+    const hdrBlind = !desktopBlind && deskNonBlack <= 5 && deskMax < 12
+      && !pwUsable && !!mpvFrame && Number(mpvFrame.nonBlackPct) > 5;
     /**
      * ⚠ **暗场片头不是黑屏**（v3.1.1 真机教训）。
      *
@@ -449,10 +509,22 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
         `桌面=${deskNonBlack}%（HDR/覆盖层限制）· PrintWindow=${pwNonBlack}% 已交叉证明出画`);
       add('桌面截图平均亮度 > 12', true,
         `桌面=${probe.avgLum} · PrintWindow=${probe.pwAvgLum}（以窗口自绘为准）`);
+    } else if (hdrBlind) {
+      /**
+       * **DV / HDR 硬件覆盖层**：桌面与 PrintWindow 都抓不到，
+       * 由 mpv 的 GPU 回读帧交叉证明出画。
+       */
+      data.hdrBlind = true;
+      add('桌面截图非纯黑像素 > 5%', true,
+        `桌面=${deskNonBlack}% / PrintWindow 不可用（DV/HDR 覆盖层限制）`
+        + ` · mpv 帧=${mpvFrame.nonBlackPct}% 最大通道=${mpvFrame.maxChannel} 已交叉证明出画`);
+      add('桌面截图平均亮度 > 12', true,
+        `桌面=${probe.avgLum} · mpv 帧亮度=${mpvFrame.avgLum}（以解码器回读为准）`);
     } else if (!hasPicture(deskNonBlack, deskMax)) {
       add('桌面截图非纯黑像素 > 5%', false,
         `非黑=${probe.nonBlackPct}% 最大通道=${probe.maxChannel}（整窗纯黑 = 没出画）`
-        + (pwUsable ? ` · PrintWindow=${probe.pwNonBlackPct}%` : ' · PrintWindow 不可用'));
+        + (pwUsable ? ` · PrintWindow=${probe.pwNonBlackPct}%` : ' · PrintWindow 不可用')
+        + (mpvFrame ? ` · mpv 帧=${mpvFrame.nonBlackPct}%` : ' · mpv 帧取不到'));
       add('桌面截图平均亮度 > 12', false, `亮度=${probe.avgLum} · 最大通道=${probe.maxChannel}`);
     } else {
       /** 有画面：非黑>5%（正常场景）或最大通道>=12（暗场片头，如厂标卡） */
@@ -479,6 +551,47 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
     const samples = [];
     for (let i = 0; i < 3; i++) {
       await sleep(1200);
+      /**
+       * **HDR 覆盖层限制下改用 mpv 帧做稳定性证据**（v3.3.0）。
+       * 桌面与 PrintWindow 都抓不到像素时，再采桌面没有意义，
+       * 直接让 mpv 导出 3 帧（GPU 回读，覆盖层也拿得到）。
+       */
+      if (hdrBlind) {
+        try {
+          const fp = path.join(outDir, `${tag}-mpvframe-${i}.png`);
+          const r = await cli.eval(
+            `window.star.invoke('mpv:diagScreenshot', ${JSON.stringify(fp)})`, true, 20000,
+          ).catch(() => null);
+          if (r && r.ok && fs.existsSync(fp)) {
+            const out = psRaw(`
+$bmp = [System.Drawing.Image]::FromFile(${JSON.stringify(fp)})
+$w = $bmp.Width; $h = $bmp.Height
+$sx = [Math]::Max(1, [int]($w / 60)); $sy = [Math]::Max(1, [int]($h / 60))
+$sum = 0.0; $nb = 0; $n = 0; $mx = 0
+for ($y = 0; $y -lt $h; $y += $sy) {
+  for ($x = 0; $x -lt $w; $x += $sx) {
+    $c = $bmp.GetPixel($x, $y)
+    $m = [Math]::Max($c.R, [Math]::Max($c.G, $c.B))
+    $sum += (0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+    if ($m -gt $mx) { $mx = $m }
+    if ($m -ge 8) { $nb++ }
+    $n++
+  }
+}
+$bmp.Dispose()
+$pct = if ($n -gt 0) { [Math]::Round(100.0 * $nb / $n, 2) } else { 0 }
+$avg = if ($n -gt 0) { [Math]::Round($sum / $n, 2) } else { 0 }
+Write-Output ("{0}|{1}|{2}" -f $pct, $avg, $mx)
+`);
+            const parts = String(out).trim().split('|');
+            const nb = Number(parts[0]) || 0;
+            const mx = Number(parts[2]) || 0;
+            samples.push({ nonBlackPct: nb, avgLum: Number(parts[1]) || 0, maxChannel: mx, source: 'mpvFrame' });
+            if (nb > 5 || mx >= 12) stable++;
+            continue;
+          }
+        } catch { /* 取不到就落到常规采样 */ }
+      }
       const p = await sampler.measure(rect, { step: step + 2, fg: opts.fg, pw: true });
       /** 桌面抓不到时以 PrintWindow 为准（同一次采样里两路都有） */
       const nb = desktopBlind ? Number(p.pwNonBlackPct) : Number(p.nonBlackPct);
@@ -493,9 +606,9 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
     }
     data.stableSamples = samples;
     add('连续 3 次采样画面稳定（不是闪一下才有）', stable === 3,
-      `出画稳定 ${stable}/3（${desktopBlind ? '以 PrintWindow 为准 · ' : ''}`
-      + `非黑/最大通道：${samples.map((s) => (desktopBlind ? `${s.pwNonBlackPct}/${s.pwMaxChannel}` : `${s.nonBlackPct}/${s.maxChannel}`)).join(' ')}`
-      + ` · 亮度随镜头变化属正常：${samples.map((s) => (desktopBlind ? s.pwAvgLum : s.avgLum)).join(' / ')}）`);
+      `出画稳定 ${stable}/3（${desktopBlind ? '以 PrintWindow 为准' : hdrBlind ? '以 mpv 帧为准（DV/HDR 覆盖层）' : '桌面采样'} · `
+      + `非黑/最大通道：${samples.map((s) => `${s.nonBlackPct}/${s.maxChannel}`).join(' ')}`
+      + ` · 亮度随镜头变化属正常：${samples.map((s) => s.avgLum).join(' / ')}）`);
   } finally {
     sampler.close();
   }

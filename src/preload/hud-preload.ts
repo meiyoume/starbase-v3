@@ -11,13 +11,15 @@ import type { PlaybackState, Result, Volume } from '../shared/types';
 /** HUD 的最小权限白名单（内联：sandbox preload 不能 require 本地模块） */
 const ALLOWED = new Set<string>([
   'hud:state', 'ui:fullscreenState', 'ui:closeMenus', 'ui:openHudMenu', 'hud:menuChanged',
-  'stage:setFullscreen', 'stage:toggleFullscreen', 'stage:escape',
+  'stage:setFullscreen', 'stage:toggleFullscreen', 'stage:click', 'stage:doubleClick', 'stage:escape',
   'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
   'quark:setQuality',
   /* ---- 直播（全屏时控制条要能切台/调音量/切画质/登录）---- */
   'live:playMeta', 'live:stepChannel', 'live:setVolume', 'live:stop',
   'cctv:login', 'cctv:status', 'cctv:qualities', 'cctv:setQuality',
+  /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
+  'fx:get', 'fx:set', 'fx:reset', 'fx:fps',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -54,6 +56,12 @@ const bridge = {
   cctvQuality: (id: string) =>
     call<import('../shared/ipc-contract').LiveQualitySwitchResult>('cctv:setQuality', id),
   cctvQualities: () => call<readonly import('../shared/ipc-contract').LiveQuality[]>('cctv:qualities'),
+  /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
+  fxGet: () => call<import('../shared/types').FxSettings>('fx:get'),
+  fxSet: (patch: Partial<import('../shared/types').FxSettings>) =>
+    call<{ settings: import('../shared/types').FxSettings; applied: string[]; failed: { name: string; error: string }[] }>('fx:set', patch),
+  fxReset: () => call<{ settings: import('../shared/types').FxSettings; applied: string[] }>('fx:reset'),
+  fxFps: () => call<import('../shared/ipc-contract').FxFpsInfo>('fx:fps'),
   exitFullscreen: async () => {
     await call<unknown>('stage:setFullscreen', false);
     return call<FullscreenState>('ui:fullscreenState');
@@ -96,6 +104,12 @@ const bridge = {
     ipcRenderer.on('evt:snapshot', h as never);
     return () => ipcRenderer.removeListener('evt:snapshot', h as never);
   },
+  /** 转码档异步补拉完成 → 全屏画质菜单当场多出 4K/1080P/720P 档 */
+  onQuarkQuality: (cb: (u: { qualities: readonly { id: string; label: string }[]; selectedQuality: string }) => void) => {
+    const h = (_e: unknown, u: { qualities: readonly { id: string; label: string }[]; selectedQuality: string }): void => cb(u);
+    ipcRenderer.on('evt:quarkQuality', h as never);
+    return () => ipcRenderer.removeListener('evt:quarkQuality', h as never);
+  },
 };
 
 contextBridge.exposeInMainWorld('hud', bridge);
@@ -110,4 +124,28 @@ contextBridge.exposeInMainWorld('hud', bridge);
  */
 contextBridge.exposeInMainWorld('sbxToggleFullscreen', () => {
   void ipcRenderer.invoke('stage:toggleFullscreen').catch(() => { /* 主进程没就绪 */ });
+});
+
+/**
+ * **单击画面的专用出口**（v3.3.0）。
+ *
+ * 全屏时 HUD 是透明命中层，盖在 mpv 之上 —— 不转发的话鼠标根本
+ * 到不了 mpv（用户实测"全屏 HUD 出现时点画面不暂停"）。
+ * 走 `stage:click` → 主进程的 `actClick()`，与 mpv `MBTN_LEFT`
+ * **完全同一份逻辑**（0ms 暂停 + 双击还原）。
+ */
+contextBridge.exposeInMainWorld('sbxClick', () => {
+  void ipcRenderer.invoke('stage:click').catch(() => { /* 主进程没就绪 */ });
+});
+
+/**
+ * **双击画面的专用出口**（v3.3.0）。
+ *
+ * 与 `sbxClick` 配对：先单击（主进程 0ms 翻暂停）再双击（主进程还原那一翻
+ * 并切全屏）。走 `stage:doubleClick` → `actDoubleClick()`，与 mpv
+ * `MBTN_LEFT_DBL` 完全同一份逻辑。不用 `stage:toggleFullscreen`，
+ * 那条不带"还原暂停"（双击后视频会莫名其妙停住）。
+ */
+contextBridge.exposeInMainWorld('sbxDoubleClick', () => {
+  void ipcRenderer.invoke('stage:doubleClick').catch(() => { /* 主进程没就绪 */ });
 });

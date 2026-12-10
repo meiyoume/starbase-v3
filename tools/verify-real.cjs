@@ -56,6 +56,7 @@ public class W {
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -389,8 +390,23 @@ function note(k, v) { data[k] = v; }
    */
   const focusMain = async () => {
     if (!mainHwnd) return;
+    /**
+     * ⚠ **只在「被最小化」时才 `SW_RESTORE`**（v3.3.0 真机踩到）。
+     *
+     * `ShowWindow(h, 9)` 会把一个全屏窗口**直接还原成普通窗口**，
+     * 系统随即派发 `leave-full-screen` —— 真机表现就是
+     * 「双击进全屏 ~450ms 后自己退出来」。
+     * 但完全不做 `SW_RESTORE` 又拉不回最小化窗口
+     * （`GetClientRect` 会给 -32000 的假几何）。
+     *
+     * 用 `IsIconic` 判定：只有真的最小化才还原；其余情况只提前台。
+     * 判定放在**同一条 PowerShell 里**（一次进程启动，不额外增加竞态窗口）。
+     */
     try {
-      ps(`[W]::ShowWindow(${mainHwnd}, 9) | Out-Null; [W]::SetForegroundWindow(${mainHwnd}) | Out-Null; Write-Output '{"ok":true}'`);
+      ps(`$h = [IntPtr]${mainHwnd}
+if ([W]::IsIconic($h)) { [W]::ShowWindow($h, 9) | Out-Null }
+[W]::SetForegroundWindow($h) | Out-Null
+Write-Output '{"ok":true}'`);
     } catch { /* 提不上就按现状跑，断言会如实失败 */ }
     await sleep(300);
   };
@@ -1074,9 +1090,22 @@ function note(k, v) { data[k] = v; }
 
     await focusMain();
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
-    await sleep(1100);
-    const sIn = await snap();
-    const fIn = await fsState();
+    /**
+     * **轮询等待而不是死等 1.1 秒**（v3.3.0）。
+     *
+     * 双击 → `actDoubleClick` → `setFullscreen` → Electron `setFullScreen`
+     * → `enter-full-screen` → React 的 `fullscreen` 缓存更新，
+     * 这条链在 4K 播放时实测要 1.5~3 秒（主进程还在忙流代理/解码）。
+     * 固定 sleep 会在这台机器上偶发失败（真机日志：双击其实成功了）。
+     */
+    let sIn = null;
+    let fIn = null;
+    for (let i = 0; i < 20; i++) {
+      sIn = await snap();
+      fIn = await fsState();
+      if (sIn && sIn.fullscreen === true && fIn && fIn.fullscreen) break;
+      await sleep(300);
+    }
     ok('夸克：真实双击 → 进入全屏', !!(sIn && sIn.fullscreen) && !!(fIn && fIn.fullscreen),
       `fullscreen=${sIn && sIn.fullscreen}`);
     note('quarkDblEnter', { fullscreen: sIn && sIn.fullscreen, mpv: sIn && sIn.mpv });
@@ -1124,8 +1153,14 @@ function note(k, v) { data[k] = v; }
         const mNow = sNow && sNow.mpv ? sNow.mpv : m;
         if (sNow && sNow.fullscreen === true) { inFs = { fullscreen: true }; break; }
         ps(`[W]::DblClick(${Math.round(mNow.x + mNow.width / 2)}, ${Math.round(mNow.y + mNow.height / 2)}); Write-Output '{"ok":true}'`);
-        await sleep(1400);
-        inFs = await fsState();
+        /** 轮询（同 ⑥）：4K 播放中这条链实测要 1.5~3 秒 */
+        inFs = null;
+        for (let i = 0; i < 16; i++) {
+          const sNow2 = await snap();
+          inFs = await fsState();
+          if (sNow2 && sNow2.fullscreen === true && inFs && inFs.fullscreen) { inFs = { fullscreen: true }; break; }
+          await sleep(300);
+        }
         if (inFs && inFs.fullscreen) break;
       }
       ok('已重新进入全屏（准备测 Escape）', !!(inFs && inFs.fullscreen),

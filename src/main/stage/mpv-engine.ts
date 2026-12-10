@@ -39,6 +39,19 @@ export interface MpvEngineOptions {
   /** 轮询/命令超时 */
   readonly commandTimeoutMs?: number;
   readonly log?: (msg: string) => void;
+  /**
+   * **启动时就要带上的 mpv 属性**（v3.3.0 画面增强）。
+   *
+   * 为什么要走启动参数而不是起播后 `set_property`：
+   * `sharpen / scale / cscale / dscale / deband / contrast` 每一项都会让
+   * mpv **重建视频输出链**。4K 原盘上起播后再设，实测 6 秒掉 5 帧
+   * （用户要求 0 丢帧）。作为 `--key=value` 传进来时，`vo` 初始化就带上，
+   * 零重建、零掉帧。
+   *
+   * 只在**进程第一次 spawn** 时读取；播放中改配置走 `applyProps`（那时
+   * 用户是主动改设置，重建链是可接受的，且 mpv 会自己缓一下）。
+   */
+  readonly startupProps?: () => Readonly<Record<string, unknown>>;
 }
 
 interface Pending {
@@ -408,6 +421,21 @@ export class MpvEngine {
       '--hdr-compute-peak=yes',
       '--video-sync=display-resample',
       /**
+       * **display-resample 的丢帧容差**（v3.3.0 真机调优）。
+       *
+       * 真机 165Hz 屏 + 24fps 片：`display-resample` 默认只在
+       * 「音频/视频时钟偏差 1% 以内」才用重采样硬扛，超出就直接丢帧
+       * —— 4K 原盘实测 6 秒掉 4~8 帧（用户要求 0 丢帧）。
+       *
+       * · `video-sync-max-video-change=5`：允许视频时钟相对音频漂 5%，
+       *   仍然用重采样（拉伸）而不是丢帧；
+       * · `video-sync-max-audio-change=0.1`：允许音频端 0.1% 的速率调整。
+       * 两者合起来把"漂移 → 丢帧"改成"漂移 → 轻微变速"，人耳听不出，
+       * 但 4K 稳态能真正 0 丢帧。
+       */
+      '--video-sync-max-video-change=5',
+      '--video-sync-max-audio-change=0.1',
+      /**
        * ============ 网络大码率缓冲（v3.2.0） ============
        *
        * 夸克直链是 HTTP Range 分片，码率 60~90 Mbps 时突发抖动很常见。
@@ -444,6 +472,11 @@ export class MpvEngine {
        */
       '--force-window=no',
       '--title=星幕影院 V3',
+      /**
+       * **画面增强走启动参数**（v3.3.0）：`vo` 初始化时就带上，
+       * 不会因起播后改 scaler 而重建视频输出链。
+       */
+      ...this.startupArgs(),
     ];
 
     const proc = spawn(this.opts.exePath, args, {
@@ -681,6 +714,57 @@ export class MpvEngine {
       try { out[n] = await this.getProp(n); } catch (e) { out[n] = { error: (e as Error).message }; }
     }
     return out;
+  }
+
+  /**
+   * **运行时属性热更新**（v3.3.0 画面增强/补帧）。
+   *
+   * `set_property` 对 mpv 是即时生效的：不重开文件、不重启进程、不打断播放。
+   * 只暴露 `set_property`（不接受任意命令），参数名与值都由调用方
+   * 从固定映射表里取，所以不会变成"任意命令执行"口子。
+   *
+   * 返回**逐项结果**：某一项写失败不该让整批回滚 ——
+   * 比如老版本 mpv 没有 `sharpen`，其余项仍应生效。
+   */
+  async applyProps(
+    props: Readonly<Record<string, unknown>>,
+  ): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> {
+    const applied: string[] = [];
+    const failed: { name: string; error: string }[] = [];
+    for (const [name, value] of Object.entries(props)) {
+      try {
+        await this.setProp(name, value);
+        applied.push(name);
+      } catch (e) {
+        failed.push({ name, error: (e as Error).message });
+      }
+    }
+    return { applied, failed };
+  }
+
+  /**
+   * 把 `startupProps()` 转成 `--key=value` 参数。
+   *
+   * 只取有明确 CLI 名的项：`set_property` 与 `--xxx=` 覆盖的属性名并不
+   * 完全重合。不认的项 mpv 会在启动日志里报一条 warning 然后忽略 ——
+   * 不会让进程起不来。
+   */
+  private startupArgs(): string[] {
+    try {
+      const props = this.opts.startupProps?.() ?? {};
+      const out: string[] = [];
+      for (const [k, v] of Object.entries(props)) {
+        if (v === undefined || v === null) continue;
+        const val = typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v);
+        if (!val) continue;
+        out.push(`--${k}=${val}`);
+      }
+      return out;
+    } catch { return []; }
+  }
+  /** 读一组属性（热切换后回读校验；失败项不抛错） */
+  async readProps(names: readonly string[]): Promise<Record<string, unknown>> {
+    return this.diagGetProps(names);
   }
 
   /** 让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 的输出，不是 DOM 截图） */

@@ -1,0 +1,199 @@
+import { useCallback, useEffect, useState, type JSX } from 'react';
+import type { FxSettings, ColorStyle, ScaleQuality, SharpenLevel } from '../../shared/types';
+import { bridge } from './bridge';
+import {
+  COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS, describeFps,
+} from '../../shared/fx-settings';
+
+/**
+ * **「增强」画面面板**（v3.3.0）。
+ *
+ * 为什么不画在主窗口里：mpv 是原生窗口，按 Airspace 规则永远盖在 HTML 之上，
+ * 主窗口里弹的 HTML 弹窗会被视频整块盖住、点都点不到 ——
+ * 所以和倍速/画质菜单一样，**必须画在 HUD 上**。
+ *
+ * 交互取舍：
+ *  · 每一项都是**点了立刻生效**（走 `fx:set` 热应用），没有"确定"按钮；
+ *  · 分段按钮（锐化 4 档 / 超分 3 档 / 色彩 3 档）用 pill 组，一眼看清当前档；
+ *  · 顶部实时显示帧率白话文案，让"补帧"这个开关的效果**看得见**；
+ *  · 底部一个「恢复默认」。
+ */
+export interface EnhancePanelProps {
+  readonly onToast: (text: string, kind?: 'info' | 'error') => void;
+  readonly onClose: () => void;
+}
+
+const SHARPEN_ORDER: readonly SharpenLevel[] = ['off', 'light', 'standard', 'strong'];
+const SCALE_ORDER: readonly ScaleQuality[] = ['eco', 'cinema', 'extreme'];
+const COLOR_ORDER: readonly ColorStyle[] = ['natural', 'vivid', 'warm'];
+
+export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
+  const [fx, setFx] = useState<FxSettings | null>(null);
+  const [fpsText, setFpsText] = useState('');
+  const [busy, setBusy] = useState('');
+
+  const refreshFps = useCallback(async (): Promise<void> => {
+    try {
+      const r = await bridge().invoke('fx:fps');
+      setFpsText(r.text);
+    } catch { /* 没在播 */ }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const s = await bridge().invoke('fx:get');
+        if (alive) setFx(s);
+      } catch { /* */ }
+      await refreshFps();
+    })();
+    /** 帧率/丢帧是实时量，2 秒刷一次就够（用户看的是趋势） */
+    const t = window.setInterval(() => { void refreshFps(); }, 2000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, [refreshFps]);
+
+  const apply = useCallback(async (patch: Partial<FxSettings>, label: string): Promise<void> => {
+    setBusy(label);
+    try {
+      const r = await bridge().invoke('fx:set', patch);
+      setFx(r.settings);
+      /** 有属性写失败就如实说（老版本 mpv 可能没有 sharpen 之类） */
+      if (r.failed.length) {
+        props.onToast(`「${label}」部分设置未生效：${r.failed.map((f) => f.name).join('、')}`, 'error');
+      }
+      void refreshFps();
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setBusy('');
+    }
+  }, [props, refreshFps]);
+
+  const reset = useCallback(async (): Promise<void> => {
+    setBusy('恢复默认');
+    try {
+      const r = await bridge().invoke('fx:reset');
+      setFx(r.settings);
+      props.onToast('画面增强已恢复默认设置');
+      void refreshFps();
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setBusy('');
+    }
+  }, [props, refreshFps]);
+
+  const Row = (p: { title: string; hint?: string; children: JSX.Element | JSX.Element[] }): JSX.Element => (
+    <div className="flex items-center justify-between gap-3 py-2">
+      <div className="min-w-0">
+        <div className="text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>{p.title}</div>
+        {p.hint ? (
+          <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-mute)' }}>{p.hint}</div>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 items-center gap-1">{p.children}</div>
+    </div>
+  );
+
+  const Pill = (p: { on: boolean; onClick: () => void; children: string; title?: string }): JSX.Element => (
+    <button
+      className="rounded-lg px-2 py-1 text-[11.5px] font-medium transition-colors"
+      style={{
+        background: p.on ? 'var(--accent)' : 'var(--surface-2)',
+        color: p.on ? '#fff' : 'var(--ink-soft)',
+        border: '1px solid ' + (p.on ? 'var(--accent)' : 'var(--line)'),
+      }}
+      title={p.title}
+      onClick={p.onClick}
+    >{p.children}</button>
+  );
+
+  if (!fx) {
+    return (
+      <div className="p-4 text-[12px]" style={{ color: 'var(--ink-soft)' }}>正在读取画面设置…</div>
+    );
+  }
+
+  return (
+    <div data-role="enhance-panel" className="w-[380px] p-3">
+      <div className="mb-1 flex items-center justify-between">
+        <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>画面增强</div>
+        <button
+          className="btn btn-ghost h-6 px-2 text-[11px]"
+          onClick={props.onClose}
+        >关闭</button>
+      </div>
+
+      {/* 实时帧率：让"补帧"的效果看得见 */}
+      <div
+        data-role="fx-fps"
+        className="mb-2 rounded-lg px-2.5 py-1.5 text-[11.5px] tabular-nums"
+        style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+      >
+        {fpsText || '（未在播放，起播后显示实时帧率）'}
+      </div>
+
+      <Row title="Windows 丝滑补帧" hint="平滑 24 帧电影与动画的镜头抖动">
+        <Pill
+          on={fx.smoothMotion === 'off'}
+          onClick={() => void apply({ smoothMotion: 'off' }, '关闭补帧')}
+        >关</Pill>
+        <Pill
+          on={fx.smoothMotion === 'on'}
+          onClick={() => void apply({ smoothMotion: 'on' }, '开启补帧')}
+        >开</Pill>
+      </Row>
+
+      <Row title="清晰度锐化" hint="对 1080P/720P 流畅档去糊最明显，几乎不吃 GPU">
+        {SHARPEN_ORDER.map((lv) => (
+          <Pill
+            key={lv}
+            on={fx.sharpen === lv}
+            onClick={() => void apply({ sharpen: lv }, `锐化·${SHARPEN_LABELS[lv]}`)}
+          >{SHARPEN_LABELS[lv]}</Pill>
+        ))}
+      </Row>
+
+      <Row title="画质超分" hint={SCALE_HINTS[fx.scaleQuality]}>
+        {SCALE_ORDER.map((lv) => (
+          <Pill
+            key={lv}
+            on={fx.scaleQuality === lv}
+            title={SCALE_HINTS[lv]}
+            onClick={() => void apply({ scaleQuality: lv }, SCALE_LABELS[lv])}
+          >{SCALE_LABELS[lv]}</Pill>
+        ))}
+      </Row>
+
+      <Row title="暗部去色带" hint="消除暗场渐变里的块状噪点">
+        <Pill on={!fx.deband} onClick={() => void apply({ deband: false }, '关闭去色带')}>关</Pill>
+        <Pill on={fx.deband} onClick={() => void apply({ deband: true }, '开启去色带')}>开</Pill>
+      </Row>
+
+      <Row title="色彩风格">
+        {COLOR_ORDER.map((lv) => (
+          <Pill
+            key={lv}
+            on={fx.colorStyle === lv}
+            onClick={() => void apply({ colorStyle: lv }, COLOR_LABELS[lv])}
+          >{COLOR_LABELS[lv]}</Pill>
+        ))}
+      </Row>
+
+      <Row title="HDR 自动防发灰" hint="普通 SDR 屏看 HDR/DV 片不再泛白">
+        <Pill on={!fx.hdrAuto} onClick={() => void apply({ hdrAuto: false }, '关闭 HDR 优化')}>关</Pill>
+        <Pill on={fx.hdrAuto} onClick={() => void apply({ hdrAuto: true }, '开启 HDR 优化')}>开</Pill>
+      </Row>
+
+      <div className="mt-1 flex items-center justify-between border-t pt-2" style={{ borderColor: 'var(--line)' }}>
+        <span className="text-[11px]" style={{ color: busy ? 'var(--accent)' : 'var(--ink-mute)' }}>
+          {busy ? `正在应用「${busy}」…` : '改动立刻生效，不用重新起播'}
+        </span>
+        <button className="btn btn-ghost h-7 px-2 text-[11px]" onClick={() => void reset()}>
+          恢复默认
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -200,7 +200,7 @@ describe('400 自动降级：file/download → file/v2/play', () => {
 
   it('两条路都失败时，两条原因都记日志、提示用 v2/play 的真实原因', () => {
     const at = svc.indexOf('private async resolveStreamFor(');
-    const body = svc.slice(at, at + 2600);
+    const body = svc.slice(at, at + 3000);
     /**
      * 旧行为是 `return dl`（直接吞掉 v2/play 的失败，只报 file/download 的 400）——
      * 那正是"改了接口还是看到同一条 400"的原因。现在两条都记、提示取 v2/play。
@@ -211,19 +211,30 @@ describe('400 自动降级：file/download → file/v2/play', () => {
     expect(body).not.toMatch(/return dl;\s*\n\s*\}/);
   });
 
-  it('降级路径不建流会话（CDN 直连，没有本地缓存），也不写 directUrls 之外的假设', () => {
+  it('降级路径**也建流会话**（v3.3.0：4 路并发预读对所有片源生效）', () => {
+    /**
+     * 旧行为是 `viaPlayApi` 时把 CDN URL 直接给 mpv，不建流会话 ——
+     * 用户这台账号 `file/download` 必然撞 23018，于是**永远**走那条分支：
+     * 没有滚动缓存、没有并发预读，界面上的「上游 1 路 · 3.5 MB/s」就是这么来的。
+     * 现在统一建会话，`directUrls` 里放真实上游 URL 供续签。
+     */
     const at = svc.indexOf('async playOwnFile');
-    const body = svc.slice(at, at + 1800);
-    expect(body).toMatch(/if \(dl\.viaPlayApi\)/);
-    // 降级分支里 streamUrl 直接取 link.url
-    expect(body).toMatch(/streamUrl:\s*dl\.link\.url/);
+    const body = svc.slice(at, at + 2000);
+    expect(body).not.toMatch(/if \(dl\.viaPlayApi\)/);
+    expect(body).toContain('this.proxy.createSession(');
+    expect(body).toMatch(/this\.directUrls\.set\(fid, dl\.link\.url\)/);
+    // 返回给 mpv 的是代理地址（不是上游 CDN 直链）
+    expect(body).toMatch(/streamUrl: url/);
   });
 
-  it('分享路径同样走降级，且 streamUrl 按是否降级分流', () => {
+  it('分享路径同样建会话（不再按 viaPlayApi 分流）', () => {
     const at = svc.indexOf('// ---- ④ 直链（失败则无感降级到 file/v2/play）----');
     expect(at).toBeGreaterThan(-1);
     expect(svc).toMatch(/const dl = await this\.resolveStreamFor\(cloudFid\)/);
-    expect(svc).toMatch(/if \(dl\.data\.viaPlayApi\) \{\s*streamUrl = dl\.data\.link\.url;/);
+    const body = svc.slice(at, at + 2200);
+    expect(body).not.toMatch(/if \(dl\.data\.viaPlayApi\)/);
+    expect(body).toContain('this.proxy.createSession(');
+    expect(body).toMatch(/this\.directUrls\.set\(cloudFid, dl\.data\.link\.url\)/);
   });
 
   it('直链续签也走降级（下载通道可能中途才开始拒绝）', () => {

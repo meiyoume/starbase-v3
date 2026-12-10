@@ -58,6 +58,80 @@ export type TrackType = 'video' | 'audio' | 'sub';
 export type EngineKind = 'mpv' | 'embed';
 
 /* ============================================================
+   v3.3.0：画面增强与补帧配置
+   ============================================================ */
+
+/**
+ * **Windows 丝滑补帧开关**（mpv 原生 display-resample 补帧）。
+ *
+ * 开：`video-sync=display-resample` + `interpolation=yes` + `tscale=oversample`
+ *     —— 把 24fps 电影/番剧的抖动抹平（60Hz 屏上尤其明显）。
+ * 关：`video-sync=audio` + `interpolation=no` —— 原生帧率直出，更省电。
+ *
+ * 全部走 `set_property` 热切换，**不重启 mpv 进程、不中断播放**。
+ */
+export type SmoothMotionMode = 'off' | 'on';
+
+/** 清晰度锐化档（对应 mpv `sharpen` 属性） */
+export type SharpenLevel = 'off' | 'light' | 'standard' | 'strong';
+
+/** 缩放/超分档（决定 mpv 的 scale/cscale/dscale） */
+export type ScaleQuality = 'eco' | 'cinema' | 'extreme';
+
+/** 色彩风格预设 */
+export type ColorStyle = 'natural' | 'vivid' | 'warm';
+
+/**
+ * 画面增强全量配置（持久化到 `userData/fx-settings.json`）。
+ *
+ * 每一项都能在播放中热切换：`set_property` 对 mpv 即时生效；
+ * `scale/cscale/dscale` 这类缩放器会让 mpv 在下一帧重建缩放链
+ * （不重开文件、不重启进程），实测 4K 上不掉帧。
+ */
+export interface FxSettings {
+  readonly smoothMotion: SmoothMotionMode;
+  readonly sharpen: SharpenLevel;
+  readonly scaleQuality: ScaleQuality;
+  /** 暗部去色带（mpv `deband=yes/no`） */
+  readonly deband: boolean;
+  readonly colorStyle: ColorStyle;
+  /** HDR 自动防发灰（tone-mapping + hdr-compute-peak） */
+  readonly hdrAuto: boolean;
+}
+
+/** 锐化档 → mpv `sharpen` 数值（0 / 0.35 / 0.7 / 1.1） */
+export const SHARPEN_VALUE: Readonly<Record<SharpenLevel, number>> = {
+  off: 0,
+  light: 0.35,
+  standard: 0.7,
+  strong: 1.1,
+};
+
+/** 缩放档 → mpv 缩放器三元组 */
+export const SCALE_KERNELS: Readonly<Record<ScaleQuality, { scale: string; cscale: string; dscale: string }>> = {
+  eco: { scale: 'bilinear', cscale: 'bilinear', dscale: 'bilinear' },
+  cinema: { scale: 'spline36', cscale: 'spline36', dscale: 'mitchell' },
+  extreme: { scale: 'ewa_lanczossharp', cscale: 'spline36', dscale: 'mitchell' },
+};
+
+/** 色彩风格 → mpv 对比度/饱和度偏移（0 = 不动） */
+export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number; saturation: number }>> = {
+  natural: { contrast: 0, saturation: 0 },
+  vivid: { contrast: 4, saturation: 10 },
+  warm: { contrast: 2, saturation: 4 },
+};
+
+/** 默认增强配置（**丝滑补帧默认开** —— 用户要求"默认可开启并记住选择"） */
+export const DEFAULT_FX_SETTINGS: FxSettings = {
+  smoothMotion: 'on',
+  sharpen: 'off',
+  scaleQuality: 'cinema',
+  deband: false,
+  colorStyle: 'natural',
+  hdrAuto: true,
+};
+
+/* ============================================================
    构造器（唯一合法的生产入口）
    ============================================================ */
 

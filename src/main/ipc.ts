@@ -24,6 +24,9 @@ import { decideResume, formatClock } from '../shared/library';
 import { historyId } from './library/store';
 import { nativeStatus } from './win32/native-window';
 import { rlog, runtimeLogPath } from './log/runtime-log';
+import type { FxStore } from './stage/fx-store';
+import { fxToProps, describeFps, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
+import { DEFAULT_FX_SETTINGS } from '../shared/types';
 
 export interface IpcContext {
   readonly mainWindow: BrowserWindow;
@@ -42,13 +45,17 @@ export interface IpcContext {
   readonly library?: LibraryStore;
   /** 进度自动保存器（阶段 4） */
   readonly progress?: ProgressTracker;
+  /** 画面增强配置（v3.3.0）：持久化 + 热应用到 mpv */
+  readonly fx?: FxStore;
   readonly mpvExePath: string;
   readonly version: string;
   readonly log: (msg: string) => void;
 }
 
 /** 事件名（内联字符串常量，preload 也内联了一份，测试会比对） */
-function evtName(k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error'): string {
+export function evtName(
+  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality',
+): string {
   return 'evt:' + k;
 }
 
@@ -217,10 +224,86 @@ export function registerIpc(ctx: IpcContext): void {
     return { ok: r.ok, exe: mpvExePath, version: r.version, ...(r.reason ? { reason: r.reason } : {}) };
   });
 
+  const fx = ctx.fx;
+  /** 把配置写进正在播放的 mpv（没在播就只落盘，起播时再应用） */
+  const applyFx = async (settings: ReturnType<typeof normalizeFx>): Promise<{
+    applied: string[]; failed: { name: string; error: string }[];
+  }> => {
+    if (!mpv.isReady()) return { applied: [], failed: [] };
+    const r = await mpv.applyProps(fxToProps(settings));
+    if (r.failed.length) {
+      rlog('fx', `部分属性写入失败：${r.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+    }
+    rlog('fx', `已热应用：补帧=${settings.smoothMotion} 锐化=${settings.sharpen} `
+      + `超分=${settings.scaleQuality} 去色带=${settings.deband ? 'on' : 'off'} `
+      + `色彩=${settings.colorStyle} HDR=${settings.hdrAuto ? 'auto' : 'off'}`);
+    return r;
+  };
+
+  /**
+   * **把补帧目标刷新率钉到源帧率的整数倍**（v3.3.0）。
+   *
+   * 为什么必须有：`display-resample` 的默认目标就是**显示器真实刷新率**。
+   * 这台机器 165Hz，24fps 片要被插到 165fps —— 4K HEVC 每秒渲染
+   * 165 张 3840×2160 帧，GPU 跟不上，真机稳态仍持续丢帧。
+   * 钉到 24×2=48Hz 后 3:2 抖动消失，GPU 只多渲染一倍帧。
+   *
+   * 三个播放入口都要调（本地/夸克/分享）—— 首轮只挂在 `mpv:load` 上，
+   * 而夸克播放走的是 `playPrepared`，于是覆盖永远不生效（真机踩到）。
+   */
+  const applySmoothMotionTarget = async (): Promise<void> => {
+    try {
+      if (!mpv.isReady()) return;
+      const st = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+      if (st.smoothMotion !== 'on') {
+        /** 关补帧时清掉覆盖，交回真实刷新率 */
+        await mpv.applyProps({ 'display-fps-override': 0 });
+        return;
+      }
+      /**
+       * `container-fps` 在 `file-loaded` 之后才有值；`stage.play` 返回时
+       * 可能还没就绪（真机实测返回 `{ error }`，`Number()` 变 NaN，
+       * 静默跳过 → `display-fps-override` 永远是 0）。
+       * 重试 10 次（每次 400ms）直到拿到数值。
+       */
+      let src = NaN;
+      for (let i = 0; i < 10; i++) {
+        const p = await mpv.readProps(['container-fps']);
+        const v = p['container-fps'];
+        src = typeof v === 'number' ? v : Number(v);
+        if (Number.isFinite(src) && src > 10) break;
+        await new Promise<void>((r) => setTimeout(r, 400));
+      }
+      const target = smoothMotionTargetFps(src);
+      rlog('fx', `补帧目标刷新率：片源 ${Number.isFinite(src) ? src.toFixed(2) : '?'}fps → ${target || '(不覆盖)'}Hz`);
+      if (target > 0) {
+        const a = await mpv.applyProps({ 'display-fps-override': target });
+        if (a.failed.length) {
+          rlog('fx', `目标刷新率写入失败：${a.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+        } else {
+          rlog('fx', `已钉住 display-fps-override=${target}`);
+        }
+      }
+    } catch (e) {
+      rlog('fx', `补帧目标刷新率设置异常：${(e as Error).message}`);
+    }
+  };
+
   handle('mpv:load', async (opts) => {
+    /**
+     * **增强参数已经由 `MpvEngine.startupProps` 作为启动参数带给 mpv**
+     * （`--sharpen= --scale=` 等，v3.3.0）。
+     *
+     * 这里**不能再** `applyFx`：起播后 `set_property` 改 scaler / sharpen /
+     * deband 每一项都会让 mpv 重建视频输出链 —— 4K 原盘真机实测
+     * 起播期掉 5 帧。启动参数在 `vo` 初始化时一次性生效，零重建。
+     * 用户播放中改配置走 `fx:set`（那时是主动操作，重建链可接受）。
+     */
     const r = await stage.play(opts);
-    // 起播后重摆现有状态（**不重报矩形**，避免把猜测洗成真实量测）
-    if (r.ok) await afterLiveStarted();
+    if (r.ok) {
+      await afterLiveStarted();
+      await applySmoothMotionTarget();
+    }
     return r;
   });
 
@@ -283,6 +366,52 @@ export function registerIpc(ctx: IpcContext): void {
 
   /* ---------------- stage：真实 Win32 几何（验收用） ---------------- */
   handle('stage:win32Snapshot', () => stage.win32Snapshot());
+
+  /* ============================================================
+     v3.3.0：画面增强 / 丝滑补帧
+     ============================================================ */
+
+  handle('fx:get', () => (fx ? fx.get() : DEFAULT_FX_SETTINGS));
+
+  handle('fx:set', async (patch) => {
+    const settings = fx ? fx.set(patch ?? {}) : normalizeFx({ ...DEFAULT_FX_SETTINGS, ...patch });
+    const r = await applyFx(settings);
+    /** 切补帧开关时必须同步改目标刷新率（关 → 清覆盖回真实刷新率） */
+    await applySmoothMotionTarget();
+    return { settings, applied: r.applied, failed: r.failed };
+  });
+
+  handle('fx:reset', async () => {
+    const settings = fx ? fx.reset() : DEFAULT_FX_SETTINGS;
+    const r = await applyFx(settings);
+    return { settings, applied: r.applied };
+  });
+
+  /**
+   * 实时帧率：`片源 24.0 fps → 显示 60.0 fps（补帧已开）· 丢帧 0`
+   *
+   * 读的是 mpv 自己的 `container-fps` / `estimated-vf-fps` / `display-fps` /
+   * `frame-drop-count` —— 不是估算值，所以用户能看到开关的真实效果。
+   */
+  handle('fx:fps', async () => {
+    const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+    const p = mpv.isReady()
+      ? await mpv.readProps(['container-fps', 'estimated-vf-fps', 'display-fps', 'frame-drop-count', 'decoder-frame-drop-count'])
+      : {};
+    const num = (v: unknown): number => {
+      const n = typeof v === 'number' ? v : Number(v);
+      return Number.isFinite(n) ? n : 0;
+    };
+    return {
+      sourceFps: num(p['container-fps']),
+      outputFps: num(p['estimated-vf-fps']),
+      displayFps: num(p['display-fps']),
+      droppedFrames: num(p['frame-drop-count']),
+      decoderDropped: num(p['decoder-frame-drop-count']),
+      smoothMotion: cur.smoothMotion === 'on',
+      text: describeFps(p, cur.smoothMotion === 'on'),
+    };
+  });
 
   /* ---------------- 主界面控制 ---------------- */
   handle('ui:pickLocalVideo', async () => {
@@ -467,6 +596,8 @@ export function registerIpc(ctx: IpcContext): void {
     const loaded = await stage.play({ url: r.data.streamUrl, ...(pos > 0.5 ? { startSec: pos } : {}) });
     if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
     await stage.relayoutActive();
+    /** 换档后片源帧率/分辨率可能都变了，重算补帧目标刷新率 */
+    await applySmoothMotionTarget();
     return ok({ quality: r.data.quality, positionSec: pos });
   });
 
@@ -548,6 +679,14 @@ export function registerIpc(ctx: IpcContext): void {
     } catch { /* 追踪失败不影响播放 */ }
     // 重摆现有状态（**不重报矩形** —— 那会把猜测洗成真实量测）
     await stage.relayoutActive();
+    /**
+     * **补帧目标刷新率也必须在这里应用**（v3.3.0）。
+     *
+     * 夸克/分享播放**不走 `mpv:load`**，直接在这里 `stage.play` —— 只挂在
+     * `mpv:load` 上的那份覆盖逻辑永远不会执行（真机实测
+     * `display-fps-override` 恒为 0、8 秒仍丢 4 帧）。
+     */
+    await applySmoothMotionTarget();
     // 片名交给 mpv（HUD 顶部显示）+ 续播信息回传界面
     return ok({ ...prep, resumeHint });
   }
@@ -681,6 +820,27 @@ export function registerIpc(ctx: IpcContext): void {
    */
   handle('stage:toggleFullscreen', () => {
     try { stage.actToggleFullscreen(); } catch { /* */ }
+  });
+
+  /**
+   * **画面单击**（v3.3.0）：与 mpv `MBTN_LEFT` 完全同一个入口。
+   *
+   * 全屏时 HUD 透明命中层盖在 mpv 之上，鼠标到不了 mpv —— HUD 转发到这里。
+   * 所以"窗口态点 mpv 画面"与"全屏点 HUD 透明区"走的是同一份
+   * 0ms 暂停 + 双击还原逻辑，行为不可能不一致。
+   */
+  handle('stage:click', () => {
+    try { stage.actClick(); } catch { /* */ }
+  });
+
+  /**
+   * **画面双击**（v3.3.0）：与 mpv `MBTN_LEFT_DBL` 同一个入口。
+   *
+   * HUD 命中层先转发单击（`stage:click` 已把暂停翻了一次），再转发双击到这里 ——
+   * `actDoubleClick()` 把那一翻还原后只切全屏，净效果与 mpv 双击完全一致。
+   */
+  handle('stage:doubleClick', () => {
+    try { stage.actDoubleClick(); } catch { /* */ }
   });
 
   /** Esc：主窗口与 HUD 两个渲染层共用这一个入口（两段语义只在主进程实现一次） */

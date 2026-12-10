@@ -26,7 +26,10 @@ import { DiscoverService } from './discover/service';
 import { PanSearchService } from './discover/pan-search';
 import { LibraryStore } from './library/store';
 import { ProgressTracker } from './library/progress';
-import { assertHandlers, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
+import { FxStore } from './stage/fx-store';
+import { fxToProps } from '../shared/fx-settings';
+import { DEFAULT_FX_SETTINGS } from '../shared/types';
+import { assertHandlers, evtName, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
 import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
 /* ============================================================
@@ -214,6 +217,14 @@ let stage: StageCoordinator | null = null;
 let ctx: IpcContext | null = null;
 let quark: QuarkService | null = null;
 let live: LiveService | null = null;
+/**
+ * **画面增强 / 丝滑补帧配置**（v3.3.0）。
+ *
+ * 必须是**模块级**变量：`MpvEngine` 的 `startupProps` 回调在
+ * `mpv.start()` 时读它（首次 `mpv:load` 就会触发），那一刻
+ * 下面的 `registerIpc` 闭包还没执行到初始化点。
+ */
+let fx: FxStore | null = null;
   /**
    * HUD：**第二层输入收口**。
    *
@@ -232,6 +243,17 @@ const mpv = new MpvEngine({
   exePath: MPV_EXE,
   workDir: join(app.getPath('userData'), 'mpv'),
   log: logLine,
+  /**
+   * **画面增强作为 mpv 启动参数**（v3.3.0）。
+   *
+   * 起播后再 `set_property` 改 scaler 会重建视频输出链，4K 原盘上
+   * 实测 6 秒掉 5 帧。作为 `--key=value` 传进去，`vo` 初始化就带上。
+   * 读的是 `fxStore` 当前配置（用户改过的偏好），没初始化就用默认值。
+   */
+  startupProps: () => {
+    const s = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+    return fxToProps(s);
+  },
 });
 
 function logLine(msg: string): void {
@@ -481,6 +503,22 @@ app.whenReady().then(async () => {
       userDataDir: app.getPath('userData'),
       client,
       log: logLine,
+      /**
+       * **转码档异步到货 → 立刻推给界面**（v3.3.0）。
+       *
+       * `file/download` 起播后后台补拉 `v2/play` 的档位，拿到就推：
+       * 画质菜单从「只有原画」变成「原画 + 4K/2K/1080P/720P/流畅」，
+       * 用户不用重开这一集。走 `evt:quarkQuality` 事件而不是让界面轮询。
+       */
+      onTranscodeReady: (u) => {
+        try {
+          mainWindow?.webContents.send('evt:quarkQuality', u);
+        } catch { /* 窗口还没建好 */ }
+        try {
+          // HUD 也可能正在显示画质菜单
+          hud?.send?.(evtName('quarkQuality'), u);
+        } catch { /* HUD 没建好 */ }
+      },
       ...testEndpoint(),
       ...testLoginUrl(),
     });
@@ -542,6 +580,7 @@ app.whenReady().then(async () => {
   let panSearch: PanSearchService | null = null;
   let library: LibraryStore | null = null;
   let progress: ProgressTracker | null = null;
+  /** v3.3.0：画面增强 / 丝滑补帧配置（持久化到 userData/fx-settings.json） */
   try {
     discover = new DiscoverService({
       cacheDir: join(app.getPath('userData'), 'discover-cache'),
@@ -557,7 +596,9 @@ app.whenReady().then(async () => {
     });
     library = new LibraryStore({ userDataDir: app.getPath('userData'), log: logLine });
     progress = new ProgressTracker({ store: library, log: logLine });
+    fx = new FxStore({ userDataDir: app.getPath('userData'), log: logLine });
     logLine(`[main] 观影记录目录：${library.stats().dir}`);
+    logLine(`[main] 画面增强配置：${fx.path}`);
   } catch (e) {
     console.error('[main] 发现大厅/记录初始化失败: ' + (e instanceof Error ? e.message : String(e)));
   }
@@ -573,6 +614,7 @@ app.whenReady().then(async () => {
     ...(panSearch ? { panSearch } : {}),
     ...(library ? { library } : {}),
     ...(progress ? { progress } : {}),
+    ...(fx ? { fx } : {}),
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,

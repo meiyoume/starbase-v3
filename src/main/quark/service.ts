@@ -62,6 +62,17 @@ export interface QuarkServiceOptions {
   readonly sleep?: (ms: number) => Promise<void>;
   /** **仅离线验收**：登录窗口加载本地测试页（见 main.ts 的 testLoginUrl） */
   readonly loginUrl?: string;
+  /**
+   * **转码档位异步到货回调**（v3.3.0）。
+   *
+   * `file/download` 成功起播后，后台还会去 `file/v2/play` 补拉转码档；
+   * 拿到后通过这里推给界面，画质菜单与底栏按钮立刻从 1 项变成 N 项 ——
+   * 不需要用户重开这一集。
+   */
+  readonly onTranscodeReady?: (update: {
+    readonly qualities: readonly { readonly id: string; readonly label: string }[];
+    readonly selectedQuality: string;
+  }) => void;
 }
 
 /**
@@ -126,6 +137,21 @@ export class QuarkService {
   private sweepDone = false;
   /** 速度采样点（两次调用之差算 B/s） */
   private speedSample: { token: string; at: number; served: number } | null = null;
+  /**
+   * **转码档补拉的 in-flight 去重**（v3.3.0，键 = `transcode:<fid>`）。
+   *
+   * 同一部片可能被"顶部结果页点播"和"抽屉点播"先后触发两次起播，
+   * 没有它就会并发打两次 `v2/play`（多一次配额 + 可能触发频控）。
+   */
+  private readonly transcodeInflight = new Set<string>();
+  /**
+   * **按 fid 缓存转码直链**（v3.3.0）。
+   *
+   * `v2/play` 拿到的转码档 URL 是带签名的 CDN 直链，有效期足够一次播放。
+   * 缓存起来有两个好处：切回原画再切流畅档时不用重新请求；
+   * 补拉到货后合并进 `current.transcodeUrls` 时也有单一事实来源。
+   */
+  private readonly transcodeUrlsByFidMap = new Map<string, Map<string, string>>();
   /**
    * `/星幕缓存/` 的 fid 缓存。
    *
@@ -498,27 +524,20 @@ export class QuarkService {
     if (!got.ok) return got;
     const dl = got.data;
     /**
-     * **降级路径（`v2/play`）拿的是 CDN 直连地址，没有本地滚动缓存**。
-     * 这时把 URL 直接交给播放器，不建流会话 —— 建了也没人往上游取数。
+     * **两条直链都走同一个流代理**（v3.3.0 核心修复）。
+     *
+     * 旧实现在 `viaPlayApi`（`file/v2/play` 官方播放流）时把 URL
+     * **直接交给 mpv**，不建流会话 —— 用户这台账号 `file/download`
+     * 必然撞 23018，于是**永远走这条分支**：
+     *   · 没有本地滚动缓存（每次 seek 都要回源）；
+     *   · 没有并发预读（`pump()` 按需一片一片取 → 永远只有 1 路在飞）；
+     *   · 界面上的「上游 1 路 · 3.5 MB/s」就是这么来的（3.5 MB/s 是码率，
+     *     不是带宽 —— 复用 `servedBytes` 的采样口径根本反映不出上游）。
+     *
+     * 现在统一建会话：`directUrls` 里放真实上游 URL，`refreshUrl(fid)`
+     * 续签时走同一条 `resolveStreamFor`（下载通道中途开始拒绝也能降级）。
+     * 4 路并发预读因此对**所有**片源生效。
      */
-    if (dl.viaPlayApi) {
-      const fileName = dl.link.fileName || 'video.mp4';
-      const qualities = buildQualities(dl.link.transcode);
-      this.current = {
-        pwdId: '', index: 0, cloudFid: fid, title: fileName,
-        episodes: [], streamToken: '', directUrl: dl.link.url, originKey: 'own:' + fid,
-        qualities, selectedQuality: 'original',
-        transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
-      };
-      return ok({
-        ok: true, index: 0, total: 1, title: fileName,
-        episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
-        streamUrl: dl.link.url,
-        /** ⚠ **必须回传 fid**：断点续播的 `historyId` 靠它去重（否则所有文件共用 `quark|`） */
-        fid,
-        qualities,
-      });
-    }
     this.directUrls.set(fid, dl.link.url);
     const fileName = dl.link.fileName || 'video.mp4';
     const { url, token } = this.proxy.createSession({
@@ -579,6 +598,19 @@ export class QuarkService {
     }
     const dl = await this.api.getDownloadUrl(fid);
     if (dl.ok) {
+      /**
+       * **`file/download` 成功时也必须去拿转码档**（v3.3.0 核心修复）。
+       *
+       * 真机症状：画质菜单里只有「原画（会员直链）」一项，点「切流畅档」
+       * 毫无变化 —— 因为 `file/download` 的响应里 `video_list` 通常是空的，
+       * 而**真正带 4K/2K/1080P/720P/流畅 档位的是 `file/v2/play`**，
+       * 旧实现只在 `file/download` **失败**时才调它。
+       *
+       * 这里做**异步补充**：不 await（原画起播一秒都不能等），
+       * 拿到后写进 `pendingTranscode`，`current` 建好时立刻合并进去，
+       * 并通过 `onTranscodeReady` 回调推送界面更新。
+       */
+      void this.supplementTranscode(fid);
       return ok({ link: dl.data, viaPlayApi: false });
     }
     /**
@@ -591,7 +623,8 @@ export class QuarkService {
         this.downloadSizeLimitHit = true;
         this.log('[quark] 记住：23018（下载通道大小限制）→ 本会话后续大文件直接走 v2/play');
       }
-    }    /** 频控/登录问题不能靠换接口绕过（换了也是同样的风控口径） */
+    }
+    /** 频控/登录问题不能靠换接口绕过（换了也是同样的风控口径） */
     if (dl.error.code === 'RATE_LIMIT' || dl.error.code === 'AUTH') return dl;
 
     this.log('[quark] file/download 不可用，自动降级到官方播放接口 file/v2/play：'
@@ -756,25 +789,22 @@ export class QuarkService {
     }
     const fileName = ep.name || dl.data.link.fileName || 'video.mp4';
     /**
-     * **降级路径**（`v2/play`）拿的是 CDN 直连地址 —— 不建流会话，
-     * 直接把 URL 交给播放器。转存出来的云端文件仍记账、仍会被清理。
-     * 正常路径照旧建会话（本地滚动缓存 + 403 自动续签都在这里面）。
+     * **两条直链都建流会话**（v3.3.0，与 `playOwnFile` 同一根因）。
+     *
+     * 旧实现 `viaPlayApi` 时把 CDN URL 直接给 mpv：没有滚动缓存、
+     * 没有并发预读，seek 全靠回源 —— `file/download` 必然撞 23018 的
+     * 账号因此永远拿不到 4 路预读与真实带宽。
      */
-    let streamUrl: string;
-    let token = '';
-    if (dl.data.viaPlayApi) {
-      streamUrl = dl.data.link.url;
-    } else {
-      const sess = this.proxy.createSession({
-        fid: cloudFid,
-        fileName,
-        totalBytes: dl.data.link.sizeBytes,
-        cacheDir: this.cacheRoot,
-        maxCacheBytes: this.maxCacheBytes,
-      });
-      streamUrl = sess.url;
-      token = sess.token;
-    }
+    this.directUrls.set(cloudFid, dl.data.link.url);
+    const sess = this.proxy.createSession({
+      fid: cloudFid,
+      fileName,
+      totalBytes: dl.data.link.sizeBytes,
+      cacheDir: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+    });
+    const streamUrl = sess.url;
+    const token = sess.token;
 
     const qualities = buildQualities(dl.data.link.transcode);
     this.current = {
@@ -897,6 +927,22 @@ export class QuarkService {
     }
 
     // 直接 fetch：CDN 不走限速客户端的域配额（它有自己的并发信号量在管）
+    /**
+     * **必须有超时**（v3.3.0 真机踩到）。
+     *
+     * 真机实测：夸克 CDN 对某些大 Range 会**接受请求但长时间不返包** ——
+     * 4 个预读任务全部挂在 `await fetch()` 上，`cacheBytes` 十三次采样
+     * 一个字节都不动，而 `inflight` 恒为 4：并发名额被永久占满，
+     * 新位置（seek 后）无路可走，画面直接卡死并连丢 30 帧。
+     *
+     * 超时口径：一片 4 MiB 在 4 MB/s 下 ~1 秒，给 15 秒已经极宽松；
+     * 超时后按 502 返回，`fetchWithConcurrency` 会走续签/熔断，
+     * 名额立刻释放，不会拖死整个会话。
+     */
+    const ctl = new AbortController();
+    const onAbort = (): void => { try { ctl.abort(); } catch { /* */ } };
+    a.signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(onAbort, 15_000);
     try {
       const res = await fetch(url, {
         method: 'GET',
@@ -918,7 +964,7 @@ export class QuarkService {
           'Accept-Encoding': 'identity',
           Range: `bytes=${a.start}-${a.end - 1}`,
         },
-        signal: a.signal,
+        signal: ctl.signal,
       });
       const buf = Buffer.from(await res.arrayBuffer());
       let total = 0;
@@ -931,7 +977,15 @@ export class QuarkService {
     } catch (e) {
       if (a.signal.aborted) throw e;
       this.log('[quark] 上游拉取失败: ' + (e instanceof Error ? e.message : String(e)));
+      /**
+       * **超时也要能被上层识别成"可以重试"**：返回 502 + 空 body，
+       * `fetchWithConcurrency` 会续签一次再试（真机复现的那次确实是
+       * 直链过期导致的静默挂起，续签后立刻恢复）。
+       */
       return { body: Buffer.alloc(0), status: 502, totalBytes: 0, start: a.start, end: a.start };
+    } finally {
+      clearTimeout(timer);
+      a.signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -1061,14 +1115,23 @@ export class QuarkService {
       return null;
     }
     const st = this.proxy.sessionStats(c.streamToken);
+    const status = this.proxy.status();
     const now = Date.now();
+    /**
+     * **速度必须按"真实下载字节"算**（v3.3.0）。
+     *
+     * 原来用 `servedBytes`（吐给 mpv 的字节）—— 预读把数据先落盘，
+     * 用户看到的速度其实是"播放消耗速度"（跟随码率，恒定 3.5 MB/s），
+     * 完全反映不出 4 路并发是否真的把带宽吃满了。
+     * 现在用 `downloadBytes`（上游真实收到多少），这才是"速度 x MB/s"。
+     */
     let speedBps = 0;
     if (st && this.speedSample && this.speedSample.token === c.streamToken) {
       const dt = now - this.speedSample.at;
-      const db = st.servedBytes - this.speedSample.served;
+      const db = st.downloadBytes - this.speedSample.served;
       if (dt > 250 && db >= 0) speedBps = Math.round((db * 1000) / dt);
     }
-    if (st) this.speedSample = { token: c.streamToken, at: now, served: st.servedBytes };
+    if (st) this.speedSample = { token: c.streamToken, at: now, served: st.downloadBytes };
     return {
       index: c.index,
       total: Math.max(1, c.episodes.length),
@@ -1078,8 +1141,10 @@ export class QuarkService {
       cacheMaxBytes: this.maxCacheBytes,
       hitBytes: st ? st.hitBytes : 0,
       servedBytes: st ? st.servedBytes : 0,
-      inflight: this.proxy.status().inflight,
+      inflight: status.inflight,
       speedBps,
+      upstreamLanes: status.maxConcurrency,
+      throttled: status.throttled,
     };
   }
 
@@ -1103,8 +1168,20 @@ export class QuarkService {
       return ok({ streamUrl: this.streamUrlOf(c.streamToken, c.title), quality: next });
     }
 
-    const url = next === 'original' ? c.directUrl : c.transcodeUrls.get(next);
-    if (!url) return fail(appError('BAD_INPUT', '这一档画质没有可用地址'));
+    /**
+     * 地址来源三处兜底：当前会话的内存表 → 按 fid 缓存的补拉结果 → 无。
+     *
+     * 加入第二处是为了「补拉先到、会话后建」这个顺序：`supplementTranscode`
+     * 可能在 `current` 还是旧值时就把 URL 写进了 fid 表，建会话时那条
+     * `transcodeUrls` 是快照，不会自动包含后到的档位。
+     */
+    const url = next === 'original'
+      ? c.directUrl
+      : (c.transcodeUrls.get(next) ?? this.transcodeUrlsByFidMap.get(c.cloudFid)?.get(next));
+    if (!url) {
+      return fail(appError('BAD_INPUT',
+        '这一档画质没有可用地址（该影片夸克暂未提供此档，或转码档还在准备中）'));
+    }
 
     // 换会话（旧会话立刻销毁：abort 上游 + 删本地块），令牌换新
     void this.proxy.destroySession(c.streamToken).catch(() => { /* */ });
@@ -1126,6 +1203,67 @@ export class QuarkService {
   /** 会话 token → 可播 URL（切档时同档直接复用） */
   private streamUrlOf(token: string, fileName: string): string {
     return `http://127.0.0.1:${this.proxy.basePort}/s/${token}/${encodeURIComponent(fileName)}`;
+  }
+
+  /** 按 fid 取（或建）转码直链表 */
+  private transcodeUrlsByFid(fid: string): Map<string, string> {
+    let m = this.transcodeUrlsByFidMap.get(fid);
+    if (!m) { m = new Map<string, string>(); this.transcodeUrlsByFidMap.set(fid, m); }
+    return m;
+  }
+
+  /**
+   * **异步补拉转码档并合并进当前会话**（v3.3.0）。
+   *
+   * 为什么必须单独一条路：`file/download`（原画直链，会员最高画质）的响应里
+   * 通常 `video_list` 为空 —— 真正带 `4K / 2K / 超清 1080P / 高清 720P /
+   * 流畅 480P` 的是 `file/v2/play`。旧实现只在 `file/download` **失败**时
+   * 才调它，所以成功起播的片子画质菜单永远只有 1 项。
+   *
+   * 三条纪律：
+   *  ① **不拖慢起播**：调用方 `void` 掉它，不 await；
+   *  ② **不改原画直链**：只把转码档补进 `transcodeUrls`，用户当前看到的还是原画；
+   *  ③ **只补当前 fid**：补回来时会核对 `current.cloudFid`，切集/换片后到货的
+   *     旧结果直接丢弃（否则画质菜单会串到别的片子）。
+   */
+  private async supplementTranscode(fid: string): Promise<void> {
+    const key = 'transcode:' + fid;
+    if (this.transcodeInflight.has(key)) return;
+    this.transcodeInflight.add(key);
+    try {
+      const r = await this.api.getPlayUrl(fid);
+      if (!r.ok) {
+        this.log('[quark] 转码档补拉失败（不影响原画播放）：' + r.error.message);
+        return;
+      }
+      const streams = r.data.transcode ?? [];
+      if (!streams.length) {
+        this.log('[quark] v2/play 没有返回转码档（该片可能未转码）');
+        return;
+      }
+      const cur = this.current;
+      /** 到货时可能已经切集/换片 —— 只认当前 fid 的结果 */
+      if (!cur || cur.cloudFid !== fid) {
+        this.log('[quark] 转码档到货但当前已不是这个文件，丢弃');
+        return;
+      }
+      /** 把新档并进 transcodeUrls（原画 id 'original' 不动） */
+      for (const s of streams) {
+        if (!s.url) continue;
+        this.transcodeUrlsByFid(fid).set(s.id, s.url);      }
+      const merged = buildQualities(
+        streams.map((s) => ({ id: s.id, label: s.label })),
+      );
+      this.current = { ...cur, qualities: merged };
+      this.log(`[quark] 转码档已合并：共 ${merged.length} 档（${merged.map((q) => q.label).join(' / ')}）`);
+      try {
+        this.opts.onTranscodeReady?.({ qualities: merged, selectedQuality: this.current.selectedQuality });
+      } catch { /* 界面没挂好 */ }
+    } catch (e) {
+      this.log('[quark] 转码档补拉异常：' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      this.transcodeInflight.delete(key);
+    }
   }
 
   /** 诊断：当前会话的目录名（验收里断言"目录已删"用） */

@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
-import type { FullscreenState, HudSnapshot, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
-import type { MediaTrack, PlaybackState } from '../../shared/types';
+import type { FullscreenState, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
+import type { FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
-import { HUD_HIT_LAYER_BG } from '../../shared/constants';
+import {
+  COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS, describeFps,
+} from '../../shared/fx-settings';
+import { HUD_HIT_LAYER_BG, DOUBLE_CLICK_WINDOW_MS, DOUBLE_CLICK_COOLDOWN_MS } from '../../shared/constants';
 
 /**
  * **HUD 全屏进度条**（v3.2.0）。
@@ -118,8 +121,52 @@ function HudProgress(props: {
   );
 }
 
-/* HUD preload 注入的桥（最小权限） */
-interface HudBridge {
+/**
+ * **HUD 里的增强项一行**（v3.3.0）。
+ *
+ * 与窗口态的 `EnhancePanel` 用同一套档位与文案，但 HUD 是独立渲染进程、
+ * 独立样式表（没有 Tailwind），所以这里用内联样式重画一份 ——
+ * 两边共用 `SHARPEN_LABELS` / `SCALE_LABELS` / `COLOR_LABELS`，
+ * 文案与档位只有一处定义。
+ */
+function HudFxRow(props: {
+  title: string;
+  hint?: string;
+  options: readonly { k: string; label: string }[];
+  cur: string;
+  onPick: (k: string) => void;
+}): JSX.Element {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0' }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 12 }}>{props.title}</div>
+        {props.hint ? <div style={{ fontSize: 10.5, opacity: .6 }}>{props.hint}</div> : null}
+      </div>
+      <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+        {props.options.map((o) => {
+          const on = o.k === props.cur;
+          return (
+            <button
+              key={o.k}
+              data-role="fx-opt"
+              data-k={o.k}
+              data-on={on}
+              onClick={() => props.onPick(o.k)}
+              style={{
+                fontSize: 11, padding: '3px 8px', borderRadius: 7, cursor: 'pointer',
+                background: on ? '#5b9cff' : 'rgba(255,255,255,.10)',
+                color: on ? '#fff' : 'rgba(255,255,255,.82)',
+                border: '1px solid ' + (on ? '#5b9cff' : 'rgba(255,255,255,.14)'),
+              }}
+            >{o.label}</button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* HUD preload 注入的桥（最小权限） */interface HudBridge {
   snapshot(): Promise<HudSnapshot>;
   fullscreen(): Promise<FullscreenState>;
   setPaused(p: boolean): Promise<void>;
@@ -140,6 +187,13 @@ interface HudBridge {
   cctvLogin(): Promise<{ ok: boolean; data?: { loggedIn: boolean; nickname: string }; error?: { message: string } }>;
   cctvQuality(id: string): Promise<{ ok: boolean; label: string; error?: string }>;
   cctvQualities(): Promise<readonly LiveQuality[]>;
+  /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
+  fxGet(): Promise<FxSettings>;
+  fxSet(patch: Partial<FxSettings>): Promise<{
+    settings: FxSettings; applied: string[]; failed: { name: string; error: string }[];
+  }>;
+  fxReset(): Promise<{ settings: FxSettings; applied: string[] }>;
+  fxFps(): Promise<import('../../shared/ipc-contract').FxFpsInfo>;
   exitFullscreen(): Promise<FullscreenState>;
   /** Esc：交给主进程 `actEscape()`（菜单 → 全屏 → 关闭播放） */
   escape(): Promise<void>;
@@ -152,6 +206,8 @@ interface HudBridge {
   onOpenMenu(cb: (r: { kind: MenuKind }) => void): () => void;
   onCloseMenu(cb: () => void): () => void;
   onSnapshot(cb: (s: HudSnapshot) => void): () => void;
+  /** 转码档异步补拉完成（画质菜单当场多出 4K/1080P/720P 档） */
+  onQuarkQuality(cb: (u: { qualities: readonly { id: string; label: string }[]; selectedQuality: string }) => void): () => void;
 }
 
 declare global {
@@ -159,10 +215,14 @@ declare global {
     hud: HudBridge;
     /** HUD preload 暴露的全屏**切换**出口（语义是 toggle，不是 exit） */
     sbxToggleFullscreen?: () => void;
+    /** v3.3.0：HUD preload 暴露的「点画面」出口（0ms 暂停，与 mpv MBTN_LEFT 同一逻辑） */
+    sbxClick?: () => void;
+    /** v3.3.0：HUD preload 暴露的「双击画面」出口（还原单击的暂停 + 切全屏） */
+    sbxDoubleClick?: () => void;
   }
 }
 
-type MenuKind = 'speed' | 'quality' | 'audio' | 'subtitle';
+type MenuKind = HudMenuKind;
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
@@ -179,6 +239,54 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
  */
 const HIT_BG = HUD_HIT_LAYER_BG;
 
+/**
+ * **点击画面暂停/开始（v3.3.0）**。
+ *
+ * 三条路径全部要能点：
+ *  ① 窗口态 mpv 画面 —— 走 mpv 的 `MBTN_LEFT` → `sb-click`（主进程处理）；
+ *  ② 全屏 mpv 画面 —— 同上；
+ *  ③ **全屏 HUD 透明命中层** —— 就是这个 `div`：它盖在 mpv 之上，
+ *     不接事件的话鼠标根本到不了 mpv（用户实测"全屏 HUD 出现时点画面不暂停"）。
+ *
+ * 单击/双击的区分只在主进程做（`actClick` / `actDoubleClick`），
+ * HUD 这里只负责**把"点了"这件事转过去**，并区分单击与双击。
+ * 用 `sbxClick` / `sbxToggleFullscreen` 两个专用出口，语义与 mpv 侧一致。
+ */
+function useHitLayerClicks(enabled: boolean): {
+  onClick: () => void;
+  onDoubleClick: () => void;
+} {
+  const lastDbl = useRef(0);
+  return {
+    onClick: () => {
+      if (!enabled) return;
+      /**
+       * **立刻转发，0ms**（v3.3.0）。
+       *
+       * 上一版在这里等 `DOUBLE_CLICK_WINDOW_MS` 来区分单击/双击 ——
+       * 那是另一条 240ms 延迟（用户实测"全屏点画面还是慢半拍"）。
+       * 现在直接转发：主进程 `actClick` 立刻翻暂停并记下
+       * `pendingClickPaused`；如果真是双击，`onDoubleClick` →
+       * `actDoubleClick` 会把那一翻**还原**，净效果只切全屏。
+       */
+      window.sbxClick?.();
+    },
+    onDoubleClick: () => {
+      if (!enabled) return;
+      /** 与主进程那边的冷却窗口同口径，防止一次双击被算两次 */
+      const now = Date.now();
+      if (now - lastDbl.current < DOUBLE_CLICK_COOLDOWN_MS) return;
+      lastDbl.current = now;
+      /**
+       * 走 `sbxDoubleClick`（`stage:doubleClick`）而不是 `sbxToggleFullscreen`：
+       * 前者会**先还原**两次单击叠加出来的暂停，再切全屏。用 toggle 的话
+       * 全屏态双击会让视频自己停住（用户实测"双击进去就卡住了"）。
+       */
+      window.sbxDoubleClick?.();
+    },
+  };
+}
+
 export function Hud(): JSX.Element {
   const [snap, setSnap] = useState<HudSnapshot | null>(null);
   const [state, setState] = useState<PlaybackState | null>(null);
@@ -187,6 +295,19 @@ export function Hud(): JSX.Element {
   const [visible, setVisible] = useState(true);
   /** 切画质失败时的白话提示（画在菜单里，不弹系统框） */
   const [qualityError, setQualityError] = useState('');
+  /** v3.3.0：画面增强配置（补帧/锐化/超分/去色带/色彩/HDR） */
+  const [fxState, setFxState] = useState<FxSettings | null>(null);
+  /** v3.3.0：实时帧率白话文案（"片源 24 → 显示 60（补帧已开）· 丢帧 0"） */
+  const [fxFps, setFxFps] = useState('');
+  /**
+   * **中央瞬态「播放/暂停」图标**（v3.3.0）。
+   *
+   * `paused` 是"点完之后应该显示什么"（暂停图标 or 播放图标），
+   * 由主进程 `onTogglePauseVisual` 推送；`on` 控制淡入淡出。
+   * 450ms 后自动淡出，**pointerEvents: none** 所以不拦任何点击。
+   */
+  const [flash, setFlash] = useState<{ paused: boolean; on: boolean } | null>(null);
+  const flashTimers = useRef<number[]>([]);
   /** 直播态（全屏控制条用；点播时为 null） */
   const [live, setLive] = useState<LivePlayMeta | null>(null);
   const menuAnchor = useRef<HTMLDivElement | null>(null);
@@ -207,6 +328,34 @@ export function Hud(): JSX.Element {
     return () => { alive = false; };
   }, []);
 
+  /* ---------------- v3.3.0：画面增强配置 + 实时帧率 ---------------- */
+  useEffect(() => {
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      try {
+        const [s, f] = await Promise.all([
+          window.hud.fxGet().catch(() => null),
+          window.hud.fxFps().catch(() => null),
+        ]);
+        if (!alive) return;
+        if (s) setFxState(s);
+        if (f) setFxFps(f.text);
+      } catch { /* */ }
+    };
+    void tick();
+    /** 帧率/丢帧是实时量；2 秒一次足够看清趋势，也不打扰播放 */
+    const t = window.setInterval(() => { void tick(); }, 2000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, []);
+
+  /** 增强项热应用：0ms 本地翻转（乐观）+ IPC 后台跑 */
+  const applyFx = (patch: Partial<FxSettings>): void => {
+    setFxState((old) => (old ? { ...old, ...patch } : old));
+    void window.hud.fxSet(patch).then((r) => {
+      if (r && r.settings) setFxState(r.settings);
+    }).catch(() => { /* 主进程没就绪 */ });
+  };
+
   /* ---------------- 事件 ---------------- */
   useEffect(() => {
     const offState = window.hud.onState((s) => setState(s));
@@ -225,7 +374,17 @@ export function Hud(): JSX.Element {
       setTracks(s.tracks);
       setLive(s.live ?? null);
     });
-    return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); };
+    /**
+     * **转码档异步补拉完成**（v3.3.0）：`file/download` 成功后主进程
+     * 后台去拿 `file/v2/play` 的 4K/1080P/720P 档，拿到就推一条这个。
+     * 不接的话：全屏画质菜单永远只有「原画」一项（用户核心抱怨）。
+     */
+    const offQ = window.hud.onQuarkQuality((u) => {
+      setSnap((old) => (old && old.quark
+        ? { ...old, quark: { ...old.quark, qualities: u.qualities, selectedQuality: u.selectedQuality } }
+        : old));
+    });
+    return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); offQ(); };
   }, []);
 
   /* ---------------- 直播态轮询（HUD 可见时 1.5s 一次） ----------------
@@ -261,6 +420,32 @@ export function Hud(): JSX.Element {
    * 所以此时顶部片名条和底部控制条都不显示（否则会有一条压在视频上）。
    */
   const isFullscreen = snap?.fullscreen ?? false;
+
+  /**
+   * **点画面 → 暂停/播放**（v3.3.0）。
+   *
+   * 只在全屏态接管：窗口态的画面区由 mpv 自己的 `MBTN_LEFT` 处理，
+   * HUD 此时只承载菜单（`isFullscreen === false` 时命中层不该抢事件）。
+   */
+  const hitClicks = useHitLayerClicks(isFullscreen && !menu);
+
+  /**
+   * 每当 `state.paused` 真的变了（无论来自点画面、空格、还是底栏按钮），
+   * 都浮一次中央图标 —— 用户要求"每次切换播放/暂停都有视觉反馈"。
+   */
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const paused = !!state?.paused;
+    setFlash({ paused, on: true });
+    const t1 = window.setTimeout(() => setFlash((f) => (f ? { ...f, on: false } : f)), 320);
+    const t2 = window.setTimeout(() => setFlash(null), 520);
+    flashTimers.current.push(t1, t2);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state?.paused, isFullscreen]);
 
   /* ---------------- HUD 自己的热键 ----------------
    * 焦点在 HUD 上时（用户点了控制条）也必须有完整热键，
@@ -357,7 +542,16 @@ export function Hud(): JSX.Element {
     const cap = q.cacheMaxBytes > 0 ? fmtBytes(q.cacheMaxBytes) : '—';
     const speed = q.speedBps > 0 ? `${fmtBytes(q.speedBps)}/s` : '—';
     const hit = q.servedBytes > 0 ? `${Math.round((q.hitBytes / q.servedBytes) * 100)}%` : '—';
-    return `本地缓存 ${fmtBytes(q.cacheBytes)} / ${cap} · 速度 ${speed} · 缓存命中 ${hit} · 上游 ${q.inflight} 路`;
+    /**
+     * **真实上游路数**（v3.3.0）：显示**有效并发上限**而不是"此刻在飞几条"。
+     *
+     * 原来写 `q.inflight` —— 那一瞬间可能只有 1 路在飞（预读间隙），
+     * 用户看到「上游 1 路」就以为并发没生效。现在明确给「上游 4 路」，
+     * 限流降级时如实标出「上游 2 路 · 限流中」。
+     */
+    const lanes = q.upstreamLanes > 0 ? q.upstreamLanes : q.inflight;
+    const laneText = q.throttled ? `上游 ${lanes} 路 · 限流降速中` : `上游 ${lanes} 路`;
+    return `本地缓存 ${fmtBytes(q.cacheBytes)} / ${cap} · 速度 ${speed} · 缓存命中 ${hit} · ${laneText}`;
   })();
 
   const openMenu = (kind: MenuKind): void => {
@@ -487,7 +681,37 @@ export function Hud(): JSX.Element {
   }
 
   return (
-    <div style={{ position: 'absolute', inset: 0, background: HIT_BG }}>
+    <div
+      style={{ position: 'absolute', inset: 0, background: HIT_BG }}
+      data-role="hud-hit-layer"
+      onClick={hitClicks.onClick}
+      onDoubleClick={hitClicks.onDoubleClick}
+    >
+      {/* ---------- 中央瞬态「播放/暂停」图标（v3.3.0，450ms 自动淡出，不拦点击） ---------- */}
+      {flash ? (
+        <div
+          data-role="hud-pause-flash"
+          style={{
+            position: 'absolute', inset: 0, display: 'grid', placeItems: 'center',
+            pointerEvents: 'none',
+          }}
+        >
+          <div style={{
+            width: 84, height: 84, borderRadius: 42,
+            display: 'grid', placeItems: 'center',
+            background: 'rgba(12,14,18,.62)',
+            border: '1px solid rgba(255,255,255,.16)',
+            boxShadow: '0 10px 40px rgba(0,0,0,.45)',
+            color: '#fff', fontSize: 34, lineHeight: 1,
+            opacity: flash.on ? 1 : 0,
+            transform: flash.on ? 'scale(1)' : 'scale(.86)',
+            transition: 'opacity .18s ease, transform .18s ease',
+          }}>
+            {flash.paused ? '❚❚' : '▶'}
+          </div>
+        </div>
+      ) : null}
+
       {/* ---------- 顶部：片名 + 退出全屏（仅全屏态） ---------- */}
       {isFullscreen ? (
         <div className="hud-top" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -546,6 +770,16 @@ export function Hud(): JSX.Element {
           <button className="hud-btn" data-on={menu === 'quality'} onClick={() => openMenu('quality')} title="画质">
             {videoTracks.length > 1 ? '画质' : '画质·单档'}
           </button>
+          {/* v3.3.0：画面增强（补帧/锐化/超分/去色带/色彩/HDR），画在 HUD 上防被 mpv 盖住 */}
+          <button
+            className="hud-btn"
+            data-on={menu === 'enhance'}
+            data-role="hud-enhance-btn"
+            onClick={() => openMenu('enhance')}
+            title="画面增强（补帧 / 锐化 / 超分 / 去色带 / 色彩）"
+          >
+            增强{fxState?.smoothMotion === 'on' ? '·补帧' : ''}
+          </button>
           <button className="hud-btn" data-on={menu === 'audio'} onClick={() => openMenu('audio')} title="音轨">
             音轨
           </button>
@@ -566,7 +800,72 @@ export function Hud(): JSX.Element {
        */}
       {menu ? (
         <div className="hud-menu" data-fs={isFullscreen} style={{ right: 18 }}>
-          {menu === 'speed'
+          {menu === 'enhance'
+            ? (
+              <div data-role="hud-enhance-panel" style={{ padding: '6px 8px', width: 360 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>画面增强</div>
+                <div
+                  data-role="fx-fps"
+                  style={{
+                    fontSize: 11, opacity: .78, marginBottom: 8,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {fxFps || '（起播后显示实时帧率）'}
+                </div>
+                <HudFxRow
+                  title="丝滑补帧"
+                  hint="平滑 24 帧镜头抖动"
+                  options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
+                  cur={fxState?.smoothMotion ?? 'on'}
+                  onPick={(k) => applyFx({ smoothMotion: k as 'off' | 'on' })}
+                />
+                <HudFxRow
+                  title="清晰度锐化"
+                  hint="流畅档去糊最明显"
+                  options={(['off', 'light', 'standard', 'strong'] as const).map((k) => ({ k, label: SHARPEN_LABELS[k] }))}
+                  cur={fxState?.sharpen ?? 'off'}
+                  onPick={(k) => applyFx({ sharpen: k as never })}
+                />
+                <HudFxRow
+                  title="画质超分"
+                  hint={fxState ? SCALE_HINTS[fxState.scaleQuality] : ''}
+                  options={(['eco', 'cinema', 'extreme'] as const).map((k) => ({ k, label: SCALE_LABELS[k] }))}
+                  cur={fxState?.scaleQuality ?? 'cinema'}
+                  onPick={(k) => applyFx({ scaleQuality: k as never })}
+                />
+                <HudFxRow
+                  title="暗部去色带"
+                  hint="消除暗场块状噪点"
+                  options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
+                  cur={fxState?.deband ? 'on' : 'off'}
+                  onPick={(k) => applyFx({ deband: k === 'on' })}
+                />
+                <HudFxRow
+                  title="色彩风格"
+                  options={(['natural', 'vivid', 'warm'] as const).map((k) => ({ k, label: COLOR_LABELS[k] }))}
+                  cur={fxState?.colorStyle ?? 'natural'}
+                  onPick={(k) => applyFx({ colorStyle: k as never })}
+                />
+                <HudFxRow
+                  title="HDR 防发灰"
+                  hint="SDR 屏看 HDR/DV 不泛白"
+                  options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
+                  cur={fxState?.hdrAuto ? 'on' : 'off'}
+                  onPick={(k) => applyFx({ hdrAuto: k === 'on' })}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
+                  <button
+                    className="hud-btn"
+                    data-role="fx-reset"
+                    onClick={() => {
+                      void window.hud.fxReset().then((r) => { if (r && r.settings) setFxState(r.settings); });
+                    }}
+                  >恢复默认</button>
+                </div>
+              </div>
+            )
+            : menu === 'speed'
             ? SPEEDS.map((s) => (
               <button
                 key={s}

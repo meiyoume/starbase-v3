@@ -50,6 +50,11 @@ const CHANNELS: readonly string[] = [
   /* ---- 真机验收诊断（读 mpv 自身属性 / 导出渲染帧）---- */
   'mpv:diagProps',
   'mpv:diagScreenshot',
+  /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
+  'fx:get',
+  'fx:set',
+  'fx:reset',
+  'fx:fps',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',
@@ -86,6 +91,10 @@ const CHANNELS: readonly string[] = [
   'stage:hideHud',
   'stage:toggleFullscreen',
   'stage:escape',
+  /** v3.3.0：HUD 透明命中层的单击转发（与 mpv MBTN_LEFT 同一份 actClick） */
+  'stage:click',
+  /** v3.3.0：HUD 透明命中层的双击转发（与 mpv MBTN_LEFT_DBL 同一份 actDoubleClick） */
+  'stage:doubleClick',
   'live:setVolume',
   'cctv:login',
   'cctv:status',

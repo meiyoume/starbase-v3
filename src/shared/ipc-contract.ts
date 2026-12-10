@@ -22,6 +22,7 @@ import type {
   ThemeMode,
   TrackType,
   Volume,
+  FxSettings,
 } from './types';
 import type {
   DiscoverCategory, DiscoverItem, DiscoverListPage, DiscoverSort, DiscoverSubjectDetail,
@@ -93,6 +94,21 @@ export interface IpcMap {
    */
   'stage:toggleFullscreen': { args: []; ret: void };
   /**
+   * **画面被单击**（v3.3.0）。
+   *
+   * 全屏时 HUD 透明命中层盖在 mpv 之上，鼠标到不了 mpv —— 由 HUD 转发到这里。
+   * 走的是与 mpv `MBTN_LEFT` 完全同一个 `actClick()`（0ms 暂停 + 双击还原）。
+   */
+  'stage:click': { args: []; ret: void };
+  /**
+   * **画面被双击**（v3.3.0）。
+   *
+   * 与 `stage:click` 成对：HUD 透明命中层先转发单击（0ms 翻暂停），
+   * 再转发双击到这里 —— 主进程 `actDoubleClick()` 把那一翻**还原**后
+   * 只切全屏。不走这条的话全屏态双击会留下一个假的暂停。
+   */
+  'stage:doubleClick': { args: []; ret: void };
+  /**
    * **Esc 唯一入口**（主窗口 / HUD 两个渲染层都发这一条）。
    *
    * 两段语义（菜单 → 全屏 → 关闭播放）只在主进程 `actEscape()` 里实现一次，
@@ -129,6 +145,22 @@ export interface IpcMap {
   'mpv:diagProps': { args: [string[]]; ret: Record<string, unknown> };
   /** **真机验收专用**：让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 输出） */
   'mpv:diagScreenshot': { args: [string]; ret: Result<{ path: string }> };
+
+  /* ---- v3.3.0：画面增强 / 丝滑补帧 ---- */
+  /** 读当前增强配置（含默认值规整后的真实值） */
+  'fx:get': { args: []; ret: FxSettings };
+  /**
+   * 局部更新并**立刻热应用到正在播放的 mpv**。
+   * 返回落盘后的真实配置 + 本次实际写入的属性（`applied` / `failed`）。
+   */
+  'fx:set': {
+    args: [Partial<FxSettings>];
+    ret: { settings: FxSettings; applied: string[]; failed: { name: string; error: string }[] };
+  };
+  /** 一键恢复默认（同样立刻热应用） */
+  'fx:reset': { args: []; ret: { settings: FxSettings; applied: string[] } };
+  /** 实时帧率/丢帧数据（"片源 24 → 显示 60 · 补帧已开"） */
+  'fx:fps': { args: []; ret: FxFpsInfo };
 
   /* ---- 主窗口控制栏（窗口态）---- */
   'ui:pickLocalVideo': { args: []; ret: PickResult };
@@ -380,6 +412,10 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'mpv:addSubtitle',
   'mpv:diagProps',
   'mpv:diagScreenshot',
+  'fx:get',
+  'fx:set',
+  'fx:reset',
+  'fx:fps',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',
@@ -413,6 +449,8 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'live:hideNow',
   'stage:hideHud',
   'stage:toggleFullscreen',
+  'stage:click',
+  'stage:doubleClick',
   'stage:escape',
   'live:setVolume',
   'cctv:login',
@@ -475,6 +513,14 @@ export interface IpcEvents {
    * 由主进程的 `actEscape()` 第三段语义发出（mpv/HUD/主窗/CCTV 四层共用）。
    */
   'evt:closePlayback': null;
+  /**
+   * **转码档位异步到货**（v3.3.0）。
+   *
+   * `file/download` 起播后后台还会去 `file/v2/play` 补拉转码档；
+   * 拿到就推这条事件，界面立刻把画质菜单从「只有原画」更新成
+   * 「原画 + 4K/2K/1080P/720P/流畅」，不用重开这一集。
+   */
+  'evt:quarkQuality': { readonly qualities: readonly { readonly id: string; readonly label: string }[]; readonly selectedQuality: string };
 }
 
 export type IpcEventName = keyof IpcEvents;
@@ -482,6 +528,7 @@ export type IpcEventName = keyof IpcEvents;
 export const IPC_EVENTS: readonly IpcEventName[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
+  'evt:quarkQuality',
 ] as const;
 
 /* ============================================================
@@ -518,6 +565,24 @@ export interface FullscreenState {
 }
 
 /** 夸克播放的实时态（给 HUD 画质菜单 + 缓存/缓冲显示用） */
+/** v3.3.0：实时帧率信息（界面用白话展示补帧效果） */
+export interface FxFpsInfo {
+  /** 片源声明帧率（mpv `container-fps`）；未知 0 */
+  readonly sourceFps: number;
+  /** 实际输出帧率（mpv `estimated-vf-fps`）；未知 0 */
+  readonly outputFps: number;
+  /** 显示器刷新率（mpv `display-fps`）；未知 0 */
+  readonly displayFps: number;
+  /** 累计丢帧 */
+  readonly droppedFrames: number;
+  /** 解码器丢帧 */
+  readonly decoderDropped: number;
+  /** 补帧是否开启（取自当前配置，不是 mpv 回读值） */
+  readonly smoothMotion: boolean;
+  /** 已经排好的白话文案，界面直接显示 */
+  readonly text: string;
+}
+
 export interface QuarkPlayMeta {
   /** 片名里的分享 id（诊断用，不含凭据） */
   readonly shareId?: string;
@@ -535,10 +600,17 @@ export interface QuarkPlayMeta {
   /** 缓存命中字节 / 已吐出字节（界面算命中率） */
   readonly hitBytes: number;
   readonly servedBytes: number;
-  /** 正在飞的上游连接数（必须 ≤ QUARK_MAX_CONCURRENCY） */
+  /** 正在飞的上游连接数（必须 ≤ upstreamLanes） */
   readonly inflight: number;
   /** 下载速度（字节/秒，由主进程两次采样算） */
   readonly speedBps: number;
+  /**
+   * **当前有效的上游并发路数**（v3.3.0：正常 4 路，限流时 2 路）。
+   * 界面直接展示「上游 4 路」，让用户看得见 4 路并发预读是否真的在跑。
+   */
+  readonly upstreamLanes: number;
+  /** 是否处于限流降并发状态 */
+  readonly throttled: boolean;
 }
 
 /** HUD 一次性拿到的全部渲染数据 */
@@ -663,7 +735,13 @@ export interface LiveQualitySwitchResult {
   readonly error?: string;
 }
 
-export type HudMenuKind = 'speed' | 'quality' | 'audio' | 'subtitle';
+/**
+ * HUD 上的菜单种类。
+ *
+ * `enhance`（v3.3.0）：画面增强面板（补帧/锐化/超分/去色带/色彩/HDR）。
+ * 它和其它菜单一样**必须画在 HUD 上** —— mpv 原生窗口会盖住主窗口的 HTML。
+ */
+export type HudMenuKind = 'speed' | 'quality' | 'audio' | 'subtitle' | 'enhance';
 
 /* ============================================================
    夸克网盘（阶段 2）

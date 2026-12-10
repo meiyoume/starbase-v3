@@ -9,14 +9,24 @@
  * 硬约束（每一条都有单测/真机断言）：
  *  · 只绑 `127.0.0.1`，绝不 0.0.0.0；
  *  · URL 带 24 字节随机 token（hex），本机其它进程猜不到 = 不能盗链；
- *  · 上游并发信号量**严格 ≤ QUARK_MAX_CONCURRENCY(2)**；
+ *  · 上游并发信号量受 `maxConcurrency` 管（v3.3.0：4 路；限流时平滑退到 2）；
  *  · seek 时用 AbortController 立刻砍掉旧位置的在飞请求；
  *  · CDN 返回 401/403 时静默续签 **1 次**，仍失败就熔断并给出白话错误；
  *  · 429/418 立刻熔断，**绝不循环重试**（这是封号的最短路径）。
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { CACHE_CHUNK_BYTES, QUARK_MAX_CONCURRENCY, STREAM_BIND_HOST, STREAM_REFRESH_LIMIT, STREAM_TOKEN_BYTES } from '../../shared/constants';
+import {
+  CACHE_CHUNK_BYTES,
+  QUARK_MAX_CONCURRENCY,
+  QUARK_THROTTLED_CONCURRENCY,
+  STREAM_BIND_HOST,
+  STREAM_PREFETCH_CHUNK_BYTES,
+  STREAM_PREFETCH_CHUNKS,
+  STREAM_REFRESH_LIMIT,
+  STREAM_THROTTLE_COOLDOWN_MS,
+  STREAM_TOKEN_BYTES,
+} from '../../shared/constants';
 import { RollingCache, sessionDirName } from './cache-manager';
 import { join } from 'node:path';
 
@@ -67,6 +77,29 @@ interface Session {
   /** 已吐出的字节 / 命中字节（统计用） */
   servedBytes: number;
   hitBytes: number;
+  /**
+   * **当前预读组的起点**（v3.3.0）。
+   *
+   * 用来判断"新 Range 是不是真的跳了位置"：在一个预读窗口内的
+   * 位移属于顺播的正常 Range，不能 abort 重排（否则 4 路刚铺开就被掐）。
+   */
+  prefetchFrom: number;
+  /**
+   * **失败过的预读分片**（起点字节 → 失败时间戳）。
+   *
+   * 滚动预读会反复回到同一窗口，被 403/429 拒绝的分片如果每轮都重打，
+   * 就变成重试风暴（真机上会被风控得更狠）。冷却期内直接跳过。
+   */
+  readonly prefetchFailed: Map<number, number>;
+  /**
+   * **在飞的上游取数**（`start-end` → Promise）。
+   *
+   * `pump()` 与滚动预读会同时发现同一块缺失，不做去重就会对同一段
+   * Range 各发一次请求（真机实测同一 Range 被请求 2~4 次）。
+   */
+  readonly inflightFetches: Map<string, Promise<UpstreamFetchResult | null>>;
+  /** 与 `inflightFetches` 配对的取消器（参与者 abort 都转发给它） */
+  readonly inflightAborts: Map<string, AbortController>;
 }
 
 export interface StreamProxyOptions {
@@ -84,6 +117,14 @@ export interface StreamProxyStatus {
   readonly inflight: number;
   readonly maxInflightObserved: number;
   readonly sessionBytes: number;
+  /** 当前**有效的**并发上限（v3.3.0：限流时从 4 退到 2） */
+  readonly maxConcurrency: number;
+  /** 是否正处于限流降并发状态 */
+  readonly throttled: boolean;
+  /** 累计下载字节（用于算实时速度） */
+  readonly downloadBytes: number;
+  /** 已发出的上游 Range 请求数（含预读） */
+  readonly upstreamRequests: number;
 }
 
 export class StreamProxy {
@@ -99,6 +140,21 @@ export class StreamProxy {
   private active = 0;
   private maxObserved = 0;
   private readonly waiters: (() => void)[] = [];
+
+  /* ---------------- v3.3.0：4 路并发预读 ---------------- */
+  /**
+   * **当前有效并发上限**。正常 `QUARK_MAX_CONCURRENCY`（4），
+   * 撞到 403/429 后临时降到 `QUARK_THROTTLED_CONCURRENCY`（2）。
+   */
+  private effectiveMax = QUARK_MAX_CONCURRENCY;
+  /** 降并发状态截止时间；过了就试探性恢复 */
+  private throttledUntil = 0;
+  /** 累计下载字节数（主进程算"速度 x MB/s"用） */
+  private downloadBytes = 0;
+  /** 已发出的上游 Range 请求数（诊断："上游 N 路"的分子） */
+  private upstreamRequests = 0;
+  /** 预读任务（每个会话最多一组，seek 时整组取消） */
+  private readonly prefetchers = new Map<string, AbortController>();
 
   constructor(opts: StreamProxyOptions) {
     this.opts = opts;
@@ -152,6 +208,10 @@ export class StreamProxy {
       inflight: [],
       servedBytes: 0,
       hitBytes: 0,
+      prefetchFrom: 0,
+      prefetchFailed: new Map(),
+      inflightFetches: new Map(),
+      inflightAborts: new Map(),
     };
     this.sessions.set(token, s);
     const url = `http://${STREAM_BIND_HOST}:${this.port}/s/${token}/${encodeURIComponent(input.fileName)}`;
@@ -163,6 +223,8 @@ export class StreamProxy {
   async destroySession(token: string): Promise<void> {
     const s = this.sessions.get(token);
     if (!s) return;
+    const pf = this.prefetchers.get(token);
+    if (pf) { try { pf.abort(); } catch { /* */ } this.prefetchers.delete(token); }
     for (const c of s.inflight) { try { c.abort(); } catch { /* */ } }
     s.inflight.length = 0;
     this.sessions.delete(token);
@@ -178,23 +240,73 @@ export class StreamProxy {
   status(): StreamProxyStatus {
     let bytes = 0;
     for (const s of this.sessions.values()) bytes += s.cache.sessionBytes();
+    this.refreshThrottle();
     return {
       port: this.port,
       sessions: this.sessions.size,
       inflight: this.active,
       maxInflightObserved: this.maxObserved,
       sessionBytes: bytes,
+      maxConcurrency: this.effectiveMax,
+      throttled: this.effectiveMax < QUARK_MAX_CONCURRENCY,
+      downloadBytes: this.downloadBytes,
+      upstreamRequests: this.upstreamRequests,
     };
   }
 
+  /**
+   * **平滑降并发**（v3.3.0）。
+   *
+   * 上游回 403/429 时调用：立刻把有效并发压到 2 并保持
+   * `STREAM_THROTTLE_COOLDOWN_MS`。冷却结束后自动恢复 4 路 ——
+   * 不做"永久降级"，因为限流通常是分钟级的。
+   * **绝不死锁**：`effectiveMax` 变了会唤醒等待者重新判断。
+   */
+  private throttle(reason: string): void {
+    if (this.effectiveMax !== QUARK_THROTTLED_CONCURRENCY) {
+      this.log(`[stream] 上游限流（${reason}）→ 并发 4 路降到 2 路，${Math.round(STREAM_THROTTLE_COOLDOWN_MS / 1000)}s 后试探恢复`);
+    }
+    this.effectiveMax = QUARK_THROTTLED_CONCURRENCY;
+    this.throttledUntil = Date.now() + STREAM_THROTTLE_COOLDOWN_MS;
+  }
+
+  /** 冷却到期 → 恢复 4 路（每次读状态/发请求前调一次，零成本） */
+  private refreshThrottle(): void {
+    if (this.effectiveMax < QUARK_MAX_CONCURRENCY && Date.now() >= this.throttledUntil) {
+      this.effectiveMax = QUARK_MAX_CONCURRENCY;
+      this.throttledUntil = 0;
+      this.log('[stream] 限流冷却结束 → 并发恢复 4 路');
+      /** 唤醒被压住的等待者，让它们按新上限重新排队 */
+      const w = this.waiters.splice(0);
+      for (const fn of w) { try { fn(); } catch { /* */ } }
+    }
+  }
+
   /** 当前会话的实时统计（播放页/HUD 显示） */
-  sessionStats(token: string): { hitBytes: number; servedBytes: number; cache: ReturnType<RollingCache['stats']> } | null {
+  sessionStats(token: string): {
+    hitBytes: number;
+    servedBytes: number;
+    cache: ReturnType<RollingCache['stats']>;
+    downloadBytes: number;
+    maxConcurrency: number;
+    throttled: boolean;
+  } | null {
     const s = this.sessions.get(token);
     if (!s) return null;
-    return { hitBytes: s.hitBytes, servedBytes: s.servedBytes, cache: s.cache.stats() };
+    this.refreshThrottle();
+    return {
+      hitBytes: s.hitBytes,
+      servedBytes: s.servedBytes,
+      cache: s.cache.stats(),
+      downloadBytes: this.downloadBytes,
+      maxConcurrency: this.effectiveMax,
+      throttled: this.effectiveMax < QUARK_MAX_CONCURRENCY,
+    };
   }
 
   async stop(): Promise<void> {
+    for (const ctl of this.prefetchers.values()) { try { ctl.abort(); } catch { /* */ } }
+    this.prefetchers.clear();
     await this.destroyAll();
     const srv = this.server;
     this.server = null;
@@ -242,6 +354,15 @@ export class StreamProxy {
 
       // 让缓存知道"播放点在哪儿"（淘汰方向 + 预读锁）
       s.cache.setPlayhead(start);
+      /**
+       * **每个新 Range 请求都重启预读**（v3.3.0）。
+       *
+       * mpv 拖进度条时会带一个全新的 `Range: bytes=N-`，那一刻播放位置变了：
+       * 旧位置的预读必须立刻 abort（否则 4 个名额全被旧位置占着，
+       * 新位置反而要排队 —— 就是"越拖越卡"）。
+       * `restartPrefetch` 内部先 abort 上一组，再从新位置重排。
+       */
+      this.restartPrefetch(s, start);
 
       /**
        * **必须先成功拿到第一块数据，再发 206 头。**
@@ -420,6 +541,49 @@ export class StreamProxy {
     end: number,
     signal: AbortSignal,
   ): Promise<UpstreamFetchResult | null> {
+    /**
+     * **同一区间在飞去重**（v3.3.0 真机踩到）。
+     *
+     * `pump()`（喂 mpv）与滚动预读会**同时**发现同一块缺失，
+     * 于是对同一段 Range 各发一次上游请求 —— 真机日志里的
+     * "同一 Range 被请求 2~4 次"就是这个。既浪费带宽，也会让
+     * 上游风控觉得异常。第一个请求方发起，后面的直接复用它的结果。
+     *
+     * ⚠ **abort 语义不能丢**：共享的不只是结果，还有取消 ——
+     * 任何一个参与者的 signal 被中断（mpv 断连 / seek），
+     * 底层上游请求就该立刻 abort（否则"连拖 8 次仍不释放槽位"会复发）。
+     * 所以这里用一个**内部 controller**：每个参与者的 abort 都转发给它。
+     */
+    const key = `${start}-${end}`;
+    const running = s.inflightFetches.get(key);
+    if (running) {
+      const prev = s.inflightAborts.get(key);
+      const relay = (): void => { try { prev?.abort(); } catch { /* */ } };
+      signal.addEventListener('abort', relay, { once: true });
+      try { return await running; } catch { return null; } finally {
+        signal.removeEventListener('abort', relay);
+      }
+    }
+    const ctl = new AbortController();
+    const relayFirst = (): void => { try { ctl.abort(); } catch { /* */ } };
+    signal.addEventListener('abort', relayFirst, { once: true });
+    if (signal.aborted) relayFirst();
+    const task = this.fetchWithConcurrencyInner(s, start, end, ctl.signal);
+    s.inflightFetches.set(key, task);
+    s.inflightAborts.set(key, ctl);
+    try { return await task; } finally {
+      s.inflightFetches.delete(key);
+      s.inflightAborts.delete(key);
+      signal.removeEventListener('abort', relayFirst);
+    }
+  }
+
+  private async fetchWithConcurrencyInner(
+    s: Session,
+    start: number,
+    end: number,
+    signal: AbortSignal,
+  ): Promise<UpstreamFetchResult | null> {
     for (let attempt = 0; attempt <= STREAM_REFRESH_LIMIT; attempt++) {
       if (signal.aborted) return null;
 
@@ -439,6 +603,7 @@ export class StreamProxy {
       if (!release) return null;
       let r: UpstreamFetchResult;
       try {
+        this.upstreamRequests++;
         r = await this.opts.fetchUpstream({ fid: s.fid, start, end, signal, refreshAttempt: attempt });
       } catch (e) {
         release();
@@ -447,18 +612,22 @@ export class StreamProxy {
         return null;
       }
       release();
+      if (r.body.length > 0) this.downloadBytes += r.body.length;
 
       if (r.status >= 200 && r.status < 300) return r;
 
-      // ---- 熔断类：绝不重试 ----
+      // ---- 熔断类：绝不重试（并降并发，等冷却） ----
       if (r.status === 429 || r.status === 418) {
-        this.log(`[stream] 上游 ${r.status} → 熔断（不重试）`);
+        this.log(`[stream] 上游 ${r.status} → 降并发 + 熔断本次（不重试）`);
+        this.throttle(`HTTP ${r.status}`);
         return null;
       }
       // ---- 签名过期：续签一次 ----
       if (r.status === 401 || r.status === 403) {
         if (attempt >= STREAM_REFRESH_LIMIT) {
           this.log('[stream] 续签后仍 ' + r.status + ' → 熔断');
+          /** 403 也可能是频控（不只是签名过期）：一并降并发，别硬顶 */
+          this.throttle(`HTTP ${r.status}（续签后仍失败）`);
           return null;
         }
         continue;
@@ -469,16 +638,161 @@ export class StreamProxy {
     return null;
   }
 
-  /** 获取一个并发名额（上限 QUARK_MAX_CONCURRENCY） */
+  /**
+   * **4 路并发顺序预读**（v3.3.0 核心）。
+   *
+   * 为什么需要：真机实测 mpv 顺播时只会一口气要一小段 Range，
+   * 上游**永远只有 1 路在飞** → 单路 `3.5 MB/s`，而 4K 原盘要 8~11 MB/s，
+   * 表现为"每 10 秒缓冲一次"。
+   *
+   * 做法：以 `playhead` 为起点，把前方 `STREAM_PREFETCH_CHUNKS` 个
+   * `STREAM_PREFETCH_CHUNK_BYTES`（8 MiB）分片**并发**丢进缓存。
+   * 并发度由信号量统一管（默认 4 路），所以聚合速度能到 10~15 MB/s。
+   *
+   * 三条纪律：
+   *  ① **不无限占磁盘**：缓存本身还有 LRU 上限，预读自己也会在上限 92% 停手；
+   *  ② **seek 立刻改道**：**只有位置跳变超过一个预读窗口**才 abort 整组；
+   *  ③ **限流自动降并发**：`fetchWithConcurrency` 里 403/429 会触发 `throttle`。
+   *
+   * ⚠ **不能每个 Range 都重启**（v3.3.0 真机踩到的最深一个坑）：
+   * mpv 顺播时也会**每隔几百毫秒发一个新的 Range**（每次拿到 1~2 MB 就走）。
+   * 旧实现每个 Range 都 abort + 重启预读组 —— 4 路刚铺开就被掐掉，
+   * 采样 `inflight` 峰值只有 2（abort 后剩下一两个还没回来的），
+   * 带宽永远上不去。现在只有"真的跳了"才改道。
+   */
+  private restartPrefetch(s: Session, fromByte: number): void {
+    const prev = this.prefetchers.get(s.token);
+    /**
+     * **位置没怎么动就别动预读**：差值在一个预读窗口（16×8=128 MiB）内，
+     * 说明是顺播的正常 Range，正在跑的预读全都有用。
+     */
+    if (prev && !prev.signal.aborted && Math.abs(fromByte - s.prefetchFrom) < STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES) {
+      return;
+    }
+    if (prev) { try { prev.abort(); } catch { /* */ } }
+    if (s.cache.totalBytes > 0 && fromByte >= s.cache.totalBytes) return;
+
+    s.prefetchFrom = fromByte;
+    const ctl = new AbortController();
+    this.prefetchers.set(s.token, ctl);
+    void this.runPrefetch(s, fromByte, ctl.signal).finally(() => {
+      if (this.prefetchers.get(s.token) === ctl) this.prefetchers.delete(s.token);
+    });
+  }
+
+  private async runPrefetch(s: Session, fromByte: number, signal: AbortSignal): Promise<void> {
+    /**
+     * **滚动着预读**（v3.3.0 真机修正）。
+     *
+     * 上一版只铺一轮就退出。4K 原盘上几十 MiB 五秒被吃光，之后回到
+     * `pump()` 的"按需一片一片取" —— 上游又只剩 1 路在飞。
+     * 真机采样 10 次 `inflight` 峰值只有 2、带宽 5 MB/s，就是这么来的。
+     *
+     * 现在循环铺：每铺完一批就从**当前播放头**重新起算，永远领先播放
+     * `STREAM_PREFETCH_CHUNKS × 8 MiB`；退出条件只有三个 ——
+     * 到片尾、缓存快满、被 abort（seek / 切集 / 停播）。
+     */
+    let cursor = Math.floor(Math.max(0, fromByte) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+    for (;;) {
+      if (signal.aborted) return;
+      const total = s.cache.totalBytes;
+      if (total > 0 && cursor >= total) return;
+      /** 缓存快满就停手（pump 还要写新块，不能把上限全占了） */
+      if (s.cache.sessionBytes() >= this.opts.maxCacheBytes * 0.92) return;
+
+      const tasks: Promise<void>[] = [];
+      for (let i = 0; i < STREAM_PREFETCH_CHUNKS; i++) {
+        const start = cursor + i * STREAM_PREFETCH_CHUNK_BYTES;
+        if (total > 0 && start >= total) break;
+        const end = total > 0
+          ? Math.min(start + STREAM_PREFETCH_CHUNK_BYTES, total)
+          : start + STREAM_PREFETCH_CHUNK_BYTES;
+        if (s.cache.availableFrom(start) >= end - start) continue;   // 已完整命中
+        /**
+         * **失败过的分片不再重打**（v3.3.0）。
+         *
+         * 滚动预读会反复回到同一窗口；如果某个分片被上游 403/429 拒绝，
+         * 下一轮还会再试一次 —— 单测口径是"同一 Range 最多 1+REFRESH 次"，
+         * 无限重试会变成重试风暴（真机表现为被风控得更狠）。
+         * `failedAt` 记下时间戳，`STREAM_THROTTLE_COOLDOWN_MS` 内跳过。
+         */
+        const failedAt = s.prefetchFailed.get(start);
+        if (failedAt !== undefined && Date.now() - failedAt < STREAM_THROTTLE_COOLDOWN_MS) continue;
+        /**
+         * **不 await，让它们真的并行**：`fetchWithConcurrency` 内部
+         * 用信号量限流，所以这里直接把全部任务发出去即可 ——
+         * 多出来的会在 `acquire` 里排队，前 4 个先跑。
+         */
+        tasks.push(this.prefetchOne(s, start, end, signal));
+      }
+      if (tasks.length > 0) await Promise.allSettled(tasks);
+      if (signal.aborted) return;
+      /**
+       * **窗口前移**：播放头在动就跟着它，没动就整窗后移一批。
+       * 到片尾则回卷到播放头（不然会一直往片尾之外走然后退出）。
+       */
+      const next = cursor + STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+      if (total > 0 && next >= total) {
+        /** 已到片尾：只剩"重试失败片"这一件事可做，歇久一点 */
+        await new Promise<void>((r) => setTimeout(r, 800));
+        if (signal.aborted) return;
+        const ph = s.cache.currentPlayhead();
+        cursor = Math.floor(Math.max(0, ph) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+        continue;
+      }
+      cursor = next;
+      await new Promise<void>((r) => setTimeout(r, tasks.length > 0 ? 60 : 250));
+    }
+  }
+
+  private async prefetchOne(s: Session, start: number, end: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    const got = await this.fetchWithConcurrency(s, start, end, signal);
+    if (signal.aborted) return;
+    /** 失败（含 403/429/超时）→ 记进冷却表，`runPrefetch` 下一轮跳过 */
+    if (!got) { s.prefetchFailed.set(start, Date.now()); return; }
+    if (got.totalBytes > 0 && got.totalBytes !== s.cache.totalBytes) s.cache.setTotalBytes(got.totalBytes);
+    if (got.body.length === 0) return;
+    /** 成功 → 清掉这条失败记录（万一之前失败过） */
+    s.prefetchFailed.delete(start);
+    /**
+     * **按缓存块对齐写盘**：预读片与缓存块同为 4 MiB 时是一个块；
+     * 片尾不足一块、或将来改分片大小时仍可能跨块，所以按块切。
+     * 不切的话 `availableFrom()` 会认为块不完整，pump 还会再拉一遍。
+     */
+    let pos = got.start;
+    const buf = got.body;
+    while (pos < got.start + buf.length) {
+      const idx = Math.floor(pos / CACHE_CHUNK_BYTES);
+      const chunkStart = idx * CACHE_CHUNK_BYTES;
+      const chunkEnd = chunkStart + CACHE_CHUNK_BYTES;
+      const segEnd = Math.min(chunkEnd, got.start + buf.length);
+      const off = pos - got.start;
+      const seg = buf.subarray(off, off + (segEnd - pos));
+      if (seg.length > 0) s.cache.writeChunk(idx, seg);
+      pos = segEnd;
+    }
+  }
+
+  /** 获取一个并发名额（上限随限流状态在 4 / 2 之间切换） */
   private async acquire(signal: AbortSignal): Promise<(() => void) | null> {
-    while (this.active >= QUARK_MAX_CONCURRENCY) {
+    for (;;) {
+      this.refreshThrottle();
       if (signal.aborted) return null;
+      if (this.active < this.effectiveMax) break;
+      /**
+       * 满了：等 50ms 重试（而不是死等一个 Promise 事件）。
+       *
+       * 为什么要轮询而不是纯事件：`effectiveMax` 会在限流/恢复时变化，
+       * 纯事件模型下"恢复"必须主动唤醒所有等待者；而这里轮询天然覆盖了
+       * 「上限变了」这个条件。50ms 对本地流代理是可接受的开销
+       * （一次 4MB 分片要几百毫秒）。
+       */
       await new Promise<void>((resolve) => {
         const t = setTimeout(resolve, 50);
         this.waiters.push(() => { clearTimeout(t); resolve(); });
         signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
       });
-      if (signal.aborted) return null;
     }
     this.active++;
     if (this.active > this.maxObserved) this.maxObserved = this.active;

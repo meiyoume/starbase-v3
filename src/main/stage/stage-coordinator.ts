@@ -17,7 +17,7 @@
 import { BrowserWindow, screen, type BrowserWindow as BW } from 'electron';
 import { type DipRect, type DisplayInfo, type EngineKind, type PhysicalRect,
   type PlaybackState, type StageGeometry, dipRect, physicalRect } from '../../shared/types';
-import { CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
+import { CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, DOUBLE_CLICK_WINDOW_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
   HUD_CURSOR_POLL_MS, HUD_IDLE_HIDE_MS } from '../../shared/constants';
 import { HudWindow, readHwndFromBuffer } from './hud-window';
 import { MpvEngine } from './mpv-engine';
@@ -55,6 +55,13 @@ export interface StageCoordinatorOptions {
   readonly onState?: (s: PlaybackState) => void;
   readonly onFullscreen?: (fullscreen: boolean, hudVisible: boolean) => void;
   readonly onHudVisible?: (visible: boolean) => void;
+  /**
+   * **画面被点了一下 → 通知界面浮出中央「播放/暂停」瞬态图标**（v3.3.0）。
+   *
+   * 只做视觉反馈，不参与任何状态判断：暂停/播放已经在 `actClick` 里
+   * 0ms 生效了；这里只是让用户"看得见点中了"。
+   */
+  readonly onTogglePauseVisual?: () => void;
   /** 键位透传（来自内嵌视图的 before-input-event） */
   readonly onKey?: (input: { key: string; type: string }) => void;
   /**
@@ -106,6 +113,8 @@ export class StageCoordinator {
   private readonly onState?: (s: PlaybackState) => void;
   private readonly onFullscreen?: (f: boolean, h: boolean) => void;
   private readonly onHudVisible?: (v: boolean) => void;
+  /** v3.3.0：画面单击的视觉反馈（中央瞬态图标），不参与状态判断 */
+  private readonly onTogglePauseVisual?: () => void;
   private readonly onRequestClose?: () => void;
 
   /** 当前活跃的媒体引擎（互斥） */
@@ -134,20 +143,38 @@ export class StageCoordinator {
 
   /* ---------------- 双击 / 单击去抖 ---------------- */
   /**
-   * 单击延迟执行计时（mpv `MBTN_LEFT`）。
+   * **单击是否已经"乐观地"翻了暂停**（v3.3.0）。
    *
-   * 双击的第一下 mpv 也会发 `MBTN_LEFT`：如果单击立刻暂停，
-   * 双击就变成「先暂停再进全屏」。所以单击延后 `CLICK_DELAY_MS` 执行，
-   * 期间若来了双击就取消。
+   * 现在单击是 **0ms 立刻执行**（`CLICK_DELAY_MS = 0`），不再等双击窗口。
+   * 代价是：双击的第一下会先把播放暂停 —— 所以 `actDoubleClick` 必须
+   * 知道"这一下到底翻没翻"，并在切全屏前把它**还原回去**。
+   *
+   * 记的是**翻之前的 paused 值**（`null` = 没翻过）。只在一次
+   * `DOUBLE_CLICK_WINDOW_MS` 内有效，超时即作废（用户真的只是点了一下）。
    */
-  private clickTimer: NodeJS.Timeout | null = null;
+  private pendingClickPaused: boolean | null = null;
+  /** `pendingClickPaused` 的作废时刻 */
+  private pendingClickUntil = 0;
+  /**
+   * **一个双击窗口内已经翻转了几次**（v3.3.0 关键）。
+   *
+   * 两条输入路径的 `click` 次数**不一样**（真机日志实测）：
+   *  · mpv 墙面双击：`MBTN_LEFT` → `MBTN_LEFT_DBL` —— 只翻 **1 次**，
+   *    必须还原（否则双击后视频停住）；
+   *  · HUD 透明层双击：浏览器派发 `click` ×2 → `dblclick` —— 翻 **2 次**，
+   *    已经自然抵消，**再还原就会把状态改坏**（真机：
+   *    `双击前 paused=true → 双击后 false` 就是这么来的）。
+   *
+   * 所以 `actDoubleClick` 要按**奇偶**决定：奇数次才还原。
+   */
+  private pendingClickFlips = 0;
   /**
    * **双击后吞单击的截止时间戳**（毫秒）。
    *
    * mpv 一次物理双击会发 `MBTN_LEFT` → `MBTN_LEFT_DBL` → `MBTN_LEFT` 三次事件
-   * （真机日志实测）。`actDoubleClick` 只能取消**当时**已排队的那个定时器，
-   * 尾随的第三下会重新排一个，320ms 后把播放暂停 —— 用户感知为
-   * "双击进全屏后视频自己停了"。这个时间戳在双击判定窗口内直接吞掉单击。
+   * （真机日志实测）。尾随的第三下如果被当成单击，就会把播放又暂停一次 ——
+   * 用户感知为"双击进全屏后视频自己停了"。这个时间戳在双击判定窗口内
+   * 直接吞掉单击。
    */
   private swallowClicksUntil = 0;
   /**
@@ -192,6 +219,7 @@ export class StageCoordinator {
     this.onState = opts.onState;
     this.onFullscreen = opts.onFullscreen;
     this.onHudVisible = opts.onHudVisible;
+    this.onTogglePauseVisual = opts.onTogglePauseVisual;
     this.onRequestClose = opts.onRequestClose;
 
     this.mainHwnd = readHwndFromBuffer(this.main);
@@ -1274,34 +1302,78 @@ export class StageCoordinator {
   }
 
   /**
-   * mpv 墙面单击（`MBTN_LEFT`）：**延迟执行**，给双击让路。
+   * 画面单击 → **0ms 立刻播放/暂停**（v3.3.0）。
    *
-   * mpv 在双击的第一下也会发 `MBTN_LEFT`。如果立刻暂停，
-   * 双击就变成「暂停 + 进全屏」，退出时再暂停一次 —— 状态全乱。
+   * 上一版延后 `CLICK_DELAY_MS` 给双击让路（210ms），用户体感"慢半拍"。
+   * 现在立刻执行，双击时由 `actDoubleClick` 把这一下**还原回去**：
+   *  · 单击：`pendingClickPaused` 记下翻之前的值，`DOUBLE_CLICK_WINDOW_MS`
+   *    内没有第二下就自然作废（用户看到的就是暂停/播放生效）；
+   *  · 双击：`actDoubleClick` 看到它还新鲜 → 把暂停状态翻回去 → 再切全屏。
+   *    净效果 = 只切了全屏，播放状态不变。
    *
-   * ⚠ **双击会带到三次 `MBTN_LEFT` 事件**（真机日志实测顺序：
-   * `sb-click` → `sb-dbl-click` → `sb-click`，第三下是 mpv 双击判定结束后
-   * 补发的尾随单击）。只在 `actDoubleClick` 里取消**一个**定时器不够：
-   * 尾随那一下会再排一个，320ms 后 `actTogglePause` 照旧执行 ——
-   * 用户看到的就是"双击进全屏，然后视频自己暂停了"。
-   * 所以双击后开一个 `CLICK_SWALLOW_MS` 的吞单击窗口。
+   * 仍需吞掉双击尾随的第三下 `MBTN_LEFT`（见 `swallowClicksUntil`）。
    */
   actClick(): void {
     if (this.swallowClicksUntil > Date.now()) {
       this.log('[stage] 忽略双击尾随的单击（吞单击窗口内）');
       return;
     }
-    if (this.clickTimer) { clearTimeout(this.clickTimer); this.clickTimer = null; }
-    this.clickTimer = setTimeout(() => {
-      this.clickTimer = null;
-      try { this.actTogglePause(); } catch { /* 已销毁 */ }
-    }, CLICK_DELAY_MS);
-    this.clickTimer.unref?.();
+    if (this.active?.kind !== 'mpv') {
+      /** 内嵌态没有 mpv 的 pause 属性：交给页面自己处理（HUD 已可见） */
+      return;
+    }
+    /**
+     * 记下"翻之前"的状态 + 累计窗口内的翻转次数（供 `actDoubleClick` 按奇偶还原）。
+     * **只在窗口第一次记值**：第二次 `click` 若覆盖，就变成"第一次之后"的值。
+     */
+    if (this.pendingClickPaused === null || Date.now() > this.pendingClickUntil) {
+      this.pendingClickPaused = this.mpv.getState().paused;
+      this.pendingClickUntil = Date.now() + DOUBLE_CLICK_WINDOW_MS;
+      this.pendingClickFlips = 0;
+    }
+    this.pendingClickFlips++;
+    void this.mpv.togglePause();
+    /** 通知界面浮出中央瞬态图标（450ms 自动淡出，不拦截点击） */
+    try { this.onTogglePauseVisual?.(); } catch { /* 界面没挂 */ }
   }
 
-  /** mpv 墙面双击（`MBTN_LEFT_DBL`）：取消待执行的单击，只做全屏切换 */
+  /** mpv 墙面双击（`MBTN_LEFT_DBL`）：**还原单击的暂停**，只做全屏切换 */
   actDoubleClick(): void {
-    if (this.clickTimer) { clearTimeout(this.clickTimer); this.clickTimer = null; }
+    /**
+     * **把单击那一下的暂停翻回去**（v3.3.0）。
+     *
+     * 判据：`pendingClickPaused` 新鲜（在双击窗口内）说明这一下的第一击
+     * 已经被 `actClick` 当成单击翻过了。此时把它翻回原值，
+     * 用户看到的就是"双击只进/退全屏，播放状态没变"。
+     */
+    if (this.pendingClickPaused !== null && Date.now() <= this.pendingClickUntil) {
+      const flips = this.pendingClickFlips;
+      this.pendingClickPaused = null;
+      this.pendingClickUntil = 0;
+      this.pendingClickFlips = 0;
+      /**
+       * **只按"净翻转次数的奇偶"决定要不要再翻一次**（v3.3.0 真机定案）。
+       *
+       * 不用 `want` 做 `setPaused(want)`：`pendingClickPaused` 取的是
+       * `getState().paused`，那是 mpv 属性推送的**异步缓存** —— 真机日志
+       * 实测双击时缓存值已经落后（记成 false，实际是 true），
+       * `setPaused(want)` 于是把状态设成错的那个，双击后视频自己停住。
+       *
+       * 翻转次数是**我们自己数的**，不依赖任何缓存：
+       *  · 偶数次（HUD/渲染层：浏览器先派发 2 次 `click`）→ 已自然抵消，不动；
+       *  · 奇数次（mpv `MBTN_LEFT_DBL`：前面只有 1 次 `MBTN_LEFT`）→ 再翻一次，
+       *    净效果 = 回到双击之前的状态。
+       */
+      if (flips % 2 === 1 && this.active?.kind === 'mpv') {
+        void this.mpv.togglePause();
+        this.log(`[stage] 双击补翻一次抵消（窗口内翻了 ${flips} 次）`);
+      } else {
+        this.log(`[stage] 双击无需还原（窗口内已翻 ${flips} 次，奇偶抵消）`);
+      }
+    } else {
+      this.pendingClickPaused = null;
+      this.pendingClickUntil = 0;
+    }
     /** 吞掉双击判定窗口内随后补发的单击（见 `actClick` 注释） */
     this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS;
     this.actToggleFullscreen();

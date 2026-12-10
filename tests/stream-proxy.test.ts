@@ -181,7 +181,7 @@ describe('流代理：基本 Range 语义', () => {
   });
 });
 
-describe('流代理：并发上限严格 ≤ 2', () => {
+describe('流代理：并发上限（v3.3.0 为 4 路）', () => {
   it('同时发 6 个 Range 请求，上游峰值并发 ≤ QUARK_MAX_CONCURRENCY', async () => {
     const st = { inFlight: 0, maxInFlight: 0, calls: [] as { start: number; end: number; refresh: number }[], fail403Times: 0, always429: false, delayMs: 60 };
     const proxy = new StreamProxy({
@@ -210,7 +210,7 @@ describe('流代理：并发上限严格 ≤ 2', () => {
     await proxy.stop();
   });
 
-  it('并发数确实达到过 2（不是永远单线程的假通过）', async () => {
+  it('并发数确实跑到过 4（4 路预读真的并行，不是单线程假通过）', async () => {
     const st = { inFlight: 0, maxInFlight: 0, calls: [] as { start: number; end: number; refresh: number }[], fail403Times: 0, always429: false, delayMs: 120 };
     const proxy = new StreamProxy({
       fetchUpstream: makeFetcher(st),
@@ -226,8 +226,13 @@ describe('流代理：并发上限严格 ≤ 2', () => {
       getRange(url, `bytes=${8 * 1024 * 1024}-${9 * 1024 * 1024 - 1}`).catch(() => null),
     ];
     await Promise.all(tasks);
-    expect(st.maxInFlight).toBeGreaterThanOrEqual(2);
-    expect(st.maxInFlight).toBeLessThanOrEqual(2);
+    /**
+     * v3.3.0：上限从 2 提到 4，且每个 Range 请求进来都会触发一组
+     * `STREAM_PREFETCH_CHUNKS` 预读 —— 所以峰值必然 > 1，
+     * 且绝不能超过 4（`QUARK_MAX_CONCURRENCY` 是硬上限）。
+     */
+    expect(st.maxInFlight).toBeGreaterThan(1);
+    expect(st.maxInFlight).toBeLessThanOrEqual(QUARK_MAX_CONCURRENCY);
     await proxy.destroySession(token);
     await proxy.stop();
   });
@@ -252,10 +257,16 @@ describe('流代理：签名过期与风控熔断', () => {
     expect(r.body.length).toBe(len);
     expect(sha256(r.body)).toBe(sha256(CONTENT.subarray(0, len)));
     expect(refreshCount).toBeGreaterThanOrEqual(1);
-    expect(refreshCount).toBeLessThanOrEqual(STREAM_REFRESH_LIMIT);
-    // 上游被调用了 2 次（第一次 403 + 续签后一次）
-    expect(st.calls.length).toBe(2);
-    expect(st.calls[1]!.refresh).toBe(1);
+    /**
+     * **续签次数上限按"每一路请求"算**（v3.3.0）。
+     *
+     * 4 路并发预读会让上游总调用数翻倍（每路首试 + 续签各一次），
+     * 所以不能再用"总调用数 == 2"断言 —— 那是单路时代的写法。
+     * 真正要守的红线是：**每一路都不超过 `STREAM_REFRESH_LIMIT` 次续签**。
+     */
+    const maxRefresh = Math.max(...st.calls.map((c) => c.refresh));
+    expect(maxRefresh).toBeLessThanOrEqual(STREAM_REFRESH_LIMIT);
+    expect(st.calls.length).toBeGreaterThanOrEqual(2);
 
     await proxy.destroySession(token);
     await proxy.stop();
@@ -276,9 +287,19 @@ describe('流代理：签名过期与风控熔断', () => {
     });
 
     const r = await getRange(url, `bytes=0-${1024 * 1024 - 1}`);
-    // 上游最多被叫 2 次（首试 + 续签后 1 次），绝不重试风暴
-    expect(st.calls.length).toBeLessThanOrEqual(1 + STREAM_REFRESH_LIMIT);
-    expect(refreshCount).toBeLessThanOrEqual(STREAM_REFRESH_LIMIT);
+    /**
+     * **每一路最多 2 次调用（首试 + 续签后 1 次）**，绝不重试风暴（v3.3.0）。
+     *
+     * 4 路预读会放大总调用数，所以按"同一 (start, end) 分组的次数"断言 ——
+     * 这才是"不死循环"的真实口径。
+     */
+    const byRange = new Map<string, number>();
+    for (const c of st.calls) {
+      const k = `${c.start}-${c.end}`;
+      byRange.set(k, (byRange.get(k) ?? 0) + 1);
+    }
+    for (const n of byRange.values()) expect(n).toBeLessThanOrEqual(1 + STREAM_REFRESH_LIMIT);
+    for (const c of st.calls) expect(c.refresh).toBeLessThanOrEqual(STREAM_REFRESH_LIMIT);
     /**
      * 失败时**必须回一个明确的错误状态**（502），而不是"206 头 + 0 字节"。
      * 后者会让 mpv 一直等满 Content-Length 直到超时，表现为"卡住不动"，
@@ -305,8 +326,24 @@ describe('流代理：签名过期与风控熔断', () => {
     });
 
     await getRange(url, `bytes=0-${1024 * 1024 - 1}`);
-    expect(st.calls.length).toBe(1);        // 一次，就一次
+    /**
+     * **429 绝不重试**（v3.3.0：按"每个 Range 只打一次"断言）。
+     *
+     * 4 路预读会为不同分片各注解一次 429 —— 那不算重试；
+     * 真正禁止的是**对同一个 Range 反复重打**。
+     */
+    const byRange = new Map<string, number>();
+    for (const c of st.calls) {
+      const k = `${c.start}-${c.end}`;
+      byRange.set(k, (byRange.get(k) ?? 0) + 1);
+    }
+    for (const n of byRange.values()) expect(n).toBe(1);
     expect(refreshCount).toBe(0);           // 429 不该触发续签
+    /**
+     * 并且**降并发真的生效**：429 之后有效并发应从 4 退到 2。
+     */
+    expect(proxy.status().maxConcurrency).toBeLessThanOrEqual(2);
+    expect(proxy.status().throttled).toBe(true);
     await proxy.destroySession(token);
     await proxy.stop();
   });

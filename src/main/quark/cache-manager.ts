@@ -118,6 +118,11 @@ export class RollingCache {
     this.refreshReadaheadLocks();
   }
 
+  /** 当前播放点（流代理的滚动预读用它回卷到播放头） */
+  currentPlayhead(): number {
+    return this.playhead;
+  }
+
   /* ============================================================
      块索引维护
      ============================================================ */

@@ -162,14 +162,14 @@ describe('乐观更新：0ms 本地状态 + 防回弹锁', () => {
    ④ 交互延迟
    ============================================================ */
 
-describe('操控延迟：单击 210ms / 双击 240 / 泵 100ms / 同步 16ms', () => {
+describe('操控延迟：单击 0ms / 双击 240 / 泵 100ms / 同步 16ms', () => {
   const c = read('src/shared/constants.ts');
   const ipc = read('src/main/ipc.ts');
   const stage = read('src/main/stage/stage-coordinator.ts');
 
-  it('双击窗口 240、单击延迟 210（都要比旧值小）', () => {
+  it('双击窗口 240、单击延迟 0（v3.3.0 起单击不等双击判定）', () => {
     expect(c).toMatch(/DOUBLE_CLICK_WINDOW_MS = 240/);
-    expect(c).toMatch(/CLICK_DELAY_MS = 210/);
+    expect(c).toMatch(/CLICK_DELAY_MS = 0/);
   });
 
   it('mpv 的 --input-doubleclick-time 用同一个常量', () => {

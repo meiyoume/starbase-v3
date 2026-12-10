@@ -92,18 +92,33 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
     expect(mpv).not.toContain('MBTN_LEFT script-message sb-toggle-pause');
   });
 
-  it('主进程对单击做 320ms 延迟、双击到达即取消', () => {
+  it('主进程单击 **0ms 立刻翻转**、双击到达即把这一下还原', () => {
     const at = stage.indexOf('actClick(): void {');
     expect(at).toBeGreaterThan(-1);
-    const body = stage.slice(at, at + 700);
-    expect(body).toContain('this.clickTimer = setTimeout(');
-    expect(body).toContain('CLICK_DELAY_MS');
+    const body = stage.slice(at, at + 900);
+    /** v3.3.0：不再等 `CLICK_DELAY_MS` 去歧义 —— 立刻 toggle，手感 0 延迟 */
+    expect(body).not.toContain('setTimeout(');
+    expect(body).toContain('void this.mpv.togglePause()');
+    /** 翻之前的状态必须记下来，双击才有东西可还原 */
+    expect(body).toContain('this.pendingClickPaused = this.mpv.getState().paused');
+    expect(body).toContain('this.pendingClickUntil = Date.now() + DOUBLE_CLICK_WINDOW_MS');
+    /** 中央瞬态图标同帧通知 */
+    expect(body).toContain('this.onTogglePauseVisual?.()');
 
     const dbl = stage.indexOf('actDoubleClick(): void {');
     expect(dbl).toBeGreaterThan(-1);
-    const dblBody = stage.slice(dbl, dbl + 700);
-    /** 双击必须**先取消待执行的单击**，否则双击仍会暂停一次 */
-    expect(dblBody).toContain('clearTimeout(this.clickTimer)');
+    const dblBody = stage.slice(dbl, dbl + 2000);
+    /**
+     * 双击必须把第一击误翻的暂停**还原**。
+     *
+     * 还原方式是"**奇数次翻转就再翻一次**"而不是 `setPaused(want)`：
+     * `pendingClickPaused` 取的是 `getState().paused`，那是 mpv 属性推送的
+     * 异步缓存 —— 真机日志实测双击时它已经落后（记成 false、实际 true），
+     * `setPaused(want)` 会把状态设错。翻转次数是我们自己数的，不依赖缓存。
+     */
+    expect(dblBody).toContain('this.pendingClickPaused !== null && Date.now() <= this.pendingClickUntil');
+    expect(dblBody).toContain('this.pendingClickFlips');
+    expect(dblBody).toMatch(/flips\s*%\s*2\s*===\s*1/);
     expect(dblBody).toContain('this.actToggleFullscreen()');
   });
 
@@ -114,11 +129,11 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
      * 是不够的 —— 它会重新排一个，320ms 后把播放暂停。
      */
     const dbl = stage.indexOf('actDoubleClick(): void {');
-    const dblBody = stage.slice(dbl, dbl + 700);
+    const dblBody = stage.slice(dbl, dbl + 1500);
     expect(dblBody).toContain('this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS');
 
     const click = stage.indexOf('actClick(): void {');
-    const clickBody = stage.slice(click, click + 900);
+    const clickBody = stage.slice(click, click + 1500);
     expect(clickBody).toContain('this.swallowClicksUntil > Date.now()');
     /** 吞掉时必须有日志，否则下次排障又要靠猜 */
     expect(clickBody).toContain('双击尾随的单击');
@@ -360,7 +375,8 @@ describe('③ 夸克网盘"点什么都顿一下"', () => {
   it('命中 23018 后记住，本会话后续直接走 v2/play（省掉必败白等）', () => {
     expect(service).toContain('private downloadSizeLimitHit = false');
     const at = service.indexOf('private async resolveStreamFor');
-    const body = service.slice(at, at + 1800);
+    /** 切片放宽到 2400：v3.3.0 在 file/download 成功分支里加了转码档补充的注释 */
+    const body = service.slice(at, at + 2400);
     /** 记忆命中 → 先直接要 play 流 */
     expect(body).toMatch(/if \(this\.downloadSizeLimitHit\) \{[\s\S]{0,300}getPlayUrl/);
     /** 撞墙时记住（只认 23018 / size limit 这类） */
@@ -436,7 +452,8 @@ describe('④ 常量口径（跨进程单点定义）', () => {
 
   it('三处双击窗口共享一个常量（mpv 参数 / 单击延迟 / 跨层冷却）', () => {
     expect(DOUBLE_CLICK_WINDOW_MS).toBe(240);
-    expect(CLICK_DELAY_MS).toBe(210);
+    /** v3.3.0：单击不再延迟（0ms 立刻翻转，双击靠 `pendingClickPaused` 还原） */
+    expect(CLICK_DELAY_MS).toBe(0);
     expect(DOUBLE_CLICK_COOLDOWN_MS).toBe(420);
   });
 
