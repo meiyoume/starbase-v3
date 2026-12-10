@@ -81,13 +81,14 @@ describe('夸克状态栏：常驻「重新扫码」文字按钮', () => {
   it('有明确的「重新扫码」文字（不是只有图标）', () => {
     expect(q).toContain('重新扫码');
     /**
+     * v3.4.0：账号横幅里是 `<button className="btn btn-sm" ...>重新扫码</button>`。
      * 从**按钮里那一次**开始切（文件头注释里也提到"重新扫码"，用 indexOf 会切偏）。
      */
-    const at = q.indexOf('>\n            重新扫码');
+    const at = q.indexOf('>重新扫码</button>');
     expect(at, '找不到「重新扫码」按钮的文字节点').toBeGreaterThan(-1);
-    const block = q.slice(Math.max(0, at - 700), at + 60);
+    const block = q.slice(Math.max(0, at - 260), at + 20);
     expect(block).toMatch(/<button/);
-    expect(block).toMatch(/text-\[11\.5px\]/);
+    expect(block).toMatch(/btn btn-sm/);
   });
 
   it('点击走 onLoginClick（与 Toast 动作同一个出口），不是页内另写一套', () => {

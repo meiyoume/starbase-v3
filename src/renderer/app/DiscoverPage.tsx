@@ -5,7 +5,7 @@ import {
   beautifyMediaTitle, cleanDoubanTitle, searchKeywordCandidates, sortPanResources,
 } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
-import { formatClock as clock } from '../../shared/library';
+import { formatClock as clock, formatWatchedAt, type HistoryEntry } from '../../shared/library';
 import { bridge } from './bridge';
 import { PanResultList, PanSourcesDialog } from './PanSearch';
 
@@ -27,6 +27,13 @@ export interface DiscoverPageProps {
   readonly onResume?: () => void;
   /** 点「继续观看」卡片右上角的「×」→ 删掉这条记录（失效卡片清理用） */
   readonly onResumeDismiss?: () => void;
+  /**
+   * **继续观看横排（v3.4.0）**：多条记录，每张卡可单独续播或移除。
+   * 为空时整行不渲染。
+   */
+  readonly resumeList?: readonly HistoryEntry[];
+  readonly onResumeEntry?: (h: HistoryEntry) => void;
+  readonly onRemoveResumeEntry?: (h: HistoryEntry) => void;
   /**
    * **在发现页点「直接播放」**（v3.1.1）。
    *
@@ -301,6 +308,12 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
 
   const posterOf = (it: DiscoverItem): string => posters[it.poster] ?? '';
 
+  /**
+   * **继续观看的行数据**（v3.4.0）：优先用 App 传下来的完整记录列表；
+   * 没有就退回旧的单条 `resume`（保持向后兼容）。
+   */
+  const resumeRows: readonly HistoryEntry[] = props.resumeList ?? [];
+
   /* ============================================================
      v3.1.0：搜盘动作
      ============================================================ */
@@ -349,8 +362,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    *  ③ 带自动换源地起播  ④ 记录来源页供「← 返回发现」使用。
    * 本组件**不再自己发 `quark:playShare`**。
    */
-  const requestPlay = useCallback((item: PanResource, pool?: readonly PanResource[]) => {
-    const list = pool && pool.length ? pool : [item];
+  const requestPlay = useCallback((item: PanResource, pool?: readonly PanResource[]) => {    const list = pool && pool.length ? pool : [item];
     if (!props.onPlayPan) {
       /** 没有接线时明确告知，绝不自己起播（那正是 v3.1.0 的坑） */
       props.onToast('播放舞台未就绪，请重开应用再试', 'error');
@@ -365,6 +377,45 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       origin: 'discover',
     });
   }, [props, panDead]);
+
+  /* ============================================================
+     Hero 轮播（v3.4.0）
+     ============================================================ */
+
+  /**
+   * **Hero 的前 3 部**：就是当前分类的真实豆瓣热门前三条。
+   *
+   * 不造假数据；列表不足时 Hero 不渲染，直接退回纯海报墙。
+   * 切分类/排序/搜索时索引归零，避免"上一类的第 3 部"留在画面里。
+   */
+  const [heroIdx, setHeroIdx] = useState(0);
+  const [heroPaused, setHeroPaused] = useState(false);
+  const heroList = useMemo(() => items.slice(0, 3), [items]);
+  useEffect(() => { setHeroIdx(0); }, [cat, sort, query]);
+
+  /**
+   * 抽屉是否打开（给 8 秒轮播的 interval 读）。
+   * 用 ref 而不是把 `detail` 塞进依赖：否则每开一次抽屉都会重建定时器。
+   */
+  const detailOpenRef = useRef(false);
+  detailOpenRef.current = detail !== null;
+
+  /** 8 秒自动轮播；悬停 / 抽屉打开 / 不足 2 条时跳过这一拍（不重建定时器） */
+  useEffect(() => {
+    if (heroList.length < 2) return undefined;
+    const t = window.setInterval(() => {
+      if (heroPaused || detailOpenRef.current) return;
+      setHeroIdx((i) => (i + 1) % heroList.length);
+    }, 8000);
+    return () => window.clearInterval(t);
+  }, [heroList.length, heroPaused]);
+
+  /** Hero「搜片源开播」：清洗片名 → 全网搜盘 */
+  const heroSearchPan = useCallback((it: DiscoverItem) => {
+    const kw = cleanDoubanTitle(it.title) || it.title;
+    setPanKw(kw);
+    void runPanSearch(kw);
+  }, [runPanSearch]);
 
   /**
    * **抽屉内搜盘：先清洗片名，<3 条再补搜合并**（v3.1.1）。
@@ -456,18 +507,12 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         style={{ borderBottom: '1px solid var(--line)', background: 'var(--surface)' }}
         data-role="discover-nav"
       >
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="seg">
           {DISCOVER_CATEGORIES.map((x) => (
             <button
               key={x}
               data-cat={x}
-              data-active={!query && cat === x}
-              className="rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-all"
-              style={{
-                background: !query && cat === x ? 'var(--accent-soft)' : 'transparent',
-                color: !query && cat === x ? 'var(--accent)' : 'var(--ink-soft)',
-                border: '1px solid ' + (!query && cat === x ? 'var(--accent-line)' : 'transparent'),
-              }}
+              data-on={!query && cat === x}
               onClick={() => { setQuery(''); setCat(x); }}
             >{CATEGORY_LABEL[x]}</button>
           ))}
@@ -475,19 +520,12 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
 
         <div className="flex-1" />
 
-        <div className="flex items-center gap-0.5 rounded-full p-0.5"
-          style={{ background: 'var(--surface-2)', border: '1px solid var(--line)' }}>
+        <div className="sorts">
           {DISCOVER_SORTS.map((s) => (
             <button
               key={s}
               data-sort={s}
-              data-active={sort === s}
-              className="rounded-full px-2.5 py-1 text-[11.5px] transition-colors"
-              style={{
-                background: sort === s ? 'var(--surface)' : 'transparent',
-                color: sort === s ? 'var(--ink)' : 'var(--ink-mute)',
-                boxShadow: sort === s ? '0 1px 3px rgba(0,0,0,.10)' : 'none',
-              }}
+              data-on={sort === s}
               onClick={() => setSort(s)}
             >{SORT_LABEL[s]}</button>
           ))}
@@ -496,8 +534,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         {/* 搜盘源管理：一个轻量图标，不再占一整行 */}
         <button
           data-role="pan-sources-btn"
-          className="ml-0.5 grid h-7 w-7 place-items-center rounded-full transition-colors"
-          style={{ color: 'var(--ink-mute)' }}
+          className="icon-btn sm"
+          style={{ color: 'var(--text-3)' }}
           title="管理搜盘源"
           onClick={() => setSourcesOpen(true)}
         >
@@ -510,8 +548,31 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         </button>
       </div>
 
-      {/* ---------------- 继续观看（有记录才显示，紧凑卡片） ---------------- */}
-      {props.resume ? (
+      {/*
+        ---------------- 继续观看（v3.4.0：横排多卡） ----------------
+        数据来自 `library:history`（App 传入真实记录），每张卡可单独续播或移除。
+        只有一条且没有 `resumeList` 时退回旧单卡（向后兼容历史调用点）。
+      */}
+      {resumeRows.length > 0 ? (
+        <div className="shrink-0 px-6 pt-4" data-role="resume-row">
+          <div className="sec-h" style={{ marginBottom: 12 }}>
+            <h3 style={{ fontSize: 17 }}>
+              继续观看 <small>{resumeRows.length} 部进行中</small>
+            </h3>
+          </div>
+          <div className="row-scroll">
+            {resumeRows.map((h) => (
+              <ResumeCard
+                key={h.id}
+                entry={h}
+                poster={posters[h.poster] ?? ''}
+                onResume={() => props.onResumeEntry?.(h)}
+                onDismiss={() => props.onRemoveResumeEntry?.(h)}
+              />
+            ))}
+          </div>
+        </div>
+      ) : props.resume ? (
         <ResumeCard
           resume={props.resume}
           onResume={() => props.onResume?.()}
@@ -650,68 +711,120 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         </div>
       ) : null}
 
-      {/* ---------------- 海报墙（v3.2.0：加宽留白 + 细腻投影） ---------------- */}
-      <div className="app-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5" data-role="poster-grid">
-        {loading ? (
-          <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-            {Array.from({ length: 12 }).map((_, i) => (
-              <div key={i} className="animate-pulse">
-                <div className="rounded-xl" style={{ aspectRatio: '2 / 3', background: 'var(--surface-2)' }} />
-                <div className="mt-2 h-3 rounded" style={{ width: '72%', background: 'var(--surface-2)' }} />
+      {/* ---------------- 海报墙 + Hero（v3.4.0 设计稿） ---------------- */}
+      <div className="app-scroll min-h-0 flex-1 overflow-y-auto" data-role="poster-grid">
+        <div className="page">
+          {/* 搜索态提示条 */}
+          {query ? (
+            <div className="mb-4 flex items-center gap-3 rounded-2xl px-5 py-4"
+              style={{ background: 'linear-gradient(120deg, var(--accent-soft), transparent 70%)', border: '1px solid var(--line)' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 18, fontWeight: 700, color: 'var(--text)' }}>搜索「{query}」</div>
+                <div style={{ fontSize: 12.5, color: 'var(--text-2)', marginTop: 2 }}>
+                  豆瓣影片 {items.length} 条 · 也可以直接在全网夸克片源里搜这个片名
+                </div>
               </div>
-            ))}
-          </div>
-        ) : error ? (
-          <div className="grid h-full place-items-center">
-            <div className="max-w-md text-center">
-              <div className="text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
-                豆瓣数据暂时没取到
-              </div>
-              <div className="mt-1.5 text-[12.5px]" style={{ color: 'var(--ink-soft)' }}>{error}</div>
               <button
-                className="mt-3 rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium"
-                style={{ background: 'var(--accent)', color: '#fff' }}
-                onClick={() => { setError(''); void loadList({ force: true }); }}
-              >
-                重试
-              </button>
+                type="button"
+                className="btn btn-primary"
+                data-role="search-pan-direct"
+                onClick={() => { const kw = cleanDoubanTitle(query) || query; setPanKw(kw); void runPanSearch(kw); }}
+              >一键直搜夸克片源</button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => { setQuery(''); void loadList(); }}
+              >回到热门</button>
             </div>
-          </div>
-        ) : items.length === 0 ? (
-          <div className="grid h-full place-items-center">
-            <div className="text-center text-[13px]" style={{ color: 'var(--ink-soft)' }}>
-              这个分类暂时没有条目，换个分类看看。
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {items.map((it) => (
-                <PosterCard
-                  key={it.id}
-                  item={it}
-                  src={posterOf(it)}
-                  favorited={isFav(it)}
-                  onClick={() => void openDetail(it)}
-                  onToggleFav={(ev) => void toggleFav(it, ev)}
-                />
-              ))}
-            </div>
-            {hasMore ? (
-              <div className="mt-5 flex justify-center">
-                <button
-                  data-role="load-more"
-                  className="rounded-lg px-4 py-2 text-[12.5px] font-medium"
-                  style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
-                  disabled={loadingMore}
-                  onClick={() => void loadList({ append: true })}
-                >
-                  {loadingMore ? '加载中…' : '加载更多'}
-                </button>
+          ) : null}
+
+          {loading ? (
+            <div className="skel" style={{ height: 340, borderRadius: 26 }} />
+          ) : error ? (
+            <div className="empty">
+              <div className="e-ic">
+                <svg {...{ width: 28, height: 28, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const }}>
+                  <circle cx="12" cy="12" r="9.5" /><path d="M12 16v-4M12 8h.01" />
+                </svg>
               </div>
-            ) : null}
-          </>
-        )}
+              <b>豆瓣数据暂时没取到</b>
+              <div style={{ fontSize: 12.5, marginTop: 4 }}>{error}</div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ marginTop: 14 }}
+                onClick={() => { setError(''); void loadList({ force: true }); }}
+              >重试</button>
+            </div>
+          ) : items.length === 0 ? (
+            <div className="empty">
+              <div className="e-ic">
+                <svg {...{ width: 28, height: 28, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const }}>
+                  <circle cx="11" cy="11" r="7.5" /><path d="m20.5 20.5-4.2-4.2" />
+                </svg>
+              </div>
+              <b>{query ? `豆瓣里没找到「${query}」` : '这个分类暂时没有条目'}</b>
+              <div style={{ fontSize: 12.5, marginTop: 4 }}>
+                {query ? '换个片名试试，或者只留「片名」两个字' : '换个分类看看'}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Hero 轮播：当前分类真实热门前 3 部 */}
+              {!query && heroList.length > 0 ? (
+                <HeroBanner
+                  list={heroList}
+                  idx={heroIdx}
+                  paused={heroPaused}
+                  posterOf={(it) => posters[it.poster] ?? ''}
+                  onIdx={(i) => setHeroIdx(i)}
+                  onPause={(p) => setHeroPaused(p)}
+                  onPlayPan={(it) => heroSearchPan(it)}
+                  onDetail={(it) => void openDetail(it)}
+                  onToggleFav={(it, ev) => void toggleFav(it, ev)}
+                  favorited={(it) => isFav(it)}
+                />
+              ) : null}
+
+              {/* 分类/排序已经在顶部那层；这里只放标题 + 海报网格 */}
+              <section className="sec" style={{ marginTop: 34 }}>
+                <div className="sec-h">
+                  <h3>
+                    {query ? '搜索结果' : CATEGORY_LABEL[cat]}
+                    <small>{items.length} 部</small>
+                  </h3>
+                </div>
+                <div className="posters">
+                  {items.map((it, i) => (
+                    <PosterCard
+                      key={it.id}
+                      item={it}
+                      src={posterOf(it)}
+                      favorited={isFav(it)}
+                      delayMs={Math.min(i, 14) * 30}
+                      onClick={() => void openDetail(it)}
+                      onToggleFav={(ev) => void toggleFav(it, ev)}
+                      onPlayPan={() => heroSearchPan(it)}
+                    />
+                  ))}
+                </div>
+                {hasMore ? (
+                  <div style={{ display: 'flex', justifyContent: 'center', marginTop: 36 }}>
+                    <button
+                      type="button"
+                      data-role="load-more"
+                      className="btn"
+                      disabled={loadingMore}
+                      onClick={() => void loadList({ append: true })}
+                    >
+                      {loadingMore ? '加载中…' : '加载更多'}
+                    </button>
+                  </div>
+                ) : null}
+              </section>
+            </>
+          )}
+        </div>
       </div>
         </>
       )}
@@ -769,96 +882,267 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    ============================================================ */
 
 /**
- * **紧凑的「继续观看」卡片**。
+ * **「继续观看」卡片**（v3.4.0：横排布局，走设计稿的 `.cw` 结构）。
  *
- * 真机反馈：原来是一整条僵硬的横幅，而且直接显示种子名
- * `The.Incredible.Hulk.2008.2160p.BluRay.REMUX...`，又长又难看。
- * 现在：`beautifyMediaTitle` 剥掉技术后缀 → 干净片名 + `4K` 小标签
- * + 细蓝色进度条 + 时间，圆角微阴影 + 播放角标。
+ * 两种入参：
+ *  · `entry` —— 真实历史记录（新的横排路径，带来源/相对时间/圆角小海报）；
+ *  · `resume` —— 旧的单条精简结构（向后兼容，仍保留 `beautifyMediaTitle`）。
+ *
+ * 片名必须经过 `beautifyMediaTitle` 清洗：真机反馈"首页露出种子名
+ * `The.Incredible.Hulk.2008.2160p.BluRay...` 又长又难看"。
  */
 function ResumeCard(props: {
-  resume: { title: string; atSec: number; durationSec: number };
+  resume?: { title: string; atSec: number; durationSec: number };
+  entry?: HistoryEntry;
+  /** 小海报（豆瓣图，走主进程代理后的 data URL） */
+  poster?: string;
   onResume: () => void;
   /** 「×」清掉这条续播记录（v3.3.1：失效卡片要能一键删掉，不用跑去记录页） */
   onDismiss?: () => void;
 }): JSX.Element {
-  const { title, year, tag4k } = beautifyMediaTitle(props.resume.title);
-  const dur = props.resume.durationSec > 0 ? props.resume.durationSec : 0;
-  const pct = dur > 0 ? Math.min(100, (props.resume.atSec / dur) * 100) : 0;
+  const raw = props.entry?.title ?? props.resume?.title ?? '';
+  const { title, tag4k } = beautifyMediaTitle(raw);
+  const atSec = props.entry?.currentTime ?? props.resume?.atSec ?? 0;
+  const dur = (props.entry?.duration ?? props.resume?.durationSec ?? 0) || 0;
+  const pct = props.entry
+    ? Math.min(100, Math.max(0, props.entry.percent))
+    : (dur > 0 ? Math.min(100, (atSec / dur) * 100) : 0);
+  const when = props.entry ? formatWatchedAt(props.entry.updatedAt) : '';
+  const src = props.entry
+    ? (props.entry.sourceType === 'local' ? '本地视频'
+      : props.entry.sourceType === 'quark-share' ? '夸克分享'
+        : '夸克网盘')
+    : '';
 
   return (
-    <div className="shrink-0 px-6 pt-4">
-      {/*
-        ⚠ 外层不能是 <button>：右上角的「×」也是按钮，按钮不能嵌按钮
-        （React 会警告、点击事件也会被内层吞掉）。改成带 role 的 div，
-        键盘可访问性用 tabIndex + onKeyDown 补上。
-      */}
-      <div
-        data-role="resume-card"
-        role="button"
-        tabIndex={0}
-        className="group relative flex w-full max-w-[520px] cursor-pointer items-stretch gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left transition-all"
-        style={{
-          background: 'var(--surface)',
-          boxShadow: '0 2px 12px rgba(15,23,42,.09), 0 1px 3px rgba(15,23,42,.05)',
-        }}
-        onClick={props.onResume}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); props.onResume(); }
-        }}
-      >
-        {/* 播放角标 */}
-        <div className="grid h-11 w-11 shrink-0 place-items-center rounded-lg"
-          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+    /*
+      ⚠ 外层不能是 <button>：右上角的「×」也是按钮，按钮不能嵌按钮
+      （React 会警告、点击事件也会被内层吞掉）。改成带 role 的 div，
+      键盘可访问性用 tabIndex + onKeyDown 补上。
+    */
+    <div
+      data-role="resume-card"
+      role="button"
+      tabIndex={0}
+      className="cw group"
+      onClick={props.onResume}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); props.onResume(); }
+      }}
+    >
+      {/* 小海报（圆角 10） */}
+      <div className="cw-art" style={{ background: 'var(--bg-sunk)' }}>
+        {props.poster ? (
+          <img src={props.poster} alt="" />
+        ) : (
+          <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'linear-gradient(135deg, #e9edf5, #d7deea)', color: '#7b8598' }}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2ZM14 2v6h6" />
+              <path d="m10 11.5 4.5 2.5-4.5 2.5v-5Z" />
+            </svg>
+          </div>
+        )}
+        <div className="pl">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
             <path d="M8 5l11 7-11 7z" />
           </svg>
         </div>
+      </div>
 
-        <div className="min-w-0 flex-1 pr-5">
-          <div className="flex items-center gap-1.5">
-            <span className="min-w-0 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-              {title || '继续观看'}
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div className="cw-t" title={title || '继续观看'}
+          style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{title || '继续观看'}</span>
+          {tag4k ? (
+            <span style={{ flex: 'none', fontSize: 9.5, fontWeight: 700, padding: '0 5px', borderRadius: 5, lineHeight: '15px', background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+              4K
             </span>
-            {tag4k ? (
-              <span className="shrink-0 rounded px-1 py-[1px] text-[9.5px] font-semibold"
-                style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--accent-line)' }}>
-                4K
-              </span>
-            ) : null}
-            {year ? (
-              <span className="shrink-0 text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>{year}</span>
-            ) : null}
-          </div>
-          {/* 细进度条 */}
-          <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full" style={{ background: 'var(--line-strong)' }}>
-            <div className="h-full rounded-full" style={{ width: `${pct}%`, background: 'var(--accent)' }} />
-          </div>
-          <div className="mt-1 text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>
-            看到 {clock(props.resume.atSec)}{dur > 0 ? ` / ${clock(dur)}` : ''} · 点击继续
-          </div>
+          ) : null}
         </div>
+        {src ? (
+          <div className="cw-s">
+            <span>{src}</span>
+            <span className="dot-sep" />
+            <span>{dur > 0 ? `看到 ${clock(atSec)} / ${clock(dur)}` : '点击继续'}</span>
+          </div>
+        ) : null}
+        <div className="prog">
+          <i style={{ width: `${pct}%` }} />
+        </div>
+        <div className="cw-foot">
+          <span>已看 {Math.round(pct)}%</span>
+          <span>{when || '点击继续'}</span>
+        </div>
+      </div>
 
-        {props.onDismiss ? (
+      {props.onDismiss ? (
+        <button
+          data-role="resume-dismiss"
+          type="button"
+          title="不看这条了，删掉记录"
+          aria-label="删除这条继续观看记录"
+          className="group-hover:opacity-100"
+          style={{
+            position: 'absolute', right: 6, top: 6, width: 24, height: 24,
+            display: 'grid', placeItems: 'center', borderRadius: '50%',
+            background: 'var(--bg-sunk)', color: 'var(--text-3)',
+            border: 0, cursor: 'pointer', opacity: 0, transition: 'opacity 150ms',
+          }}
+          onClick={(e) => {
+            /** 必须掐断冒泡，否则会同时触发整张卡片的「继续播放」 */
+            e.stopPropagation();
+            props.onDismiss?.();
+          }}
+        >
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6"
+            strokeLinecap="round">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/* ============================================================
+   Hero 轮播（v3.4.0）
+   ============================================================ */
+
+/** 一组柔和的主题色（与设计稿 PAL 同族，按索引轮转） */
+const HERO_PAL: ReadonlyArray<readonly [string, string]> = [
+  ['#1e3a8a', '#60a5fa'], ['#7c2d12', '#fb923c'], ['#134e4a', '#2dd4bf'],
+  ['#4c1d95', '#c084fc'], ['#831843', '#f472b6'], ['#1f2937', '#94a3b8'],
+];
+
+/** 把 hex 往白色混一点，做 Hero 的淡染底色 */
+function tint(hex: string, amount: number): string {
+  const h = (x: string): number[] => [1, 3, 5].map((i) => parseInt(x.slice(i, i + 2), 16));
+  try {
+    const a = h(hex);
+    return `rgb(${a.map((v) => Math.round(v * (1 - amount) + 255 * amount)).join(',')})`;
+  } catch { return hex; }
+}
+
+/**
+ * **340px 高的 Hero 轮播**。
+ *
+ * 数据是当前分类的真实豆瓣热门前 3 部（不造假）。结构照设计稿：
+ *  · 左侧：今日推荐胶囊 + 片名 + 英文名 + 评分/年份/类型/地区/时长 + 两行简介 + 3 个按钮；
+ *  · 右侧：3 张真实海报叠卡（点击切到那一部）；
+ *  · 右上：进度条分页器（8 秒一条，悬停暂停）；
+ *  · 背景：柔和主题色渐变 + 两个光斑 + 点阵网格。
+ */
+function HeroBanner(props: {
+  list: readonly DiscoverItem[];
+  idx: number;
+  paused: boolean;
+  posterOf: (it: DiscoverItem) => string;
+  onIdx: (i: number) => void;
+  onPause: (p: boolean) => void;
+  onPlayPan: (it: DiscoverItem) => void;
+  onDetail: (it: DiscoverItem) => void;
+  onToggleFav: (it: DiscoverItem, ev: React.MouseEvent) => void;
+  favorited: (it: DiscoverItem) => boolean;
+}): JSX.Element {
+  const cur = props.list[Math.min(props.idx, props.list.length - 1)]!;
+  const [c1, c2] = HERO_PAL[(props.idx + props.list.length) % HERO_PAL.length]!;
+  const order = props.list.map((_, k) => (props.idx + k) % props.list.length);
+  const fav = props.favorited(cur);
+
+  return (
+    <div
+      className="hero"
+      data-role="hero"
+      data-paused={props.paused}
+      style={{
+        ['--hero-t1' as string]: tint(c2, 0.82),
+        ['--hero-glow' as string]: c2,
+        background: `linear-gradient(110deg, var(--bg) 28%, ${tint(c2, 0.82)} 100%)`,
+      }}
+      onMouseEnter={() => props.onPause(true)}
+      onMouseLeave={() => props.onPause(false)}
+    >
+      <div className="hero-grid" />
+      <div className="hero-glow" />
+      <div className="hero-glow two" />
+
+      <div className="hero-info" key={cur.id}>
+        <div className="hero-tag">
+          <i style={{ background: c1 }} />
+          今日推荐 · {cur.genres[0] ?? '热门'}
+        </div>
+        <h1>{cur.title}</h1>
+        <div className="hero-en">{cur.year}{cur.region ? ` · ${cur.region}` : ''}</div>
+        <div className="hero-meta">
+          {cur.score > 0 ? (
+            <>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 700, color: 'var(--text)' }}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="var(--gold)">
+                  <path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z" />
+                </svg>
+                {cur.score.toFixed(1)}
+              </span>
+              <span className="dot-sep" />
+            </>
+          ) : null}
+          <span>{cur.year}</span>
+          {cur.genres.length ? <><span className="dot-sep" /><span>{cur.genres.slice(0, 2).join(' / ')}</span></> : null}
+          {cur.duration ? <><span className="dot-sep" /><span>{cur.duration}</span></> : null}
+        </div>
+        {cur.quote ? <p className="hero-syn">{cur.quote}</p> : null}
+        <div className="hero-btns">
+          <button type="button" className="btn btn-dark btn-lg" data-role="hero-play" onClick={() => props.onPlayPan(cur)}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5Z" />
+            </svg>
+            搜片源开播
+          </button>
+          <button type="button" className="btn btn-lg" onClick={() => props.onDetail(cur)}>查看详情</button>
           <button
-            data-role="resume-dismiss"
             type="button"
-            title="不看这条了，删掉记录"
-            aria-label="删除这条继续观看记录"
-            className="absolute right-1 top-1 grid h-6 w-6 place-items-center rounded-full opacity-0 transition-opacity hover:opacity-100 focus:opacity-100 group-hover:opacity-100"
-            style={{ background: 'var(--line-strong)', color: 'var(--ink-mute)' }}
-            onClick={(e) => {
-              /** 必须掐断冒泡，否则会同时触发整张卡片的「继续播放」 */
-              e.stopPropagation();
-              props.onDismiss?.();
-            }}
+            className="btn btn-lg btn-icon"
+            data-role="hero-fav"
+            title={fav ? '取消收藏' : '收藏'}
+            style={fav ? { color: '#ef4444' } : undefined}
+            onClick={(ev) => props.onToggleFav(cur, ev)}
           >
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6"
-              strokeLinecap="round">
-              <path d="M6 6l12 12M18 6L6 18" />
+            <svg width="17" height="17" viewBox="0 0 24 24" fill={fav ? '#ef4444' : 'none'}
+              stroke={fav ? '#ef4444' : 'currentColor'} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
             </svg>
           </button>
-        ) : null}
+        </div>
+      </div>
+
+      {/* 右侧 3 张叠卡（真实海报） */}
+      <div className="hero-stack">
+        {order.map((fi, k) => {
+          const it = props.list[fi]!;
+          const src = props.posterOf(it);
+          return (
+            <button
+              key={it.id}
+              type="button"
+              className={`hp p${k}`}
+              data-role="hero-card"
+              title={it.title}
+              onClick={() => { if (k === 0) props.onDetail(it); else props.onIdx(fi); }}
+            >
+              {src ? <img src={src} alt={it.title} /> : (
+                <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: tint(c2, 0.5), fontSize: 28, fontWeight: 700, color: '#fff' }}>
+                  {it.title.slice(0, 1)}
+                </div>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 分页器 */}
+      <div className="hero-pager">
+        {props.list.map((_, i) => (
+          <button key={i} type="button" data-on={i === props.idx} title={`第 ${i + 1} 部`} onClick={() => props.onIdx(i)} />
+        ))}
       </div>
     </div>
   );
@@ -872,8 +1156,12 @@ function PosterCard(props: {
   item: DiscoverItem;
   src: string;
   favorited: boolean;
+  /** 入场动画延迟（设计稿：前 15 张逐张 30ms） */
+  delayMs?: number;
   onClick: () => void;
   onToggleFav: (ev: React.MouseEvent) => void;
+  /** 悬停播放键 → 直接搜片源开播 */
+  onPlayPan?: () => void;
 }): JSX.Element {
   const { item, src } = props;
   const [broken, setBroken] = useState(false);
@@ -883,80 +1171,74 @@ function PosterCard(props: {
     <div
       data-subject-id={item.id}
       data-role="poster-card"
-      className="group cursor-pointer"
+      className="pc"
+      style={{ animationDelay: `${props.delayMs ?? 0}ms` }}
       onClick={props.onClick}
     >
-      <div
-        className="relative overflow-hidden rounded-xl transition-all duration-200 group-hover:-translate-y-1"
-        style={{
-          aspectRatio: '2 / 3',
-          background: 'var(--surface-2)',
-          /* v3.2.0：去掉生硬灰框，改用细腻投影 + 悬停加深 */
-          boxShadow: '0 2px 10px rgba(15,23,42,.10), 0 1px 3px rgba(15,23,42,.06)',
-        }}
-      >
+      <div className="pc-art">
+        {/*
+          ⚠ 海报 img **不要加 loading="lazy"**。
+          海报是主进程代理回来的 data:image/...;base64，字节已在内存里，
+          懒加载省不掉任何请求，只会让视口外的图等到滚动才解码 ——
+          真机表现就是"往下滚一格闪一下"。一次性解码反而更快也更稳。
+        */}
         {showFallback ? (
           /* **优雅降级封面**：渐变 + 片名首字，绝不留破图 */
-          <div
-            className="grid h-full w-full place-items-center"
-            style={{ background: 'linear-gradient(150deg, var(--surface-2), var(--surface-hover))' }}
-          >
-            <span className="text-[26px] font-semibold" style={{ color: 'var(--ink-mute)' }}>
-              {item.title.slice(0, 1)}
-            </span>
+          <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'linear-gradient(150deg, var(--bg-soft), var(--bg-sunk))' }}>
+            <span style={{ fontSize: 26, fontWeight: 600, color: 'var(--text-3)' }}>{item.title.slice(0, 1)}</span>
           </div>
         ) : (
           <img
             src={src}
             alt={item.title}
-            className="h-full w-full object-cover"
-            loading="lazy"
             onError={() => setBroken(true)}
           />
         )}
 
-        {/* 评分角标（右上，毛玻璃小徽章） */}
+        {/* 评分徽章：**左上、白底**（设计稿 `.pc-rate`） */}
         {item.score > 0 ? (
-          <span
-            className="absolute right-2 top-2 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums"
-            style={{
-              background: 'rgba(10,12,16,.58)',
-              color: '#fcd34d',
-              backdropFilter: 'blur(8px) saturate(1.2)',
-              border: '1px solid rgba(255,255,255,.16)',
-            }}
-          >
+          <span className="pc-rate">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="var(--gold)">
+              <path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z" />
+            </svg>
             {item.score.toFixed(1)}
           </span>
         ) : null}
 
-        {/* 收藏心形（悬停出现） */}
+        {/* 收藏心形：**右上**（悬停出现 / 已收藏常驻） */}
         <button
           data-role="fav-toggle"
           data-favorited={props.favorited}
+          data-on={props.favorited}
           title={props.favorited ? '取消收藏' : '收藏'}
-          className="absolute left-1.5 top-1.5 grid h-7 w-7 place-items-center rounded-full opacity-0 transition-opacity group-hover:opacity-100"
-          style={{
-            background: 'rgba(15,23,42,.55)',
-            backdropFilter: 'blur(4px)',
-            opacity: props.favorited ? 1 : undefined,
-          }}
+          className="pc-fav"
           onClick={props.onToggleFav}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24"
-            fill={props.favorited ? '#f43f5e' : 'none'}
-            stroke={props.favorited ? '#f43f5e' : '#fff'}
-            strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8z" />
+          <svg width="15" height="15" viewBox="0 0 24 24"
+            fill={props.favorited ? '#ef4444' : 'none'}
+            stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
           </svg>
         </button>
+
+        {/* 悬停：柔暗 + 圆形播放键 */}
+        <div className="pc-hover">
+          <span
+            role="button"
+            tabIndex={-1}
+            title="搜片源开播"
+            onClick={(e) => { e.stopPropagation(); props.onPlayPan?.(); }}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5Z" />
+            </svg>
+          </span>
+        </div>
       </div>
 
-      <div className="mt-1.5 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }} title={item.title}>
-        {item.title}
-      </div>
-      <div className="truncate text-[11px]" style={{ color: 'var(--ink-mute)' }}>
-        {[item.year, item.region].filter(Boolean).join(' · ') || ' '}
+      <div className="pc-t" title={item.title}>{item.title}</div>
+      <div className="pc-m">
+        {[item.year, item.genres.slice(0, 1).join(''), item.region.split(' / ')[0]].filter(Boolean).join(' · ') || ' '}
       </div>
     </div>
   );
@@ -994,192 +1276,197 @@ function DetailDrawer(props: {
   /** 抽屉内搜盘是否已展开（点过「搜夸克片源」才显示列表，避免一打开就发请求） */
   const [panOpened, setPanOpened] = useState(false);
   return (
-    <div className="absolute inset-0 z-30 flex justify-end" data-role="detail-drawer">
-      {/* 遮罩 */}
-      <div
-        className="absolute inset-0"
-        style={{ background: 'rgba(15,23,42,.28)' }}
-        onClick={props.onClose}
-      />
-      <aside
-        className="relative flex h-full w-full max-w-[420px] flex-col overflow-hidden"
-        style={{ background: 'var(--bg)', borderLeft: '1px solid var(--line)', boxShadow: '-8px 0 28px rgba(15,23,42,.10)' }}
-      >
-        {/* 头部：海报 + 关键信息 */}
-        <div className="flex shrink-0 gap-3 p-4">
+    /**
+     * **浮动圆角抽屉（v3.4.0）**。
+     *
+     * ⚠ 顶部不再贴着窗口上沿：`.drawer` 的 `top` 是
+     * `calc(var(--topbar-h) + 12px)` = 76px，**严格落在 64px 顶栏之下**。
+     * 这是设计稿的硬要求（避开 Windows 右上角的 `— □ ×`），
+     * 单测/真机验收都会比对这条。
+     *
+     * 结构照设计稿：染色渐变头（海报 + 评分块 + 标签）→ 4 个动作键
+     * → 2 列元信息 → 简介 → 夸克片源卡列表。
+     */
+    <>
+      <div className="scrim" data-on="true" onClick={props.onClose} />
+      <aside className="drawer" data-on="true" data-role="detail-drawer">
+        <button type="button" className="icon-btn sm dr-close" title="关闭" data-role="detail-close" onClick={props.onClose}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+
+        <div className="dr-scroll">
+          {/* 头部：柔和染色渐变 + 海报 + 评分 */}
           <div
-            className="shrink-0 overflow-hidden rounded-xl"
-            style={{ width: 92, aspectRatio: '2 / 3', background: 'var(--surface-2)', border: '1px solid var(--line)' }}
+            className="dr-head"
+            style={{
+              ['--hero-t1' as string]: 'var(--bg-soft)',
+              background: 'linear-gradient(180deg, var(--accent-soft), var(--bg) 88%)',
+            }}
           >
-            {props.src ? (
-              <img src={props.src} alt={d.title} className="h-full w-full object-cover" />
-            ) : (
-              <div className="grid h-full w-full place-items-center text-[22px] font-semibold" style={{ color: 'var(--ink-mute)' }}>
-                {d.title.slice(0, 1)}
+            <div className="dr-top">
+              <div className="dr-poster">
+                {props.src ? (
+                  <img src={props.src} alt={d.title} />
+                ) : (
+                  <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', fontSize: 30, fontWeight: 700, color: 'var(--text-3)', background: 'var(--bg-sunk)' }}>
+                    {d.title.slice(0, 1)}
+                  </div>
+                )}
               </div>
-            )}
+              <div className="dr-info">
+                <h2>{d.title}</h2>
+                <div className="en">{[d.year, d.region].filter(Boolean).join(' · ')}</div>
+                <div className="rate-box">
+                  {d.score > 0 ? (
+                    <>
+                      <div className="rate-num">{d.score.toFixed(1)}</div>
+                      <div>
+                        <div style={{ display: 'flex', gap: 2 }}>
+                          {Array.from({ length: 5 }).map((_, i) => {
+                            const on = d.score / 2 > i;
+                            return (
+                              <svg key={i} width="14" height="14" viewBox="0 0 24 24"
+                                fill={on ? 'var(--gold)' : 'var(--line-strong)'}>
+                                <path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z" />
+                              </svg>
+                            );
+                          })}
+                        </div>
+                        <small>豆瓣评分</small>
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ fontSize: 13, color: 'var(--text-3)' }}>暂无评分</div>
+                  )}
+                </div>
+                {d.genres.length ? (
+                  <div className="dr-tags">
+                    {d.genres.map((g) => (
+                      <span key={g} className="tag">{g}</span>
+                    ))}
+                    {d.duration ? <span className="tag blue">{d.duration}</span> : null}
+                  </div>
+                ) : null}
+              </div>
+            </div>
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-start gap-2">
-              <div className="min-w-0 flex-1 text-[15px] font-semibold leading-snug" style={{ color: 'var(--ink)' }}>
-                {d.title}
-              </div>
+
+          <div className="dr-body">
+            {/* 4 个紧凑横排动作键 */}
+            <div className="dr-acts">
               <button
-                data-role="detail-close"
-                className="grid h-7 w-7 shrink-0 place-items-center rounded-full"
-                style={{ color: 'var(--ink-mute)' }}
-                title="关闭"
-                onClick={props.onClose}
+                type="button"
+                className="btn btn-primary"
+                data-role="drawer-pan-search"
+                onClick={() => { setPanOpened(true); props.pan.onSearch(); }}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
-                  <path d="M6 6l12 12M18 6L6 18" />
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <circle cx="11" cy="11" r="7.5" /><path d="m20.5 20.5-4.2-4.2" />
+                </svg>
+                {props.pan.loading ? '搜索中…' : '搜夸克片源'}
+              </button>
+              <button type="button" className="btn" data-role="find-in-quark" onClick={props.onFindInQuark}>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="M17.5 19H8a6 6 0 1 1 5.7-7.9h.3a4 4 0 0 1 3.5-2.1 5 5 0 0 1 0 10Z" />
+                </svg>
+                网盘中找
+              </button>
+              <button type="button" className="btn" data-role="ask-paste" onClick={props.onAskPaste}>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                </svg>
+                粘贴开播
+              </button>
+              <button
+                type="button"
+                className="btn btn-icon"
+                data-role="detail-fav"
+                data-favorited={props.favorited}
+                title={props.favorited ? '取消收藏' : '收藏'}
+                style={props.favorited ? { color: '#ef4444' } : undefined}
+                onClick={props.onToggleFav}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill={props.favorited ? '#ef4444' : 'none'}
+                  stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
                 </svg>
               </button>
             </div>
-            {d.score > 0 ? (
-              <div className="mt-1 flex items-baseline gap-1">
-                <span className="text-[18px] font-bold tabular-nums" style={{ color: '#f59e0b' }}>
-                  {d.score.toFixed(1)}
-                </span>
-                <span className="text-[11px]" style={{ color: 'var(--ink-mute)' }}>豆瓣评分</span>
+
+            {/* 2 列元信息表 */}
+            <dl className="meta-grid">
+              {d.directors && d.directors.length ? (
+                <div><dt>导演</dt><dd title={d.directors.join(' / ')}>{d.directors.join(' / ')}</dd></div>
+              ) : null}
+              <div><dt>地区</dt><dd>{d.region || '—'}</dd></div>
+              {d.actors.length ? (
+                <div style={{ gridColumn: 'span 2' }}><dt>主演</dt><dd title={d.actors.join(' / ')}>{d.actors.join(' / ')}</dd></div>
+              ) : null}
+              <div><dt>类型</dt><dd>{d.genres.join(' / ') || '—'}</dd></div>
+              <div><dt>片长</dt><dd>{d.duration || '—'}</dd></div>
+            </dl>
+
+            {props.loading ? (
+              <div style={{ fontSize: 11.5, color: 'var(--text-3)', marginTop: 12 }}>正在补全详情…</div>
+            ) : null}
+
+            {d.quote ? <p className="syn">{d.quote}</p> : null}
+
+            {/* 夸克片源卡列表 */}
+            {panOpened ? (
+              <div data-role="drawer-pan-block" className="pan">
+                <div className="pan-h">
+                  <b>
+                    全网夸克片源
+                    {props.pan.result ? (
+                      <span style={{ fontWeight: 500, fontSize: 13, color: 'var(--text-3)' }}>（{props.pan.result.items.length} 条）</span>
+                    ) : null}
+                  </b>
+                  <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                    {props.pan.cleanKw ? (
+                      <span style={{ fontSize: 11, color: 'var(--text-3)' }} title={`检索词：${props.pan.cleanKw}`}>{props.pan.cleanKw}</span>
+                    ) : null}
+                    {props.pan.result && props.pan.result.items.length > 0 && props.pan.onSeeAll ? (
+                      <button
+                        type="button"
+                        data-role="drawer-pan-see-all"
+                        className="link"
+                        onClick={props.pan.onSeeAll}
+                      >看全部 {props.pan.result.items.length} 条 ›</button>
+                    ) : null}
+                    <button type="button" className="link" onClick={() => setPanOpened(false)}>收起</button>
+                  </div>
+                </div>
+                <div style={{ maxHeight: 380, overflowY: 'auto' }}>
+                  <PanResultList
+                    result={props.pan.result}
+                    loading={props.pan.loading}
+                    error={props.pan.error}
+                    onPlay={props.pan.onPlay}
+                    onToast={() => { /* 抽屉内不额外弹 Toast，主区域已有提示 */ }}
+                    deadIds={props.pan.deadIds}
+                    compact
+                    onRetry={props.pan.onSearch}
+                  />
+                </div>
               </div>
             ) : (
-              <div className="mt-1 text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>暂无评分</div>
-            )}
-            <div className="mt-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-              {[d.year, d.region, d.duration].filter(Boolean).join(' · ')}
-            </div>
-            {d.genres.length ? (
-              <div className="mt-1.5 flex flex-wrap gap-1">
-                {d.genres.map((g) => (
-                  <span key={g} className="rounded px-1.5 py-0.5 text-[10.5px]"
-                    style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}>{g}</span>
-                ))}
+              <div className="pan">
+                <div className="pan-hint">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                    <circle cx="12" cy="12" r="9.5" /><path d="M12 16v-4M12 8h.01" />
+                  </svg>
+                  <span>点「搜夸克片源」会用清洗后的片名并发搜索各个搜盘源，命中率更高；也可以把分享链接粘贴到顶部命令栏，回车即播。</span>
+                </div>
               </div>
-            ) : null}
+            )}
           </div>
         </div>
-
-        {/* 简介 / 主演 */}
-        <div className="app-scroll min-h-0 flex-1 overflow-y-auto px-4 pb-3">
-          {props.loading ? (
-            <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>正在补全详情…</div>
-          ) : null}
-          {d.quote ? (
-            <blockquote
-              className="mb-3 rounded-lg px-3 py-2 text-[12px] leading-relaxed"
-              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
-            >
-              {d.quote}
-            </blockquote>
-          ) : null}
-          {d.directors && d.directors.length ? (
-            <Field label="导演" value={d.directors.join(' / ')} />
-          ) : null}
-          {d.actors.length ? <Field label="主演" value={d.actors.join(' / ')} /> : null}
-          {d.genres.length ? <Field label="类型" value={d.genres.join(' / ')} /> : null}
-          {d.region ? <Field label="地区" value={d.region} /> : null}
-          {d.duration ? <Field label="片长" value={d.duration} /> : null}
-        </div>
-
-        {/*
-          动作按钮（v3.1.1 重排）：
-          ① 「搜夸克片源」独占一行（主操作，要够显眼）；
-          ② 其余 3 个改成**两列紧凑小按钮**——v3.1.0 是 4 个大宽按钮竖排，
-             吃掉大半个抽屉，下面只剩 ~1 条结果可露。
-        */}
-        <div className="shrink-0 border-t p-3" style={{ borderColor: 'var(--line)' }}>
-          <button
-            data-role="drawer-pan-search"
-            className="w-full rounded-lg px-3 py-2 text-[12.5px] font-medium"
-            style={{ background: 'var(--accent)', color: '#fff' }}
-            onClick={() => {
-              setPanOpened(true);
-              props.pan.onSearch();
-            }}
-          >
-            {props.pan.loading ? '正在搜全网夸克片源…' : '搜夸克片源'}
-          </button>
-          <div className="mt-2 grid grid-cols-3 gap-1.5">
-            <button
-              data-role="find-in-quark"
-              className="truncate rounded-lg px-1.5 py-1.5 text-[11.5px]"
-              style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
-              onClick={props.onFindInQuark}
-              title="在我的网盘中找此片"
-            >网盘中找</button>
-            <button
-              data-role="ask-paste"
-              className="truncate rounded-lg px-1.5 py-1.5 text-[11.5px]"
-              style={{ background: 'var(--surface-2)', color: 'var(--ink)' }}
-              onClick={props.onAskPaste}
-              title="粘贴夸克分享链接开播"
-            >粘贴开播</button>
-            <button
-              data-role="detail-fav"
-              data-favorited={props.favorited}
-              className="truncate rounded-lg px-1.5 py-1.5 text-[11.5px]"
-              style={{
-                background: props.favorited ? 'color-mix(in srgb, #f43f5e 12%, transparent)' : 'var(--surface-2)',
-                color: props.favorited ? '#e11d48' : 'var(--ink)',
-              }}
-              onClick={props.onToggleFav}
-            >{props.favorited ? '已收藏' : '收藏'}</button>
-          </div>
-        </div>
-
-        {/*
-          抽屉内嵌搜盘结果（v3.1.1：把下方整块空间留给列表）。
-          可滚动区域占满剩余高度，默认能露出 5~6 条；顶部给「看全部 N 条」。
-        */}
-        {panOpened ? (
-          <div
-            data-role="drawer-pan-block"
-            className="flex min-h-0 flex-1 flex-col border-t px-3 pb-3 pt-2"
-            style={{ borderColor: 'var(--line)' }}
-          >
-            <div className="mb-1.5 flex shrink-0 flex-wrap items-center gap-1.5">
-              <span className="text-[11.5px]" style={{ color: 'var(--ink-soft)' }}>
-                {props.pan.result
-                  ? `${props.pan.result.items.length} 条可播资源`
-                  : props.pan.loading ? '正在搜索…' : '搜夸克片源'}
-              </span>
-              {props.pan.cleanKw ? (
-                <span className="truncate text-[10.5px]" style={{ color: 'var(--ink-mute)' }} title={`检索词：${props.pan.cleanKw}`}>
-                  · {props.pan.cleanKw}
-                </span>
-              ) : null}
-              <div className="flex-1" />
-              {props.pan.result && props.pan.result.items.length > 0 && props.pan.onSeeAll ? (
-                <button
-                  data-role="drawer-pan-see-all"
-                  className="rounded px-1.5 py-0.5 text-[11px]"
-                  style={{ color: 'var(--accent)' }}
-                  onClick={props.pan.onSeeAll}
-                >看全部 {props.pan.result.items.length} 条 ›</button>
-              ) : null}
-              <button
-                className="rounded px-1.5 py-0.5 text-[11px]"
-                style={{ color: 'var(--ink-mute)' }}
-                onClick={() => setPanOpened(false)}
-              >收起</button>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <PanResultList
-                result={props.pan.result}
-                loading={props.pan.loading}
-                error={props.pan.error}
-              onPlay={props.pan.onPlay}
-              onToast={() => { /* 抽屉内不额外弹 Toast，主区域已有提示 */ }}
-              deadIds={props.pan.deadIds}
-              compact
-              onRetry={props.pan.onSearch}
-            />
-            </div>
-          </div>
-        ) : null}
       </aside>
-    </div>
+    </>
   );
 }
 

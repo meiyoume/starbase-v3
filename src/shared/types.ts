@@ -244,6 +244,18 @@ export interface LoadOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly isLive?: boolean;
   readonly startSec?: number;
+  /**
+   * **等续播 seek 真正落位再返回**（默认 `false`）。
+   *
+   * v3.4.0 起 `load()` 不再等 `seekAfterLoaded`（那会把窗口摆位押后 1~3 秒，
+   * 正是"先蹦大窗"的一半原因）。但**换画质**这条路径必须等：
+   * 它复用的是"先 `play(newUrl, startSec)` 再 `relayoutActive()`"，
+   * 如果 seek 还在后台跑，`relayoutActive` 会量到 `time-pos=0` 的新会话，
+   * 就会出现"换档后回到片头"（真机实测 417.3s → 0.7s）。
+   *
+   * 这条路径**不涉及窗口从无到有**（窗口早就在了），所以等一下没有副作用。
+   */
+  readonly awaitSeek?: boolean;
 }
 
 export interface LoadResult {

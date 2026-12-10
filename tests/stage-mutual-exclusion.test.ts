@@ -261,8 +261,13 @@ describe('媒体引擎互斥 + HUD 属主', () => {
       hud: fakeHud() as never,
       embed: embed as never,
     });
-    // 给一个明确的视频区，便于断言
-    await sc.setVideoRect({ left: 100, top: 60, width: 900, height: 500 } as never);
+    /**
+     * 给一个明确的视频区，便于断言。
+     * ⚠ 必须显式 `railOpen: false` —— v3.4.0 的频道栏是 340px，
+     * 展开态下 260+900 会越过 1360-340 的右边界，被护栏合法裁窄（1020→760），
+     * 那是产品正确行为；这条用例要验的是"合法矩形原样回传"。
+     */
+    await sc.setVideoRect({ left: 260, top: 70, width: 900, height: 500 } as never, { railOpen: false });
 
     const order: string[] = [];
     /** 自己记 rect，不依赖 vi.fn 的 mock.calls（包了一层之后它就不在原函数上了） */
@@ -280,7 +285,7 @@ describe('媒体引擎互斥 + HUD 属主', () => {
     expect(firstBounds).toBeGreaterThanOrEqual(0);
     expect(firstLoad).toBeGreaterThan(firstBounds);
     // 窗口态 bounds 必须等于 videoDip（DIP，不做物理换算）
-    expect(rects.at(-1)).toEqual({ left: 100, top: 60, width: 900, height: 500 });
+    expect(rects.at(-1)).toEqual({ left: 260, top: 70, width: 900, height: 500 });
   });
 
   it('全屏时 embed bounds 铺满内容区（0,0,winW,winH），退出后回 videoDip', async () => {
@@ -295,13 +300,10 @@ describe('媒体引擎互斥 + HUD 属主', () => {
       embed: embed as never,
     });
     /**
-     * 舞台矩形必须是**合法**的（left≥72 / top≥52 / 不越过右栏与底栏）。
-     * 早先这里用的是 `{80, 40, 1200, 700}` —— `top=40` 比顶栏(52)还小，
-     * 那是渲染层不该上报的越界值；新护栏会把它裁进安全区，
-     * 于是"退出全屏后回 videoDip"就对不上了。用合法矩形表达真实场景：
-     * 1600×900 内容区，左栏 72、顶栏 52、右栏 280、底栏 56。
+     * 舞台矩形必须是**合法**的（v3.4.0：left≥240 / top≥64 / 右侧不越过 340 频道栏）。
+     * 1600×900 内容区，侧栏 240、顶栏 64、右栏 340、底栏 56 → 舞台最大宽 1020。
      */
-    const stageRect = { left: 72, top: 52, width: 1200, height: 700 } as never;
+    const stageRect = { left: 240, top: 64, width: 1020, height: 700 } as never;
     await sc.setVideoRect(stageRect);
     await sc.setEngine('embed');
 
@@ -320,7 +322,7 @@ describe('媒体引擎互斥 + HUD 属主', () => {
     await sc.setFullscreen(false);
     const backRect = (embed.setBounds as unknown as { mock: { calls: Array<[Record<string, number>]> } })
       .mock.calls.at(-1)?.[0];
-    expect(backRect).toEqual({ left: 72, top: 52, width: 1200, height: 700 });
+    expect(backRect).toEqual({ left: 240, top: 64, width: 1020, height: 700 });
   });
 
   it('键位：Esc 100% 退全屏；内嵌态方向键调 embed 音量', async () => {

@@ -369,32 +369,77 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
     );
   }
 
-  // ① 未登录：只给一张引导卡（不做假界面）
+  // ① 未登录：设计稿的扫码登录卡（左二维码 + 右权益说明）
   if (!status?.loggedIn) {
     return (
-      <div className="grid h-full place-items-center p-8">
-        <div className="max-w-[420px] text-center">
-          <div className="mb-4 flex justify-center">
-            <div className="grid h-12 w-12 place-items-center rounded-2xl"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent-hover)' }}>
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M7 18h10a3.5 3.5 0 0 0 .4-6.98A5.5 5.5 0 0 0 6.6 9.2 4 4 0 0 0 7 18z" />
-              </svg>
+      <div className="app-scroll h-full overflow-y-auto" data-role="quark-login-card">
+        <div className="login-wrap">
+          <div className="login-card">
+            {/* 二维码占位：真实扫码由主进程拉起夸克登录页，这里只做视觉引导 */}
+            <button
+              type="button"
+              className="qr"
+              title="点击用夸克 App 扫码登录"
+              onClick={() => void doLogin()}
+            >
+              <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-soft)', borderRadius: 12, color: 'var(--text-3)' }}>
+                <div style={{ textAlign: 'center' }}>
+                  <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+                    <path d="M4 4h5v5H4V4Zm11 0h5v5h-5V4ZM4 15h5v5H4v-5Zm13 3h1m2-3v1m-6 1v3m3-9v1" />
+                  </svg>
+                  <div style={{ fontSize: 12, marginTop: 8 }}>点击拉起夸克扫码</div>
+                </div>
+              </div>
+              <div className="qr-logo">
+                <div>
+                  <svg viewBox="0 0 24 24">
+                    <path d="M12 1.5c.9 6 4.5 9.6 10.5 10.5-6 .9-9.6 4.5-10.5 10.5C11.1 16.5 7.5 12.9 1.5 12 7.5 11.1 11.1 7.5 12 1.5Z" />
+                  </svg>
+                </div>
+              </div>
+            </button>
+
+            <div>
+              <span className="tag blue">夸克网盘</span>
+              <h2 style={{ marginTop: 12 }}>连接你的夸克网盘</h2>
+              <p className="lead">登录后可直接播放网盘里的影片，也能用顶栏粘贴分享链接开播。</p>
+              <div className="checks">
+                <div>
+                  <span className="ck">
+                    <svg className="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
+                  </span>
+                  支持顶部粘贴分享链接开播，多集自动列选集
+                </div>
+                <div>
+                  <span className="ck">
+                    <svg className="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
+                  </span>
+                  边下边看的滚动缓存，退播后自动清理临时文件
+                </div>
+                <div>
+                  <span className="ck">
+                    <svg className="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
+                  </span>
+                  原画直链播放，4K / 原盘也能流畅拖动
+                </div>
+              </div>
+              <button className="btn btn-primary btn-lg" disabled={!!busy} onClick={() => void doLogin()}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="M4 4h5v5H4V4Zm11 0h5v5h-5V4ZM4 15h5v5H4v-5Zm13 3h1m2-3v1m-6 1v3m3-9v1" />
+                </svg>
+                {busy || '用夸克 App 扫码登录'}
+              </button>
+              <div className="secure">
+                <svg className="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+                </svg>
+                凭证用 Windows 系统加密保存在本机，不会明文落盘。
+              </div>
+              {status?.reason ? (
+                <p style={{ marginTop: 12, fontSize: 11.5, color: 'var(--text-3)' }}>{status.reason}</p>
+              ) : null}
             </div>
           </div>
-          <div className="mb-1.5 text-[16px] font-semibold">连接你的夸克网盘</div>
-          <p className="mb-5 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-mute)' }}>
-            登录后可直接播放网盘里的影片，也能用顶栏粘贴分享链接开播。
-            <br />
-            凭证用 Windows 系统加密保存在本机，不会明文落盘。
-          </p>
-          <button className="btn btn-primary mx-auto" disabled={!!busy} onClick={() => void doLogin()}>
-            {busy || '用夸克 App 扫码登录'}
-          </button>
-          {status?.reason ? (
-            <p className="mt-3 text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>{status.reason}</p>
-          ) : null}
         </div>
       </div>
     );
@@ -408,174 +453,137 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   const crumbs = listing?.crumbs ?? [{ fid: '0', name: '我的网盘' }];
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-role="quark-panel">
-      {/* ============ ① 单行状态栏 ============ */}
-      <div className="flex shrink-0 items-center gap-3 px-4" data-role="quark-statusbar" style={{ height: 52 }}>
-        {/* 头像 */}
-        <div className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[11px] font-semibold"
-          style={{ background: 'var(--surface-hover)', color: 'var(--ink-soft)' }}>
-          {(status.nickname || '夸')[0]}
-        </div>
-
-        {/* 昵称 + 会员 */}
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="max-w-[150px] truncate text-[12.5px] font-medium">{status.nickname || '夸克用户'}</span>
-          {status.vip ? (
-            <span className="tag tag-accent shrink-0">VIP</span>
-          ) : (
-            <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-mute)' }}>普通</span>
-          )}
-          {/*
-            **状态刷新中**：本地凭证好着，只是这次没问到远端（网络抖动/接口 500）。
-            这时仍然是已登录 —— 只在角落轻提示，绝不退回扫码页。
-          */}
-          {status.stale ? (
-            <span className="shrink-0 text-[10.5px]" title={status.reason || '状态刷新中'}
-              style={{ color: 'var(--ink-mute)' }}>
-              · 状态刷新中
-            </span>
-          ) : null}
-        </div>
-
-        {/* 细容量条 */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          <div className="h-[3px] w-16 overflow-hidden rounded-full" style={{ background: 'var(--line-strong)' }}>
-            <div className="h-full rounded-full"
-              style={{ width: `${pct}%`, background: 'var(--accent)', opacity: 0.85 }} />
-          </div>
-          <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>
-            {used} / {total}
-          </span>
-        </div>
-
-        <div className="flex-1" />
-
-        {/* 搜索（点图标才展开，保持一行） */}
-        {searchOpen ? (
-          <label className="search-flat" style={{ width: 190 }}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
-              stroke="var(--ink-mute)" strokeWidth="1.9" strokeLinecap="round">
-              <circle cx="11" cy="11" r="6.5" />
-              <path d="M16 16l4.5 4.5" />
-            </svg>
-            <input
-              autoFocus
-              className="min-w-0 flex-1 bg-transparent text-[11.5px] outline-none"
-              style={{ color: 'var(--ink)' }}
-              placeholder="搜索我的网盘"
-              value={kw}
-              onChange={(e) => setKw(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doSearch();
-                if (e.key === 'Escape') setSearchOpen(false);
-              }}
-            />
-            {searchHits ? (
-              <button data-role="search-clear" className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-mute)' }}
-                onClick={() => { setSearchHits(null); setKw(''); }}>清除</button>
-            ) : null}
-          </label>
-        ) : null}
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button className="btn btn-ghost h-7 w-7 px-0" title="粘贴分享链接（聚焦顶栏）"
-            onClick={focusTopbar}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M10 13a5 5 0 0 0 7.1 0l2.4-2.4a5 5 0 0 0-7.1-7.1L11 5" />
-              <path d="M14 11a5 5 0 0 0-7.1 0L4.5 13.4a5 5 0 0 0 7.1 7.1L13 19" />
-            </svg>
-          </button>
-          <button className="btn btn-ghost h-7 w-7 px-0" title="搜索网盘"
-            onClick={() => setSearchOpen((v) => !v)}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-              <circle cx="11" cy="11" r="6.5" />
-              <path d="M16 16l4.5 4.5" />
-            </svg>
-          </button>
-          <button className="btn btn-ghost h-7 w-7 px-0" title="刷新状态与目录（绕过缓存）"
-            onClick={() => {
-              /**
-               * 手动刷新必须**绕过 30 秒目录缓存**，否则用户点了「刷新」
-               * 看到的还是旧列表（"点了没反应"）。
-               */
-              forceRefreshRef.current = true;
-              setDirLoaded(false);
-              void refreshStatus();
-            }}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M20 11.5a8 8 0 1 0-2.4 5.7" />
-              <path d="M20.4 4.6v4.4h-4.4" />
-            </svg>
-          </button>
-          {/*
-            **常驻文字按钮「重新扫码」**。
-            用户实测：登录一失效，界面上就只剩看不懂的极简小图标，找不到重新登录的入口。
-            所以这里不用图标 —— 直接写清楚「重新扫码」，任何状态下都可见、可点。
-          */}
-          <button
-            className="btn btn-ghost h-7 shrink-0 px-2 text-[11.5px]"
-            style={{ color: 'var(--accent-hover)' }}
-            title="退出当前账号并重新扫码登录"
-            onClick={() => void doLogin()}
-          >
-            重新扫码
-          </button>
-          <button className="btn btn-ghost h-7 w-7 px-0" title="退出登录"
-            onClick={() => void doLogout()}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M15 5.5H6.5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2H15" />
-              <path d="M18 12H9.5M18 12l-3-3M18 12l-3 3" />
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      <div className="hairline mx-4 shrink-0" />
-
-      {/* ============ ② 文件浏览器 ============ */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        {/* 面包屑 */}
-        <div className="flex shrink-0 items-center gap-1 px-4 pb-1.5 pt-2.5 text-[12px]">
-          {crumbs.map((c, i) => {
-            const last = i === crumbs.length - 1;
-            return (
-              <span key={c.fid} className="flex min-w-0 items-center gap-1">
-                <button
-                  data-crumb-fid={c.fid}
-                  data-role="crumb"
-                  className="max-w-[190px] truncate rounded px-1 py-0.5 transition-colors"
-                  style={{ color: last ? 'var(--ink)' : 'var(--ink-soft)', fontWeight: last ? 600 : 400 }}
-                  onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
-                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
-                  onClick={() => void openDir(c.fid)}
-                >
-                  {c.name}
-                </button>
-                {!last ? <span style={{ color: 'var(--ink-mute)' }}>/</span> : null}
+    <div className="app-scroll h-full overflow-y-auto" data-role="quark-panel">
+      <div className="page">
+        {/* ============ ① 账号横幅（渐变卡 + 容量条） ============ */}
+        <div className="cloud-head" data-role="quark-statusbar">
+          <div className="avatar">{(status.nickname || '夸')[0]}</div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <h2>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {status.nickname || '夸克用户'}
               </span>
-            );
-          })}
-          {searchHits ? (
-            <span className="ml-1 text-[10.5px]" style={{ color: 'var(--ink-mute)' }}>· 搜索结果</span>
-          ) : null}
+              {status.vip ? <span className="vip">VIP</span> : <span className="tag">普通</span>}
+            </h2>
+            <p>
+              夸克网盘已连接
+              {status.stale ? ' · 状态刷新中' : ''}
+              {status.reason && status.stale ? `（${status.reason}）` : ''}
+            </p>
+          </div>
+
+          <div className="cap-big">
+            <div>
+              <span>已用 {used}</span>
+              <span className="muted">共 {total}</span>
+            </div>
+            <div className="cap"><i style={{ width: `${pct}%` }} /></div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 6, marginLeft: 12 }}>
+            <button className="btn btn-sm" title="刷新状态与目录（绕过缓存）"
+              onClick={() => {
+                /**
+                 * 手动刷新必须**绕过 30 秒目录缓存**，否则用户点了「刷新」
+                 * 看到的还是旧列表（"点了没反应"）。
+                 */
+                forceRefreshRef.current = true;
+                setDirLoaded(false);
+                void refreshStatus();
+              }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 11.5a8 8 0 1 0-2.4 5.7" />
+                <path d="M20.4 4.6v4.4h-4.4" />
+              </svg>
+              刷新
+            </button>
+            <button
+              className="btn btn-sm"
+              title="退出当前账号并重新扫码登录"
+              onClick={() => void doLogin()}
+            >重新扫码</button>
+            <button className="btn btn-sm btn-danger" title="退出登录" onClick={() => void doLogout()}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />
+              </svg>
+              退出
+            </button>
+          </div>
         </div>
 
+        {/* ============ ② 面包屑 + 页内微搜索 ============ */}
+        <div className="cloud-bar">
+          <div className="crumbs">
+            {searchHits ? (
+              <button type="button">搜索「{kw}」 · {entries.length} 个结果</button>
+            ) : (
+              crumbs.map((c, i) => {
+                const last = i === crumbs.length - 1;
+                return (
+                  <span key={c.fid} style={{ display: 'inline-flex', alignItems: 'center' }}>
+                    {i > 0 ? (
+                      <svg className="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                        <path d="m9 18 6-6-6-6" />
+                      </svg>
+                    ) : null}
+                    <button
+                      data-crumb-fid={c.fid}
+                      data-role="crumb"
+                      style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      onClick={() => void openDir(c.fid)}
+                    >{c.name}{last ? '' : ''}</button>
+                  </span>
+                );
+              })
+            )}
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <label className="mini-search">
+              <svg className="ic" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+                <circle cx="11" cy="11" r="6.5" />
+                <path d="M16 16l4.5 4.5" />
+              </svg>
+              <input
+                placeholder="搜索我的网盘"
+                value={kw}
+                onChange={(e) => setKw(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) void doSearch();
+                  if (e.key === 'Escape') { setSearchHits(null); setKw(''); }
+                }}
+              />
+              {searchHits ? (
+                <button data-role="search-clear" type="button" style={{ color: 'var(--text-3)', fontSize: 11 }}
+                  onClick={() => { setSearchHits(null); setKw(''); }}>清除</button>
+              ) : null}
+            </label>
+            <button className="btn btn-sm" style={{ height: 36 }} title="粘贴分享链接（聚焦顶栏）" onClick={focusTopbar}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M10 13a5 5 0 0 0 7.1 0l2.4-2.4a5 5 0 0 0-7.1-7.1L11 5" />
+                <path d="M14 11a5 5 0 0 0-7.1 0L4.5 13.4a5 5 0 0 0 7.1 7.1L13 19" />
+              </svg>
+              粘贴分享链接
+            </button>
+          </div>
+        </div>
+
+        {/* ============ ③ 文件表（圆角 + 彩色图标块） ============ */}
         {entries.length === 0 ? (
-          /* 优雅空态：不是死黑框，是一句人话 + 一个动作 */
-          <div className="grid flex-1 place-items-center">
-            <div className="text-center">
-              <div className="mb-3 flex justify-center" style={{ color: 'var(--ink-mute)', opacity: 0.55 }}>
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none"
-                  stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M3.5 7.5A2 2 0 0 1 5.5 5.5h3.6l2 2.4h7.4a2 2 0 0 1 2 2v8.6a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2z" />
+          <div className="ft">
+            <div className="empty">
+              <div className="e-ic">
+                <svg className="ic" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
                 </svg>
               </div>
-              <div className="mb-1 text-[13px]">{searchHits ? '没搜到匹配的文件' : '这个目录是空的'}</div>
-              <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
+              <b>{searchHits ? '没搜到匹配的文件' : '这个目录是空的'}</b>
+              <div style={{ fontSize: 12.5 }}>
                 {searchHits
                   ? '换个关键词试试'
                   : '把影片放进夸克网盘就会出现在这里，或者用顶栏粘贴分享链接直接开播'}
@@ -583,15 +591,19 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
             </div>
           </div>
         ) : (
-          <div className="min-h-0 flex-1 overflow-auto px-2 pb-4">
+          <div className="ft">
+            <div className="ft-row head">
+              <span>名称</span>
+              <span>大小</span>
+              <span>修改时间</span>
+              <span />
+            </div>
             {entries.map((e) => {
-              const playable = e.isVideo;
-              const hot = hoverId === e.fid;
+              const kind = e.isDir ? 'folder' : e.isVideo ? 'video' : e.isSubtitle ? 'other' : 'other';
               return (
                 <div
                   key={e.fid}
-                  className="file-row"
-                  data-hot={hot}
+                  className="ft-row"
                   data-fid={e.fid}
                   data-kind={e.isDir ? 'dir' : e.isVideo ? 'video' : 'file'}
                   onMouseEnter={() => setHoverId(e.fid)}
@@ -605,64 +617,48 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
                    */
                   onClick={() => void playEntry(e)}
                 >
-                  {/* 类型图标 */}
-                  <span className="grid h-6 w-6 shrink-0 place-items-center"
-                    style={{ color: e.isDir || e.isVideo ? 'var(--ink-soft)' : 'var(--ink-mute)' }}>
-                    {e.isDir ? <IconFolder /> : e.isVideo ? <IconVideo /> : e.isSubtitle ? <IconSubtitle /> : <IconFile />}
-                  </span>
-
-                  {/* 名字 */}
-                  <button
-                    className="min-w-0 flex-1 truncate text-left text-[12.5px]"
-                    style={{ color: e.isDir || e.isVideo ? 'var(--ink)' : 'var(--ink-soft)' }}
-                    title={e.name}
-                    onClick={(ev) => { ev.stopPropagation(); void playEntry(e); }}
-                  >
-                    {e.name}
-                  </button>
-
-                  {/* 大小 / 时间：右对齐、等宽数字 */}
-                  <span className="w-20 shrink-0 text-right text-[10.5px] tabular-nums"
-                    style={{ color: 'var(--ink-mute)' }}>
-                    {e.isDir ? '' : fmtBytes(e.sizeBytes)}
-                  </span>
-                  <span className="hidden w-24 shrink-0 text-right text-[10.5px] tabular-nums sm:block"
-                    style={{ color: 'var(--ink-mute)' }}>
-                    {e.modifiedAt > 0 ? fmtDate(e.modifiedAt) : ''}
-                  </span>
-
-                  {/* 悬停浮现播放键（视频才有） */}
-                  <span className="grid w-7 shrink-0 place-items-center">
-                    {playable ? (
+                  <div className="ft-name">
+                    <span className={`f-ic ${kind}`}>
+                      {e.isDir ? <IconFolder /> : e.isVideo ? <IconVideo /> : e.isSubtitle ? <IconSubtitle /> : <IconFile />}
+                    </span>
+                    <b title={e.name}>{e.name}</b>
+                  </div>
+                  <span className="ft-size">{e.isDir ? `${'' }—` : fmtBytes(e.sizeBytes)}</span>
+                  <span className="ft-date">{e.modifiedAt > 0 ? fmtDate(e.modifiedAt) : ''}</span>
+                  <div className="ft-acts">
+                    {e.isVideo ? (
                       <button
-                        className="grid h-6 w-6 place-items-center rounded-full transition-opacity"
-                        style={{
-                          background: 'var(--accent-soft)',
-                          color: 'var(--accent-hover)',
-                          opacity: hot ? 1 : 0,
-                        }}
+                        className="btn btn-sm btn-dark"
                         title={`播放 ${e.name}`}
                         onClick={(ev) => { ev.stopPropagation(); void playEntry(e); }}
                       >
-                        <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
                           <path d="M8 5l11 7-11 7z" />
+                        </svg>
+                        播放
+                      </button>
+                    ) : e.isDir ? (
+                      <button className="btn btn-sm btn-ghost" onClick={(ev) => { ev.stopPropagation(); void playEntry(e); }}>
+                        打开
+                        <svg className="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                          <path d="m9 18 6-6-6-6" />
                         </svg>
                       </button>
                     ) : null}
-                  </span>
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
-      </div>
 
-      {busy ? (
-        <div className="flex shrink-0 items-center gap-2 px-4 pb-2 text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
-          <span className="stage-spinner stage-spinner--sm" />
-          {busy}
-        </div>
-      ) : null}
+        {busy ? (
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '10px 2px', fontSize: 11.5, color: 'var(--text-3)' }}>
+            <span className="stage-spinner stage-spinner--sm" />
+            {busy}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

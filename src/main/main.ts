@@ -254,6 +254,15 @@ const mpv = new MpvEngine({
     const s = fx ? fx.get() : DEFAULT_FX_SETTINGS;
     return fxToProps(s);
   },
+  /**
+   * **建窗前的目标物理矩形**（v3.4.0 防闪跳）。
+   *
+   * 惰性求值：`mpv` 比 `stage` 先构造，这里用闭包在 spawn 那一刻才去问
+   * （那时 `stage` 必已存在）。返回 `undefined` 就不传 `--geometry`。
+   */
+  initialGeometry: () => {
+    try { return stage?.initialGeometry() ?? undefined; } catch { return undefined; }
+  },
 });
 
 function logLine(msg: string): void {

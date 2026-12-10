@@ -198,16 +198,15 @@ describe('默认白天白（浅色），深色可选', () => {
       expect(m, `深色块缺 --${n}`).toBeTruthy();
       return m![1]!.trim().toLowerCase();
     };
-    expect(token('bg')).toBe('#090b0f');
-    expect(token('surface')).toBe('#0f1218');
-    expect(token('surface-2')).toBe('#161a23');
-    expect(token('surface-hover')).toBe('#1e2430');
-    expect(token('ink')).toBe('#f1f5f9');
-    expect(token('ink-soft')).toBe('#94a3b8');
-    expect(token('accent')).toBe('#3b82f6');
-    expect(token('accent-hover')).toBe('#60a5fa');
-    // 分割线必须是极细的 5% 白
-    expect(token('line').replace(/\s+/g, '')).toBe('rgba(255,255,255,0.05)');
+    expect(token('bg')).toBe('#121317');
+    expect(token('side')).toBe('#0e0f12');
+    expect(token('bg-soft')).toBe('#1b1d23');
+    expect(token('hover')).toBe('#1d2026');
+    expect(token('text')).toBe('#eef0f4');
+    expect(token('text-2')).toBe('#a7adba');
+    expect(token('accent')).toBe('#5b84ff');
+    // 分割线必须是极淡的冷灰（不是死黑）
+    expect(token('line')).toBe('#23262d');
   });
 
   it('主按钮是明快蓝（不是死黑/死白实心块，也不是渐变）', () => {
@@ -222,9 +221,13 @@ describe('默认白天白（浅色），深色可选', () => {
     expect(css).not.toMatch(/html\[data-theme='light'\] \.btn-primary\s*\{[^}]*var\(--ink-strong\)/);
   });
 
-  it('粘贴框提示是 Ctrl+V（Windows），全仓不再有 ⌘V', () => {
+  it('粘贴框提示是 Ctrl+K（v3.4.0 命令栏快捷键），全仓不再有 ⌘V', () => {
+    /** v3.4.0：命令栏从「Ctrl+V 提示」升级为「Ctrl K 快捷键徽章」 */
+    const cmd = read('src/renderer/app/CmdBar.tsx');
+    expect(cmd).toContain('Ctrl K');
     const app = read('src/renderer/app/App.tsx');
-    expect(app).toContain('Ctrl+V');
+    /** 全局热键在本层注册（输入框里也要生效，所以不能放在 CmdBar 内部） */
+    expect(app).toMatch(/e\.ctrlKey \|\| e\.metaKey/);
     expect(app).not.toContain('⌘V');
     // 全渲染层扫一遍
     const fsMod = require('node:fs') as typeof import('node:fs');

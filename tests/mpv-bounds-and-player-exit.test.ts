@@ -79,10 +79,12 @@ describe('mpv 窗口态几何护栏（绝不越界盖住左侧 72px 导航）', 
     expect(conv).not.toMatch(/this\.videoDip\.left/);
   });
 
-  it('侧栏宽度常量与 CLAUDE 常量一致（72，不是 68）', () => {
-    expect(CHROME_DIP.sidebarW).toBe(72);
-    expect(CHROME_DIP.topbarH).toBe(52);
-    expect(CHROME_DIP.railW).toBe(280);
+  it('侧栏/顶栏宽度常量与设计稿一致（v3.4.0：240 常规 / 76 折叠 / 64 顶栏）', () => {
+    expect(CHROME_DIP.sidebarW).toBe(240);
+    expect(CHROME_DIP.sidebarWCollapsed).toBe(76);
+    expect(CHROME_DIP.topbarH).toBe(64);
+    expect(CHROME_DIP.railW).toBe(340);
+    expect(CHROME_DIP.bottomBarH).toBe(56);
   });
 
   it('渲染层用 getBoundingClientRect（不是 offsetLeft），且不是固定 0 起点', () => {

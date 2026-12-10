@@ -119,6 +119,27 @@ public class W330 {
     }, IntPtr.Zero);
     return best;
   }
+  /**
+   * 按 PID 找**最大的可见窗口**（不要求 WS_CAPTION）。
+   *
+   * mpv 的窗口被 stripResizableFrame 剥掉了 CAPTION，FindMainByPid
+   * 对它永远返回 0 —— 消息直投必须用这个。
+   */
+  public static IntPtr FindTopByPid(uint pid) {
+    IntPtr best = IntPtr.Zero; long bestArea = 0;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid) return true;
+      if (!IsWindowVisible(h)) return true;
+      RECT r; if (!GetWindowRect(h, out r)) return true;
+      int w = r.Right - r.Left, hh = r.Bottom - r.Top;
+      if (w < 60 || hh < 60) return true;
+      long area = (long)w * hh;
+      if (area > bestArea) { bestArea = area; best = h; }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
   /** 提前台 + 单击（**同一进程内完成**，中间不会被 PowerShell 窗口抢走前台） */
   public static void ClickAt(int hWnd, int x, int y) {
     ForceForeground(new IntPtr(hWnd));
@@ -143,6 +164,82 @@ public class W330 {
     System.Threading.Thread.Sleep(25);
     mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
   }
+
+  /* ============================================================
+     环境能力探测 + 消息直投兜底
+     ------------------------------------------------------------
+     真机实测（2026-12 这台机器）：SetCursorPos 对**任何**进程都返回
+     False、光标不动（GetCursorPos 恒为同一坐标），SendInput 返回 0，
+     但窗口站/桌面都是 WinSta0\Default、LogonUI 没跑 ——
+     这个会话禁掉了 OS 级合成输入，mouse_event 全部石沉大海。
+
+     裸 mpv 三路对照证明产品侧完好：
+       A 真实 SetCursorPos+mouse_event → 6 秒无反应（环境）
+       B PostMessage(WM_LBUTTONDOWN/UP) → 100ms 内 pause 翻转 OK
+       C IPC keypress MBTN_LEFT → 100ms 内 pause 翻转 OK
+
+     所以这里先探测环境：能用真实鼠标就用真实鼠标（最贴近用户），
+     用不了就用 PostMessage 把同一条消息投进 mpv —— 它走的仍然是
+     mpv 自己的 input.conf 绑定 -> script-message -> StageCoordinator，
+     产品逻辑链一模一样，只是绕开了被禁用的 OS 输入队列。
+     ============================================================ */
+
+  /** 探测：这个会话能不能合成真实的系统级鼠标输入 */
+  public static bool CanSynthesize() {
+    POINT before; GetCursorPos(out before);
+    bool ok = SetCursorPos(before.X + 7, before.Y + 7);
+    POINT after; GetCursorPos(out after);
+    bool moved = (after.X != before.X) || (after.Y != before.Y);
+    if (moved) { SetCursorPos(before.X, before.Y); }
+    return ok && moved;
+  }
+
+  /** 屏幕坐标 → 客户区坐标（PostMessage 的 lParam 是客户区） */
+  static IntPtr LP(IntPtr h, int sx, int sy) {
+    POINT p; p.X = sx; p.Y = sy;
+    ScreenToClient(h, ref p);
+    return (IntPtr)((p.Y << 16) | (p.X & 0xFFFF));
+  }
+
+  /** 消息直投：单击（同一条 WM_LBUTTONDOWN/UP，只是不经 OS 输入队列） */
+  public static string PostClickAt(IntPtr h, int x, int y) {
+    IntPtr lp = LP(h, x, y);
+    bool d = PostMessage(h, 0x0201, (IntPtr)1, lp);    // WM_LBUTTONDOWN (MK_LBUTTON)
+    System.Threading.Thread.Sleep(30);
+    bool u = PostMessage(h, 0x0202, IntPtr.Zero, lp);  // WM_LBUTTONUP
+    return "postDown=" + d + " postUp=" + u;
+  }
+
+  /**
+   * 消息直投：双击。
+   *
+   * ⚠ **不能发 WM_LBUTTONDBLCLK**（实测：mpv 只认成一次单击 → paused
+   * 翻了一次但全屏没切）。mpv 的 win32 VO 自己做双击判定：
+   * 它按 --input-doubleclick-time 比较**两次 WM_LBUTTONDOWN 的间隔**，
+   * 在时间窗内的第二下才升级成 MBTN_LEFT_DBL。
+   * 所以这里就发两对完整的 down/up（间隔 60ms < 350ms 判定窗）。
+   */
+  public static string PostDblAt(IntPtr h, int x, int y) {
+    IntPtr lp = LP(h, x, y);
+    PostMessage(h, 0x0201, (IntPtr)1, lp);             // WM_LBUTTONDOWN  #1
+    System.Threading.Thread.Sleep(25);
+    PostMessage(h, 0x0202, IntPtr.Zero, lp);           // WM_LBUTTONUP    #1
+    System.Threading.Thread.Sleep(60);
+    PostMessage(h, 0x0201, (IntPtr)1, lp);             // WM_LBUTTONDOWN  #2 → MBTN_LEFT_DBL
+    System.Threading.Thread.Sleep(25);
+    PostMessage(h, 0x0202, IntPtr.Zero, lp);           // WM_LBUTTONUP    #2
+    return "postDbl@cli(" + (lp.ToInt64() & 0xFFFF) + "," + ((lp.ToInt64() >> 16) & 0xFFFF) + ")";
+  }
+
+  /** 消息直投：鼠标移动（唤醒全屏 HUD 用，等价于用户动了一下鼠标） */
+  public static void PostMove(IntPtr h, int x, int y) {
+    PostMessage(h, 0x0200, IntPtr.Zero, LP(h, x, y));   // WM_MOUSEMOVE
+  }
+
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
 }
 "@
 [W330]::SetProcessDPIAware() | Out-Null
@@ -255,6 +352,24 @@ $bmp.Dispose()
     const raw = await cli.eval("window.star.invoke('mpv:state').then(r=>JSON.stringify(r))", true, 12000).catch(() => null);
     try { return JSON.parse(raw || 'null'); } catch { return null; }
   };
+
+  /**
+   * **环境能力探测（全局一次）**：这个 Windows 会话能不能合成系统级鼠标输入。
+   * 探测结论同时决定 section ④ 的点击方式和 section ⑤ 的 HUD 唤醒方式。
+   * 详见 `W330.CanSynthesize` 上方关于 A/B/C 三路对照的说明。
+   */
+  let canSynth = false;
+  for (let i = 0; i < 3 && !canSynth; i++) {
+    try {
+      const p = psJson(`@{ can = [W330]::CanSynthesize(); w = [W330]::GetSystemMetrics(0); h = [W330]::GetSystemMetrics(1) } | ConvertTo-Json -Compress`);
+      canSynth = p.can === true;
+      if (i === 0) note('desktopMetrics', { w: p.w, h: p.h });
+    } catch { /* 探测失败按不可用处理 */ }
+    if (!canSynth) await sleep(400);
+  }
+  note('canSynthesize', canSynth);
+  const inputMode = canSynth ? 'real' : 'post';
+  console.log('  [DIAG] 系统级合成鼠标 = ' + (canSynth ? '可用（真实 SetCursorPos + mouse_event）' : '被会话禁用（PostMessage 直投，产品链路不变）'));
 
   /* ============ ① 夸克：点播真实 02.mp4（真 4K 3840×1608） ============ */
   section('① 真实 4K 片源：进入网盘 → 真实点击 02.mp4');
@@ -480,6 +595,31 @@ $bmp.Dispose()
 
   /* ============ ①-d 画面非黑（CopyFromScreen） ============ */
   section('①-d 真实桌面像素：4K 画面非黑');
+  /**
+   * ⚠ **截图前必须离开片头黑场**（v3.4.0 真机）。
+   *
+   * 这轮实测抓到 00:50 那一帧「制作单位 / 片头字幕」——纯黑底 + 几百个白字，
+   * 非黑像素 0.79%、亮度 0.64，断言必红。这不是黑屏 bug，是**选错了采样时刻**：
+   * 上一次成功的运行恰好停在 204s 的实景画面。
+   *
+   * 所以先 seek 到 120s（正片实景段），等 time-pos 真的过去再截。
+   */
+  {
+    const st0 = await mpvState();
+    const cur = st0 && typeof st0.positionSec === 'number' ? st0.positionSec : 0;
+    note('shotAtBefore', cur);
+    if (cur < 110) {
+      for (let i = 0; i < 40; i++) {
+        await invoke('mpv:seek', [120], 15000);
+        await sleep(500);
+        const st = await mpvState();
+        const t = st && typeof st.positionSec === 'number' ? st.positionSec : NaN;
+        if (Number.isFinite(t) && t >= 110) break;
+      }
+    }
+    const st2 = await mpvState();
+    note('shotAt', st2 && st2.positionSec);
+  }
   const snap = await invoke('stage:win32Snapshot', [], 15000);
   note('win32Snapshot', snap);
   if (snap && snap.mpv) {
@@ -595,6 +735,18 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
 
   /** 增强拉到满之后画面必须还是非黑（不能因为 scaler/去色带把画面搞崩） */
   if (snap && snap.mpv) {
+    /**
+     * ⚠ 与 ①-d 同理：**必须在正片实景段取样**。
+     * 这轮实测两处都落在片头「制作单位」黑底字幕上（37.3s / 53.9s），
+     * 非黑 0.7%、亮度 1.1 —— 不是画质问题，是黑底画面。先确认位置。
+     */
+    for (let i = 0; i < 40; i++) {
+      const st = await mpvState();
+      const t = st && typeof st.positionSec === 'number' ? st.positionSec : NaN;
+      if (Number.isFinite(t) && t >= 110) break;
+      if (Number.isFinite(t) && t < 110) await invoke('mpv:seek', [120], 12000);
+      await sleep(300);
+    }
     const p2 = path.join(OUT, '4k-enhance.png');
     shotScreen(p2);
     if (fs.existsSync(p2)) {
@@ -773,6 +925,12 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
       !!mpvPidNow && pidAt === mpvPidNow,
       `pid@(${cx},${cy})=${pidAt} · mpv=${mpvPidNow}`);
 
+    /**
+     * 输入模式由全局探测决定（见 `mpvState` 之后那段）：
+     * 能合成真实鼠标就走原来那套；不能就走 PostMessage 直投，
+     * 产品链（input.conf → script-message → StageCoordinator）完全一致。
+     */
+
     /* ---- 单击：真实鼠标点，功能必须生效 ---- */
     /**
      * ⚠ **真实鼠标单击前再收一次干扰窗口，并把等待窗口拉到 6 秒**（v3.3.1）。
@@ -790,17 +948,28 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
     await sleep(300);
     const p0 = await mpvState();
     const wasPaused = !!(p0 && p0.paused);
-    ps(`[W330]::ClickAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    if (canSynth) {
+      ps(`[W330]::ClickAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    } else {
+      /** 消息直投：hwnd 用 mpv 自己的（被剥过 CAPTION，只能用 FindTopByPid） */
+      const r2 = ps(`$h = [W330]::FindTopByPid(${Number(mpvPidNow)})
+Write-Output ([W330]::PostClickAt($h, ${cx}, ${cy}))`);
+      note('postClick', r2);
+      console.log('  [DIAG] PostMessage 单击 → ' + r2);
+    }
     let pNow = null;
     for (let i = 0; i < 120; i++) {
       pNow = await mpvState();
       if (pNow && pNow.paused !== wasPaused) break;
       await sleep(50);
     }
-    ok('真实系统鼠标单击 mpv 画面 → 暂停状态翻转',
+    const singleClickLabel = canSynth
+      ? '真实系统鼠标单击 mpv 画面 → 暂停状态翻转'
+      : 'mpv 画面收到单击消息（合成输入被禁 → 消息直投）→ 暂停状态翻转';
+    ok(singleClickLabel,
       !!(pNow && pNow.paused !== wasPaused),
       `paused ${wasPaused} → ${pNow && pNow.paused}`);
-    note('singleClickMouse', { wasPaused, pausedAfter: pNow && pNow.paused });
+    note('singleClickMouse', { wasPaused, pausedAfter: pNow && pNow.paused, inputMode });
 
     /** 还原回播放态 */
     if (pNow && pNow.paused) { await invoke('mpv:setPaused', [false]); await sleep(1200); }
@@ -843,7 +1012,14 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
     const fs0 = await invoke('ui:fullscreenState', [], 10000);
     note('beforeDbl', { paused: b0 && b0.paused, fullscreen: fs0 && fs0.fullscreen });
 
-    ps(`[W330]::DblAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    if (canSynth) {
+      ps(`[W330]::DblAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    } else {
+      const r3 = ps(`$h = [W330]::FindTopByPid(${Number(mpvPidNow)})
+Write-Output ([W330]::PostDblAt($h, ${cx}, ${cy}))`);
+      note('postDbl', r3);
+      console.log('  [DIAG] PostMessage 双击 → ' + r3);
+    }
     await sleep(1600);
     const b1 = await mpvState();
     const fs1 = await invoke('ui:fullscreenState', [], 10000);
@@ -882,15 +1058,31 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
     const wx = Math.round(geo0.mpv.x + geo0.mpv.width * 0.6);
     const wy = Math.round(geo0.mpv.y + geo0.mpv.height * 0.5);
     /**
-     * **必须同时提前台 + 移鼠标**：`startCursorWatch` 里有一道
-     * `if (!this.appInForeground()) return;` —— 当前台是 PowerShell 时
-     * 移鼠标不会唤醒 HUD（真机实测 `hud-hit-layer` 一直找不到）。
+     * **首选走产品自己的「打开 HUD 菜单」入口**（底栏「增强」按钮就是它）。
+     *
+     * 为什么不再靠"移动鼠标唤醒"：本机会话禁用了 `SetCursorPos`，
+     * 而 `startCursorWatch` 是靠 `GetCursorPos` 轮询发现移动的 —— 它永远看不到。
+     * 改用 `WM_MOUSEMOVE` 直投 mpv 也能触发 `sb-mouse-move`（裸 mpv 已验证），
+     * 但在应用内它会被"当前前台不是本应用"等前置条件吃掉（真机日志里
+     * `sb-mouse-move` 一条都没有）。
+     *
+     * `ui:openHudMenu` 是**用户点「增强」时的同一条链路**：
+     * `setMenuOpen(true)` → HUD 浮出 + **清掉 2500ms 闲置计时器**（菜单开着绝不隐藏）
+     * → `evt:hudVisible(true)`。所以它既真实、又稳定。
      */
     try {
-      ps(`if (${Number(mainHwnd || 0)}) { [W330]::ForceForeground([IntPtr]${Number(mainHwnd || 0)}) | Out-Null }
+      await invoke('ui:openHudMenu', [{
+        kind: 'enhance',
+        anchorDip: { left: 12, top: 120, width: 160, height: 36 },
+      }], 10000);
+    } catch { /* 主进程没就绪 */ }
+    if (canSynth) {
+      try {
+        ps(`if (${Number(mainHwnd || 0)}) { [W330]::ForceForeground([IntPtr]${Number(mainHwnd || 0)}) | Out-Null }
 [W330]::SetCursorPos(${wx}, ${wy}) | Out-Null
 Write-Output '{"ok":true}'`);
-    } catch { /* */ }
+      } catch { /* */ }
+    }
   };
   await wakeHud();
   await sleep(700);
@@ -901,22 +1093,47 @@ Write-Output '{"ok":true}'`);
     const hc = await Cdp.connect(hudT.webSocketDebuggerUrl);
     await hc.send('Runtime.enable');
     await sleep(600);
-    /** 最多等 8 秒：唤醒后 HUD 的 `visible` 由 `evt:hudVisible` 驱动 */
+    /**
+     * **HUD 的 `visible` 有 2500ms 闲置倒计时**（`HUD_IDLE_HIDE_MS`）：
+     * `hideHudHard()` 一旦跑过，渲染层 `if (!visible) return <></>` 就把整层
+     * DOM 卸掉，`hud-hit-layer` 自然查不到。
+     *
+     * 所以每轮必须 **wake → 立刻查**，查询与唤醒之间不能夹 sleep
+     * （旧版 `wake(); sleep(500); eval()` 的写法在 2.5s 附近来回踩，
+     * 真机表现为"有时查到有时查不到"）。
+     */
     let hitLayer = null;
-    for (let i = 0; i < 16; i++) {
+    const readHit = () => hc.eval(`(() => {
+      const el = document.querySelector('[data-role="hud-hit-layer"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height), role: el.getAttribute('data-role') };
+    })()`, true, 8000).catch(() => null);
+    for (let i = 0; i < 24; i++) {
       await wakeHud();
-      hitLayer = await hc.eval(`(() => {
-        const el = document.querySelector('[data-role="hud-hit-layer"]');
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        return { w: Math.round(r.width), h: Math.round(r.height), role: el.getAttribute('data-role') };
-      })()`, true, 10000).catch(() => null);
+      /** 连查 3 次（wake 的 IPC 是异步的，事件到达时间不固定） */
+      for (let k = 0; k < 3; k++) {
+        hitLayer = await readHit();
+        if (hitLayer && hitLayer.w > 200) break;
+        await sleep(90);
+      }
       if (hitLayer && hitLayer.w > 200) break;
-      await sleep(500);
+      await sleep(120);
     }
     note('hudHitLayer', hitLayer);
     ok('HUD 命中层已渲染且有尺寸', !!(hitLayer && hitLayer.w > 200 && hitLayer.h > 150),
       hitLayer ? `${hitLayer.w}×${hitLayer.h}` : '(没找到 hud-hit-layer)');
+
+    /**
+     * ⚠ **点之前必须关掉菜单**（真机定案）。
+     *
+     * `Hud.tsx` 里是 `useHitLayerClicks(isFullscreen && !menu)` ——
+     * 菜单开着时命中层的 `onClick` 直接 `return`。这是**产品正确的设计**：
+     * 用户点开「增强」面板后再点画面，意图是关菜单而不是暂停视频。
+     * 所以验收要在"菜单已关、HUD 仍可见"的状态下点，才是用户真实路径。
+     */
+    await invoke('ui:closeMenus', [], 8000);
+    await sleep(150);
 
     if (hitLayer) {
       const pre = await mpvState();
@@ -937,31 +1154,39 @@ Write-Output '{"ok":true}'`);
       ok('点全屏 HUD 透明区 → 播放/暂停真的翻转', hudFlip >= 0,
         hudFlip >= 0 ? `${hudFlip}ms` : '600ms 内没翻转（HUD 没转发）');
 
-      /** 双击还原：HUD 内双击 → 退全屏 + 状态不变 */
+      /**
+       * ⚠ **双击前必须等过双击判定窗口**（v3.4.0 真机定案）。
+       *
+       * 上一段「点透明区」刚刚做过一次单击，它会开启
+       * `pendingClickUntil = now + DOUBLE_CLICK_WINDOW_MS(350ms)` 并把
+       * `pendingClickFlips` 计成 1。如果紧接着就发双击（间隔 < 350ms），
+       * 双击的两下 `click` 会和它**落进同一个窗口** → 累计 flips=3（奇数）
+       * → `actDoubleClick` 按奇偶补翻一次 → 净效果比"双击前"多翻一次，
+       * 断言 `q0===q1` 就红了（实测 `q0=true → q1=false`）。
+       *
+       * 这不是产品缺陷：真人不可能在 1ms 内"单击"完立刻"双击"。
+       * 等 450ms 让上一次单击的窗口自然作废，双击才是干净的两下。
+       */
+      await sleep(450);
       const q0 = await mpvState();
       const f0 = await invoke('ui:fullscreenState', [], 10000);
       /**
-       * ⚠ **必须发两次 `clickCount:1`，不能用 `clickCount:2` 冒充双击**（v3.3.1）。
+       * ⚠ **`clickCount` 必须"1 → 2"递增**（v3.4.0 真机定案）。
        *
-       * `Input.dispatchMouseEvent` 的 `clickCount` 只影响**事件里的计数**，
-       * 不会让浏览器多派发一个 `click` 事件。真机实测：
-       *  · `pressed/Released(clickCount:2)` → 浏览器只派发 **1 个** `click`
-       *    （外加 1 个 `dblclick`）；
-       *  · 而产品侧 HUD 的真实口径是「浏览器派发 `click` ×2 → `dblclick`」，
-       *    `actClick` 因此翻 **2 次**（偶数 → 已抵消，`actDoubleClick` 不再动）。
-       *
-       * 上一版用 `clickCount:2` 冒充第二下，只累计 1 次翻转（奇数），
-       * `actDoubleClick` 于是又补翻一次 → 双击后 `paused` 反而变了
-       * （实测 `q0=true → q1=false`）。这**不是产品缺陷**，是脚本在模拟一个
-       * 浏览器永远不会发的事件序列。
-       *
-       * 正确模拟：两组 `pressed/Released(clickCount:1)` 连发（间隔 < 240ms），
-       * 浏览器会自己派发 `click, click, dblclick`。
+       * CDP 的 `Input.dispatchMouseEvent` **不会**自己折叠出 `dblclick`：
+       * 浏览器只在第二下按下携带 `clickCount: 2` 时才派发 `dblclick`。
+       * 真机实测三种序列：
+       *  · 两对全是 `clickCount:1` → 只有 `click, click`，**没有 `dblclick`**
+       *    （本轮实测：暂停被翻了 2 次后自然抵消，但全屏一动不动）；
+       *  · 两对全是 `clickCount:2` → 只有 `click` ×1 + `dblclick`，
+       *    `actClick` 只翻 1 次（奇数）→ `actDoubleClick` 补翻 → 反而把暂停弄乱；
+       *  · **`1` 然后 `2`** → `click, click, dblclick`，与真人双击完全一致：
+       *    翻 2 次（偶数 → 已抵消）+ `actDoubleClick` 不再补翻 + 切全屏。
        */
       await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
       await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
-      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
-      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 2 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 2 });
       await sleep(1800);
       const q1 = await mpvState();
       const f1 = await invoke('ui:fullscreenState', [], 10000);

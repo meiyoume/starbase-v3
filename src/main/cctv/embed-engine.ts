@@ -69,6 +69,8 @@ export interface EmbedLayoutContext {
   /** 右侧频道栏是否展开（展开时视图不许侵入它） */
   readonly railOpen: boolean;
   readonly fullscreen: boolean;
+  /** 渲染层实时上报的侧栏宽度（DIP，240 或 76） */
+  readonly sidebarWidth?: number;
 }
 
 export interface EmbedEngineOptions {
@@ -552,6 +554,7 @@ export class EmbedEngine implements MediaEngine {
       contentHeight: ctx.contentHeight,
       railOpen: ctx.railOpen,
       fullscreen: ctx.fullscreen,
+      sidebarWidth: ctx.sidebarWidth,
     });
     if (!r.rect) {
       /**

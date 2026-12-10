@@ -1,4 +1,4 @@
-/**
+﻿/**
  * **三层窗口栈协调器**。
  *
  * ```
@@ -101,6 +101,7 @@ export interface EmbedLike extends MediaEngine {
     readonly contentHeight: number;
     readonly railOpen: boolean;
     readonly fullscreen: boolean;
+    readonly sidebarWidth?: number;
   }): void;
 }
 
@@ -120,7 +121,34 @@ export class StageCoordinator {
   /** 当前活跃的媒体引擎（互斥） */
   private active: MediaEngine | null = null;
   private mpvHwnd: bigint | null = null;
+  /**
+   * **已经配过视频窗样式的句柄**（v3.4.0）。
+   *
+   * `claimMpvWindowIfNeeded()` 会在每次 resize/move（16ms 防抖）时被调用。
+   * 真机实测：对同一个窗口反复跑 `SetWindowLong` + `SWP_FRAMECHANGED`
+   * 会让 mpv 的鼠标输入层失效 —— `verify:v330` 的真实 SendInput
+   * 单击/双击全部打不进去（`WindowFromPoint` 命中 mpv 但 `sb-click` 数为 0）。
+   * 所以样式只在**新句柄**上配一次。
+   */
+  private styledHwnd: bigint | null = null;
   private mainHwnd: bigint | null = null;
+
+  /**
+   * **渲染层实时上报的侧栏宽度（DIP）**（v3.4.0）。
+   *
+   * 侧栏在 240px（常规）与 76px（≤980px 折叠）之间切换，
+   * 几何护栏不能写死 72 —— 否则折叠态下 mpv 会往右压掉 164px 画面，
+   * 常规态下又会盖住侧栏右半边。渲染层每次布局变化都会报上来。
+   */
+  private sidebarDip: number = CHROME_DIP.sidebarW;
+
+  /**
+   * **mpv 首帧建窗时用的目标矩形**（v3.4.0）。
+   *
+   * `setEngine('mpv')` 在 `mpv.start()` 之前算好并存在这里，
+   * 引擎通过 `initialGeometry()` 回调读走，作为 `--geometry` 传给 spawn。
+   */
+  private pendingInitialGeometry: PhysicalRect | null = null;
 
   private fullscreen = false;
   private menuOpen = false;
@@ -268,13 +296,61 @@ export class StageCoordinator {
     const ch = Number(size[1]) || 0;
     /**
      * 与 `embed-geometry.ts` 的 CHROME_DIP 保持一致（单测会比对）：
-     * 侧栏 72 / 顶栏 52 / 频道栏 280 / 底栏 56。
+     * 侧栏 240 / 顶栏 64 / 频道栏 280 / 底栏 56。
+     *
+     * ⚠ **侧栏宽度是动态的**（v3.4.0）：≤980px 窗口会自动折叠成 76px 图标模式，
+     * 此时 `this.sidebarDip` 由渲染层实时上报。仍是"不写死 72"的那条口径。
      */
-    const left = CHROME_DIP.sidebarW;
+    const left = this.sidebarDip > 0 ? this.sidebarDip : CHROME_DIP.sidebarW;
     const top = CHROME_DIP.topbarH;
     const w = Math.max(1, cw - left - (this.railOpen ? CHROME_DIP.railW : 0));
     const h = Math.max(1, ch - top - CHROME_DIP.bottomBarH);
     return dipRect(left, top, w, h);
+  }
+
+  /**
+   * **当前应当摆 mpv 的物理矩形**（v3.4.0）。
+   *
+   * 三种来源按可信度级联：
+   *  ① 全屏 → `fullscreenPhysical()`（整屏）；
+   *  ② 渲染层量过舞台 → 裁进安全区后换算物理；
+   *  ③ 还没量过 → `safeVideoDip()`（内容区减侧栏/顶栏/频道栏/底栏）。
+   *
+   * 与 `syncMpvBounds` 的口径**完全一致** —— 这点很关键：
+   * 初始 `--geometry` 与后续 `SetWindowPos` 用同一套算法，
+   * 起播瞬间不会有"先摆到大窗再缩回小窗"的跳变。
+   */
+  private targetStagePhysical(): PhysicalRect | null {
+    if (this.fullscreen) return this.fullscreenPhysical();
+    const safe = this.videoRectValid ? this.clampForMpv(this.videoDip) : this.safeVideoDip();
+    if (!safe) return null;
+    try { return this.videoPhysicalOf(safe); } catch { return null; }
+  }
+
+  /**
+   * **mpv 建窗时要用的初始物理矩形**（`MpvEngine.initialGeometry` 的取值口）。
+   *
+   * 优先级：`setEngine` 预置的 `pendingInitialGeometry` > 现算一次。
+   * 后者兜住"直接 `mpv.load()` 没走 `setEngine`"的路径（单测 / 外部调用）。
+   */
+  initialGeometry(): PhysicalRect | null {
+    if (this.pendingInitialGeometry) return this.pendingInitialGeometry;
+    return this.targetStagePhysical();
+  }
+
+  /**
+   * **渲染层实时上报侧栏宽度**（v3.4.0）。
+   *
+   * 侧栏 240px（常规）↔ 76px（窗口 ≤980px 折叠）。写死 72 的那套在
+   * 240px 侧栏下会把视频区左边算出 -168px —— 起播瞬间 mpv 窗口就会
+   * 压住整个侧栏。所以必须让渲染层把**真实**宽度报上来。
+   */
+  setSidebarDip(dip: number): void {
+    const v = Math.round(Number(dip));
+    if (!Number.isFinite(v) || v < 0 || v > 400) return;
+    if (v === this.sidebarDip) return;
+    this.sidebarDip = v;
+    this.log(`[stage] 侧栏宽度上报 → ${v}px`);
   }
 
   listDisplays(): DisplayInfo[] {
@@ -364,15 +440,45 @@ export class StageCoordinator {
       this.active = null;
     }
     this.mpvHwnd = null;
+    this.styledHwnd = null;
 
     if (kind === 'mpv') {
+      /**
+       * **把目标舞台矩形预置给 mpv**（v3.4.0 防闪跳）。
+       *
+       * 这一步必须在 `mpv.start()` 之前算好：mpv 是 `--force-window=no`，
+       * 解出首帧才建窗，而建窗瞬间用的是它自己的默认几何（按视频原始
+       * 分辨率、屏幕居中）—— 4K 片就是屏幕中间炸开一个 2560×1072。
+       * 我们只能靠 `SetWindowPos` 事后纠正，中间那一帧到一秒已经发生在用户眼前。
+       *
+       * 现在把矩形作为 `--geometry` 传到 spawn 参数里，**建窗那一刻就是舞台尺寸**。
+       * 口径与 `syncMpvBounds` 完全一致（同一套 `clampForMpv` / `videoPhysicalOf`），
+       * 所以不会出现"初始几何和后续摆位对不上"的抖动。
+       */
+      const target = this.targetStagePhysical();
+      if (target) {
+        this.pendingInitialGeometry = target;
+        this.log(`[stage] 预置 mpv 初始几何 → ${target.x},${target.y} ${target.width}x${target.height}`);
+      }
       const r = await this.mpv.start();
       if (!r.ok) {
         this.log('[stage] mpv 起不来: ' + (r.reason ?? ''));
         return null;
       }
       this.active = this.mpv as unknown as MediaEngine;
-      await this.applyLayerOrder();
+      /**
+       * ⚠ **不再在这里空等窗口**（v3.4.0）。
+       *
+       * 旧实现 `applyLayerOrder()` 里有 `for (i<25 && !usable)` 的 25×120ms 循环
+       * —— 而 `--force-window=no` 下窗口要等 `loadfile` 解出首帧才出现，
+       * 此刻它**一定不存在**，于是每次起播都白等满 3 秒。
+       * 更糟的是 3 秒后仍拿不到句柄，`video-reconfig` 到达时 `mpvHwnd` 还是 null，
+       * 那次事件里的摆位被直接跳过 —— 这就是"大窗挂了一秒多"的另一半原因。
+       *
+       * 现在只做**一次**快速尝试（有的构建会提前建占位窗），
+       * 真正的句柄认领交给 `video-reconfig` / `file-loaded` 事件（零延迟）。
+       */
+      await this.applyLayerOrder({ claimWindow: 'quick' });
       return this.active.kind;
     }
 
@@ -408,8 +514,36 @@ export class StageCoordinator {
       if (k !== 'mpv') return { ok: false, error: '播放内核启动失败' };
     }
     const r = await this.mpv.load(opts);
-    if (r.ok) await this.applyLayerOrder();
+    /**
+     * `load()` 现在**发完 `loadfile` 就返回**（v3.4.0）；续播 seek 在后台跑。
+     * 所以这里必须立刻认领并摆窗口，把 mpv 自己建的默认几何按住。
+     */
+    if (r.ok) {
+      this.claimMpvWindowIfNeeded();
+      await this.applyLayerOrder({ claimWindow: 'quick' });
+      /**
+       * 第一帧解码完成前 mpv 可能还在挪窗，**补两次短延迟对账**
+       * （不做长轮询：真的窗口没起来时，`video-reconfig` 会兜住）。
+       */
+      this.scheduleBoundsCheck();
+    }
     return r;
+  }
+
+  /**
+   * **起播后 80/220/500ms 三次对账**（v3.4.0）。
+   *
+   * 不靠 `await`（会把 `stage.play()` 拖成秒级），只排队；
+   * 每次都是幂等的 `syncMpvBounds`，多跑几次没有代价。
+   */
+  private scheduleBoundsCheck(): void {
+    for (const delay of [80, 220, 500]) {
+      const t = setTimeout(() => {
+        if (this.disposed) return;
+        try { this.syncMpvBounds(`起播后 ${delay}ms`); } catch { /* */ }
+      }, delay);
+      t.unref?.();
+    }
   }
 
   /**
@@ -488,6 +622,7 @@ export class StageCoordinator {
     /** 每次摆位都把布局上下文同步给引擎（引擎据此做越界裁剪） */
     this.embed.setLayoutContext?.({
       contentWidth: cw, contentHeight: ch, railOpen: this.railOpen, fullscreen: inFs,
+      sidebarWidth: this.sidebarDip,
     });
     if (inFs) {
       this.embed.setBounds(dipRect(0, 0, Math.max(1, cw), Math.max(1, ch)));
@@ -514,7 +649,7 @@ export class StageCoordinator {
    * `owner` 语义：owned window 永远在 owner 之上、随 owner 沉底、不进 Alt+Tab。
    * 所以 owner 链 = "谁压在谁上面"的声明式表达，不需要任何 topmost。
    */
-  async applyLayerOrder(): Promise<void> {
+  async applyLayerOrder(opts: { claimWindow?: 'quick' | 'wait' } = {}): Promise<void> {
     /**
      * 1) mpv 窗口：**只在 mpv 是活跃引擎时才找它**。
      *
@@ -527,10 +662,25 @@ export class StageCoordinator {
       const pid = this.mpv.getPid();
       if (pid !== null) {
         /**
-         * mpv 窗口何时出现取决于解码速度（4K HEVC 首帧要 7~9 秒），
-         * 所以这里**最多等 12 秒**（每 120ms 一轮）。等不到也不阻塞，
-         * 由 `video-reconfig` / `file-loaded` 事件的 `syncMpvBounds` 兜住。
+         * **等待策略**（v3.4.0 关键改动）。
          *
+         * 旧实现固定 `for (i<25 && !usable)` —— 25×120ms = **3 秒**。
+         * 而 `--force-window=no` 下窗口要等 `loadfile` 解出首帧才存在，
+         * 这个循环在"刚 spawn、还没 loadfile"时**必然白等满 3 秒**。
+         *
+         * 现在两种口径：
+         *  · `'quick'`（`setEngine` 用）：只试 **3 次 × 60ms**。
+         *    有的构建会提前建占位窗，能抓到就立刻摆；抓不到就交给事件。
+         *  · `'wait'`（显式重排用，如退全屏、restore）：保留原来的长等待，
+         *    因为那时窗口通常已经存在，等一等是为了扛住 mpv 重建窗口。
+         *
+         * 真正"零延迟接管"的是 `video-reconfig` / `file-loaded` 事件
+         * → `syncMpvBounds` → `ensureMpvWindow()`：那里不等，直接认领 + 摆位。
+         */
+        const quick = opts.claimWindow === 'quick';
+        const rounds = quick ? 3 : 25;
+        const gapMs = quick ? 60 : 120;
+        /**
          * ⚠ **"有窗口"不等于"窗口能装画面"**（v3.1.0 真机血泪）。
          * mpv 建窗是一段过程：先是一个 `1x1@173,26` 的占位窗，
          * 要到解出第一帧才扩到真实几何。旧判据只要非空就跳出，
@@ -554,11 +704,12 @@ export class StageCoordinator {
             return true;
           }
         };
-        for (let i = 0; i < 25 && !usable(this.mpvHwnd); i++) {
+        for (let i = 0; i < rounds && !usable(this.mpvHwnd); i++) {
           const found = findWindowByPid(pid);
           if (found) this.mpvHwnd = found;
           if (usable(this.mpvHwnd)) break;
-          await sleep(120);
+          if (i === rounds - 1) break;
+          await sleep(gapMs);
         }
       }
       if (this.mpvHwnd) {
@@ -639,6 +790,7 @@ export class StageCoordinator {
       // 非 mpv 模式：把残留的 mpv 窗口藏起来并解绑（不 hide 的话它会压住内嵌画面）
       try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ }
       this.mpvHwnd = null;
+      this.styledHwnd = null;
     }
 
     /**
@@ -774,6 +926,7 @@ export class StageCoordinator {
       contentHeight: ch,
       railOpen: this.railOpen,
       fullscreen: false,
+      sidebarWidth: this.sidebarDip,
     });
     if (!r.rect) {
       this.log('[stage] mpv 目标矩形被裁成空（空间不足）：' + r.reason);
@@ -787,6 +940,94 @@ export class StageCoordinator {
   }
 
   /**
+   * **认领 mpv 的视频窗口并立刻配样式 + 摆位**（幂等，可以随便调）。
+   *
+   * 触发时机：
+   *  · `video-reconfig` / `file-loaded`（窗口刚被 mpv 建出来）
+   *  · `syncMpvBounds` 入口
+   *  · `win32Snapshot` 自愈
+   *
+   * 句柄"有效"的判据是**两个**：活着 + 宽高都 ≥ 60px。
+   * 只判存活会锁死在 mpv 的 `1x1` 占位窗上（v3.1.0 真机踩过）。
+   *
+   * @returns 认领成功后返回句柄，否则 `null`
+   */
+  private claimMpvWindowIfNeeded(): bigint | null {
+    if (this.active?.kind !== 'mpv') return null;
+    const pid = (() => { try { return this.mpv.getPid(); } catch { return null; } })();
+    if (pid === null) return null;
+
+    const sane = (h: bigint | null): boolean => {
+      if (!h) return false;
+      try {
+        const b = getVisibleBounds(h);
+        return !!b && b.width >= 60 && b.height >= 60;
+      } catch {
+        /** 量不到（原生层不可用 / 单测替身）按可用处理，别无限重找 */
+        return true;
+      }
+    };
+
+    if (!sane(this.mpvHwnd)) {
+      let found: bigint | null = null;
+      try { found = findWindowByPid(pid); } catch { found = null; }
+      if (found) {
+        this.mpvHwnd = found;
+        this.log('[stage] 认领 mpv 窗口 ' + String(found));
+      }
+    }
+    if (!this.mpvHwnd) return null;
+
+    /**
+     * **样式只在"新认领到句柄"那一次配**（v3.4.0 真机定案）。
+     *
+     * 这个方法是幂等的，但它被 `syncMpvBounds` 在**每次 resize/move（16ms 防抖）**
+     * 时调用。真机实测：每次都对同一个窗口再跑一遍
+     * `configureVideoWindow`（SetWindowLong 改 exStyle）+ `stripResizableFrame`
+     * （SWP_FRAMECHANGED），会让 mpv 的鼠标输入层失效 ——
+     * `verify:v330` 的真实 SendInput 单击/双击全部打不进去
+     * （`WindowFromPoint` 命中 mpv，但 `sb-click` 事件数 = 0）。
+     *
+     * 现在：**新句柄**才配样式（窗口重建后 exStyle 回到默认，那时必须重配）；
+     * 老句柄只做摆位。`applyLayerOrder` 里另有它自己的幂等重配，覆盖"窗口被
+     * mpv 重建"的路径。
+     */
+    const fresh = this.mpvHwnd !== this.styledHwnd;
+    if (fresh) {
+      try { configureVideoWindow(this.mpvHwnd); } catch { /* */ }
+      if (process.env['STARBASE_NO_FRAMECHANGE'] !== '1') {
+        try { stripResizableFrame(this.mpvHwnd); } catch { /* */ }
+      }
+      if (process.env['STARBASE_NO_OWNER'] !== '1' && this.mainHwnd) {
+        try { setOwner(this.mpvHwnd, this.mainHwnd); } catch { /* */ }
+      }
+      this.styledHwnd = this.mpvHwnd;
+      this.log('[stage] 已为新句柄配置视频窗样式 ' + String(this.mpvHwnd));
+    }
+
+    /**
+     * ⚠ **摆放必须用"裁剪后"的目标矩形**，不能直接用 `videoPhysical()`。
+     *
+     * 真机事故（v3.4.0 首轮）：全屏 → 窗口态切换的那一帧，
+     * `videoDip` 还是全屏时量到的大矩形（`2560×1440` 内容区），
+     * 未裁剪的 `videoPhysical()` 于是算出 `360,96 360x1260` ——
+     * mpv 被摆成一个又窄又高的怪窗，`verify:v330` 的
+     * 「HUD 双击退全屏」直接判失败。
+     *
+     * 口径与 `syncMpvBounds` **完全一致**：全屏用整屏，窗口态先 `clampForMpv`。
+     */
+    const want = this.fullscreen ? this.fullscreenPhysical() : this.targetStagePhysical();
+    if (!want) return this.mpvHwnd;
+    try {
+      const got = placeWindow(this.mpvHwnd, want);
+      if (got && (got.width !== want.width || got.height !== want.height)) {
+        placeWindow(this.mpvHwnd, want);
+      }
+    } catch { /* 摆位失败留给后续 syncMpvBounds */ }
+    return this.mpvHwnd;
+  }
+
+  /**
    * **把 mpv 窗口强行钉回舞台矩形**（不依赖渲染层上报）。
    *
    * 与 `relayoutActive()` 的区别：
@@ -796,6 +1037,15 @@ export class StageCoordinator {
    *    move/resize/maximize/restore 这些"必须立刻对齐"的时刻。
    */
   syncMpvBounds(why = ''): void {
+    /**
+     * **零延迟认领句柄**（v3.4.0 防闪跳的最后一道）。
+     *
+     * `video-reconfig` / `file-loaded` 到达时正是 **mpv 刚把窗口建出来**的时刻：
+     * mpv 按自己的默认几何（视频原分辨率、屏幕居中）摆了一个大窗，
+     * 而我们下一次摆位要等渲染层 ResizeObserver —— 那中间的每一帧
+     * 用户都看得见。所以这里第一件事就是"认领 + 摆位"，绝不跳过。
+     */
+    this.claimMpvWindowIfNeeded();
     if (this.fullscreen) {
       const target = this.fullscreenPhysical();
       this.placeHudAndMpv(target);
@@ -1025,6 +1275,7 @@ export class StageCoordinator {
    */
   forgetMpvWindow(): void {
     this.mpvHwnd = null;
+    this.styledHwnd = null;
   }
 
   win32Snapshot(): import('../../shared/ipc-contract').StageWin32Snapshot {

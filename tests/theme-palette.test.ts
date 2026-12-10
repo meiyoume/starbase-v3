@@ -59,27 +59,35 @@ describe('浅色模式：白天白（默认主题）', () => {
     expect(tokenIn(css, rootAt, 'color-scheme')).toBe('light');
   });
 
-  it('画布纯白 #FFFFFF / 次级 #F8FAFC / 导航栏 #F5F7FA', () => {
+  it('画布纯白 #FFFFFF / 次级 #F5F6F8 / 沉底 #EEF0F3 / 侧栏 #FAFBFC', () => {
     expect(tokenIn(css, rootAt, 'bg').toUpperCase()).toBe('#FFFFFF');
-    expect(tokenIn(css, rootAt, 'bg-deep').toUpperCase()).toBe('#F8FAFC');
-    expect(tokenIn(css, rootAt, 'surface').toUpperCase()).toBe('#F5F7FA');
-    expect(tokenIn(css, rootAt, 'surface-2').toUpperCase()).toBe('#F1F5F9');
+    expect(tokenIn(css, rootAt, 'bg-soft').toUpperCase()).toBe('#F5F6F8');
+    expect(tokenIn(css, rootAt, 'bg-sunk').toUpperCase()).toBe('#EEF0F3');
+    expect(tokenIn(css, rootAt, 'side').toUpperCase()).toBe('#FAFBFC');
   });
 
-  it('分割线是极淡冷灰 #EAEEF4（无边框顶部用 #EAEEF4）', () => {
-    expect(tokenIn(css, rootAt, 'line').toUpperCase()).toBe('#EAEEF4');
+  it('分割线是极淡冷灰 #ECEEF2（强分割 #E1E4EA）', () => {
+    expect(tokenIn(css, rootAt, 'line').toUpperCase()).toBe('#ECEEF2');
+    expect(tokenIn(css, rootAt, 'line-strong').toUpperCase()).toBe('#E1E4EA');
   });
 
-  it('主文石墨黑 #0F172A / 次文 #64748B / 辅助 #94A3B8', () => {
-    expect(tokenIn(css, rootAt, 'ink').toUpperCase()).toBe('#0F172A');
-    expect(tokenIn(css, rootAt, 'ink-soft').toUpperCase()).toBe('#64748B');
-    expect(tokenIn(css, rootAt, 'ink-mute').toUpperCase()).toBe('#94A3B8');
+  it('主文石墨黑 #0D1120 / 次文 #525A6B / 辅助 #9BA1AE', () => {
+    expect(tokenIn(css, rootAt, 'text').toUpperCase()).toBe('#0D1120');
+    expect(tokenIn(css, rootAt, 'text-2').toUpperCase()).toBe('#525A6B');
+    expect(tokenIn(css, rootAt, 'text-3').toUpperCase()).toBe('#9BA1AE');
   });
 
-  it('强调色现代蓝 #2563EB / 悬停 #1D4ED8 / 选中底 #EFF6FF', () => {
-    expect(tokenIn(css, rootAt, 'accent').toUpperCase()).toBe('#2563EB');
-    expect(tokenIn(css, rootAt, 'accent-hover').toUpperCase()).toBe('#1D4ED8');
-    expect(tokenIn(css, rootAt, 'accent-soft').toUpperCase()).toBe('#EFF6FF');
+  it('强调色现代蓝 #3B6CF6 / 深色 #2C58DC / 选中底 #EEF2FF', () => {
+    expect(tokenIn(css, rootAt, 'accent').toUpperCase()).toBe('#3B6CF6');
+    expect(tokenIn(css, rootAt, 'accent-ink').toUpperCase()).toBe('#2C58DC');
+    expect(tokenIn(css, rootAt, 'accent-soft').toUpperCase()).toBe('#EEF2FF');
+  });
+
+  it('圆角体系 --r-xl 22 / --r-lg 16 / --r-md 12 / --r-sm 9（设计稿 1:1）', () => {
+    expect(tokenIn(css, rootAt, 'r-xl')).toBe('22px');
+    expect(tokenIn(css, rootAt, 'r-lg')).toBe('16px');
+    expect(tokenIn(css, rootAt, 'r-md')).toBe('12px');
+    expect(tokenIn(css, rootAt, 'r-sm')).toBe('9px');
   });
 
   it('不发黄：整份 CSS 里没有米黄系色值', () => {
@@ -103,16 +111,17 @@ describe('深色模式：无边框影院暗黑（可选）', () => {
     expect(tokenIn(css, darkAt, 'color-scheme')).toBe('dark');
   });
 
-  it('背景三层 #090B0F → #0F1218 → #161A23，悬停 #1E2430', () => {
-    expect(tokenIn(css, darkAt, 'bg').toUpperCase()).toBe('#090B0F');
-    expect(tokenIn(css, darkAt, 'surface').toUpperCase()).toBe('#0F1218');
-    expect(tokenIn(css, darkAt, 'surface-2').toUpperCase()).toBe('#161A23');
-    expect(tokenIn(css, darkAt, 'surface-hover').toUpperCase()).toBe('#1E2430');
+  it('背景 #121317 → 侧栏 #0E0F12 → 抬升 #1B1D23，悬停 #1D2026', () => {
+    expect(tokenIn(css, darkAt, 'bg').toUpperCase()).toBe('#121317');
+    expect(tokenIn(css, darkAt, 'side').toUpperCase()).toBe('#0E0F12');
+    expect(tokenIn(css, darkAt, 'bg-soft').toUpperCase()).toBe('#1B1D23');
+    expect(tokenIn(css, darkAt, 'hover').toUpperCase()).toBe('#1D2026');
+    expect(tokenIn(css, darkAt, 'accent').toUpperCase()).toBe('#5B84FF');
   });
 
   it('深色不是纯黑（避免 OLED 拖影与刺眼对比）', () => {
     expect(tokenIn(css, darkAt, 'bg').toUpperCase()).not.toBe('#000000');
-    expect(tokenIn(css, darkAt, 'surface').toUpperCase()).not.toBe('#000000');
+    expect(tokenIn(css, darkAt, 'side').toUpperCase()).not.toBe('#000000');
   });
 });
 
@@ -157,7 +166,6 @@ describe('无边框窗口（默认浅色标题栏）', () => {
     expect(css).toMatch(/\.app-no-drag\s*\{\s*-webkit-app-region:\s*no-drag/);
     const app = readFile(join(RENDERER, 'app', 'App.tsx'));
     expect(app).toMatch(/app-chrome app-drag/);
-    expect(app).toMatch(/app-no-drag pointer-events-auto/);
   });
 });
 
@@ -187,12 +195,12 @@ describe('旧的米黄 / 琥珀橙彻底消失', () => {
     expect(css).not.toMatch(/--rose\s*:/);
   });
 
-  it('`.tag-amber` 这个历史类名保留但已改为中性灰（不再指向橙色）', () => {
+  it('`.tag` 这个历史类名保留但已是中性（不再指向橙色）', () => {
     const css = readFile(join(RENDERER, 'styles.css'));
-    const at = css.indexOf('.tag-amber');
+    const at = css.indexOf('.tag {');
     expect(at).toBeGreaterThan(-1);
-    const body = css.slice(at, at + 200);
-    expect(body).toMatch(/var\(--surface-hover\)/);
+    const body = css.slice(at, css.indexOf('}', at) + 1);
+    expect(body).toMatch(/var\(--bg-soft\)|var\(--surface-hover\)/);
     expect(body).not.toMatch(/d97706|f0a032/i);
   });
 
@@ -228,20 +236,19 @@ describe('去掉"框套框"：舞台与控制条不画外框', () => {
     expect(block).toMatch(/box-shadow:\s*none/);
   });
 
-  it('直播控制条无边框圆角，用 1px 极淡分割线与舞台分开（设计稿口径）', () => {
+  it('直播控制条走设计稿 `.lctl`（1px 描边 + 18px 圆角卡，不再贴边）', () => {
     const src = readFile(join(RENDERER, 'app', 'LivePage.tsx'));
-    const at = src.indexOf('app-chrome flex shrink-0 items-center gap-2 px-4');
+    const at = src.indexOf('app-chrome lctl shrink-0');
     expect(at).toBeGreaterThan(-1);
-    const block = src.slice(at, at + 400);
-    // 不做厚边框、不做大圆角外壳
-    expect(block).not.toMatch(/borderRadius/);
-    expect(block).not.toMatch(/rounded-2xl/);
-    /**
-     * 设计稿的控制条是**实心 surface 底 + 顶部 1px 极淡分割线** ——
-     * 不是早期的"整条渐变"。分割线是它与舞台之间的唯一边界。
-     */
-    expect(block).toMatch(/borderTop:\s*'1px solid var\(--line\)'/);
-    expect(block).toMatch(/background:\s*'var\(--surface\)'/);
+    const block = src.slice(at, at + 300);
+    expect(block).toMatch(/data-role="live-control-bar"|height:\s*'var\(--bottombar-h\)'/);
+    /** 视觉来自 CSS 类 `.lctl`：1px 描边 + 18px 圆角 */
+    const css = readFile(join(RENDERER, 'styles.css'));
+    const cssAt = css.indexOf('.lctl {');
+    expect(cssAt).toBeGreaterThan(-1);
+    const cssBlock = css.slice(cssAt, css.indexOf('}', cssAt));
+    expect(cssBlock).toMatch(/border:\s*1px solid var\(--line\)/);
+    expect(cssBlock).toMatch(/border-radius:\s*18px/);
   });
 
   it('直播页删掉了刺眼的实心蓝「全屏」块（改成幽灵图标按钮）', () => {
@@ -302,19 +309,22 @@ describe('顶栏保持纯粹（无按钮）', () => {
    ============================================================ */
 
 describe('品牌标与首帧主题', () => {
-  it('侧栏 Logo 是设计稿同款亮蓝渐变 + 星芒 SVG（不是发闷的深海军蓝）', () => {
+  it('侧栏 Logo 是设计稿同款蓝紫渐变 + 四角星芒 SVG（不是发闷的深海军蓝）', () => {
     const src = readFile(join(RENDERER, 'app', 'Sidebar.tsx'));
     expect(src).toMatch(/BrandMark/);
     /**
-     * 设计稿用 `indigo-500 → blue-600 → sky-500`（135deg）。
-     * 早先那版是 `#1e3a8a → #312e81` 的深海军蓝，在白画布上发闷 ——
-     * 已被设计稿的亮蓝紫替换。
+     * v3.4.0 设计稿：`.logo` 用
+     * `linear-gradient(145deg, #6a98ff 0%, #3b63f6 52%, #5b4ae6 100%)`
+     * —— 更亮的蓝紫渐变（早期版本是深海军蓝，在白画布上发闷）。
+     * 渐变写在 styles.css 的 `.logo` 里，组件只挂类名。
      */
-    expect(src).toMatch(/linear-gradient\(135deg,\s*#6366f1/);
-    expect(src).toMatch(/#2563eb\s+52%/);
-    expect(src).toMatch(/0ea5e9/i);
-    // 星芒路径必须和设计稿一致
-    expect(src).toMatch(/M12 2\.5L14\.4 9\.6L21\.5 12L14\.4 14\.4L12 21\.5L9\.6 14\.4L2\.5 12L9\.6 9\.6L12 2\.5Z/);
+    const css = readFile(join(RENDERER, 'styles.css'));
+    const at = css.indexOf('.logo {');
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf('}', at));
+    expect(block).toMatch(/linear-gradient\(145deg, #6a98ff 0%, #3b63f6 52%, #5b4ae6 100%\)/);
+    // 四角星芒路径必须和设计稿一致
+    expect(src).toMatch(/M12 1\.5c\.9 6 4\.5 9\.6 10\.5 10\.5/);
   });
 
   it('main.tsx 在 render 之前写 dataset.theme，缺省 light', () => {

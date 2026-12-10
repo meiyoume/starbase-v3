@@ -1,5 +1,8 @@
+import { useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
+import type { QuarkAccountStatus } from '../../shared/ipc-contract';
 import type { ThemeMode } from '../../shared/types';
+import { bridge } from './bridge';
 
 export type NavKey = 'discover' | 'quark' | 'live' | 'library' | 'settings';
 
@@ -8,194 +11,252 @@ export interface SidebarProps {
   readonly onNav: (k: NavKey) => void;
   readonly theme?: ThemeMode;
   readonly onTheme?: (t: ThemeMode) => void;
+  /** 点「播放本地视频」 */
+  readonly onOpenLocal?: () => void;
+  /** 点「搜盘源管理」 */
+  readonly onPanManage?: () => void;
+  /** 渲染层量到的侧栏真实宽度（DIP）变化时回调（主进程几何护栏靠它） */
+  readonly onWidthChange?: (dip: number) => void;
 }
 
 /* ============================================================
-   线性 SVG 图标（19px，stroke 1.6，圆角端点）
-   ------------------------------------------------------------
-   为什么不用几何字符（◈ ☁ ◉ ★ ⚙）：
-     它们在中文系统里字重/基线各不相同，混在一起像调试占位符。
+   图标（18px，stroke 1.8，圆角端点 —— 与设计稿 ICONS 一致）
    ============================================================ */
 
 const S = {
-  width: 19,
-  height: 19,
+  width: 18,
+  height: 18,
   viewBox: '0 0 24 24',
   fill: 'none',
   stroke: 'currentColor',
-  strokeWidth: 1.6,
+  strokeWidth: 1.8,
   strokeLinecap: 'round' as const,
   strokeLinejoin: 'round' as const,
 };
 
-function IconDiscover(): JSX.Element {
+function Ic(props: { d: string; children?: JSX.Element; size?: number }): JSX.Element {
   return (
-    <svg {...S}>
-      <circle cx="12" cy="12" r="8.6" />
-      <path d="M15.1 8.9l-1.8 4.4-4.4 1.8 1.8-4.4z" />
+    <svg {...S} width={props.size ?? 18} height={props.size ?? 18}>
+      <path d={props.d} />
+      {props.children}
     </svg>
   );
 }
 
-function IconCloud(): JSX.Element {
-  return (
-    <svg {...S}>
-      <path d="M7 18h10a3.5 3.5 0 0 0 .4-6.98A5.5 5.5 0 0 0 6.6 9.2 4 4 0 0 0 7 18z" />
-      <path d="M12 15.2V10.6M12 10.6l-1.9 1.9M12 10.6l1.9 1.9" />
-    </svg>
-  );
-}
-
-function IconLive(): JSX.Element {
-  return (
-    <svg {...S}>
-      <rect x="2.5" y="6" width="19" height="14" rx="3" />
-      <path d="M8 3.5l4 2.5 4-2.5" />
-      <circle cx="12" cy="13" r="2.4" />
-    </svg>
-  );
-}
-
-function IconHistory(): JSX.Element {
-  return (
-    <svg {...S}>
-      <path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1" />
-      <path d="M3.2 3.6v4.6h4.6" />
-      <path d="M12 8v4.3l3 1.8" />
-    </svg>
-  );
-}
-
-function IconSettings(): JSX.Element {
-  return (
-    <svg {...S}>
-      <circle cx="12" cy="12" r="2.9" />
-      <path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6" />
-    </svg>
-  );
-}
-
-function IconSun(): JSX.Element {
-  return (
-    <svg {...S} width={17} height={17}>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2.6v2.1M12 19.3v2.1M2.6 12h2.1M19.3 12h2.1M5.7 5.7l1.5 1.5M16.8 16.8l1.5 1.5M18.3 5.7l-1.5 1.5M7.2 16.8l-1.5 1.5" />
-    </svg>
-  );
-}
-
-function IconMoon(): JSX.Element {
-  return (
-    <svg {...S} width={17} height={17}>
-      <path d="M20.4 14.2A8.4 8.4 0 0 1 9.8 3.6a8.4 8.4 0 1 0 10.6 10.6z" />
-    </svg>
-  );
-}
-
-/**
- * **品牌标：渐变星芒**（设计稿同款：靛蓝 → 蓝 → 天蓝，白色实心星芒 + 小星点）。
- *
- * 之前那版是深海军蓝渐变，在白色画布上显得发闷；
- * 设计稿用的是更亮的 `indigo-500 → blue-600 → sky-500`，
- * 36px 圆角方块 + 柔和蓝投影，在白底上有一点点"品牌光源"的感觉。
- */
+/** 四角星芒（品牌标，实心填充） */
 function BrandMark(): JSX.Element {
   return (
-    <div
-      className="grid h-9 w-9 place-items-center rounded-xl transition-transform"
-      style={{
-        background: 'linear-gradient(135deg, #6366f1 0%, #2563eb 52%, #0ea5e9 100%)',
-        boxShadow: '0 2px 10px rgba(37, 99, 235, 0.28), inset 0 1px 0 rgba(255,255,255,.18)',
-      }}
-    >
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-        {/* 四角星芒（与设计稿 d 属性一致） */}
-        <path
-          d="M12 2.5L14.4 9.6L21.5 12L14.4 14.4L12 21.5L9.6 14.4L2.5 12L9.6 9.6L12 2.5Z"
-          fill="#ffffff"
-          fillOpacity="0.96"
-        />
-        <circle cx="18.2" cy="5.8" r="1.4" fill="#ffffff" fillOpacity="0.85" />
+    <div className="logo">
+      <svg viewBox="0 0 24 24">
+        <path d="M12 1.5c.9 6 4.5 9.6 10.5 10.5-6 .9-9.6 4.5-10.5 10.5C11.1 16.5 7.5 12.9 1.5 12 7.5 11.1 11.1 7.5 12 1.5Z" />
       </svg>
     </div>
   );
 }
 
-const ITEMS: ReadonlyArray<{ key: NavKey; label: string; icon: () => JSX.Element }> = [
-  { key: 'discover', label: '发现', icon: IconDiscover },
-  { key: 'quark', label: '网盘', icon: IconCloud },
-  { key: 'live', label: '直播', icon: IconLive },
-  { key: 'library', label: '记录', icon: IconHistory },
+const ICON = {
+  compass: 'M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Zm3.8 5.7-2.1 5.5-5.5 2.1 2.1-5.5 5.5-2.1Z',
+  cloud: 'M17.5 19H8a6 6 0 1 1 5.7-7.9h.3a4 4 0 0 1 3.5-2.1 5 5 0 0 1 0 10Z',
+  tv: 'M5 7h14a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3Zm12-5-5 5-5-5',
+  history: 'M3 12a9 9 0 1 0 3-6.7M3 8h5V3m4 4v5l3.5 2',
+  settings:
+    'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z',
+  'file-video': 'M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2ZM14 2v6h6M10 11.5l4.5 2.5-4.5 2.5v-5Z',
+  layers: 'm12 2 10 5-10 5L2 7l10-5Zm-10 10 10 5 10-5M2 17l10 5 10-5',
+  sun: 'M12 8v0a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41',
+  moon: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z',
+  qr: 'M4 4h5v5H4V4Zm11 0h5v5h-5V4ZM4 15h5v5H4v-5Zm13 3h1m2-3v1m-6 1v3m3-9v1',
+  check: 'M20 6 9 17l-5-5',
+} as const;
+
+const BROWSER_ITEMS: ReadonlyArray<{ key: NavKey; label: string; icon: keyof typeof ICON; kbd?: string }> = [
+  { key: 'discover', label: '发现', icon: 'compass', kbd: 'Alt 1' },
+  { key: 'quark', label: '网盘', icon: 'cloud', kbd: 'Alt 2' },
+  { key: 'live', label: '直播', icon: 'tv' },
+  { key: 'library', label: '记录', icon: 'history', kbd: 'Alt 4' },
 ];
 
+/** 字节 → 人类可读容量（1 位小数，TB/GB 自动选） */
+function humanBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '未知';
+  const tb = n / (1024 ** 4);
+  if (tb >= 1) return tb.toFixed(1) + ' TB';
+  const gb = n / (1024 ** 3);
+  if (gb >= 1) return gb.toFixed(1) + ' GB';
+  const mb = n / (1024 ** 2);
+  return mb.toFixed(0) + ' MB';
+}
+
 /**
- * **左侧导航栏**（固定 68px，无边框）。
+ * **左侧导航栏**（240px；窗口 ≤980px 时 CSS 自动折叠成 76px 图标模式）。
  *
- * 结构：品牌标 → 四个主入口 → 弹性空隙 → 主题切换 → 设置。
- * 通体靠"柔和微光胶囊 + 左侧指示条"表达选中，不用任何边框。
+ * 三块：品牌区 → 分组导航（浏览 / 快捷）→ 底部账号卡 + 设置/主题。
+ *
+ * ⚠ **必须把真实宽度回报主进程**（`stage:setSidebarWidth`）：
+ * 主进程的几何护栏要拿它算视频区左边界；写死任何一个值都会在折叠态下翻车。
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
-  const theme = props.theme ?? 'dark';
+  const theme = props.theme ?? 'light';
+  const ref = useRef<HTMLElement | null>(null);
+  const [acct, setAcct] = useState<QuarkAccountStatus | null>(null);
+  const reported = useRef(0);
+
+  /** 实时量宽度并上报（ResizeObserver：折叠/展开/窗口缩放都能抓） */
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const report = (): void => {
+      try {
+        const w = Math.round(el.getBoundingClientRect().width);
+        if (w <= 0 || w === reported.current) return;
+        reported.current = w;
+        props.onWidthChange?.(w);
+      } catch { /* 量不到就算了，主进程有默认值兜底 */ }
+    };
+    report();
+    let ro: ResizeObserver | null = null;
+    try {
+      ro = new ResizeObserver(report);
+      ro.observe(el);
+    } catch { /* 老内核没有 RO 就只量一次 */ }
+    return () => {
+      try { ro?.disconnect(); } catch { /* */ }
+    };
+  }, [props.onWidthChange]);
+
+  /** 账号卡：真实读 `quark:status`（未登录就显示引导） */
+  useEffect(() => {
+    let alive = true;
+    const pull = (): void => {
+      bridge().invoke('quark:status').then((s) => {
+        if (alive) setAcct(s);
+      }).catch(() => { if (alive) setAcct(null); });
+    };
+    pull();
+    /**
+     * 30 秒轮询：扫码登录完成后主进程不会主动推账号变更，
+     * 靠这一条让侧栏的昵称/容量在登录后自行长出来。
+     */
+    const t = window.setInterval(pull, 30_000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, []);
+
+  const logged = !!acct?.loggedIn;
+  const used = acct?.usedBytes ?? -1;
+  const total = acct?.totalBytes ?? -1;
+  const pct = used >= 0 && total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  const initial = (acct?.nickname || '夸').trim().slice(0, 1);
+
   return (
-    <nav
-      className="app-chrome app-no-drag flex shrink-0 flex-col items-stretch py-2.5"
-      style={{
-        width: 'var(--sidebar-w)',
-        background: 'var(--surface)',
-        /** 右侧只用极淡的分割（不画粗边框） */
-        borderRight: '1px solid var(--line)',
-      }}
-    >
-      {/* 品牌标（可点回直播页 —— 与设计稿一致） */}
-      <div className="mb-4 flex flex-col items-center">
-        <button
-          title="星幕影院 V3"
-          className="transition-transform hover:scale-105"
-          style={{ background: 'transparent', border: 0, padding: 0, cursor: 'pointer' }}
-          onClick={() => props.onNav('live')}
-        >
-          <BrandMark />
-        </button>
+    <nav ref={ref} className="side app-chrome app-no-drag" data-role="sidebar">
+      {/* 品牌 */}
+      <div className="brand">
+        <BrandMark />
+        <div className="brand-txt">
+          <div className="brand-name">
+            星幕影院<em>V3</em>
+          </div>
+          <div className="brand-sub">你的私人桌面影院</div>
+        </div>
       </div>
 
-      {/* 主入口 */}
-      <div className="flex flex-1 flex-col gap-1 px-1">
-        {ITEMS.map((it) => (
-          <div
+      {/* 浏览 */}
+      <div className="nav-label">浏览</div>
+      <div className="side-nav">
+        {BROWSER_ITEMS.map((it) => (
+          <button
             key={it.key}
-            className="nav-item"
+            type="button"
+            className="side-item"
             data-nav={it.key}
             data-active={props.nav === it.key}
             title={it.label}
             onClick={() => props.onNav(it.key)}
           >
-            <it.icon />
-            <span className="text-[11px] leading-none tracking-tight">{it.label}</span>
-          </div>
+            <Ic d={ICON[it.icon]} />
+            <span className="lbl">{it.label}</span>
+            {it.key === 'live' ? <i className="live-pip" /> : it.kbd ? <kbd>{it.kbd}</kbd> : null}
+          </button>
         ))}
       </div>
 
-      {/* 底部：主题切换 + 设置 */}
-      <div className="flex flex-col gap-1 px-1 pt-2">
-        <div
-          className="nav-item"
-          data-role="theme-toggle"
-          title={theme === 'dark' ? '切换为白天白色主题' : '切换为影院暗黑主题'}
-          onClick={() => props.onTheme?.(theme === 'dark' ? 'light' : 'dark')}
-        >
-          {theme === 'dark' ? <IconSun /> : <IconMoon />}
-          <span className="text-[11px] leading-none">{theme === 'dark' ? '浅色' : '深色'}</span>
+      {/* 快捷 */}
+      <div className="nav-label">快捷</div>
+      <div className="side-nav">
+        <button type="button" className="side-item" data-role="open-local" title="播放本地视频" onClick={() => props.onOpenLocal?.()}>
+          <Ic d={ICON['file-video']} />
+          <span className="lbl">播放本地视频</span>
+        </button>
+        <button type="button" className="side-item" data-role="pan-manage" title="搜盘源管理" onClick={() => props.onPanManage?.()}>
+          <Ic d={ICON.layers} />
+          <span className="lbl">搜盘源管理</span>
+        </button>
+      </div>
+
+      <div className="side-spacer" />
+
+      {/* 账号卡：真实夸克状态 */}
+      <button
+        type="button"
+        className="acct"
+        data-role="account-card"
+        data-logged={logged}
+        title={logged ? `${acct?.nickname || '已登录'} · 点击进入网盘` : '点击扫码登录夸克网盘'}
+        onClick={() => props.onNav('quark')}
+      >
+        <div className="avatar">{logged ? initial : '夸'}</div>
+        <div className="acct-txt" style={{ minWidth: 0, flex: 1 }}>
+          {logged ? (
+            <>
+              <div className="acct-name">
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {acct?.nickname || '夸克用户'}
+                </span>
+                {acct?.vip ? <span className="vip">VIP</span> : null}
+              </div>
+              <div className="cap">
+                <i style={{ width: `${pct}%` }} />
+              </div>
+              <div className="acct-cap">
+                {used >= 0 && total > 0
+                  ? `${humanBytes(used)} / ${humanBytes(total)}`
+                  : acct?.stale
+                    ? '状态刷新中…'
+                    : '容量未知'}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="acct-name">未登录</div>
+              <div className="acct-cap">点击扫码登录</div>
+            </>
+          )}
         </div>
-        <div
-          className="nav-item"
+      </button>
+
+      {/* 底脚：设置 + 主题 */}
+      <div className="side-foot">
+        <button
+          type="button"
+          className="side-item"
           data-nav="settings"
           data-active={props.nav === 'settings'}
           title="设置"
           onClick={() => props.onNav('settings')}
         >
-          <IconSettings />
-          <span className="text-[11px] leading-none">设置</span>
-        </div>
+          <Ic d={ICON.settings} />
+          <span className="lbl">设置</span>
+        </button>
+        <button
+          type="button"
+          className="side-item"
+          style={{ flex: 'none', width: 42, padding: 0, justifyContent: 'center' }}
+          data-role="theme-toggle"
+          title={theme === 'dark' ? '切换为白天白色主题' : '切换为影院暗黑主题'}
+          onClick={() => props.onTheme?.(theme === 'dark' ? 'light' : 'dark')}
+        >
+          <Ic d={theme === 'dark' ? ICON.sun : ICON.moon} />
+        </button>
       </div>
     </nav>
   );

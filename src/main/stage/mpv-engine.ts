@@ -52,6 +52,24 @@ export interface MpvEngineOptions {
    * 用户是主动改设置，重建链是可接受的，且 mpv 会自己缓一下）。
    */
   readonly startupProps?: () => Readonly<Record<string, unknown>>;
+  /**
+   * **建窗前的目标物理矩形**（v3.4.0 防闪跳核心）。
+   *
+   * 真机事故：`--force-window=no` 下 mpv 解出首帧才建窗，且**按视频原始
+   * 分辨率**铺在屏幕中央 —— 4K 片就是 `2560×1072` 的超大窗口先在屏幕上
+   * 明晃晃出现一帧到一秒，我们才靠 `SetWindowPos` 把它缩进软件窗口。
+   *
+   * 修复：在 spawn 时就把目标矩形作为 `--geometry=<w>x<h>+<x>+<y>` 传进去，
+   * mpv 建窗那一刻的初始尺寸/位置就是舞台矩形，**不存在"大窗"这一帧**。
+   *
+   * ⚠ **`--geometry` 走物理像素**（本机 150% DPI 实测：请求
+   * `800x600+100+100` → `GetWindowRect` 得到精确的 `800x600@100,100`，
+   * 不是 1.5×1200。见 `tools/_probe-mpv-geometry.cjs`），
+   * 所以这里直接吃 `PhysicalRect`，不需要任何 DIP 换算。
+   *
+   * 返回 `undefined` 就不加 `--geometry`（回落到 mpv 默认行为）。
+   */
+  readonly initialGeometry?: () => { x: number; y: number; width: number; height: number } | undefined;
 }
 
 interface Pending {
@@ -75,6 +93,13 @@ export type MpvEvent =
    */
   | { kind: 'video-reconfig' }
   | { kind: 'end-file'; reason: string }
+  /**
+   * **断点续播的 seek 已在后台落位**（v3.4.0）。
+   *
+   * `load()` 不再等它，所以上层要靠这个事件才能知道"现在真的从 42s 开始放"。
+   * 只在 `startSec > 0` 时可能发出；连播另一部时旧的那次会被作废、不发。
+   */
+  | { kind: 'seek-applied' }
   | { kind: 'script-message'; args: string[] }
   | { kind: 'shutdown' };
 
@@ -226,6 +251,16 @@ export class MpvEngine {
 
   private tracksCache: MediaTrack[] = [];
   private titleCache = '';
+  /**
+   * **起播代号**（v3.4.0）。
+   *
+   * 断点续播的 seek 现在**不阻塞 `load()`**（否则 `stage.play()` 要等
+   * `seekAfterLoaded` 的 800ms 静置 + 轮询，mpv 窗口在那段时间里
+   * 一直按自己的默认几何挂在屏幕中央）。
+   * 代号的用途：连着起播两部片时，第一部那个还没跑完的后台 seek
+   * 必须作废，绝不能把第二部片跳到第一部的进度上。
+   */
+  private loadSeq = 0;
 
   constructor(opts: MpvEngineOptions) {
     this.opts = opts;
@@ -475,6 +510,27 @@ export class MpvEngine {
        */
       '--force-window=no',
       '--title=星幕影院 V3',
+      /**
+       * ============ **防「先蹦大窗」：建窗即舞台**（v3.4.0） ============
+       *
+       * `--force-window=no` 解决的是"空窗口黑屏 7 秒"，但留下一个新问题：
+       * 首帧到达时 mpv **按视频原始分辨率**在自己算的屏幕位置建窗 ——
+       * 4K 片（3840×1608 源）会先出现一个 `2560×1072` 的大窗，
+       * 停在屏幕中央约一帧到一秒，直到我们的 `SetWindowPos` 把它缩回舞台。
+       * 用户看到的就是"点开视频，画面先在屏幕中间炸开一大块，然后才缩进软件"。
+       *
+       * 修法是把这个"时间窗"彻底消掉：**建窗参数里直接写死舞台矩形**。
+       *  · `--geometry=<w>x<h>+<x>+<y>`：初始尺寸 + 位置（**物理像素**，
+       *    本机 150% DPI 实测确认，见 `tools/_probe-mpv-geometry.cjs`）。
+       *  · `--autofit=<w>x<h>` + `--autofit-larger=<w>x<h>`：即使 mpv 因为
+       *    视频宽高比想改窗，也**不允许超过舞台**（`autofit-larger` 是硬上限，
+       *    专治"宽屏片把窗口拉宽冲出窗口"的那类行为）。
+       *  · `--no-keepaspect-window`（上面已关）+ 这两条 = 建窗几何完全由我们决定。
+       *
+       * 拿不到目标矩形（渲染层还没上报、极端时序）时只加 `autofit-larger`
+       * 的安全上限（用主窗内容区），至少保证"不会比屏幕还大"。
+       */
+      ...this.geometryArgs(),
       /**
        * **画面增强走启动参数**（v3.3.0）：`vo` 初始化时就带上，
        * 不会因起播后改 scaler 而重建视频输出链。
@@ -765,6 +821,34 @@ export class MpvEngine {
       return out;
     } catch { return []; }
   }
+
+  /**
+   * **建窗几何参数**（v3.4.0 防闪跳）。
+   *
+   * 三条参数一起上，缺一条都还可能蹦大窗：
+   *  · `--geometry=W×H+X+Y`  → 初始尺寸与位置（物理像素，实测确认）；
+   *  · `--autofit=W×H`       → mpv 想按宽高比调整时**不超过**这个尺寸；
+   *  · `--autofit-larger=W×H`→ **硬上限**（视频比它大就缩到它，
+   *                            视频比它小就保持 autofit 的结果）。
+   *
+   * 拿不到矩形时返回空数组，行为与 v3.3.1 完全一致（不会更差）。
+   */
+  private geometryArgs(): string[] {
+    let rect: { x: number; y: number; width: number; height: number } | undefined;
+    try { rect = this.opts.initialGeometry?.(); } catch { rect = undefined; }
+    if (!rect) return [];
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40) return [];
+    const x = Math.round(rect.x);
+    const y = Math.round(rect.y);
+    const size = `${w}x${h}`;
+    return [
+      `--geometry=${size}+${x}+${y}`,
+      `--autofit=${size}`,
+      `--autofit-larger=${size}`,
+    ];
+  }
   /** 读一组属性（热切换后回读校验；失败项不抛错） */
   async readProps(names: readonly string[]): Promise<Record<string, unknown>> {
     return this.diagGetProps(names);
@@ -835,20 +919,49 @@ export class MpvEngine {
       this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0 };
       this.titleCache = url;
 
+      /**
+       * **断点续播的 seek 走后台**（v3.4.0 防闪跳关键）。
+       *
+       * 旧写法 `await this.seekAfterLoaded(...)` —— 里面是「轮询 duration →
+       * 静置 800ms → seek → 12×250ms 核对」，大 4K 片实测要 **1~3 秒**。
+       * 这段时间 `load()` 不返回，`stage.play()` 也就不会返回，
+       * 于是 `applyLayerOrder()` 的窗口认领与摆位全被押后 ——
+       * 而 mpv 早已建窗（解出首帧就建），窗口就一直挂在它自己的默认几何上。
+       * 用户看到的就是「开了个大窗，一秒后才缩进软件」。
+       *
+       * 现在 `loadfile` 发完就返回，`stage.play()` 立刻摆位；
+       * seek 在后台跑，用 `loadSeq` 防止串台（连播两部时旧 seek 作废）。
+       *
+       * ⚠ **换画质要 `awaitSeek: true`**：那条路径紧接着 `relayoutActive()`，
+       * 后台 seek 还没落位时它会量到 `time-pos=0`，表现为"换档回到片头"。
+       */
+      const seq = ++this.loadSeq;
       if (opts.startSec && opts.startSec > 0) {
         /**
-         * **断点续播的 seek 必须等 `file-loaded`。**
+         * **等 seek 时给更长的预算**（v3.4.0 真机）。
          *
-         * 旧写法是固定 `sleep(220)` 再 seek —— 对 920MB 的 4K 片，
-         * 220ms 时 mpv 还没把容器解出足够索引，`seek` 直接被丢掉，
-         * 画面从 0 开始播（真机实测：记录里存着 42.4s，续播只到 15.7s，
-         * 差值就是"起播到测试读取之间自然播放的时间"）。
-         *
-         * 现在等事件 + 800ms 让索引稳定，再 seek 一次并向 mpv 核对
-         * 落点；对不上就重试一次。超时（8s）兜底，绝不把起播卡死。
+         * 后台路径 8 秒足够（它不阻塞任何人，超时只是打个日志）。
+         * 但 `awaitSeek`（换画质）是**阻塞**的：4K 原盘换档时新的转码流
+         * 容器解析本身就要好几秒，8 秒预算被 `duration` 轮询吃光后
+         * `seekAfterLoaded` 直接 `return false`，播头留在 0 ——
+         * 真机表现为「换档回到片头」（122.6s → 1.0s）。
+         * 给到 20 秒，覆盖 4K + 慢 CDN 的最坏情况。
          */
-        const seekOk = await this.seekAfterLoaded(opts.startSec, 8000);
-        if (!seekOk) this.log(`[mpv] 续播 seek 未确认（目标 ${opts.startSec.toFixed(1)}s），已尽力重试`);
+        const budget = opts.awaitSeek ? 20000 : 8000;
+        const seek = this.seekAfterLoaded(opts.startSec, budget);
+        if (opts.awaitSeek) {
+          const seekOk = await seek;
+          if (seq === this.loadSeq) {
+            if (!seekOk) this.log(`[mpv] 续播 seek 未确认（目标 ${opts.startSec.toFixed(1)}s），已尽力重试`);
+            this.emit({ kind: 'seek-applied' });
+          }
+        } else {
+          void seek.then((seekOk) => {
+            if (seq !== this.loadSeq) return;               // 已经换片了，作废
+            if (!seekOk) this.log(`[mpv] 续播 seek 未确认（目标 ${opts.startSec!.toFixed(1)}s），已尽力重试`);
+            this.emit({ kind: 'seek-applied' });
+          }).catch(() => { /* 续播点到失败不影响起播 */ });
+        }
       }
       return { ok: true };
     } catch (e) {
@@ -871,11 +984,22 @@ export class MpvEngine {
    * @returns 是否能把播放头放到目标位置附近
    */
   private async seekAfterLoaded(targetSec: number, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
+    /**
+     * ⚠ **超时预算只在"等容器就绪"这一段生效，seek 核对另有预算**。
+     *
+     * v3.4.0 真机事故：`awaitSeek`（换画质）把 8 秒预算全耗在
+     * `duration` 轮询上（4K 原盘换到转码流时容器解析本身就慢），
+     * 一进 `if (!ready) return false` 就直接放弃 —— 播头留在 0，
+     * 表现为「换档回到片头」（122.6s → 1.0s）。
+     *
+     * 现在：就绪等待用 `timeoutMs`，此后**再加**一段 seek 核对预算
+     * （2 轮 × 12 次 × 250ms = 6 秒），两段互不侵占。
+     */
+    const readyDeadline = Date.now() + timeoutMs;
 
     /** ① 容器就绪 */
     let ready = false;
-    while (Date.now() < deadline) {
+    while (Date.now() < readyDeadline) {
       try {
         const d = Number(await this.getProp('duration'));
         if (Number.isFinite(d) && d > 0) { ready = true; break; }
@@ -884,11 +1008,32 @@ export class MpvEngine {
     }
     if (!ready) return false;
 
-    /** ② 索引静置 */
+    /** ② 索引静置（容器刚就绪时 demuxer 还在补索引，920MB 的 4K/HEVC 实测需要） */
     await sleep(800);
 
-    /** ③ seek + 核对（两次机会） */
-    for (let attempt = 0; attempt < 2; attempt++) {
+    /**
+     * ②-b **等 demuxer 真正可 seek**（v3.4.0 真机）。
+     *
+     * 只看 `duration > 0` 不够：转码流（换画质后的 `play:super`）容器刚解析完时
+     * `seekable` 还是 false，此时发 `seek` 会被 mpv **静默丢弃** ——
+     * 轮询 6 秒都读回 `time-pos≈0`，然后判"seek 未确认"，播头留在片头
+     * （真机：换档 423.7s → 1.0s，三次重试全落空）。
+     *
+     * 所以先等 `seekable === true` 再发 seek。给 10 秒（同一段预算内，
+     * 不额外拉长最坏情况太多）。
+     */
+    let seekable = false;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const s = await this.getProp('seekable');
+        if (s === true || String(s) === 'true') { seekable = true; break; }
+      } catch { /* 属性还没就绪 */ }
+      await sleep(250);
+    }
+    if (!seekable) this.log(`[mpv] seekable 迟迟不为 true（目标 ${targetSec.toFixed(1)}s），仍尝试 seek`);
+
+    /** ③ seek + 核对（三次机会，独立预算） */
+    for (let attempt = 0; attempt < 3; attempt++) {
       try { await this.seek(targetSec); } catch { return false; }
       for (let i = 0; i < 12; i++) {
         await sleep(250);

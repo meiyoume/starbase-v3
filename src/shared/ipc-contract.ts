@@ -62,6 +62,15 @@ export interface IpcMap {
    * 主进程只能猜，猜错的后果就是"右侧频道点不到"。
    */
   'stage:setRailOpen': { args: [boolean]; ret: void };
+  /**
+   * **渲染层实时上报侧栏宽度**（v3.4.0：240 常规 / 76 折叠）。
+   *
+   * 主进程的几何护栏（`CHROME_DIP.sidebarW`）曾经写死 72，
+   * 换成 240px 侧栏后如果不实时上报，窗口态下算出来的视频区左边会是负数 ——
+   * mpv 窗口一建出来就压住整个侧栏。这条通道让"侧栏实际多宽"永远只有
+   * 渲染层一个真值来源，主进程不猜。
+   */
+  'stage:setSidebarWidth': { args: [number]; ret: void };
   'stage:setFullscreen': { args: [boolean]; ret: Result<StageGeometry> };
   'stage:setEngine': { args: [EngineKind | null]; ret: Result<EngineKind | null> };
   /** 布局诊断（DIP）：内容区尺寸 / 频道栏 / 全屏态 / 是否已拿到可信量测 */
@@ -392,6 +401,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'stage:geometry',
   'stage:setVideoRect',
   'stage:setRailOpen',
+  'stage:setSidebarWidth',
   'stage:setFullscreen',
   'stage:setEngine',
   'stage:layoutSnapshot',

@@ -130,10 +130,11 @@ describe('默认主题：白天白', () => {
     expect(rootAt).toBeGreaterThan(-1);
     const rootBlock = css.slice(rootAt, css.indexOf('\n}', rootAt));
     expect(rootBlock).toMatch(/--bg:\s*#ffffff/);
-    expect(rootBlock).toMatch(/--surface:\s*#f5f7fa/);
-    expect(rootBlock).toMatch(/--line:\s*#eaeef4/);
-    expect(rootBlock).toMatch(/--ink:\s*#0f172a/);
-    expect(rootBlock).toMatch(/--accent:\s*#2563eb/);
+    /** v3.4.0 设计稿 tokens：侧栏 #fafbfc / 分割线 #eceef2 */
+    expect(rootBlock).toMatch(/--side:\s*#fafbfc/);
+    expect(rootBlock).toMatch(/--line:\s*#eceef2/);
+    expect(rootBlock).toMatch(/--text:\s*#0d1120/);
+    expect(rootBlock).toMatch(/--accent:\s*#3b6cf6/);
     expect(rootBlock).toMatch(/color-scheme:\s*light/);
   });
 
@@ -141,7 +142,7 @@ describe('默认主题：白天白', () => {
     const at = css.indexOf("html[data-theme='dark'] {");
     expect(at).toBeGreaterThan(-1);
     const block = css.slice(at, css.indexOf('\n}', at));
-    expect(block).toMatch(/--bg:\s*#090b0f/);
+    expect(block).toMatch(/--bg:\s*#121317/);
     expect(block).toMatch(/color-scheme:\s*dark/);
   });
 

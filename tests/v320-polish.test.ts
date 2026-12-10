@@ -407,7 +407,8 @@ describe('发现页：唯一搜索入口 + 片名美化 + 卡片质感', () => {
 
   it('继续观看用美化后的片名 + 4K 标签 + 进度条', () => {
     expect(disc).toContain('data-role="resume-card"');
-    expect(disc).toContain('beautifyMediaTitle(props.resume.title)');
+    /** v3.4.0：两条入参（真实记录 / 旧精简结构）统一走 beautifyMediaTitle */
+    expect(disc).toContain('beautifyMediaTitle(raw)');
     const at = disc.indexOf('tag4k ?');
     expect(at).toBeGreaterThan(-1);
     const block = disc.slice(at, at + 900);
@@ -416,8 +417,11 @@ describe('发现页：唯一搜索入口 + 片名美化 + 卡片质感', () => {
     expect(block).toContain('pct}%');
   });
 
-  it('海报墙 gap-5 + px-6 py-5（加宽留白）', () => {
-    expect(disc).toContain('px-6 py-5');
-    expect(disc).toContain('gap-5');
+  it('海报墙走设计稿 `.posters`（gap 30/22 + 自适应 158px 列宽）', () => {
+    /** v3.4.0：从 Tailwind 的 grid-cols-* + gap-5 换成设计稿的 .posters 网格 */
+    expect(disc).toContain('className="posters"');
+    expect(disc).toContain('className="page"');
+    const css = read('src/renderer/styles.css');
+    expect(css).toMatch(/\.posters\s*\{[^}]*minmax\(158px, 1fr\)[^}]*gap:\s*30px 22px/);
   });
 });

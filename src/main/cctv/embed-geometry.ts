@@ -6,10 +6,10 @@
  * 而不是只能靠真机截图看。
  *
  * 三条硬规则（全部是 **DIP 逻辑像素**，**任何地方都不许乘 scaleFactor**）：
- *   ① 窗口态 `left` 不得小于左侧导航栏宽度（76）；
- *   ② 窗口态 `top` 不得小于顶栏高度（56）；
- *   ③ 窗口态 `right` 不得侵入右侧频道栏（展开时 300，折叠后才可以）；
- *   ④ 窗口态 `bottom` 不得盖住底部控制条（52）。
+ *   ① 窗口态 `left` 不得小于左侧导航栏宽度（常规 240 / 折叠 76）；
+ *   ② 窗口态 `top` 不得小于顶栏高度（64）；
+ *   ③ 窗口态 `right` 不得侵入右侧频道栏（展开时 280，折叠后才可以）；
+ *   ④ 窗口态 `bottom` 不得盖住底部控制条（56）。
  *
  * 只要测出来的矩形越界，就**在允许盒子里裁**，而不是"照单全收"——
  * 照单全收的后果就是视图压住导航、用户点不动。
@@ -19,19 +19,39 @@ import { dipRect, type DipRect } from '../../shared/types';
 
 /**
  * 主界面各区域尺寸（DIP）。**必须与 `src/renderer/styles.css` 的 CSS 变量一致**：
- *   `--sidebar-w: 72px` / `--topbar-h: 52px` / `--rail-w: 280px` / `--bottombar-h: 56px`
+ *   `--sidebar-w: 240px`（`--sidebar-w-collapsed: 76px`）/ `--topbar-h: 64px`
+ *   / `--rail-w: 280px` / `--bottombar-h: 56px`
  *
  * 单测会比对这几处常量，改一处忘另一处会直接红。
+ *
+ * ⚠ **侧栏宽度是动态的**（v3.4.0）：窗口宽 ≤980px 时折叠为 `sidebarWCollapsed`。
+ * 所以 `clampEmbedRect` / `allowedStageBox` 都接受一个**可选的实时宽度**，
+ * 由渲染层上报（`StageCoordinator.setSidebarDip`）。不传就用 `sidebarW`。
  */
 export const CHROME_DIP = {
-  sidebarW: 72,
-  topbarH: 52,
-  railW: 280,
+  sidebarW: 240,
+  sidebarWCollapsed: 76,
+  topbarH: 64,
+  /** 设计稿的频道面板 340px（v3.4.0 从 280 加宽） */
+  railW: 340,
   bottomBarH: 56,
 } as const;
 
+/** 侧栏折叠断点（与 styles.css 的 `@media (max-width: 980px)` 一致） */
+export const SIDEBAR_COLLAPSE_BREAKPOINT = 980;
+
 /** 允许的最小可播区域（再小就没意义了，宁可先不摆视图） */
 const MIN_SIDE = 2;
+
+/**
+ * 取一个"可信的"侧栏宽度：非数字 / 负数 / 过大的都退回默认值。
+ * 上界给 400 —— 比任何合理布局都宽的量测一定是拿错了元素。
+ */
+function sidebarOf(reported: number | undefined): number {
+  const v = Number(reported);
+  if (!Number.isFinite(v) || v < 0 || v > 400) return CHROME_DIP.sidebarW;
+  return Math.round(v);
+}
 
 export interface EmbedClampInput {
   /** 渲染层量出来的舞台矩形（DIP，主窗口内容区坐标） */
@@ -42,6 +62,11 @@ export interface EmbedClampInput {
   /** 右侧频道栏是否展开（折叠后舞台才允许占满右半边） */
   readonly railOpen: boolean;
   readonly fullscreen: boolean;
+  /**
+   * 渲染层实时上报的侧栏宽度（DIP）。不传 = `CHROME_DIP.sidebarW`。
+   * 折叠态（76）必须靠这个传进来，否则视图会压在侧栏上。
+   */
+  readonly sidebarWidth?: number;
 }
 
 export interface EmbedClampResult {
@@ -74,7 +99,7 @@ export function clampEmbedRect(input: EmbedClampInput): EmbedClampResult {
     return { rect: dipRect(0, 0, cw, ch), clamped: !exact, reason: exact ? '' : '全屏强制铺满内容区' };
   }
 
-  const minX = CHROME_DIP.sidebarW;
+  const minX = sidebarOf(input.sidebarWidth);
   const minY = CHROME_DIP.topbarH;
   const maxRight = cw - (input.railOpen ? CHROME_DIP.railW : 0);
   const maxBottom = ch - CHROME_DIP.bottomBarH;
@@ -136,9 +161,9 @@ export function isPlausibleStageRect(
 
 /** 诊断：当前允许播放的盒子（便于日志对照） */
 export function allowedStageBox(
-  contentWidth: number, contentHeight: number, railOpen: boolean,
+  contentWidth: number, contentHeight: number, railOpen: boolean, sidebarWidth?: number,
 ): { left: number; top: number; width: number; height: number } {
-  const left = CHROME_DIP.sidebarW;
+  const left = sidebarOf(sidebarWidth);
   const top = CHROME_DIP.topbarH;
   return {
     left,

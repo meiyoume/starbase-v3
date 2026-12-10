@@ -4,6 +4,7 @@ import { dipRect, volume as mkVolume } from '../../shared/types';
 import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { Sidebar, type NavKey } from './Sidebar';
+import { CmdBar } from './CmdBar';
 import { PlayerStage } from './PlayerStage';
 import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
@@ -33,11 +34,20 @@ export interface AppState {
 }
 
 const NAV_TITLE: Record<NavKey, string> = {
-  discover: '发现大厅',
-  quark: '夸克网盘',
-  live: '电视台直播',
-  library: '观影记录与收藏',
+  discover: '发现',
+  quark: '网盘',
+  live: '直播',
+  library: '记录',
   settings: '设置',
+};
+
+/** 顶栏副标题（设计稿的「页面意图」一行小字） */
+const NAV_SUBTITLE: Record<NavKey, string> = {
+  discover: '豆瓣热门 · 海报墙',
+  quark: '夸克网盘 · 原画直连',
+  live: '央视频道 · 卫视直播',
+  library: '继续观看 · 我的收藏',
+  settings: '外观 · 播放 · 缓存',
 };
 
 export function App(): JSX.Element {
@@ -93,6 +103,8 @@ export function App(): JSX.Element {
   const [liveMeta, setLiveMeta] = useState<LivePlayMeta | null>(null);
   /** 顶部全局粘贴框（任意页面可用） */
   const [globalPaste, setGlobalPaste] = useState('');
+  /** 命令栏输入框（Ctrl+K 聚焦用） */
+  const cmdInputRef = useRef<HTMLInputElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   /** 自动消失计时器（同时只允许一条，所以只需要一个句柄） */
   const toastTimer = useRef<number | null>(null);
@@ -350,7 +362,28 @@ export function App(): JSX.Element {
   /* ---------------- 热键（主窗口焦点下） ---------------- */
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA';
+      /**
+       * **`Ctrl+K` 聚焦命令栏**（设计稿要求，任何页面都可用，输入框里也生效）。
+       * 这是唯一的"全局抢占"快捷键 —— 其余快捷键在输入框里一律让路。
+       */
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        cmdInputRef.current?.focus();
+        cmdInputRef.current?.select();
+        return;
+      }
+      /**
+       * **`Alt 1~4` 切页**（设计稿在侧栏悬停时展示，真实接通）。
+       * 全屏播放时禁用 —— 那会儿切页会打断正在放的片子。
+       */
+      if (e.altKey && !typing && !fullscreen) {
+        const map: Record<string, NavKey> = { '1': 'discover', '2': 'quark', '3': 'live', '4': 'library' };
+        const target = map[e.key];
+        if (target) { e.preventDefault(); goto(target); return; }
+      }
+      if (typing) return;
       const b = bridge();
       const k = e.key;
       if (k === ' ') { e.preventDefault(); void b.invoke('mpv:togglePause'); return; }
@@ -931,20 +964,22 @@ export function App(): JSX.Element {
   }, [resumeFromHistory, findInQuark]);
 
   /**
-   * **发现页顶部「继续观看」横条的数据**。
+   * **发现页「继续观看」横排的数据**（v3.4.0：从一条扩到多条）。
    *
-   * 取最近一条有实际进度的记录（`percent > 0`）。`librarySeed` 变化时重取，
-   * 所以看完一段回到发现页，横条上的时间点会自动更新。
-   * 记录为空 → `resumeBar` 为 null → 横条不渲染。
+   * 取有实际进度（0.5% ~ 95%）的记录，最多 6 条。`librarySeed` 变化时重取，
+   * 所以看完一段回到发现页，卡片上的时间点会自动更新。
+   * 记录为空 → `resumeList` 为空 → 整行不渲染。
    */
   const [resumeEntry, setResumeEntry] = useState<HistoryEntry | null>(null);
+  const [resumeList, setResumeList] = useState<readonly HistoryEntry[]>([]);
   useEffect(() => {
     void bridge().invoke('library:history')
       .then((list) => {
-        const top = list.find((h) => h.percent > 0.5 && h.percent < 95) ?? null;
-        setResumeEntry(top);
+        const alive = list.filter((h) => h.percent > 0.5 && h.percent < 95).slice(0, 6);
+        setResumeList(alive);
+        setResumeEntry(alive[0] ?? null);
       })
-      .catch(() => setResumeEntry(null));
+      .catch(() => { setResumeList([]); setResumeEntry(null); });
   }, [librarySeed]);
   const resumeBar = resumeEntry
     ? { title: resumeEntry.title, atSec: resumeEntry.currentTime, durationSec: resumeEntry.duration }
@@ -1058,6 +1093,7 @@ export function App(): JSX.Element {
   }, []);
 
   const navTitle = useMemo(() => NAV_TITLE[nav], [nav]);
+  const navSubtitle = useMemo(() => NAV_SUBTITLE[nav], [nav]);
 
   /* ============================================================
      渲染
@@ -1070,23 +1106,27 @@ export function App(): JSX.Element {
        其它                          → Placeholder
      ============================================================ */
   return (
-    <div className="flex h-full w-full overflow-hidden" style={{ background: 'var(--bg)' }}>
+    <div className="app-shell" style={{ background: 'var(--bg)' }}>
       <Sidebar
         nav={nav}
         onNav={goto}
         theme={theme}
         onTheme={(t) => setTheme(t)}
+        onOpenLocal={() => void openLocalVideo()}
+        onPanManage={() => { setNav('discover'); pushToast('在发现页右侧的「搜盘源管理」里配置片源'); }}
+        /**
+         * **实时上报侧栏宽度**（v3.4.0 几何护栏铁律）。
+         * 主进程的 `safeVideoDip()` / `clampEmbedRect` 都读这个值；
+         * 240 常规 / 76 折叠两种态下视频区左边界永远贴合侧栏右边缘。
+         */
+        onWidthChange={(w) => { void bridge().invoke('stage:setSidebarWidth', w).catch(() => { /* 主进程没就绪 */ }); }}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        {/* ---------------- 顶栏（52px，无边框，可拖动窗口）---------------- */}
+      <main className="flex min-w-0 flex-1 flex-col" style={{ background: 'var(--bg)' }}>
+        {/* ---------------- 顶栏（64px，无边框，可拖动窗口）---------------- */}
         <header
-          className="app-chrome app-drag relative flex shrink-0 items-center gap-3"
+          className="app-chrome app-drag top"
           style={{
-            height: 'var(--topbar-h)',
-            background: 'var(--surface)',
-            borderBottom: '1px solid var(--line)',
-            paddingLeft: 20,
             /**
              * **右侧必须给系统窗口按钮让位**。
              *
@@ -1098,96 +1138,23 @@ export function App(): JSX.Element {
             paddingRight: 150,
           }}
         >
-          {/* 左侧：页面标题（设计稿：15px semibold，不做任何按钮） */}
-          <div
-            className="w-44 shrink-0 truncate text-[15px] font-semibold tracking-tight"
-            style={{ color: 'var(--ink)' }}
-          >
-            {navTitle}
+          {/* 左侧：页面标题 + 副标题 */}
+          <div className="top-title">
+            <b>{navTitle}</b>
+            <span>{navSubtitle}</span>
           </div>
 
-          {/* 唯一的一条命令条：粘链接开播 / 搜影片（不再有第二个输入框） */}
-          <div className="pointer-events-none absolute inset-x-0 flex justify-center">
-            <div className="app-no-drag pointer-events-auto flex w-full max-w-[520px] items-center px-4">
-              <div
-                className="flex h-9 w-full items-center gap-2.5 rounded-full border pl-3.5 pr-1.5 transition-all"
-                style={{
-                  background: 'var(--surface-2)',
-                  borderColor: 'transparent',
-                }}
-                onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
-                onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--surface-2)'; }}
-                onFocusCapture={(e) => {
-                  e.currentTarget.style.background = 'var(--bg)';
-                  e.currentTarget.style.borderColor = 'var(--accent-line)';
-                  e.currentTarget.style.boxShadow = '0 0 0 3px var(--accent-soft)';
-                }}
-                onBlurCapture={(e) => {
-                  e.currentTarget.style.background = 'var(--surface-2)';
-                  e.currentTarget.style.borderColor = 'transparent';
-                  e.currentTarget.style.boxShadow = 'none';
-                }}
-              >
-                {/* 链接图标（与设计稿 Link2 语义一致） */}
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" className="shrink-0"
-                  stroke="var(--ink-mute)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M9.5 14.5l5-5" />
-                  <path d="M13 6.5l1.2-1.2a3.6 3.6 0 0 1 5.1 5.1L18.1 11.6" />
-                  <path d="M11 17.5l-1.2 1.2a3.6 3.6 0 0 1-5.1-5.1L5.9 12.4" />
-                </svg>
-                <input
-                  data-role="command-bar"
-                  className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
-                  style={{ color: 'var(--ink)' }}
-                  placeholder="粘贴夸克分享链接回车开播，或搜索影片…"
-                  value={globalPaste}
-                  onChange={(e) => setGlobalPaste(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runCommand(globalPaste);
-                    if (e.key === 'Escape') { setGlobalPaste(''); e.currentTarget.blur(); }
-                  }}
-                  onPaste={(e) => {
-                    const t = e.clipboardData.getData('text');
-                    if (/pan\.quark\.cn\/s\//.test(t)) {
-                      e.preventDefault();
-                      setGlobalPaste(t);
-                      void runCommand(t);
-                    }
-                  }}
-                />
-                {globalPaste ? (
-                  <button
-                    className="grid h-6 w-6 shrink-0 place-items-center rounded-full transition-colors"
-                    style={{ color: 'var(--ink-mute)' }}
-                    title="清空"
-                    onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
-                    onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
-                    onClick={() => setGlobalPaste('')}
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
-                      stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
-                      <path d="M6 6l12 12M18 6L6 18" />
-                    </svg>
-                  </button>
-                ) : (
-                  /* 轻巧的 Ctrl+V 提示（Windows 快捷键，不用 Mac 那套 Command 符号） */
-                  <span
-                    className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium tabular-nums"
-                    style={{ background: 'var(--bg)', color: 'var(--ink-mute)' }}
-                  >
-                    Ctrl+V
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
+          {/* 中间：命令搜索栏（Ctrl+K 聚焦 / 粘链接直接开播 / 关键词联想） */}
+          <CmdBar
+            value={globalPaste}
+            onChange={setGlobalPaste}
+            onSubmit={(t) => void runCommand(t)}
+            onSearch={(q) => { setDiscoverSearchSeed(q); setNav('discover'); }}
+            onPanDirect={(q) => { setDiscoverSearchSeed(q); setNav('discover'); pushToast(`正在全网搜「${q}」的夸克片源`); }}
+            inputRef={cmdInputRef}
+          />
 
-          <div className="flex-1" />
-          {/*
-            顶栏保持纯粹：不放任何按钮。
-            「选择本地视频」已收进设置页（SettingsPanel）—— 日常路径是拖放文件进窗口，
-            或在设置里主动选，不需要常驻顶栏占位。
-          */}
+          <div />
         </header>
 
         {/* ---------------- 内容区 ---------------- */}
@@ -1258,6 +1225,18 @@ export function App(): JSX.Element {
                     .catch(() => { /* */ });
                 }}
                 resume={resumeBar}
+                /** v3.4.0：继续观看改成横排多卡，需要完整记录列表 */
+                resumeList={resumeList}
+                onResumeEntry={(h) => { void resumeFromHistory(h, 'discover'); }}
+                onRemoveResumeEntry={(h) => {
+                  setResumeList((prev) => prev.filter((x) => x.id !== h.id));
+                  void bridge().invoke('library:removeHistory', h.id)
+                    .then((ok) => {
+                      pushToast(ok ? `已移除「${h.title}」` : '删除失败，请稍后再试', ok ? 'info' : 'error');
+                      setLibrarySeed((n) => n + 1);
+                    })
+                    .catch(() => { pushToast('删除失败，请稍后再试', 'error'); setLibrarySeed((n) => n + 1); });
+                }}
                 onResume={() => { if (resumeEntry) void resumeFromHistory(resumeEntry, 'discover'); }}
                 onResumeDismiss={dismissResumeEntry}
                 /** v3.1.1：发现页点「直接播放」→ 由 App 切到完整 PlayerStage */

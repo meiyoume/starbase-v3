@@ -25,6 +25,7 @@ const CHANNELS: readonly string[] = [
   'stage:geometry',
   'stage:setVideoRect',
   'stage:setRailOpen',
+  'stage:setSidebarWidth',
   'stage:setFullscreen',
   'stage:setEngine',
   'stage:layoutSnapshot',

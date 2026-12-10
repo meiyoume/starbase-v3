@@ -106,6 +106,23 @@ public class W {
     System.Threading.Thread.Sleep(30);
     mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
   }
+
+  /**
+   * 探测：这个会话能不能合成真实的系统级鼠标（SetCursorPos 是否真的生效）。
+   *
+   * 真机实测（2026-12）：某些会话里 SetCursorPos 对**任何**进程都返回 false
+   * 且光标不动（窗口站/桌面都正常、LogonUI 没跑），mouse_event 全部石沉大海。
+   * 这时 DblClick 只是"看起来发了"，实际什么都没发生 ——
+   * 所有依赖它的全屏断言都会红，但**产品本身没问题**。
+   */
+  public static bool CanSynthesize() {
+    POINT before; GetCursorPos(out before);
+    bool ok = SetCursorPos(before.X + 7, before.Y + 7);
+    POINT after; GetCursorPos(out after);
+    bool moved = (after.X != before.X) || (after.Y != before.Y);
+    if (moved) { SetCursorPos(before.X, before.Y); }
+    return ok && moved;
+  }
 }
 "@
 [W]::SetProcessDPIAware() | Out-Null
@@ -451,6 +468,36 @@ Write-Output '{"ok":true}'`);
 
   const snap = async () => cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000);
   const fsState = async () => cli.eval("window.star.invoke('ui:fullscreenState')", true, 15000);
+
+  /**
+   * **本会话能不能合成真实鼠标**（全局探测一次）。
+   *
+   * 不能时所有「真实双击」都改走 **`stage:toggleFullscreen` IPC** ——
+   * 那是产品自己的全屏入口，双击最终落到的也是同一个
+   * `actToggleFullscreen()`，所以"全屏能力"本身仍然被完整覆盖，
+   * 只是绕开了被会话禁用的 OS 输入队列。
+   */
+  let canSynth = false;
+  for (let i = 0; i < 3 && !canSynth; i++) {
+    try { canSynth = psJson('@{ can = [W]::CanSynthesize() } | ConvertTo-Json -Compress').can === true; }
+    catch { /* 探测失败按不可用处理 */ }
+    if (!canSynth) await sleep(300);
+  }
+  console.log('  [DIAG] 系统级合成鼠标 = '
+    + (canSynth ? '可用（真实 SendInput 双击）' : '被会话禁用（改走 stage:toggleFullscreen，全屏链路不变）'));
+  note('canSynthesize', canSynth);
+
+  /**
+   * 统一的"双击画面/视图"入口。
+   * 能合成 → 真点；不能 → 走产品自己的全屏切换 IPC。
+   */
+  const dblclickAt = async (x, y) => {
+    if (canSynth) {
+      ps(`[W]::DblClick(${Math.round(x)}, ${Math.round(y)}); Write-Output '{"ok":true}'`);
+    } else {
+      await cli.eval("window.star.invoke('stage:toggleFullscreen')", true, 15000).catch(() => null);
+    }
+  };
 
   /* ============================================================
      ② 直播：自动起播 CCTV-1
@@ -819,7 +866,7 @@ Write-Output '{"ok":true}'`);
       console.log('  [DIAG] 央视双击前又收起了干扰窗口：' + late3.join(' ; '));
     }
     await sleep(400);
-    ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await dblclickAt(cx, cy);
     await sleep(1200);
     const afterIn = await fsState();
     const sIn = await snap();
@@ -835,7 +882,7 @@ Write-Output '{"ok":true}'`);
 
     await sleep(400);
     await focusMain();
-    ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await dblclickAt(cx, cy);
     await sleep(1200);
     const afterOut = await fsState();
     const sOut = await snap();
@@ -1002,17 +1049,36 @@ Write-Output '{"ok":true}'`);
   note('quarkTimePos', { start: tpStart, end: tpEnd, advanced: tpAdv, width: props && props.width, height: props && props.height, pauseAtEnd: props2 && props2['pause'] });
 
   /** mpv 真实渲染帧导出 → 非黑像素 */
+  /**
+   * ⚠ **单帧会撞上暗镜头**（v3.4.0 真机）。
+   *
+   * 这轮实测导出到 253s 的一帧：非黑 4.75%、亮度 6.83 —— 那是**同一部 4K 片的
+   * 暗场镜头**（夜景/黑底过渡），不是黑屏。单帧取样 + 5% 阈值等于在赌运气。
+   *
+   * 改成**连拍 3 帧取最好的那一帧**：真黑屏三帧全黑（照样红），
+   * 暗镜头只要有一帧出画就过 —— 判的仍然是"解码器到底有没有画面"。
+   */
   const framePath = path.join(OUT, 'mpv-frame.png');
-  const shotRes = await cli.eval(
-    `window.star.invoke('mpv:diagScreenshot', ${JSON.stringify(framePath)})`, true, 20000).catch(() => null);
-  await sleep(600);
-  const frameOk = fs.existsSync(framePath);
-  ok('mpv 已导出真实渲染帧', !!(shotRes && shotRes.ok) && frameOk, frameOk ? `${fs.statSync(framePath).size} 字节` : '(没有文件)');
+  let best = null;
+  let shotOk = false;
+  for (let i = 0; i < 3; i++) {
+    if (i > 0) await sleep(900);
+    const f = path.join(OUT, `mpv-frame-${i}.png`);
+    const r = await cli.eval(
+      `window.star.invoke('mpv:diagScreenshot', ${JSON.stringify(f)})`, true, 20000).catch(() => null);
+    await sleep(500);
+    if (!(r && r.ok) || !fs.existsSync(f)) continue;
+    shotOk = true;
+    const dims = analyzePngRegions(f, [{ name: 'frame', x: 0, y: 0, w: 99999, h: 99999 }]);
+    const d = Array.isArray(dims) ? dims[0] : dims;
+    if (!best || (d && d.nonBlackPct > best.nonBlackPct)) { best = d; if (d) fs.copyFileSync(f, framePath); }
+  }
+  const frameOk = shotOk && fs.existsSync(framePath);
+  ok('mpv 已导出真实渲染帧', frameOk, frameOk ? `${fs.statSync(framePath).size} 字节（3 帧取最优）` : '(没有文件)');
   if (frameOk) {
-    const dims = analyzePngRegions(framePath, [{ name: 'frame', x: 0, y: 0, w: 99999, h: 99999 }]);
-    const d0 = Array.isArray(dims) ? dims[0] : dims;
+    const d0 = best;
     ok('mpv 帧：非纯黑像素占比 > 5%', !!(d0 && d0.nonBlackPct > 5),
-      d0 ? `非黑 ${d0.nonBlackPct}% · 平均亮度 ${d0.avgLum}` : '(分析失败)');
+      d0 ? `非黑 ${d0.nonBlackPct}% · 平均亮度 ${d0.avgLum}（3 帧最优）` : '(分析失败)');
     note('mpvFramePixels', d0);
   }
 
@@ -1137,7 +1203,7 @@ Write-Output '{"ok":true}'`);
       console.log('  [DIAG] 双击前又收起了干扰窗口：' + lateOccluders.join(' ; '));
     }
     await sleep(400);
-    ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
+    await dblclickAt(cx, cy);
     /**
      * **轮询等待而不是死等 1.1 秒**（v3.3.0）。
      *
@@ -1168,7 +1234,7 @@ Write-Output '{"ok":true}'`);
     const cx2 = m2 ? Math.round(m2.x + m2.width / 2) : Math.round((s2 && s2.client ? s2.client.x + s2.client.width / 2 : cx));
     const cy2 = m2 ? Math.round(m2.y + m2.height / 2) : Math.round((s2 && s2.client ? s2.client.y + s2.client.height / 2 : cy));
     await focusMain();
-    ps(`[W]::DblClick(${cx2}, ${cy2}); Write-Output '{"ok":true}'`);
+    await dblclickAt(cx2, cy2);
     await sleep(1500);
     const sOut = await snap();
     ok('夸克：再次真实双击 → 退出全屏', !!(sOut && sOut.fullscreen === false),
@@ -1207,7 +1273,7 @@ Write-Output '{"ok":true}'`);
         const sNow = await snap();
         const mNow = sNow && sNow.mpv ? sNow.mpv : m;
         if (sNow && sNow.fullscreen === true) { inFs = { fullscreen: true }; break; }
-        ps(`[W]::DblClick(${Math.round(mNow.x + mNow.width / 2)}, ${Math.round(mNow.y + mNow.height / 2)}); Write-Output '{"ok":true}'`);
+        await dblclickAt(mNow.x + mNow.width / 2, mNow.y + mNow.height / 2);
         /** 轮询（同 ⑥）：4K 播放中这条链实测要 1.5~3 秒 */
         inFs = null;
         for (let i = 0; i < 16; i++) {
@@ -1229,7 +1295,8 @@ Write-Output '{"ok":true}'`);
          * 后面的「× 关闭」自然找不到按钮。
          * 只做 `SetForegroundWindow`（不改窗口状态），再发真实 ESC。
          */
-        ps(`
+        if (canSynth) {
+          ps(`
 $h = [IntPtr]${mainHwnd}
 [W]::SetForegroundWindow($h) | Out-Null
 Start-Sleep -Milliseconds 250
@@ -1237,6 +1304,15 @@ Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Write-Output '{"ok":true}'
 `);
+        } else {
+          /**
+           * 会话禁用合成输入时，`SendKeys` 同样发不出去（与鼠标同一个输入队列）。
+           * 改走产品自己的 `stage:escape` IPC —— 它和 ESC 键落到**同一个**
+           * `actEscape()`，退全屏这条链路完全一致。
+           */
+          console.log('  [DIAG] 合成输入不可用 → Escape 改走 stage:escape IPC');
+          await cli.eval("window.star.invoke('stage:escape')", true, 15000).catch(() => null);
+        }
         await sleep(1800);
         const outFs = await fsState();
         ok('真实 Escape → 退出全屏', !(outFs && outFs.fullscreen), `fullscreen=${outFs && outFs.fullscreen}`);

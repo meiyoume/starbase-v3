@@ -200,24 +200,23 @@ describe('发现大厅与记录页接线', () => {
     expect(discover).toContain('onError={() => setBroken(true)}');
   });
 
-  it('详情抽屉动作按钮齐全（v3.1.1：主按钮 + 三列紧凑小按钮）', () => {
-    /** 主操作仍是「搜夸克片源」，独占一行 */
+  it('详情抽屉动作按钮齐全（v3.4.0：4 个紧凑横排动作键）', () => {
+    /** 主操作仍是「搜夸克片源」 */
     expect(discover).toContain('搜夸克片源');
-    /**
-     * v3.1.1 把另外 3 个动作压成三列小按钮（原来 4 个大宽按钮竖排吃半个抽屉，
-     * 下面只剩 ~1 条搜盘结果）。文案缩短，但 `title` 保留完整语义。
-     */
     expect(discover).toContain('网盘中找');
-    expect(discover).toContain('在我的网盘中找此片');
     expect(discover).toContain('粘贴开播');
-    expect(discover).toContain('粘贴夸克分享链接开播');
-    expect(discover).toContain('已收藏');
+    /** 收藏是图标键：靠 data-role 与 title 表达 */
+    expect(discover).toContain('data-role="detail-fav"');
+    expect(discover).toContain("'取消收藏' : '收藏'");
   });
 
-  it('抽屉动作区是 3 列紧凑网格，结果区占满剩余高度可滚动', () => {
-    expect(discover).toContain('grid-cols-3');
+  it('抽屉动作区是 `.dr-acts` 网格，结果区可滚动', () => {
+    expect(discover).toContain('className="dr-acts"');
     expect(discover).toContain('data-role="drawer-pan-block"');
-    expect(discover).toContain('overflow-y-auto');
+    expect(discover).toContain('overflowY');
+    /** 设计稿的 4 列模板：主操作 1.4fr + 两个 1fr + 图标位 */
+    const css = read('src/renderer/styles.css');
+    expect(css).toMatch(/\.dr-acts\s*\{[^}]*grid-template-columns:\s*1\.4fr 1fr 1fr auto/);
   });
 
   it('抽屉提供「看全部 N 条」出口（跳到全宽结果页）', () => {
@@ -235,12 +234,22 @@ describe('发现大厅与记录页接线', () => {
     expect(discover).toContain('useState(false)');
   });
 
-  it('发现页根容器有 relative（否则 absolute 抽屉会盖住系统标题栏按钮）', () => {
+  it('发现页根容器有 relative（否则 absolute 遮罩会盖住系统标题栏按钮）', () => {
+    /**
+     * v3.4.0：抽屉改成 fixed 定位（`top: calc(var(--topbar-h) + 12px)`），
+     * 顶部严格落在 64px 顶栏之下 —— 这比 relative 更直接地保证了
+     * 「绝不遮挡右上角 — □ ×」。两条都要在。
+     */
     expect(discover).toContain('relative flex h-full min-h-0 flex-col');
+    const css = read('src/renderer/styles.css');
+    expect(css).toMatch(/\.drawer\s*\{[^}]*top:\s*calc\(var\(--topbar-h\) \+ 12px\)/);
   });
 
-  it('有观看记录时发现页出现「继续观看」卡片（v3.2.0 改为紧凑卡片）', () => {
+  it('有观看记录时发现页出现「继续观看」卡片（v3.4.0 横排多卡）', () => {
     expect(discover).toContain('data-role="resume-card"');
+    expect(discover).toContain('data-role="resume-row"');
+    expect(discover).toContain('resumeRows.map');
+    /** 只有一条且没传列表时才退回旧的单卡路径 */
     expect(discover).toContain('props.resume ?');
   });
 
@@ -256,8 +265,14 @@ describe('发现大厅与记录页接线', () => {
   });
 
   it('记录行有蓝色进度条与「已看 / 总长」', () => {
-    expect(lib).toContain('已看 {formatClock(h.currentTime)}');
-    expect(lib).toContain("background: 'var(--accent)'");
+    /** v3.4.0 走设计稿 `.hr-prog`：左边进度条 + 右边百分比 */
+    expect(lib).toContain('className="hr-prog"');
+    expect(lib).toContain('formatClock(h.currentTime)');
+    expect(lib).toContain('formatClock(h.duration)');
+    expect(lib).toContain('{pct.toFixed(1)}%');
+    /** 进度条填充色来自 `.prog i` 的 `--accent` */
+    const css = read('src/renderer/styles.css');
+    expect(css).toMatch(/\.prog i\s*\{[^}]*background:\s*var\(--accent\)/);
   });
 });
 

@@ -225,31 +225,94 @@ function readRuntimeLog(tailBytes = 200000) {
   ok('成品真实拉取豆瓣条目 >= 12', cards >= 12, `卡片数=${cards}（${waited}ms）`);
   note('discoverCards', { count: cards, waitedMs: waited });
 
+  /**
+   * ⚠ 必须区分「视口内」与「视口外」。
+   *
+   * 旧断言只看全局 `decoded / total >= 0.9`，但海报墙 24 张卡片高 2588px、
+   * 视口只有 860px —— 视口外 19 张本来就不该被要求立刻解出。
+   * v3.4.0 已去掉 `loading="lazy"`（海报是内存里的 data URI，懒加载没有收益），
+   * 但浏览器**仍可能**对未进入渲染树的 img 延迟解码，所以判据分两条：
+   *   1) 视口内的必须有图（这是用户真正看到的）；
+   *   2) 滚到底之后必须 100% 有图（证明没有任何一张是坏数据）。
+   */
   const readImages = () => cli.eval(`(() => {
     const cards = document.querySelectorAll('[data-role="poster-card"]');
     const imgs = Array.from(document.querySelectorAll('[data-role="poster-card"] img'));
-    let decoded = 0;
-    for (const im of imgs) if (im.complete && im.naturalWidth > 0) decoded++;
+    const vh = window.innerHeight, vw = window.innerWidth;
+    let decoded = 0, inView = 0, inViewOk = 0;
+    /** 失败清单（排障用：到底是哪几张、什么 URL、在不在视口） */
+    const failed = [];
+    for (const im of imgs) {
+      const r = im.getBoundingClientRect();
+      const vis = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      if (vis) inView++;
+      const done = im.complete && im.naturalWidth > 0;
+      if (done) { decoded++; if (vis) inViewOk++; }
+      else if (failed.length < 8) {
+        failed.push({
+          src: String(im.currentSrc || im.src || '').slice(0, 96),
+          w: im.naturalWidth, done: im.complete, vis, top: Math.round(r.top),
+        });
+      }
+    }
     const fallback = Array.from(cards).filter((c) => !c.querySelector('img')).length;
-    return { cards: cards.length, total: imgs.length, decoded, fallback };
+    return { cards: cards.length, total: imgs.length, decoded, fallback, failed, inView, inViewOk };
   })()`, true, 25000).catch(() => null);
+
+  /** 把发现页所有可滚动祖先滚到底，让视口外的图全部进入渲染 */
+  const scrollToEnd = () => cli.eval(`(() => {
+    const sc = document.scrollingElement || document.documentElement;
+    sc.scrollTop = sc.scrollHeight;
+    const card = document.querySelector('[data-role="poster-card"]');
+    let p = card ? card.parentElement : null;
+    while (p) {
+      if (p.scrollHeight > p.clientHeight + 8) p.scrollTop = p.scrollHeight;
+      p = p.parentElement;
+    }
+    return true;
+  })()`, true, 12000).catch(() => null);
 
   let imgStat = null;
   let imgWait = 0;
-  for (let i = 0; i < 35; i++) {
+  for (let i = 0; i < 20; i++) {
     imgStat = await readImages();
-    if (imgStat && imgStat.total >= 8 && imgStat.decoded / imgStat.total >= 0.9) break;
+    if (imgStat && imgStat.inView > 0 && imgStat.inViewOk === imgStat.inView) break;
     imgWait += 800;
     await sleep(800);
   }
-  note('discoverImages', imgStat);
-  note('discoverImagesWaitMs', imgWait);
-  if (imgStat && imgStat.total > 0) {
-    const ratio = imgStat.decoded / imgStat.total;
-    ok('成品海报解码成功率 >= 90%', ratio >= 0.9,
-      `${imgStat.decoded}/${imgStat.total} = ${(ratio * 100).toFixed(1)}%，降级封面=${imgStat.fallback}，等 ${imgWait}ms`);
+  note('discoverImagesViewport', imgStat);
+  if (imgStat && imgStat.failed && imgStat.failed.length) {
+    console.log('  [DIAG] 视口内未解码海报：' + JSON.stringify(imgStat.failed.filter((f) => f.vis)));
+  }
+  if (imgStat && imgStat.inView > 0) {
+    ok('成品海报：视口内全部解码', imgStat.inViewOk === imgStat.inView,
+      `${imgStat.inViewOk}/${imgStat.inView} 已解码（全网 ${imgStat.decoded}/${imgStat.total}），等 ${imgWait}ms`);
   } else {
-    ok('成品海报解码成功率 >= 90%', false, imgStat ? `没有任何 <img>（卡片=${imgStat.cards}）` : '(采样失败)');
+    ok('成品海报：视口内全部解码', false, imgStat ? `视口内没有 <img>（卡片=${imgStat.cards}）` : '(采样失败)');
+  }
+
+  /* 滚到底：证明视口外那批不是坏数据 */
+  await scrollToEnd();
+  let endStat = null;
+  let endWait = 0;
+  for (let i = 0; i < 20; i++) {
+    endStat = await readImages();
+    if (endStat && endStat.total > 0 && endStat.decoded === endStat.total) break;
+    endWait += 800;
+    await sleep(800);
+  }
+  note('discoverImagesScrollEnd', endStat && {
+    total: endStat.total, decoded: endStat.decoded, inView: endStat.inView, fallback: endStat.fallback,
+  });
+  if (endStat && endStat.failed && endStat.failed.length) {
+    console.log('  [DIAG] 滚到底仍失败：' + JSON.stringify(endStat.failed));
+  }
+  if (endStat && endStat.total > 0) {
+    const ratio = endStat.decoded / endStat.total;
+    ok('成品海报：滚到底 100% 解码（无坏数据）', ratio >= 0.999,
+      `${endStat.decoded}/${endStat.total} = ${(ratio * 100).toFixed(1)}%，降级封面=${endStat.fallback}，等 ${endWait}ms`);
+  } else {
+    ok('成品海报：滚到底 100% 解码（无坏数据）', false, endStat ? `没有任何 <img>（卡片=${endStat.cards}）` : '(采样失败)');
   }
 
   /* ============================================================
@@ -578,19 +641,36 @@ function readRuntimeLog(tailBytes = 200000) {
   if (geo && geo.client && geo.mpv) {
     const sc = geo.scaleFactor || 1;
     const c = geo.client; const m = geo.mpv;
-    ok('成品里 mpv 不压左侧导航栏', m.x >= c.x + Math.floor(72 * sc), `mpv.left=${m.x} >= ${c.x + Math.floor(72 * sc)}`);
+    /**
+     * ⚠ **侧栏宽度必须读渲染层量出的真实值**（v3.4.0）。
+     *
+     * 旧版写死 `72 DIP`，但 v3.4.0 的设计稿把侧栏改成 **240 DIP**（≤980px 折叠 76）。
+     * 继续用 72 算会凭空多出 `(240-72)×1.5 = 252px` 的"缺口"，
+     * 把一个正确的摆位判成回归（真机实测：舞台全宽 1932 / mpv 1680 / 缺口 252）。
+     *
+     * 判据取 `layer.videoDip.left` —— 那是渲染层 `ResizeObserver` 量出来、
+     * 经 `stage:setVideoRect` 上报表的**真实视频区左边界**（DIP），
+     * 侧栏怎么变都跟着走。
+     */
+    const layer = await cli.eval(
+      `window.star.invoke('stage:layoutSnapshot').then((s) => JSON.stringify(s))`, true, 15000,
+    ).then((s) => { try { return JSON.parse(s); } catch { return null; } }).catch(() => null);
+    const sidebarDip = layer && layer.videoDip && layer.videoDip.left > 0 ? layer.videoDip.left : 240;
+    note('sidebarDip', sidebarDip);
+    const sidebarPx = Math.round(sidebarDip * sc);
+    ok('成品里 mpv 不压左侧导航栏', m.x >= c.x + sidebarPx - 2,
+      `mpv.left=${m.x} >= ${c.x + sidebarPx}（侧栏 ${sidebarDip} DIP）`);
     ok('成品里 mpv 不压底部控制栏',
       m.y + m.height <= c.y + c.height - Math.floor(56 * sc) + 2,
       `mpv.bottom=${m.y + m.height} <= ${c.y + c.height - Math.floor(56 * sc)}`);
     /**
-     * **成品里的 420px 黑边回归门禁**（v3.2.0）。
-     * 单集本地播放没有选集栏 → mpv 必须占满 `客户区 - 72 导航`。
-     * 旧缺陷是 `mpv.w = 全宽 - 280×sc`。
+     * **舞台全宽回归门禁**（v3.2.0 的 420px 黑边 → v3.4.0 按真实侧栏算）。
+     * 单集本地播放没有选集栏 → mpv 必须占满 `客户区 - 侧栏`。
      */
-    const fullW = c.width - Math.floor(72 * sc);
-    ok('成品里单集播放 mpv 占满舞台全宽（无 280px 黑边）',
+    const fullW = c.width - sidebarPx;
+    ok('成品里单集播放 mpv 占满舞台全宽（无黑边）',
       Math.abs(fullW - m.width) <= 24,
-      `舞台全宽=${fullW} mpv.w=${m.width} 缺口=${fullW - m.width}px（旧缺陷 420px）`);
+      `舞台全宽=${fullW} mpv.w=${m.width} 缺口=${fullW - m.width}px（侧栏 ${sidebarDip} DIP × ${sc}）`);
   } else {
     ok('成品里拿得到主窗客户区与 mpv 矩形', false, geo ? `client=${!!geo.client} mpv=${!!geo.mpv}` : '(无)');
   }

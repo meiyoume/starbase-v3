@@ -143,253 +143,236 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
   const capMb = cfg ? Math.round(cfg.maxBytes / MB) : 0;
 
   return (
-    <div className="mx-auto max-w-3xl overflow-y-auto p-6">
+    <div className="app-scroll h-full overflow-y-auto">
+      <div className="set-page">
 
       {/* ---------------- 外观主题（设计稿：两张可点的主题预览卡） ---------------- */}
-      <section className="mb-6">
-        <h2 className="mb-2.5 px-1 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-mute)' }}>
-          外观主题
-        </h2>
-        <div className="card grid grid-cols-2 gap-3.5 p-4" style={{ background: 'var(--bg)' }}>
+      <div className="set-title">外观主题</div>
+      <div className="set-card">
+        <div className="theme-opts">
           <button
-            className="rounded-xl border p-3.5 text-left transition-all"
-            style={{
-              borderColor: props.theme === 'light' ? 'var(--accent)' : 'var(--line)',
-              boxShadow: props.theme === 'light' ? '0 0 0 2px var(--accent-soft)' : 'none',
-              background: props.theme === 'light' ? 'color-mix(in srgb, var(--accent-soft) 40%, transparent)' : 'transparent',
-            }}
+            type="button"
+            className="topt"
+            data-role="theme-light"
+            data-on={props.theme === 'light'}
             onClick={() => props.onTheme('light')}
           >
-            {/* 浅色缩略图 */}
-            <div className="mb-2.5 flex h-14 gap-2 rounded-lg border p-2"
-              style={{ background: '#f8fafc', borderColor: '#e2e8f0' }}>
-              <div className="w-4 rounded border" style={{ background: '#fff', borderColor: '#e2e8f0' }} />
-              <div className="flex flex-1 items-center justify-center rounded border"
-                style={{ background: '#fff', borderColor: '#e2e8f0' }}>
-                <div className="h-2 w-8 rounded-full" style={{ background: '#2563eb' }} />
+            <div className="pv">
+              <div className="s" style={{ background: '#fafbfc', borderRight: '1px solid #eceef2' }}>
+                <i style={{ height: 8, background: '#e1e4ea' }} />
+                <i style={{ height: 6, background: '#eef2ff' }} />
+                <i style={{ height: 6, background: '#eceef2' }} />
+                <i style={{ height: 6, background: '#eceef2' }} />
+              </div>
+              <div className="m" style={{ background: '#ffffff' }}>
+                <i style={{ height: 26, background: '#f5f6f8' }} />
+                <i style={{ height: 26, background: '#f5f6f8' }} />
+                <i style={{ height: 26, background: '#f5f6f8' }} />
+                <i style={{ height: 26, background: '#f5f6f8' }} />
               </div>
             </div>
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>白天白色（默认）</div>
-            <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>通透清爽，适合日常明亮环境</div>
+            <b>白天白色</b>
+            <span>通透清爽 · 默认</span>
           </button>
 
           <button
-            className="rounded-xl border p-3.5 text-left transition-all"
-            style={{
-              borderColor: props.theme === 'dark' ? 'var(--accent)' : 'var(--line)',
-              boxShadow: props.theme === 'dark' ? '0 0 0 2px var(--accent-soft)' : 'none',
-              background: props.theme === 'dark' ? 'color-mix(in srgb, var(--accent-soft) 40%, transparent)' : 'transparent',
-            }}
+            type="button"
+            className="topt"
+            data-role="theme-dark"
+            data-on={props.theme === 'dark'}
             onClick={() => props.onTheme('dark')}
           >
-            {/* 深色缩略图 */}
-            <div className="mb-2.5 flex h-14 gap-2 rounded-lg border p-2"
-              style={{ background: '#0b0d12', borderColor: 'rgba(255,255,255,.1)' }}>
-              <div className="w-4 rounded border" style={{ background: '#11151e', borderColor: 'rgba(255,255,255,.1)' }} />
-              <div className="flex flex-1 items-center justify-center rounded border"
-                style={{ background: '#181d29', borderColor: 'rgba(255,255,255,.1)' }}>
-                <div className="h-2 w-8 rounded-full" style={{ background: '#3b82f6' }} />
+            <div className="pv">
+              <div className="s" style={{ background: '#0e0f12', borderRight: '1px solid #23262d' }}>
+                <i style={{ height: 8, background: '#2e323a' }} />
+                <i style={{ height: 6, background: 'rgba(91,132,255,.25)' }} />
+                <i style={{ height: 6, background: '#23262d' }} />
+                <i style={{ height: 6, background: '#23262d' }} />
+              </div>
+              <div className="m" style={{ background: '#121317' }}>
+                <i style={{ height: 26, background: '#1b1d23' }} />
+                <i style={{ height: 26, background: '#1b1d23' }} />
+                <i style={{ height: 26, background: '#1b1d23' }} />
+                <i style={{ height: 26, background: '#1b1d23' }} />
               </div>
             </div>
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>影院暗黑</div>
-            <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>深邃沉浸，适合夜间专注观影</div>
+            <b>影院暗黑</b>
+            <span>深邃沉浸 · 夜间</span>
           </button>
         </div>
-      </section>
+      </div>
 
       {/*
         **本地视频入口**（从顶栏移下来的）。
         顶栏要保持纯粹 —— 日常路径是拖放文件进窗口，需要主动选时才来这里。
       */}
       {props.onOpenLocal ? (
-        <section className="mb-6">
-          <h2 className="mb-2.5 px-1 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-mute)' }}>
-            本地播放
-          </h2>
-          <div className="card flex items-center justify-between gap-4 p-4" style={{ background: 'var(--bg)' }}>
-            <div>
-              <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>本地视频播放</div>
-              <div className="mt-0.5 text-[12px]" style={{ color: 'var(--ink-soft)' }}>也支持直接将视频文件拖入窗口</div>
+        <>
+          <div className="set-title">本地播放</div>
+          <div className="set-card">
+            <div className="set-row">
+              <div className="lbl">
+                <b>本地视频播放</b>
+                <span>也支持直接将视频文件拖入窗口</span>
+              </div>
+              <button className="btn" onClick={() => props.onOpenLocal?.()}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2ZM14 2v6h6M10 11.5l4.5 2.5-4.5 2.5v-5Z" />
+                </svg>
+                选择视频文件…
+              </button>
             </div>
-            <button
-              className="btn h-8 shrink-0 px-3 text-[12px]"
-              onClick={() => props.onOpenLocal?.()}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.2l1.8 2.2h8A2.5 2.5 0 0 1 21 9.7v7.3a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17z" />
-              </svg>
-              <span>选择视频文件…</span>
-            </button>
           </div>
-        </section>
+        </>
       ) : null}
 
       {/* ---------------- 启动默认首页 ---------------- */}
-      <section className="mb-6">
-        <h2 className="mb-2.5 px-1 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-mute)' }}>
-          启动默认首页
-        </h2>
-        <div className="card grid grid-cols-3 gap-2.5 p-3" style={{ background: 'var(--bg)' }}>
-          {HOME_OPTIONS.map((o) => {
-            const active = props.home === o.key;
-            return (
+      <div className="set-title">启动默认首页</div>
+      <div className="set-card">
+        <div className="set-row" style={{ gap: 10, flexWrap: 'wrap' }}>
+          <div className="lbl">
+            <b>打开软件后先看哪一页</b>
+            <span>下次启动时直接进这一页；播放中不会被自动跳走</span>
+          </div>
+          <div className="seg">
+            {HOME_OPTIONS.map((o) => (
               <button
                 key={o.key}
+                type="button"
                 data-role="home-option"
                 data-home={o.key}
-                data-active={active}
-                className="rounded-xl border p-3 text-left transition-all"
-                style={{
-                  borderColor: active ? 'var(--accent)' : 'var(--line)',
-                  boxShadow: active ? '0 0 0 2px var(--accent-soft)' : 'none',
-                  background: active ? 'color-mix(in srgb, var(--accent-soft) 40%, transparent)' : 'transparent',
-                }}
+                data-on={props.home === o.key}
+                title={o.hint}
                 onClick={() => props.onHome(o.key)}
-              >
-                <div className="text-[13px] font-semibold" style={{ color: active ? 'var(--accent)' : 'var(--ink)' }}>
-                  {o.label}
-                </div>
-                <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>{o.hint}</div>
-              </button>
-            );
-          })}
-        </div>
-        <div className="mt-1.5 px-1 text-[11px]" style={{ color: 'var(--ink-mute)' }}>
-          下次启动时直接进这一页；播放中不会被自动跳走
-        </div>
-      </section>
-
-      {/* ---------------- 夸克播放缓存（设计稿：分组行卡片） ---------------- */}
-      <section className="mb-6">
-        <h2 className="mb-2.5 flex items-center gap-2 px-1 text-[12px] font-semibold uppercase tracking-wider"
-          style={{ color: 'var(--ink-mute)' }}>
-          <span>夸克滚动缓存与清理</span>
-          {autoSaved ? <span className="text-[11px] normal-case" style={{ color: 'var(--accent)' }}>{autoSaved}</span> : null}
-        </h2>
-        <div className="card divide-y overflow-hidden" style={{ background: 'var(--bg)', borderColor: 'var(--line)' }}>
-
-          {/* 缓存目录 */}
-          <div className="flex items-center justify-between gap-4 p-4" style={{ borderColor: 'var(--line)' }}>
-            <div className="min-w-0">
-              <div className="text-[13px] font-medium" style={{ color: 'var(--ink)' }}>本地缓存目录</div>
-              <div className="mt-0.5 truncate font-mono text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-                {cfg?.dir ?? '读取中…'}
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <input
-                className="input h-8 w-52 font-mono text-[11.5px]"
-                value={dirDraft}
-                onChange={(e) => setDirDraft(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') void applyDir(); }}
-                placeholder="D:\星幕缓存"
-              />
-              <button className="btn h-8 px-3 text-[12px]" disabled={!!busy || dirDraft.trim() === (cfg?.dir ?? '')}
-                onClick={() => void applyDir()}>
-                更改目录
-              </button>
-            </div>
+              >{o.label}</button>
+            ))}
           </div>
+        </div>
+      </div>
 
-          {/* 上限 */}
-          <div className="p-4" style={{ borderColor: 'var(--line)' }}>
-            <div className="mb-2 flex items-center justify-between">
-              <div className="text-[13px] font-medium" style={{ color: 'var(--ink)' }}>滚动缓存上限</div>
-              <span className="text-[13px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
-                {capMb ? (capMb >= 1024 ? `${(capMb / 1024).toFixed(1)} GB` : `${capMb} MB`) : '—'}
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {CAP_STEPS.map((mb) => {
-                const active = capMb === mb;
-                return (
-                  <button
-                    key={mb}
-                    className={active ? 'btn btn-primary h-7 px-2.5 text-[11.5px]' : 'btn h-7 px-2.5 text-[11.5px]'}
-                    disabled={!!busy}
-                    onClick={() => void applyCfg({ maxBytes: mb * MB })}
-                  >
-                    {mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-1.5 text-[11px]" style={{ color: 'var(--ink-mute)' }}>
-              默认 1.5 GB；首尾各 8MB 索引永远保留，只淘汰播放位置之前的旧块
-            </div>
+      {/* ---------------- 夸克滚动缓存与清理 ---------------- */}
+      <div className="set-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        夸克滚动缓存与清理
+        {autoSaved ? <span style={{ fontSize: 11.5, color: 'var(--accent)', fontWeight: 500 }}>{autoSaved}</span> : null}
+      </div>
+      <div className="set-card">
+        {/* 缓存目录 */}
+        <div className="set-row">
+          <div className="lbl">
+            <b>本地缓存目录</b>
+            <span className="mono" style={{ wordBreak: 'break-all' }}>{cfg?.dir ?? '读取中…'}</span>
           </div>
-
-          {/* 云端自动清理开关 */}
-          <div className="flex items-center justify-between gap-4 p-4" style={{ borderColor: 'var(--line)' }}>
-            <div className="min-w-0">
-              <div className="text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-                退播 60 秒自动清理云端 /星幕缓存/
-              </div>
-              <div className="mt-0.5 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-                仅清理本软件转存的白名单临时文件，绝不碰你网盘里原有的文件
-              </div>
-            </div>
-            <button
-              className="relative h-6 w-11 shrink-0 rounded-full p-0.5 transition-colors"
-              style={{ background: cfg?.autoCleanCloud ? 'var(--accent)' : 'var(--line-strong)' }}
-              disabled={!cfg || !!busy}
-              aria-label="自动清理云端缓存"
-              onClick={() => void applyCfg({ autoCleanCloud: !(cfg?.autoCleanCloud ?? true) })}
-            >
-              <span
-                className="block h-5 w-5 rounded-full bg-white shadow transition-transform"
-                style={{ transform: cfg?.autoCleanCloud ? 'translateX(20px)' : 'translateX(0)' }}
-              />
+          <div style={{ display: 'flex', gap: 8, flex: 'none', alignItems: 'center' }}>
+            <input
+              className="input"
+              style={{ width: 230 }}
+              value={dirDraft}
+              onChange={(e) => setDirDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void applyDir(); }}
+              placeholder="D:\星幕缓存"
+            />
+            <button className="btn" disabled={!!busy || dirDraft.trim() === (cfg?.dir ?? '')}
+              onClick={() => void applyDir()}>
+              更改目录
             </button>
           </div>
+        </div>
 
-          {/* 占用 + 清理 */}
-          <div className="flex flex-wrap items-center gap-2 p-4" style={{ borderColor: 'var(--line)' }}>
-            <div className="min-w-0 text-[12px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
+        {/* 上限 */}
+        <div className="set-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div className="lbl">
+              <b>滚动缓存上限</b>
+              <span>默认 1.5 GB；首尾各 8MB 索引永远保留，只淘汰播放位置之前的旧块</span>
+            </div>
+            <span style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', whiteSpace: 'nowrap' }}>
+              {capMb ? (capMb >= 1024 ? `${(capMb / 1024).toFixed(1)} GB` : `${capMb} MB`) : '—'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {CAP_STEPS.map((mb) => {
+              const active = capMb === mb;
+              return (
+                <button
+                  key={mb}
+                  className={active ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
+                  disabled={!!busy}
+                  onClick={() => void applyCfg({ maxBytes: mb * MB })}
+                >
+                  {mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 云端自动清理开关 */}
+        <div className="set-row">
+          <div className="lbl">
+            <b>退播 60 秒自动清理云端 /星幕缓存/</b>
+            <span>仅清理本软件转存的白名单临时文件，绝不碰你网盘里原有的文件</span>
+          </div>
+          <button
+            type="button"
+            className="toggle"
+            data-on={!!cfg?.autoCleanCloud}
+            disabled={!cfg || !!busy}
+            aria-label="自动清理云端缓存"
+            onClick={() => void applyCfg({ autoCleanCloud: !(cfg?.autoCleanCloud ?? true) })}
+          />
+        </div>
+
+        {/* 占用 + 清理 */}
+        <div className="set-row">
+          <div className="cache-stat">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 12H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+            </svg>
+            <span>
               当前占用 {stats ? fmtBytes(stats.totalBytes) : '—'}
               {stats ? ` / ${fmtBytes(stats.maxBytes)}` : ''}
               {stats && stats.chunks > 0 ? ` · ${stats.chunks} 块（锁定 ${stats.pinnedChunks}）` : ''}
               {stats && stats.inflight > 0 ? ` · 上游连接 ${stats.inflight}` : ''}
-            </div>
-            <div className="flex-1" />
-            <button className="btn h-8 px-3 text-[12px]" disabled={!!busy} onClick={() => void cleanLocalNow()}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M4 7h16M9.5 7V5h5v2M6.5 7l1 12h9l1-12" />
-              </svg>
-              立即清理本地缓存
-            </button>
-            <button className="btn h-8 px-3 text-[12px]" disabled={!!busy} onClick={() => void cleanCloudNow()}>
-              立即清理云端
-            </button>
+            </span>
           </div>
-          {busy ? <div className="px-4 pb-3 text-[12px]" style={{ color: 'var(--ink-soft)' }}>{busy}</div> : null}
+          <div style={{ flex: 1 }} />
+          <button className="btn btn-sm" disabled={!!busy} onClick={() => void cleanLocalNow()}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+            </svg>
+            立即清理本地
+          </button>
+          <button className="btn btn-sm" disabled={!!busy} onClick={() => void cleanCloudNow()}>
+            立即清理云端
+          </button>
         </div>
-      </section>
+        {busy ? <div className="set-row" style={{ fontSize: 12, color: 'var(--text-3)' }}>{busy}</div> : null}
+      </div>
 
       {/* ---------------- 关于 ---------------- */}
-      <section>
-        <h2 className="mb-2.5 px-1 text-[12px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-mute)' }}>
-          关于
-        </h2>
-        <div className="card flex items-center justify-between gap-4 p-4" style={{ background: 'var(--bg)' }}>
-          <div>
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>关于星幕影院 V3</div>
-            <div className="mt-0.5 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              v{info?.version ?? '—'} · Electron {info?.electron ?? '—'} + mpv + Win32 FFI
-            </div>
-            <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ink-mute)' }}>
-              {info?.platform ?? '—'} · 播放内核 {mpvOk === null ? '检测中…' : mpvOk ? 'mpv 就绪' : 'mpv 未找到'}
-            </div>
+      <div className="set-title">关于</div>
+      <div className="set-card">
+        <div className="about">
+          <div className="logo" style={{ width: 56, height: 56, borderRadius: 16 }}>
+            <svg viewBox="0 0 24 24" style={{ width: 28, height: 28 }}>
+              <path d="M12 1.5c.9 6 4.5 9.6 10.5 10.5-6 .9-9.6 4.5-10.5 10.5C11.1 16.5 7.5 12.9 1.5 12 7.5 11.1 11.1 7.5 12 1.5Z" />
+            </svg>
           </div>
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" className="shrink-0"
-            style={{ color: 'var(--ok)' }} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 3l7.5 3v6c0 4.4-3.1 7.9-7.5 9-4.4-1.1-7.5-4.6-7.5-9V6z" />
-            <path d="M8.8 12l2.2 2.2 4.2-4.4" />
-          </svg>
+          <div style={{ flex: 1 }}>
+            <h4 style={{ fontSize: 17, fontWeight: 700, margin: 0, color: 'var(--text)' }}>星幕影院 V3</h4>
+            <p style={{ fontSize: 12.5, color: 'var(--text-3)', margin: '2px 0 0', display: 'flex', alignItems: 'center', gap: 8 }}>
+              v{info?.version ?? '—'} · Electron {info?.electron ?? '—'} + mpv + Win32 FFI
+            </p>
+            <p style={{ fontSize: 12, color: 'var(--text-3)', margin: '4px 0 0', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="ok-dot" style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--ok)', display: 'inline-block' }} />
+              {info?.platform ?? '—'} · 播放内核 {mpvOk === null ? '检测中…' : mpvOk ? 'mpv 就绪' : 'mpv 未找到'}
+            </p>
+          </div>
         </div>
-      </section>
+      </div>
+      </div>
     </div>
   );
 }

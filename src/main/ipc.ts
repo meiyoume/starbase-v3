@@ -187,6 +187,19 @@ export function registerIpc(ctx: IpcContext): void {
    */
   handle('stage:setRailOpen', (open: boolean) => { stage.setRailOpen(!!open); });
 
+  /**
+   * **侧栏实时宽度上报**（v3.4.0）。
+   *
+   * 240px 常规 / 76px 折叠。渲染层用 ResizeObserver 盯着侧栏元素，
+   * 一变就报。主进程的 `safeVideoDip()` / `clampEmbedRect` 都读这个值，
+   * 保证"视频区左边 = 侧栏右边"在任何折叠态下都成立。
+   */
+  handle('stage:setSidebarWidth', (w: number) => {
+    stage.setSidebarDip(Number(w));
+    /** 宽度变了舞台矩形也变了，立刻对账一次（不等下一次 resize） */
+    try { stage.syncMpvBounds('sidebar-width-changed'); } catch { /* */ }
+  });
+
   /** 布局诊断（DIP）：内容区 / 频道栏 / 全屏 / 是否已有可信量测 */
   handle('stage:layoutSnapshot', () => stage.layoutSnapshot());
 
@@ -598,8 +611,32 @@ export function registerIpc(ctx: IpcContext): void {
     const pos = mpv.getState().positionSec;
     const r = quark.setQuality(id);
     if (!r.ok) return r;
-    const loaded = await stage.play({ url: r.data.streamUrl, ...(pos > 0.5 ? { startSec: pos } : {}) });
+    /**
+     * ⚠ **`awaitSeek: true`**：换档后紧接着 `relayoutActive()` 与补帧重算，
+     * 必须等 seek 真正落位；否则后台 seek 还没跑完，量到的仍是 `time-pos=0`，
+     * 真机表现为"换档回到片头"（417.3s → 0.7s）。这条路径窗口早已存在，
+     * 等一下不影响防闪跳。
+     */
+    const loaded = await stage.play({
+      url: r.data.streamUrl,
+      ...(pos > 0.5 ? { startSec: pos, awaitSeek: true } : {}),
+    });
     if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
+    /**
+     * **落位兜底**（v3.4.0 真机）：`awaitSeek` 只保证"尽力 seek 过"，
+     * 返回 false 时播头仍在 0。转码档在慢 CDN 上偶发 seek 被 demuxer 丢弃
+     * （真机：换档 423.7s → 1.0s）。这里**再核一次真实位置**，
+     * 差得远就补一发 seek —— 用户换画质时绝不该被退回片头。
+     */
+    if (pos > 0.5) {
+      try {
+        const st = Number(mpv.getState().positionSec);
+        if (Number.isFinite(st) && Math.abs(st - pos) > 5) {
+          rlog('quark', `换档后位置落在 ${st.toFixed(1)}s（目标 ${pos.toFixed(1)}s），补一次 seek`);
+          await mpv.seek(pos);
+        }
+      } catch { /* 补 seek 失败就按现状继续播 */ }
+    }
     await stage.relayoutActive();
     /** 换档后片源帧率/分辨率可能都变了，重算补帧目标刷新率 */
     await applySmoothMotionTarget();

@@ -90,7 +90,8 @@ export function LivePage(props: LivePageProps): JSX.Element {
   /**
    * **频道栏开/关如实上报主进程**。
    *
-   * 内嵌视图的右边界取决于这一位：展开时不许越过 `rail-w`（270），
+   * 内嵌视图的右边界取决于这一位：展开时不许越过 `rail-w`（340），
+   * 折叠后舞台才允许占满右半边（`StageCoordinator` 里同一口径）。
    * 折叠后才可以占满整个宽度。少了这次上报，主进程只能假设"一直展开"，
    * 于是折叠后画面右侧空一条；或者假设"一直折叠"，于是展开后视图压住频道栏。
    */
@@ -449,9 +450,9 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
   /* ---------------- 渲染 ---------------- */
   return (
-    <div className="flex h-full min-h-0">
-      {/* ================= 左：舞台 + 控制条（零内边距，接管整个主区） ================= */}
-      <div className="stage-pad flex min-w-0 flex-1 flex-col">
+    <div className="live">
+      {/* ================= 左：舞台 + 控制条 ================= */}
+      <div className="stage-pad live-main">
         {/* 舞台：mpv / 央视内嵌视图会精确盖住这块 */}
         <div className="stage-frame relative min-h-0 flex-1">
           {/*
@@ -564,14 +565,11 @@ export function LivePage(props: LivePageProps): JSX.Element {
           ) : null}
         </div>
 
-        {/* 底部控制条（56px）：一体化舒展条，文字与图标提对比度 */}
+        {/* 底部控制条（56px）：圆角一体化条，文字与图标提对比度 */}
         <div
-          className="app-chrome flex shrink-0 items-center gap-2 px-4"
-          style={{
-            height: 'var(--bottombar-h)',
-            background: 'var(--surface)',
-            borderTop: '1px solid var(--line)',
-          }}
+          className="app-chrome lctl shrink-0"
+          data-role="live-control-bar"
+          style={{ height: 'var(--bottombar-h)' }}
         >
           {/* 左组：播放/暂停 + 上下台 */}
           <button className="btn btn-ghost h-9 w-9 px-0" title={props.playback?.paused ? '播放' : '暂停'}
@@ -759,16 +757,27 @@ export function LivePage(props: LivePageProps): JSX.Element {
         </div>
       </div>
 
-      {/* ================= 右：频道面板 280px（无外框） ================= */}
+      {/* ================= 右：频道面板 340px（圆角卡） ================= */}
       {railOpen ? (
         <aside
-          className="flex shrink-0 flex-col"
-          style={{
-            width: 'var(--rail-w)',
-            background: 'var(--surface)',
-            borderLeft: '1px solid var(--line)',
-          }}
+          className="chs"
+          data-role="live-channel-rail"
+          style={{ width: 'var(--rail-w)' }}
         >
+          {/* 央视登录横幅（未登录才显示 —— 设计稿的琥珀色提示条） */}
+          {active?.kind === 'cctv' && !active.loggedIn ? (
+            <div style={{ padding: '12px 12px 0' }}>
+              <div className="cctv-banner">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 3c.6 4.2 3 6.6 7.2 7.2-4.2.6-6.6 3-7.2 7.2-.6-4.2-3-6.6-7.2-7.2C9 9.6 11.4 7.2 12 3Z" />
+                </svg>
+                <span>登录央视可解锁 <b>1080P / 蓝光</b>，凭证仅保存在本机</span>
+                <button className="btn btn-sm" onClick={() => void doLogin()}>登录</button>
+              </div>
+            </div>
+          ) : null}
+
           {/* 源选择下拉 + 加号（设计稿：h-8 圆角描边白底） */}
           <div className="flex items-center gap-2 px-3 pb-2 pt-3">
             <div className="relative min-w-0 flex-1">
@@ -895,7 +904,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
           </div>
 
           {/* 频道行（设计稿：h-10 / 圆角 8px / 在播浅蓝底 + 左侧 3px + 声波） */}
-          <div className="min-h-0 flex-1 overflow-auto px-2 pb-3 pt-1">
+          <div className="chs-list">
             {filtered.length === 0 ? (
               <div className="muted grid h-24 place-items-center text-[12px]">没有匹配的频道</div>
             ) : filtered.map((c, i) => {

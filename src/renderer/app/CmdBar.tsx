@@ -1,0 +1,314 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { JSX } from 'react';
+import type { DiscoverItem } from '../../shared/discover';
+import { bridge } from './bridge';
+
+/* ============================================================
+   图标
+   ============================================================ */
+const S = {
+  width: 17,
+  height: 17,
+  viewBox: '0 0 24 24',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.8,
+  strokeLinecap: 'round' as const,
+  strokeLinejoin: 'round' as const,
+};
+
+function IcSearch(): JSX.Element {
+  return (
+    <svg {...S}>
+      <circle cx="11" cy="11" r="7.5" />
+      <path d="m20.5 20.5-4.2-4.2" />
+    </svg>
+  );
+}
+function IcLink(): JSX.Element {
+  return (
+    <svg {...S}>
+      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+    </svg>
+  );
+}
+function IcX(): JSX.Element {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="2.2" strokeLinecap="round">
+      <path d="M18 6 6 18M6 6l12 12" />
+    </svg>
+  );
+}
+function IcPlay(): JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5Z" />
+    </svg>
+  );
+}
+function IcStar(): JSX.Element {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="#f5a524">
+      <path d="M12 2.5l2.94 5.96 6.56.95-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.95z" />
+    </svg>
+  );
+}
+function IcSparkle(): JSX.Element {
+  return (
+    <svg {...S}>
+      <path d="M12 3c.6 4.2 3 6.6 7.2 7.2-4.2.6-6.6 3-7.2 7.2-.6-4.2-3-6.6-7.2-7.2C9 9.6 11.4 7.2 12 3Z" />
+    </svg>
+  );
+}
+
+export interface CmdBarProps {
+  readonly value: string;
+  readonly onChange: (v: string) => void;
+  /** 回车（链接直接开播 / 关键词去发现页搜） */
+  readonly onSubmit: (text: string) => void;
+  /** 点豆瓣结果 → 去发现页看详情 */
+  readonly onSearch: (query: string) => void;
+  /** 点「一键直搜夸克片源」 */
+  readonly onPanDirect: (query: string) => void;
+  readonly inputRef?: { current: HTMLInputElement | null };
+}
+
+/** 最近搜索（localStorage，最多 6 条） */
+const RECENT_KEY = 'starbase.recentSearch';
+function readRecent(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_KEY);
+    const arr = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 6) : [];
+  } catch { return []; }
+}
+function pushRecent(q: string): void {
+  const v = q.trim();
+  if (!v || /^https?:\/\//i.test(v)) return;
+  try {
+    const next = [v, ...readRecent().filter((x) => x !== v)].slice(0, 6);
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch { /* 隐私模式写不进就算了 */ }
+}
+
+const QUARK_SHARE_RE = /pan\.quark\.cn\/s\//;
+
+/**
+ * **顶栏命令搜索栏**（v3.4.0）。
+ *
+ * 三种输入：
+ *  ① 夸克分享链接（或任意 http 链接）→ 回车直接开播，并弹出「检测到分享链接」卡；
+ *  ② 关键词 → 防抖 380ms 打豆瓣搜索，浮层里给「豆瓣结果 / 一键直搜夸克片源」；
+ *  ③ 空输入聚焦 → 最近搜索标签 + 快速操作。
+ *
+ * 快捷键：`Ctrl+K` 聚焦（App 里注册）、`Esc` 清空并失焦。
+ */
+export function CmdBar(props: CmdBarProps): JSX.Element {
+  const localRef = useRef<HTMLInputElement | null>(null);
+  const ref = props.inputRef ?? localRef;
+  const [focus, setFocus] = useState(false);
+  const [hits, setHits] = useState<readonly DiscoverItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [hl, setHl] = useState(0);
+  const [recent, setRecent] = useState<string[]>(() => readRecent());
+  const timer = useRef<number | null>(null);
+
+  const q = props.value.trim();
+  const isLink = /^https?:\/\//i.test(q);
+  const quarkLink = QUARK_SHARE_RE.test(q);
+
+  /** 关键词 → 豆瓣联想（防抖 + 结果上限 5） */
+  useEffect(() => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    if (!q || isLink || q.length < 1) { setHits([]); setLoading(false); return undefined; }
+    setLoading(true);
+    timer.current = window.setTimeout(() => {
+      bridge().invoke('discover:search', q)
+        .then((r) => { setHits(r.ok ? r.data.slice(0, 5) : []); })
+        .catch(() => setHits([]))
+        .finally(() => setLoading(false));
+    }, 380);
+    return () => { if (timer.current !== null) window.clearTimeout(timer.current); };
+  }, [q, isLink]);
+
+  const submit = useCallback((text: string) => {
+    const v = text.trim();
+    if (!v) return;
+    pushRecent(v);
+    setRecent(readRecent());
+    props.onChange(v);
+    props.onSubmit(v);
+    setFocus(false);
+    ref.current?.blur();
+  }, [props, ref]);
+
+  const pickRecent = useCallback((v: string) => {
+    props.onChange(v);
+    submit(v);
+  }, [props, submit]);
+
+  const showPop = focus && (isLink || q.length > 0 || true);
+
+  const rows = useMemo(() => hits, [hits]);
+
+  return (
+    <div className="cmd app-no-drag" data-focus={focus} data-role="cmd-bar">
+      <div className="cmd-box">
+        {isLink ? <IcLink /> : <IcSearch />}
+        <input
+          ref={ref}
+          data-role="command-bar"
+          placeholder="粘贴夸克分享链接回车开播，或搜索影片…"
+          value={props.value}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(e) => { props.onChange(e.target.value); setHl(0); }}
+          onFocus={() => setFocus(true)}
+          onBlur={() => { window.setTimeout(() => setFocus(false), 140); }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              if (rows.length > 0 && hl >= 0 && !isLink) {
+                const hit = rows[hl];
+                if (hit) { props.onSearch(hit.title); setFocus(false); return; }
+              }
+              submit(props.value);
+              return;
+            }
+            if (e.key === 'Escape') { props.onChange(''); setFocus(false); e.currentTarget.blur(); return; }
+            if (e.key === 'ArrowDown' && rows.length) {
+              e.preventDefault(); setHl((i) => Math.min(rows.length - 1, i + 1));
+            }
+            if (e.key === 'ArrowUp' && rows.length) {
+              e.preventDefault(); setHl((i) => Math.max(0, i - 1));
+            }
+          }}
+          onPaste={(e) => {
+            const t = e.clipboardData.getData('text');
+            if (QUARK_SHARE_RE.test(t)) {
+              e.preventDefault();
+              props.onChange(t);
+              /** 粘贴即开播：用户粘链接的意图就是播放，不需要再按一次回车 */
+              window.setTimeout(() => submit(t), 0);
+            }
+          }}
+        />
+        {props.value ? (
+          <button
+            type="button"
+            className="icon-btn sm"
+            style={{ width: 24, height: 24, color: 'var(--text-3)' }}
+            title="清空"
+            onClick={() => { props.onChange(''); ref.current?.focus(); }}
+          >
+            <IcX />
+          </button>
+        ) : (
+          <span className="kbd">Ctrl K</span>
+        )}
+      </div>
+
+      <div className="cmd-pop" data-role="cmd-pop">
+        {/* ① 检测到夸克分享链接 */}
+        {quarkLink ? (
+          <button type="button" className="link-card" data-role="link-detected" onClick={() => submit(props.value)}>
+            <span className="pi-ic" style={{ width: 34, height: 34, borderRadius: 10, display: 'grid', placeItems: 'center' }}>
+              <IcPlay />
+            </span>
+            <span style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
+              <span className="pi-t" style={{ display: 'block' }}>检测到夸克分享链接</span>
+              <span className="pi-s" style={{ display: 'block' }}>回车立即播放 · 多集自动列出选集</span>
+            </span>
+            <span className="go"><IcPlay /></span>
+          </button>
+        ) : null}
+
+        {/* ② 空输入：最近搜索 + 快速操作 */}
+        {!q && !isLink ? (
+          <>
+            {recent.length > 0 ? (
+              <>
+                <div className="pop-label">最近搜索</div>
+                <div className="chips">
+                  {recent.map((r) => (
+                    <button key={r} type="button" className="chip" data-role="recent-chip" onClick={() => pickRecent(r)}>
+                      {r}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : null}
+            <div className="pop-label">快速操作</div>
+            <button type="button" className="pop-item" onClick={() => { props.onSearch(''); setFocus(false); }}>
+              <span className="pi-ic"><IcSparkle /></span>
+              <span style={{ minWidth: 0 }}>
+                <span className="pi-t" style={{ display: 'block' }}>打开发现大厅</span>
+                <span className="pi-s" style={{ display: 'block' }}>豆瓣热门 · 海报墙</span>
+              </span>
+            </button>
+            <button type="button" className="pop-item" onClick={() => submit('打开网盘')}>
+              <span className="pi-ic"><IcLink /></span>
+              <span style={{ minWidth: 0 }}>
+                <span className="pi-t" style={{ display: 'block' }}>粘贴夸克分享链接</span>
+                <span className="pi-s" style={{ display: 'block' }}>直接粘到上面这行即可开播</span>
+              </span>
+            </button>
+          </>
+        ) : null}
+
+        {/* ③ 关键词：豆瓣结果 + 一键直搜 */}
+        {q && !isLink ? (
+          <>
+            {loading ? <div className="pop-label">正在豆瓣搜索…</div> : null}
+            {rows.length > 0 ? (
+              <>
+                <div className="pop-label">豆瓣结果</div>
+                {rows.map((r, i) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className="pop-item"
+                    data-hl={i === hl}
+                    data-role="cmd-hit"
+                    onMouseEnter={() => setHl(i)}
+                    onClick={() => { props.onSearch(r.title); setFocus(false); }}
+                  >
+                    <span className="pi-ic" style={{ width: 30, height: 44, borderRadius: 6, padding: 0, overflow: 'hidden' }}>
+                      {r.poster ? (
+                        <img src={r.poster} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      ) : null}
+                    </span>
+                    <span style={{ minWidth: 0, flex: 1 }}>
+                      <span className="pi-t" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.title}</span>
+                        {r.score > 0 ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 11.5, color: 'var(--text-3)' }}>
+                            <IcStar />{r.score.toFixed(1)}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="pi-s" style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {[r.year, r.region, r.genres.slice(0, 2).join(' / ')].filter(Boolean).join(' · ')}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </>
+            ) : (!loading ? (
+              <div className="pop-label">豆瓣没有匹配结果，直接去搜夸克片源 ↓</div>
+            ) : null)}
+            <button type="button" className="pop-item" data-role="pan-direct" onClick={() => { props.onPanDirect(q); setFocus(false); }}>
+              <span className="pi-ic" style={{ background: 'var(--accent)', color: '#fff' }}><IcSparkle /></span>
+              <span style={{ minWidth: 0, flex: 1 }}>
+                <span className="pi-t" style={{ display: 'block' }}>一键直搜夸克片源「{q}」</span>
+                <span className="pi-s" style={{ display: 'block' }}>多源并发聚合 · 命中即可直接播放</span>
+              </span>
+              <span className="go">↵</span>
+            </button>
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
