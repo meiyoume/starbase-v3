@@ -31,6 +31,19 @@ export interface ResolveOptions {
   readonly maxDepth?: number;
   /** 条目总数上限（默认 QUARK_SHARE_MAX_ENTRIES） */
   readonly maxEntries?: number;
+  /**
+   * **快速模式**（搜盘一键播放用）。
+   *
+   * 为什么需要：搜盘站点给的分享大量是"几百条的大合集"，
+   * 完整展开要按 `maxEntries` 走几十次限速请求（1.5s/次）——
+   * 真机实测点了「直接播放」后 2 分钟还没出画，用户以为卡死。
+   * 快速模式下**只展开到拿到第一个可播视频就停**，
+   * 通常 1~2 次请求就够（单文件分享 1 次、`/片名/xxx.mp4` 结构 2 次）。
+   *
+   * 取舍：拿不到完整选集列表（`episodes` 只含已展开部分），
+   * 但搜盘场景用户要的是"立刻看"，选集可以在播放页再解析。
+   */
+  readonly stopAtFirstVideo?: boolean;
   readonly log?: (msg: string) => void;
 }
 
@@ -117,11 +130,30 @@ export async function resolveShare(
     acc.subs.push(...cleaned.subtitles);
     acc.filtered.push(...cleaned.filtered);
 
+    /**
+     * **快速模式：本层已经找到可播视频就停**（搜盘一键播放用）。
+     * 首层就是单文件/平铺剧集时，1 次请求即可返回。
+     *
+     * ⚠ **不能"本层没视频就收手"**：真机实测大量分享的根目录只有
+     * 「必看说明.txt / 扫码关注.jpg / 第一季/」这类条目，视频都在子目录里。
+     * 所以快速模式只在**已经拿到视频**时才提前退出，否则照常往下递归
+     * （只是不再遍历已拿到视频之后的兄弟目录）。
+     */
+    if (opts.stopAtFirstVideo && acc.videos.length > 0) {
+      log(`[share] 快速模式：本层已找到 ${acc.videos.length} 个视频，停止展开`);
+      return ok(undefined);
+    }
+
     // 递归子目录（顺序执行，靠 RateLimitedHttpClient 保证间隔）
     for (const d of subdirs) {
       if (acc.entriesSeen >= maxEntries) break;
       const r = await walk(d.fid, depth + 1);
       if (!r.ok) return r;
+      /** 快速模式：子目录里拿到视频就立刻收手，不再遍历后面的兄弟目录 */
+      if (opts.stopAtFirstVideo && acc.videos.length > 0) {
+        log('[share] 快速模式：子目录已找到视频，停止展开');
+        break;
+      }
     }
     return ok(undefined);
   };
@@ -145,8 +177,8 @@ export async function resolveShare(
         title,
         episodes: [],
         reason: acc.filtered.length
-          ? '这个分享里只有广告/图片之类，没有能播的视频'
-          : '这个分享里没找到能播的视频',
+          ? '这个分享里只有广告/图片之类，没有能播的视频，换一条再试'
+          : '这个分享里没找到能播的视频，换一条再试',
         filtered: acc.filtered,
       },
       pwdId: parsed.shareId,

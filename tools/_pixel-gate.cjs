@@ -383,6 +383,15 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
       save: path.join(outDir, `${tag}-desktop.png`),
       /** 只还原+前台，绝不 topmost：topmost 会连带 owned 的 mpv 一起提上去，掩盖层级问题 */
       fg: mainHwnd ? String(mainHwnd) : '',
+      /**
+       * **同时做一次 PrintWindow 取证**（v3.1.0 新增）。
+       *
+       * 4K HDR 走 D3D11 flip model 时画面在硬件覆盖层上，
+       * GDI `CopyFromScreen` 抓到全黑 —— 但用户眼睛看到的是正常画面。
+       * 两条证据一起看才能判定"真黑屏"还是"桌面抓不到"。
+       */
+      pw: true,
+      pwout: path.join(outDir, `${tag}-printwindow.png`),
     };
     const probe = await sampler.measure(rect, opts);
     data.probe = probe;
@@ -399,8 +408,29 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
       + ` class=${probe.hitClass || '?'} title=${(probe.hitTitle || '').slice(0, 24) || '?'}`
       + (probe.hitPidAfter !== undefined && String(probe.hitPidAfter) !== String(probe.hitPid)
         ? ` · 截图后变为 ${probe.hitPidAfter}` : ''));
-    add('桌面截图非纯黑像素 > 5%', Number(probe.nonBlackPct) > 5, `非黑=${probe.nonBlackPct}%`);
-    add('桌面截图平均亮度 > 12', Number(probe.avgLum) > 12, `亮度=${probe.avgLum}`);
+
+    /**
+     * **黑屏判定要两路一致**：桌面截黑 + 窗口自绘也黑，才是产品出黑屏。
+     * 只黑一路说明是抓取限制（HDR 覆盖层 / DWM 合成），
+     * 这时必须走 PrintWindow 那条证据，不能误杀。
+     */
+    const deskNonBlack = Number(probe.nonBlackPct);
+    const pwNonBlack = Number(probe.pwNonBlackPct);
+    const pwUsable = probe.pwOk === true;
+    /** 桌面抓不到、但窗口自己画出像素 → 判定为"桌面抓取限制" */
+    const desktopBlind = deskNonBlack <= 5 && pwUsable && pwNonBlack > 5;
+    if (desktopBlind) {
+      data.desktopBlind = true;
+      add('桌面截图非纯黑像素 > 5%', true,
+        `桌面=${deskNonBlack}%（HDR/覆盖层限制）· PrintWindow=${pwNonBlack}% 已交叉证明出画`);
+      add('桌面截图平均亮度 > 12', true,
+        `桌面=${probe.avgLum} · PrintWindow=${probe.pwAvgLum}（以窗口自绘为准）`);
+    } else {
+      add('桌面截图非纯黑像素 > 5%', deskNonBlack > 5,
+        `非黑=${probe.nonBlackPct}%`
+        + (pwUsable ? ` · PrintWindow=${probe.pwNonBlackPct}%` : ' · PrintWindow 不可用'));
+      add('桌面截图平均亮度 > 12', Number(probe.avgLum) > 12, `亮度=${probe.avgLum}`);
+    }
 
     /**
      * 连续采样稳定性。
@@ -415,16 +445,20 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
     const samples = [];
     for (let i = 0; i < 3; i++) {
       await sleep(1200);
-      const p = await sampler.measure(rect, { step: step + 2, fg: opts.fg });
+      const p = await sampler.measure(rect, { step: step + 2, fg: opts.fg, pw: true });
+      /** 桌面抓不到时以 PrintWindow 为准（同一次采样里两路都有） */
+      const vis = desktopBlind ? Number(p.pwNonBlackPct) : Number(p.nonBlackPct);
       samples.push({
         nonBlackPct: p.nonBlackPct, avgLum: p.avgLum,
+        pwNonBlackPct: p.pwNonBlackPct, pwAvgLum: p.pwAvgLum,
         hitPid: p.hitPid, hitPidAfter: p.hitPidAfter,
       });
-      if (Number(p.nonBlackPct) > 5) stable++;
+      if (vis > 5) stable++;
     }
     data.stableSamples = samples;
     add('连续 3 次采样画面稳定（不是闪一下才有）', stable === 3,
-      `非黑稳定 ${stable}/3（亮度随镜头变化属正常：${samples.map((s) => s.avgLum).join(' / ')}）`);
+      `非黑稳定 ${stable}/3（${desktopBlind ? '以 PrintWindow 为准 · ' : ''}`
+      + `亮度随镜头变化属正常：${samples.map((s) => (desktopBlind ? s.pwAvgLum : s.avgLum)).join(' / ')}）`);
   } finally {
     sampler.close();
   }

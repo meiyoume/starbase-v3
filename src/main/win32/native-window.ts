@@ -671,6 +671,15 @@ export function placeWindow(
 ): PhysicalRect | null {
   const n = need();
   /**
+   * ⚠ **零/负尺寸矩形绝不送进 SetWindowPos**（v3.1.0 真机血泪）。
+   *
+   * 上游有一次传了 `(0,0,0,0)`（`videoDip` 还是初始值时算了物理矩形），
+   * `SetWindowPos` 不会"什么都不做" —— Windows 把它钳到最小跟踪尺寸，
+   * 窗口变成 `15x15@173,26`（原地不动、缩成一点），画面全黑。
+   * 这里直接拒掉，让调用方保留上一次的有效几何。
+   */
+  if (!(rect.width >= 1) || !(rect.height >= 1)) return null;
+  /**
    * `SWP_SHOWWINDOW` 只在明确要求显示时才带。
    * 少了这个开关，"摆位"和"显示"就绑死了：想把窗口挪到某处却保持隐藏
    * 是做不到的 —— 而 HUD 恰恰需要这种行为（窗口态改尺寸时不许显示）。

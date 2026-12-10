@@ -103,6 +103,10 @@ const CHANNELS: readonly string[] = [
   'discover:poster',
   'discover:posters',
   'discover:stats',
+  /* ---- 发现大厅：公共夸克搜盘（v3.1.0）---- */
+  'discover:panSearch',
+  'discover:panSources',
+  'discover:savePanSources',
   /* ---- 观看记录 / 我的收藏（阶段 4）---- */
   'library:history',
   'library:upsertHistory',

@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto';
 import type { QuarkAccountStatus, QuarkEntry, QuarkListing } from '../../shared/ipc-contract';
 import { QUARK_CLOUD_WRITE_GAP_MS, QUARK_CACHE_DIR_NAME, RATE_LIMIT_STATUSES } from '../../shared/constants';
-import { summarizeErrorBody } from './error-body';
+import { looksLikeDeadShare, summarizeErrorBody } from './error-body';
 import { RateLimitedHttpClient } from '../net/http-client';
 import type { Result } from '../../shared/types';
 import { appError, fail, ok } from '../../shared/types';
@@ -722,7 +722,26 @@ export class QuarkApi {
   async shareToken(pwdId: string, passcode: string): Promise<Result<string>> {
     const body: Record<string, unknown> = { pwd_id: pwdId, passcode: passcode || '' };
     const r = await this.postJson(`${this.endpoint.shareBase}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=`, body);
-    if (!r.ok) return r;
+    /**
+     * **失效分享给人话**（v3.1.0 真机血泪）。
+     *
+     * 搜盘站点的索引里混着大量已删除/已过期的分享。真机匿名实测：
+     *   · `code=41012` → 「好友已取消了分享」（HTTP 404，72~80ms 就返回）
+     *   · `code=41031` → 分享已过期/被删（HTTP 404）
+     * 旧文案「夸克接口返回 404，请稍后再试」会让用户以为是自己网络问题，
+     * 傻等一分钟后重试同一条死链。
+     *
+     * 这一层**只在本接口**做改写：其它接口的 404 多半真是路径/参数问题，
+     * 不能一起糊成"分享失效"。
+     */
+    if (!r.ok) {
+      const clue = `${String(r.error.detail ?? '')} ${r.error.message}`;
+      if (looksLikeDeadShare(clue)) {
+        return fail(appError('BAD_INPUT', '这条夸克分享已失效（分享者取消了），换一条再试',
+          r.error.detail));
+      }
+      return r;
+    }
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const st = String(d?.['stoken'] ?? '');
     if (!st) return fail(appError('NETWORK', '分享链接打不开（提取码可能不对，或分享已失效）'));
@@ -789,29 +808,78 @@ export class QuarkApi {
     return ok(out);
   }
 
-  /** 轮询转存任务（异步任务，夸克会返回 task_id） */
+  /**
+   * 轮询转存任务（异步任务，夸克会返回 task_id）。
+   *
+   * ⚠ **路径在 `drive-pc` 上，不是 `drive-h`**（v3.1.0 真机血泪）：
+   * 旧写法打 `<shareBase>/1/clouddrive/share/sharepage/task/query`，
+   * 该路由**根本不存在** —— 匿名实测回 Spring 的
+   * `{"status":404,"message":"No message available","error":"Not Found"}`，
+   * 与 task_id 无关。于是**每一条**搜盘分享都在"转存成功、只差知道结果"时
+   * 报「夸克接口返回 404」，一键直播 100% 失败。
+   *
+   * 正确路由：`<apiBase>/1/clouddrive/task?task_id=...`
+   * （匿名打它回 401 `require login`，说明路由存在、只是要登录态）。
+   */
   private async waitSaveTask(taskId: string, maxMs = 30_000): Promise<Result<QuarkSaveResult[]>> {
     const deadline = Date.now() + maxMs;
     // 转存任务的首次轮询要等一下（立刻问通常还是 pending）
     await this.sleep(600);
     while (Date.now() < deadline) {
-      const url = `${this.endpoint.shareBase}/1/clouddrive/share/sharepage/task/query?pr=ucpro&fr=pc&uc_param_str=&task_id=${encodeURIComponent(taskId)}`;
+      const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/task?pr=ucpro&fr=pc&uc_param_str=&task_id=${encodeURIComponent(taskId)}`;
       const r = await this.getJson(url);
       if (!r.ok) return r;
       const d = asObj((r.data as Record<string, unknown>)['data']);
       const status = Number(d?.['status'] ?? -1);
+      /**
+       * **结构诊断**（只打 key 名，不带值）：真机上这个接口的
+       * `save_as` 形状和文档里不一样，一次日志就能看清，不用再猜。
+       */
+      if (status === 2) {
+        const sa = d!['save_as'];
+        const shape = Array.isArray(sa) ? `array[${sa.length}]`
+          : sa && typeof sa === 'object' ? `object{${Object.keys(sa as object).slice(0, 8).join(',')}}`
+            : String(sa === null ? 'null' : typeof sa);
+        this.log('[quark-api] 转存任务完成，data keys=['
+          + Object.keys(d ?? {}).slice(0, 14).join(',') + `] · save_as=${shape}`);
+      }
       // 2 = 完成
       if (status === 2) {
-        const list = Array.isArray(d?.['save_as']) ? d!['save_as'] as unknown[] : [];
+        /**
+         * **`save_as` 是一个对象**（真机实测结构，2026-12）：
+         * ```
+         * { save_as_select_top_fids: [...], save_as_top_fids: [...],
+         *   first_video: {...}, to_pdir_fid: '...', save_as_sum_num, is_pack,
+         *   remain_capacity, play_guide }
+         * ```
+         * 旧实现只认 `Array.isArray(save_as)`，于是**每条**转存都"成功但拿不到 fid"。
+         * 这里按可信度依次取：顶层 fids 数组 → first_video → 顶层对象自身。
+         */
+        const sa = asObj(d!['save_as']);
+        const dirFid = String(sa?.['to_pdir_fid'] ?? d!['to_pdir_fid'] ?? '');
         const out: QuarkSaveResult[] = [];
-        for (const it of list) {
-          const o = asObj(it);
-          if (!o) continue;
-          out.push({
-            fid: String(o['fid'] ?? ''),
-            name: String(o['file_name'] ?? o['name'] ?? ''),
-            dirFid: String(o['pdir_fid'] ?? ''),
-          });
+        const pushFid = (fid: unknown, name: unknown): void => {
+          const f = String(fid ?? '');
+          if (!f) return;
+          if (out.some((x) => x.fid === f)) return;
+          out.push({ fid: f, name: String(name ?? ''), dirFid });
+        };
+        for (const key of ['save_as_select_top_fids', 'save_as_top_fids']) {
+          const arr = sa?.[key] ?? d![key];
+          if (Array.isArray(arr)) for (const x of arr) pushFid(x, '');
+        }
+        const fv = asObj(sa?.['first_video'] ?? d!['first_video']);
+        if (fv) pushFid(fv['fid'] ?? fv['file_id'], fv['file_name'] ?? fv['name']);
+        /** 兜底：`save_as` 自己带 fid（部分版本单文件是扁平的） */
+        if (sa) pushFid(sa['fid'], sa['file_name'] ?? sa['name']);
+        /** 再兜底：数组形状（老版本 / 文档形状） */
+        for (const key of ['save_as', 'list', 'save_list']) {
+          const arr = d![key];
+          if (!Array.isArray(arr)) continue;
+          for (const it of arr) {
+            const o = asObj(it);
+            if (o) pushFid(o['fid'] ?? o['file_id'], o['file_name'] ?? o['name']);
+          }
         }
         return ok(out);
       }

@@ -1,0 +1,380 @@
+/**
+ * **多源聚合搜盘服务**（主进程）。
+ *
+ * 设计要点：
+ *  ① **并发聚合 + 单源隔离**：`Promise.allSettled` 并发，单源 6 秒超时；
+ *     任一源挂掉/超时/风控**静默跳过**，绝不拖慢其它源、绝不整体失败。
+ *  ② **5 分钟内存缓存**：同一关键词短时间重复搜不重复打外网（搜盘源都很脆，
+ *     限流一次就可能黑名单），`force: true` 强刷。
+ *  ③ **源配置持久化**到 `userData/pan-sources.json`，支持开关/改域名/新增/恢复默认。
+ *  ④ **冷启动零外网**：构造时不发任何请求，第一次 `search()` 才建连
+ *     （`npm run audit:offline` 的红线靠这个保证）。
+ *
+ * 为什么内置源只有 PanSou 兼容协议：
+ * 2026-12-10 真机探活 8 个候选站，只有 `so.252035.xyz` 的 REST 接口
+ * 免登录免验证码且能稳定返回真实夸克链接（5/5 关键词，18~95 条，1.4~5.8s）；
+ * 其余是空壳 SPA（搜索结果在客户端渲染，HTML 里没有）或被 Cloudflare 拦
+ * （`yingso.fun` / `zhuiju.us` / `kkso.net` 均命中 challenge）。
+ * 所以默认源只放实测可用的，扩展靠用户加自定义 PanSou 兼容源。
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type {
+  PanResource, PanSearchResult, PanSourceConfig, PanSourceStat,
+} from '../../shared/discover';
+import { buildSearchUrl, normalizeKeyword, normalizePanSource, parsePansou, sortPanResources, summarizeSources } from './pan-parse';
+
+/** 单源超时（ms）—— 实测慢源 5.8s，留一点余量就够，超了就当它挂 */
+export const PAN_SOURCE_TIMEOUT_MS = 6000;
+/** 聚合结果缓存时长（ms） */
+export const PAN_CACHE_TTL_MS = 5 * 60 * 1000;
+/**
+ * **失败结果的短缓存时长**（ms）。
+ *
+ * 公共搜盘源有频控：真机实测连打几次就会回 403。失败后 60 秒内复用同一个
+ * 失败结果，避免用户连点"搜盘"把自己打进黑名单 —— 也避免同一轮里
+ * 顶部搜索栏和抽屉搜索重复打同一个源。
+ */
+export const PAN_FAIL_TTL_MS = 60 * 1000;
+/**
+ * **两次真实外网搜索之间的最小间隔**（ms）。
+ *
+ * 真机实测（2026-12-09 日志）：
+ *   `16:51:12` 搜「流浪地球」→ 36 条成功
+ *   `16:51:24` 搜「伟大的长征」→ 0 条（全部源没响应）
+ * 也就是**间隔 12 秒就被上游频控**了。连点「搜盘」会把自己打进 403。
+ * 这里用 8 秒的最小间隔把请求摊开；命中缓存 / 在飞复用都不算请求。
+ */
+export const PAN_MIN_INTERVAL_MS = 8000;
+/** 单源最多保留多少条（防止某个源刷几百条把界面拖死） */
+const MAX_PER_SOURCE = 40;
+/** 聚合后最多返回多少条 */
+const MAX_TOTAL = 60;
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+/**
+ * **内置默认源**（只放真机实测通过硬标准的）。
+ *
+ * 硬标准（2026-12-10 实测，8 个候选站逐个打过）：
+ *   ① 免登录、免验证码；
+ *   ② 换关键词**结果真的会变**（这点淘汰了 `kkso.net` ——
+ *      它的 `/api/search` 对 `kw`/`keyword`/`q` 全返回同一批「回魂计」，
+ *      是固定列表而不是搜索；接进来只会让用户搜「流浪地球」看到别的片）；
+ *   ③ 能稳定返回真实 `pan.quark.cn/s/...`。
+ *
+ * 只有 `so.252035.xyz` 三条全过（5/5 关键词，18~95 条，1.4~5.8s）。
+ * 其余候选的实测结论：
+ *   · `yingso.fun` / `zhuiju.us` / `kkso.net` 首页 → Cloudflare challenge；
+ *   · `pansou.de` / `haisou.cc` / `pan.funletu.com` / `www.pandashi8.com`
+ *     → 空壳 SPA，HTML 与 SSR 数据块里都没有搜索结果（客户端渲染）；
+ *   · 另扫了 26 个可能的 PanSou 公共实例域名，全部 0 条 / 连不上 / 404/405。
+ * 所以默认只放这 1 个；要更多源用「搜盘源」弹窗加自定义 PanSou 兼容接口。
+ */
+export const DEFAULT_PAN_SOURCES: readonly PanSourceConfig[] = [
+  {
+    id: 'so-252035',
+    name: 'PanSou 公共盘搜',
+    endpoint: 'https://so.252035.xyz/api/search?kw={kw}&cloud_types=quark',
+    enabled: true,
+    kind: 'builtin',
+  },
+];
+
+export interface PanSearchOptions {
+  /** userData 目录（源配置落在 `<dir>/pan-sources.json`） */
+  readonly userDataDir: string;
+  /** 日志句柄（主进程 runtime.log） */
+  readonly log?: (line: string) => void;
+  /** 允许注入 fetch（单测用本地 mock，绝不外部建连） */
+  readonly fetchImpl?: typeof fetch;
+}
+
+interface CacheEntry {
+  readonly at: number;
+  readonly value: PanSearchResult;
+}
+
+export class PanSearchService {
+  private readonly file: string;
+  private readonly log: (line: string) => void;
+  private readonly doFetch: typeof fetch;
+  private sources: PanSourceConfig[] = [...DEFAULT_PAN_SOURCES];
+  private readonly cache = new Map<string, CacheEntry>();
+  /** 并发去重：同一关键词在飞的请求只发一份 */
+  private readonly inflight = new Map<string, Promise<PanSearchResult>>();
+  /** 上一次真实外网搜索的时刻（`PAN_MIN_INTERVAL_MS` 节流用） */
+  private lastNetworkAt = 0;
+
+  constructor(opts: PanSearchOptions) {
+    this.log = opts.log ?? (() => { /* 静默 */ });
+    this.doFetch = opts.fetchImpl ?? fetch;
+    /** `userData/pan-sources.json`：和 discover-cache 平级，不污染其它目录 */
+    this.file = join(opts.userDataDir, 'pan-sources.json');
+    this.load();
+  }
+
+  /* ============================================================
+     源配置
+     ============================================================ */
+
+  /** 读磁盘配置；文件损坏/不存在一律回落默认源（绝不让用户卡在坏配置上） */
+  private load(): void {
+    try {
+      if (!existsSync(this.file)) {
+        this.sources = [...DEFAULT_PAN_SOURCES];
+        return;
+      }
+      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as { sources?: unknown };
+      const arr = Array.isArray(raw?.sources) ? raw.sources : [];
+      const parsed: PanSourceConfig[] = [];
+      for (const s of arr) {
+        const n = normalizePanSource(s, `custom-${parsed.length}`);
+        if (n) parsed.push(n);
+      }
+      this.sources = parsed.length ? parsed : [...DEFAULT_PAN_SOURCES];
+      this.log(`[pan] 已加载 ${this.sources.length} 个搜盘源（${parsed.length ? '用户配置' : '默认'}）`);
+    } catch (e) {
+      this.log('[pan] 源配置读取失败，回落默认：' + (e instanceof Error ? e.message : String(e)));
+      this.sources = [...DEFAULT_PAN_SOURCES];
+    }
+  }
+
+  /** 原子写盘（先写临时文件再 rename，断电不会写坏） */
+  private save(): void {
+    try {
+      mkdirSync(join(this.file, '..'), { recursive: true });
+      const tmp = this.file + '.tmp';
+      writeFileSync(tmp, JSON.stringify({ version: 1, sources: this.sources }, null, 2), 'utf8');
+      renameSync(tmp, this.file);
+      this.log(`[pan] 源配置已保存（${this.sources.length} 个）`);
+    } catch (e) {
+      this.log('[pan] 源配置保存失败：' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  listSources(): PanSourceConfig[] {
+    return this.sources.map((s) => ({ ...s }));
+  }
+
+  /**
+   * 保存源配置（整体覆盖）。
+   *
+   * 校验规则：
+   *   · 只允许 http/https（`file://` 之类会让主进程变成任意文件读取器）；
+   *   · 内置源不可删（只保留开关），避免用户误操作把默认源全清空；
+   *   · id 冲突自动加后缀。
+   */
+  saveSources(input: readonly unknown[]): PanSourceConfig[] {
+    const next: PanSourceConfig[] = [];
+    const ids = new Set<string>();
+    for (const raw of input) {
+      const n = normalizePanSource(raw, `custom-${next.length}`);
+      if (!n) continue;
+      let id = n.id;
+      let n2 = 1;
+      while (ids.has(id)) { id = `${n.id}-${n2++}`; }
+      ids.add(id);
+      next.push({ ...n, id });
+    }
+    /** 内置源兜底：配置里没有的内置源自动补回来（用户删不掉它们） */
+    for (const d of DEFAULT_PAN_SOURCES) {
+      if (!next.some((s) => s.endpoint === d.endpoint)) next.push({ ...d });
+    }
+    this.sources = next;
+    this.save();
+    this.cache.clear();
+    return this.listSources();
+  }
+
+  /** 一键恢复默认（删掉所有自定义源） */
+  resetSources(): PanSourceConfig[] {
+    this.sources = DEFAULT_PAN_SOURCES.map((s) => ({ ...s }));
+    this.save();
+    this.cache.clear();
+    return this.listSources();
+  }
+
+  /* ============================================================
+     搜索
+     ============================================================ */
+
+  /**
+   * 聚合搜索。
+   *
+   * @param keyword 关键词（空白直接返回空结果，不打外网）
+   * @param opts.force 跳过 5 分钟缓存
+   */
+  async search(keyword: string, opts: { force?: boolean } = {}): Promise<PanSearchResult> {
+    /** 归一化：去零宽字符、年份括号、季数、副标题（命中率实测差好几倍） */
+    const q = normalizeKeyword(keyword);
+    if (!q) return { query: '', items: [], sources: [], cached: false };
+
+    /** 缓存命中（`force` 时不看） */
+    if (!opts.force) {
+      const hit = this.cache.get(q);
+      if (hit) {
+        /**
+         * **成功结果缓存 5 分钟，失败结果只缓存 60 秒**。
+         * 失败缓存的作用：用户连点"搜盘"时不再重复打上游（会被频控黑名单），
+         * 但 60 秒后就允许重试，不会把用户永久锁在空结果上。
+         */
+        const failed = !hit.value.items.length && hit.value.sources.length > 0
+          && hit.value.sources.every((s) => !s.ok);
+        const ttl = failed ? PAN_FAIL_TTL_MS : PAN_CACHE_TTL_MS;
+        if (Date.now() - hit.at < ttl) {
+          this.log(`[pan] 命中缓存：${q}（${hit.value.items.length} 条${failed ? ' · 上次失败，60s 内不重试' : ''}）`);
+          return { ...hit.value, cached: true };
+        }
+      }
+      /** 同一关键词正在飞 → 复用，不重复打外网 */
+      const flying = this.inflight.get(q);
+      if (flying) return flying;
+    }
+
+    const p = this.doSearch(q);
+    this.inflight.set(q, p);
+    try {
+      const r = await p;
+      this.cache.set(q, { at: Date.now(), value: r });
+      return r;
+    } finally {
+      this.inflight.delete(q);
+    }
+  }
+
+  private async doSearch(q: string): Promise<PanSearchResult> {
+    const active = this.sources.filter((s) => s.enabled);
+    if (!active.length) {
+      this.log('[pan] 没有启用的搜盘源');
+      return { query: q, items: [], sources: [], cached: false };
+    }
+
+    /**
+     * **摊开请求间隔**（真机实测上游 12 秒内第二次搜索就 403）。
+     * 这里串行等待：多等 8 秒，好过让用户看到"全部源没响应"。
+     */
+    const since = Date.now() - this.lastNetworkAt;
+    if (this.lastNetworkAt > 0 && since < PAN_MIN_INTERVAL_MS) {
+      const wait = PAN_MIN_INTERVAL_MS - since;
+      this.log(`[pan] 距上次外网搜索 ${since}ms，等 ${wait}ms 再打（防频控）`);
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    this.lastNetworkAt = Date.now();
+
+    /**
+     * **`Promise.allSettled` 而不是 `Promise.all`**：
+     * 任何一源抛错都必须被吃掉，其余源照常合并。
+     */
+    const settled = await Promise.allSettled(
+      active.map((s) => this.searchOne(s, q)),
+    );
+
+    const stats: PanSourceStat[] = [];
+    const perSource: PanResource[][] = [];
+    settled.forEach((r, i) => {
+      const src = active[i]!;
+      if (r.status === 'fulfilled') {
+        stats.push(r.value.stat);
+        perSource.push(r.value.items);
+      } else {
+        /** 理论上 `searchOne` 自己不会 reject，这里是最后一道保险 */
+        stats.push({ id: src.id, name: src.name, ok: false, count: 0, error: String(r.reason), ms: 0 });
+        perSource.push([]);
+      }
+    });
+
+    /** 跨源去重（按 shareId），保持源顺序 + 每源内部排序 */
+    const seen = new Set<string>();
+    const items: PanResource[] = [];
+    for (const list of perSource) {
+      for (const it of list) {
+        if (seen.has(it.shareId)) continue;
+        seen.add(it.shareId);
+        items.push(it);
+        if (items.length >= MAX_TOTAL) break;
+      }
+      if (items.length >= MAX_TOTAL) break;
+    }
+
+    this.log(`[pan] 搜索「${q}」→ ${items.length} 条（${summarizeSources(stats)}）`);
+    return { query: q, items, sources: stats, cached: false };
+  }
+
+  /**
+   * 单个源的抓取 + 解析。
+   *
+   * **永不抛错**：所有失败都折算成 `stat.ok=false`，
+   * 这样上层 `allSettled` 的结果里不会出现意外 reject。
+   */
+  private async searchOne(src: PanSourceConfig, q: string): Promise<{ items: PanResource[]; stat: PanSourceStat }> {
+    const t0 = Date.now();
+    const url = buildSearchUrl(src.endpoint, q);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), PAN_SOURCE_TIMEOUT_MS);
+    try {
+      const res = await this.doFetch(url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': UA,
+          Accept: 'application/json,text/plain,*/*',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        /**
+         * **403 / 429 / 5xx 是搜盘源的常态**（公共接口有频控）。
+         * 文案要给用户"能做什么"，不是干巴巴的状态码。
+         */
+        const hint = res.status === 403 ? '（源站限流，等 1 分钟再试）'
+          : res.status === 429 ? '（请求太频繁，等 1 分钟再试）'
+            : res.status >= 500 ? '（源站故障，稍后重试）' : '';
+        return {
+          items: [],
+          stat: {
+            id: src.id, name: src.name, ok: false, count: 0,
+            error: `HTTP ${res.status}${hint}`, ms: Date.now() - t0,
+          },
+        };
+      }
+      const text = await res.text();
+      let json: unknown = null;
+      try { json = JSON.parse(text); }
+      catch {
+        return {
+          items: [],
+          stat: { id: src.id, name: src.name, ok: false, count: 0, error: '返回的不是 JSON（可能被风控）', ms: Date.now() - t0 },
+        };
+      }
+      const all = parsePansou(json, src.name);
+      const items = sortPanResources(all).slice(0, MAX_PER_SOURCE);
+      return {
+        items,
+        stat: { id: src.id, name: src.name, ok: true, count: items.length, error: '', ms: Date.now() - t0 },
+      };
+    } catch (e) {
+      const aborted = e instanceof Error && (e.name === 'AbortError' || /abort/i.test(e.message));
+      return {
+        items: [],
+        stat: {
+          id: src.id, name: src.name, ok: false, count: 0,
+          error: aborted ? `超时（${PAN_SOURCE_TIMEOUT_MS}ms）` : (e instanceof Error ? e.message : String(e)),
+          ms: Date.now() - t0,
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 缓存诊断（验收断言"确实走了缓存"） */
+  stats(): { sources: number; enabled: number; cached: number; file: string } {
+    return {
+      sources: this.sources.length,
+      enabled: this.sources.filter((s) => s.enabled).length,
+      cached: this.cache.size,
+      file: this.file,
+    };
+  }
+}

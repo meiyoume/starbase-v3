@@ -1,0 +1,260 @@
+/**
+ * **夸克搜盘的纯解析逻辑**（主进程用，但零 I/O、零网络）。
+ *
+ * 为什么单独拆出来：`pan-search.ts` 要做超时、并发、缓存、持久化，
+ * 全塞在一起这段就没法在 `npm test` 里跑（离线单测红线不允许建连）。
+ * 这里全是纯函数，输入是接口原文，输出是统一结构 —— 拿真实响应片段
+ * 当夹具逐条断言（`tests/pan-search.test.ts`）。
+ *
+ * 实际接口形状（2026-12-10 真机探活，so.252035.xyz）：
+ * ```json
+ * {"code":0,"message":"success","data":{
+ *   "total":58,
+ *   "merged_by_type":{"quark":[
+ *     {"url":"https://pan.quark.cn/s/3a39a26d9e88?pwd=B1LY","password":"B1LY",
+ *      "note":"🗄 庆余年(两季合集)【4K.高码率】【杜比视界】【内嵌简中】",
+ *      "datetime":"2025-11-26T09:18:08Z","source":"tg:yunpanx","images":[...]},
+ *     {"url":"https://pan.quark.cn/s/e2f2f3384664","password":"",
+ *      "note":"🗄 庆余年2 (2024) 4K 全集","datetime":"2025-12-14T11:52:06Z"}
+ *   ]},
+ *   "results":[{"title":"…","links":[{"url":"…","password":"…"}]}]   // 旧版 PanSou
+ * }}
+ * ```
+ */
+import type { PanResource, PanSourceConfig, PanSourceStat } from '../../shared/discover';
+import { PAN_BADGE_RULES } from '../../shared/discover';
+import type { PanBadgeLabel } from '../../shared/discover';
+
+/** 分享链接里的 ID（夸克分享 ID 是 12 位十六进制，但历史上也有其它长度） */
+const QUARK_ID_RE = /pan\.quark\.cn\/s\/([A-Za-z0-9]{4,})/;
+
+/**
+ * 从任意文本里抠出夸克分享 ID。
+ * 返回空串表示这条文本不是夸克链接。
+ */
+export function quarkShareId(url: string): string {
+  const m = QUARK_ID_RE.exec(String(url || ''));
+  return m ? m[1]! : '';
+}
+
+/**
+ * 从任意文本里抠出 4 位提取码。
+ *
+ * 三种真实来源（都实测见过）：
+ *   · `?pwd=B1LY` 查询串
+ *   · `密码: B1LY` / `提取码：B1LY` 中文标签
+ *   · PanSou 的 `password` 字段（调用方直接给）
+ * 提取码是 4 位字母数字；全小写或全大写都算，统一转大写（夸克不区分大小写）。
+ */
+export function extractPassword(text: string): string {
+  const s = String(text || '');
+  const q = /[?&]pwd=([A-Za-z0-9]{4})\b/.exec(s);
+  if (q) return q[1]!.toUpperCase();
+  const cn = /(?:密码|提取码|提取碼|密碼)\s*[:：]?\s*([A-Za-z0-9]{4})\b/.exec(s);
+  if (cn) return cn[1]!.toUpperCase();
+  return '';
+}
+
+/** 把标题里的换行、连续空白、emoji 前缀清理成一行可读文本 */
+export function cleanTitle(raw: string): string {
+  return String(raw || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    /* 源里大量 `🗄`/`📁`/`🔥` 之类的前缀图标，去掉后标题更整齐 */
+    .replace(/^[\s\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}·•\-—–]+/u, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * 识别标题里的规格徽章。
+ *
+ * 去重策略：**同一维度只留第一个命中的**（4K 和 2160P 是同一件事），
+ * 但不同维度都要（4K + 合集 + 国语中字 是有用信息）。
+ * `PAN_BADGE_RULES` 的顺序就是优先级。
+ */
+export function detectBadges(text: string): PanBadgeLabel[] {
+  const s = String(text || '');
+  const out: PanBadgeLabel[] = [];
+  const seenGroup = new Set<string>();
+  /** 分辨率维度：4K/1080P/720P 只留最先命中的那个 */
+  const resGroup = new Set(['4K', '1080P', '720P']);
+  for (const rule of PAN_BADGE_RULES) {
+    if (!rule.re.test(s)) continue;
+    const group = resGroup.has(rule.label) ? 'res' : rule.label;
+    if (seenGroup.has(group)) continue;
+    seenGroup.add(group);
+    out.push(rule.label as PanBadgeLabel);
+  }
+  return out;
+}
+
+/** 从接口原文里取出 `merged_by_type.quark` 数组（新版 PanSou） */
+function quarkListOf(raw: unknown): unknown[] {
+  const d = (raw as { data?: unknown })?.data;
+  if (!d || typeof d !== 'object') return [];
+  const m = (d as { merged_by_type?: unknown }).merged_by_type;
+  if (!m || typeof m !== 'object') return [];
+  const q = (m as { quark?: unknown }).quark;
+  return Array.isArray(q) ? q : [];
+}
+
+/**
+ * 旧版 PanSou 的 `results[].links[]` 形状（有的实例还在用）。
+ * 与新版合并处理，两种都能解析。
+ */
+function resultsLinksOf(raw: unknown): { url: string; password: string; title: string; date: string }[] {
+  const d = (raw as { data?: unknown })?.data;
+  if (!d || typeof d !== 'object') return [];
+  const results = (d as { results?: unknown }).results;
+  if (!Array.isArray(results)) return [];
+  const out: { url: string; password: string; title: string; date: string }[] = [];
+  for (const r of results) {
+    const o = r as Record<string, unknown>;
+    const title = String(o.title ?? o.name ?? '');
+    const date = String(o.datetime ?? o.date ?? '');
+    const links = Array.isArray(o.links) ? o.links : [];
+    for (const l of links) {
+      const lo = l as Record<string, unknown>;
+      const url = String(lo.url ?? '');
+      if (!url) continue;
+      out.push({ url, password: String(lo.password ?? ''), title, date });
+    }
+  }
+  return out;
+}
+
+/**
+ * 把 PanSou 兼容响应解析成统一的 `PanResource[]`。
+ *
+ * 职责：
+ *   ① 兼容新旧两种 PanSou 形状；
+ *   ② 只保留含合法夸克分享 ID 的条目；
+ *   ③ **按 shareId 去重**（同一部片在多个源/多个 Telegram 频道里重复出现很常见）；
+ *   ④ 补全 `password`（接口字段为空时从 url 查询串里再抠一次）；
+ *   ⑤ 识别规格徽章。
+ *
+ * @param raw    接口 JSON（已 parse）
+ * @param source 源显示名（写进结果，界面显示"来自哪个源"）
+ */
+export function parsePansou(raw: unknown, source: string): PanResource[] {
+  const out: PanResource[] = [];
+  const seen = new Set<string>();
+
+  const push = (url: string, password: string, title: string, date: string): void => {
+    const shareId = quarkShareId(url);
+    if (!shareId || seen.has(shareId)) return;
+    seen.add(shareId);
+    const pwd = (password || '').trim().toUpperCase() || extractPassword(url);
+    const clean = cleanTitle(title);
+    out.push({
+      shareId,
+      /** 统一成不带查询串的规范链接，提取码单独给（界面要单独显示） */
+      url: `https://pan.quark.cn/s/${shareId}`,
+      password: pwd,
+      title: clean || shareId,
+      badges: detectBadges(`${clean} ${title}`),
+      source,
+      publishedAt: String(date || ''),
+    });
+  };
+
+  /* 新版：merged_by_type.quark[] */
+  for (const it of quarkListOf(raw)) {
+    const o = it as Record<string, unknown>;
+    push(String(o.url ?? ''), String(o.password ?? ''), String(o.note ?? o.title ?? ''), String(o.datetime ?? ''));
+  }
+  /* 旧版：results[].links[] */
+  for (const it of resultsLinksOf(raw)) {
+    push(it.url, it.password, it.title, it.date);
+  }
+  return out;
+}
+
+/** 按发布时间倒序（新资源优先），没有时间的排后面但保持原序 */
+export function sortPanResources(items: readonly PanResource[]): PanResource[] {
+  const idx = new Map<string, number>();
+  items.forEach((it, i) => idx.set(it.shareId, i));
+  return [...items].sort((a, b) => {
+    const ta = Date.parse(a.publishedAt);
+    const tb = Date.parse(b.publishedAt);
+    const va = Number.isFinite(ta) ? ta : -Infinity;
+    const vb = Number.isFinite(tb) ? tb : -Infinity;
+    if (va !== vb) return vb - va;
+    /** 时间相同/都缺失时保持源顺序（稳定排序） */
+    return (idx.get(a.shareId) ?? 0) - (idx.get(b.shareId) ?? 0);
+  });
+}
+
+/* ============================================================
+   源配置校验（纯函数）
+   ============================================================ */
+
+/**
+ * 校验并归一一个源配置。
+ *
+ * 安全底线：**只允许 http/https**。
+ * `endpoint` 会被主进程 `fetch()`，如果放进 `file://` 或自定义协议，
+ * 就等于给了渲染层一条本地文件读取/协议处理器触发通道。
+ */
+export function normalizePanSource(input: unknown, fallbackId: string): PanSourceConfig | null {
+  const o = input as Partial<PanSourceConfig> | null;
+  if (!o || typeof o !== 'object') return null;
+  const name = String(o.name ?? '').trim().slice(0, 40);
+  const endpoint = String(o.endpoint ?? '').trim();
+  if (!name || !endpoint) return null;
+  let proto = '';
+  try { proto = new URL(endpoint).protocol; } catch { return null; }
+  if (proto !== 'http:' && proto !== 'https:') return null;
+  const kind = o.kind === 'custom' ? 'custom' : 'builtin';
+  return {
+    id: String(o.id ?? fallbackId).trim() || fallbackId,
+    name,
+    endpoint,
+    enabled: o.enabled !== false,
+    kind,
+  };
+}
+
+/** 拼出真正的请求 URL：`{kw}` 占位 > 已有 `?kw=` > 追加 `?kw=` */
+export function buildSearchUrl(endpoint: string, keyword: string): string {
+  const kw = encodeURIComponent(keyword);
+  if (endpoint.includes('{kw}')) return endpoint.replace(/\{kw\}/g, kw);
+  if (/[?&]kw=/.test(endpoint)) return endpoint;
+  return endpoint + (endpoint.includes('?') ? '&' : '?') + 'kw=' + kw;
+}
+
+/** 汇总各源统计（界面「命中源统计」一行） */
+export function summarizeSources(stats: readonly PanSourceStat[]): string {
+  const okOnes = stats.filter((s) => s.ok);
+  if (!okOnes.length) return `全部 ${stats.length} 个源都没响应`;
+  /** 只列有命中的源，避免"3 个源成功但 0 条"这种误导 */
+  const hit = okOnes.filter((s) => s.count > 0);
+  if (!hit.length) return `${okOnes.length} 个源响应正常，但这几个词没有资源`;
+  return hit.map((s) => `${s.name} ${s.count}`).join(' · ');
+}
+
+/**
+ * **搜索词归一化**。
+ *
+ * 豆瓣标题带大量对盘搜无意义的装饰：
+ *   · 不可见字符（`‎` = U+200E、`​` = U+200B）
+ *   · 年份括号 `(2026)` / `（2023）`
+ *   · 季数 `第二季` / `Season 2`（盘搜里 `庆余年` 命中远多于 `庆余年第二季`）
+ *   · 副标题分隔符 `:` / `：` / ` - `
+ *
+ * 真机实测：用豆瓣原样标题搜「伟大的长征‎ (2026)」命中 30 条，
+ * 但加装饰符的同一部片在源里经常 0 条 —— 归一化能把命中率拉回来。
+ */
+export function normalizeKeyword(raw: string): string {
+  let s = String(raw || '');
+  /** 去掉零宽/方向控制符（豆瓣标题里很常见，肉眼看不见但会破坏匹配） */
+  s = s.replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '');
+  /** 去英文/中文年份括号 */
+  s = s.replace(/[(（]\s*(?:19|20)\d{2}\s*[)）]/g, ' ');
+  /** 去季数后缀（保留季数反而是常见搜索词，但先试基础片名命中率更高） */
+  s = s.replace(/\s*(?:第\s*[一二三四五六七八九十\d]+\s*季|Season\s*\d+)\s*/gi, ' ');
+  /** 去副标题（盘搜源基本都是"主标题 + 规格"，带副标题反而缩小命中） */
+  s = s.replace(/[:：]/g, ' ');
+  s = s.replace(/\s{2,}/g, ' ').trim();
+  return s;
+}

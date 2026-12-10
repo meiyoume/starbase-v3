@@ -200,19 +200,21 @@ describe('发现大厅与记录页接线', () => {
     expect(discover).toContain('onError={() => setBroken(true)}');
   });
 
-  it('详情抽屉四个动作按钮都在（网盘找片 / 全网搜夸克 / 粘贴开播 / 收藏）', () => {
+  it('详情抽屉动作按钮齐全（v3.1.0：搜夸克片源为主按钮）', () => {
+    expect(discover).toContain('搜夸克片源');
     expect(discover).toContain('在我的网盘中找此片');
-    expect(discover).toContain('去全网搜夸克片源');
     expect(discover).toContain('粘贴链接开播');
     expect(discover).toContain('已收藏');
   });
 
-  it('「去全网搜夸克片源」用系统浏览器搜「片名 夸克网盘」', () => {
-    const at = discover.indexOf("encodeURIComponent(`${detail.title} 夸克网盘`)");
+  it('抽屉内搜盘用当前片名调 discover:panSearch，且不预加载（点开才请求）', () => {
+    /** 请求入口在 DiscoverPage 的 runDrawerPan，走 panSearch 通道 */
+    const at = discover.indexOf('const runDrawerPan');
     expect(at).toBeGreaterThan(-1);
-    const body = discover.slice(at, at + 500);
-    expect(body).toContain("invoke('app:openExternal'");
-    expect(body).toContain('https://');
+    const body = discover.slice(at, at + 700);
+    expect(body).toContain("invoke('discover:panSearch'");
+    /** 抽屉一打开不应该就发请求：panOpened 初值 false */
+    expect(discover).toContain('useState(false)');
   });
 
   it('发现页根容器有 relative（否则 absolute 抽屉会盖住系统标题栏按钮）', () => {

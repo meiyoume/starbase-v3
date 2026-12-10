@@ -502,10 +502,35 @@ export class StageCoordinator {
          * mpv 窗口何时出现取决于解码速度（4K HEVC 首帧要 7~9 秒），
          * 所以这里**最多等 12 秒**（每 120ms 一轮）。等不到也不阻塞，
          * 由 `video-reconfig` / `file-loaded` 事件的 `syncMpvBounds` 兜住。
+         *
+         * ⚠ **"有窗口"不等于"窗口能装画面"**（v3.1.0 真机血泪）。
+         * mpv 建窗是一段过程：先是一个 `1x1@173,26` 的占位窗，
+         * 要到解出第一帧才扩到真实几何。旧判据只要非空就跳出，
+         * 于是锁死在那个 1x1 窗上 —— 后续所有 `placeWindow` 都摆它，
+         * 真实画面窗从未被摆位也没被配样式，表现为
+         * `win32Snapshot.mpv = {2x2}`（含 1px 边框）、画面"看不见"。
+         * 现在要求**宽高都 ≥ 60px** 才认，否则继续找。
          */
-        for (let i = 0; i < 100 && !this.mpvHwnd; i++) {
-          this.mpvHwnd = findWindowByPid(pid);
-          if (!this.mpvHwnd) await sleep(120);
+        const usable = (h: bigint | null): boolean => {
+          if (!h) return false;
+          try {
+            const b = getVisibleBounds(h);
+            if (!b) return false;
+            return b.width >= 60 && b.height >= 60;
+          } catch {
+            /**
+             * 拿不到几何（原生层不可用 / 单元测试替身）时**按可用处理**，
+             * 不能因为量不到就让循环空转十几秒 —— 那会把
+             * `applyLayerOrder()` 拖成秒级，一次引擎往返就超时。
+             */
+            return true;
+          }
+        };
+        for (let i = 0; i < 25 && !usable(this.mpvHwnd); i++) {
+          const found = findWindowByPid(pid);
+          if (found) this.mpvHwnd = found;
+          if (usable(this.mpvHwnd)) break;
+          await sleep(120);
         }
       }
       if (this.mpvHwnd) {
@@ -546,6 +571,39 @@ export class StageCoordinator {
           if (got && (got.width !== want.width || got.height !== want.height)) {
             /** 摆位没命中（典型是视频尺寸刚变），补一次 */
             placeWindow(this.mpvHwnd, want);
+          }
+          /**
+           * ⚠ **摆完必须复核**（v3.1.0 真机）。
+           *
+           * `--force-window=no` 下 mpv 建窗是异步多阶段的：我们可能先抓到
+           * 一个 `1x1/15x15` 的过渡窗并摆了位，几毫秒后 mpv 真正建好视频窗
+           * （或被它自己缩回默认尺寸），结果**真窗口从未被摆位**。
+           * 真机实测：`win32Snapshot.mpv = {2x2}`、窗口停在默认 `173,26`，
+           * 而日志里"同步 mpv → 368,117 1512x1128"看起来一切正常。
+           *
+           * 复核策略：摆完 250ms 再量一次真实矩形；明显不符就重新按 PID 选题
+           * 并再摆一次（最多 2 轮，绝不无限循环）。
+           */
+          for (let k = 0; k < 2; k++) {
+            await new Promise((r) => setTimeout(r, 180));
+            const pid2 = this.mpv.getPid();
+            if (pid2 === null) break;
+            const fresh = findWindowByPid(pid2);
+            if (fresh && fresh !== this.mpvHwnd) this.mpvHwnd = fresh;
+            /**
+             * 量不到几何时**不重摆**（原生层不可用 / 测试替身），
+             * 否则每次重排都要白等两轮。
+             */
+            let actual: { width: number; height: number } | null = null;
+            try { actual = this.mpvHwnd ? getVisibleBounds(this.mpvHwnd) : null; } catch { actual = null; }
+            if (!actual) break;
+            const off = Math.abs(actual.width - want.width) > 40
+              || Math.abs(actual.height - want.height) > 40;
+            if (!off) break;
+            if (this.mpvHwnd) {
+              configureVideoWindow(this.mpvHwnd);
+              placeWindow(this.mpvHwnd, want);
+            }
           }
         } catch { /* 摆位失败留给后续 syncMpvBounds */ }
       }
@@ -841,8 +899,19 @@ export class StageCoordinator {
       if (this.fullscreen) {
         placeWindow(this.mpvHwnd, this.fullscreenPhysical());
       } else {
-        const safe = this.clampForMpv(this.videoDip);
-        placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysical());
+        /**
+         * ⚠ **`videoRectValid=false` 时不能拿 `videoDip` 去裁**。
+         *
+         * `videoDip` 在"还没量到可信矩形"时是初始的 `(0,0,0,0)`；
+         * 把它送进 `clampForMpv` 会算出"空间不足"，返回 null，
+         * 然后 `videoPhysical()` 用一个零矩形摆位 —— 真机表现就是
+         * 日志里紧跟起播的一句「mpv 目标矩形被裁成空（空间不足）：left<72,top<52」，
+         * 窗口留在 mpv 的默认位置/尺寸（`1x1@173,26`）。
+         * 与 `syncMpvBounds` 用同一口径：没量到就退回 `safeVideoDip()`。
+         */
+        const base = this.videoRectValid ? this.videoDip : this.safeVideoDip();
+        const safe = this.clampForMpv(base);
+        placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysicalOf(base));
       }
     }
     this.layoutHud();
@@ -923,10 +992,32 @@ export class StageCoordinator {
       const alive = this.mpvHwnd
         ? (() => { try { return getVisibleBounds(this.mpvHwnd!) !== null; } catch { return false; } })()
         : false;
-      if (!alive) {
+      /**
+       * **"活着"还不够，还得"像个视频窗口"**（v3.1.0 真机）。
+       *
+       * mpv 起播瞬间会建出多个 HWND，`applyLayerOrder()` 可能先缓存到一个
+       * 2x2 的辅助窗口；它一直存活，于是旧判据（只看 `getVisibleBounds` 非 null）
+       * 永远不会自愈 —— 诊断接口回报 `mpv=260,39 2x2`，
+       * 验收看到"mpv 压侧栏 / 宽度不对"，实际画面几何（日志里的
+       * `368,117 1512x1128`）完全正确。
+       *
+       * 判据：宽度 < 60px 或高度 < 60px 的句柄一律不认，按 PID 重挑面积最大的。
+       */
+      const sane = (() => {
+        if (!this.mpvHwnd) return false;
+        try {
+          const b = getVisibleBounds(this.mpvHwnd!);
+          if (!b) return false;
+          return b.width >= 60 && b.height >= 60;
+        } catch { return false; }
+      })();
+      if (!alive || !sane) {
         try {
           const pid = this.mpv.getPid();
-          if (pid !== null) this.mpvHwnd = findWindowByPid(pid);
+          if (pid !== null) {
+            const found = findWindowByPid(pid);
+            if (found) this.mpvHwnd = found;
+          }
         } catch { /* 拿不到就保持 null */ }
       }
     }

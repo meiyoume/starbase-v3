@@ -25,6 +25,7 @@ import type {
 } from './types';
 import type {
   DiscoverCategory, DiscoverItem, DiscoverListPage, DiscoverSort, DiscoverSubjectDetail,
+  PanSearchResult, PanSourceConfig,
 } from './discover';
 import type {
   FavoriteEntry, FavoriteInput, HistoryEntry, HistoryUpsertInput, ResumeHint,
@@ -235,6 +236,25 @@ export interface IpcMap {
   /** 缓存诊断（真机验收用） */
   'discover:stats': { args: []; ret: { mem: number; posters: number; details: number; diskDir: string | null } };
 
+  /* ---- 发现大厅：公共夸克搜盘（v3.1.0）---- */
+  /**
+   * 多源聚合搜夸克片源。
+   *
+   * 单源 6 秒超时、并发抓取、任源失败静默跳过；5 分钟缓存（`force` 强刷）。
+   * 内置源只放真机实测可用的（见 `main/discover/pan-search.ts` 顶部结论）。
+   */
+  'discover:panSearch': {
+    args: [string, ({ force?: boolean } | undefined)?];
+    ret: Result<PanSearchResult>;
+  };
+  /** 当前搜盘源配置（含内置与自定义） */
+  'discover:panSources': { args: []; ret: readonly PanSourceConfig[] };
+  /** 保存搜盘源配置（整体覆盖；只允许 http/https） */
+  'discover:savePanSources': {
+    args: [readonly PanSourceConfig[]];
+    ret: Result<readonly PanSourceConfig[]>;
+  };
+
   /* ---- 观影记录 / 我的收藏 ---- */
   'library:history': { args: []; ret: readonly HistoryEntry[] };
   'library:upsertHistory': { args: [HistoryUpsertInput]; ret: HistoryEntry };
@@ -408,6 +428,9 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'discover:poster',
   'discover:posters',
   'discover:stats',
+  'discover:panSearch',
+  'discover:panSources',
+  'discover:savePanSources',
   /* ---- 观看记录 / 我的收藏（阶段 4）---- */
   'library:history',
   'library:upsertHistory',
@@ -732,6 +755,13 @@ export interface ShareResolution {
 /** 起播请求：可以不传 episodes（由主进程用上次解析结果） */
 export interface SharePlayRequest {
   readonly rawText: string;
+  /**
+   * **快速模式**（搜盘「直接播放」传 true）。
+   *
+   * 搜盘站点给的分享大量是几百条的大合集；完整展开要几十次限速请求，
+   * 真机实测 2 分钟还没出画。快速模式下拿到第一个可播视频就停（1~2 次请求）。
+   */
+  readonly fast?: boolean;
 }
 
 export interface SharePlayResult {

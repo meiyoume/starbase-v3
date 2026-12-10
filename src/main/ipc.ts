@@ -17,6 +17,7 @@ import type { HudWindow } from './stage/hud-window';
 import type { QuarkService } from './quark/service';
 import type { LiveService } from './cctv/live-service';
 import type { DiscoverService } from './discover/service';
+import type { PanSearchService } from './discover/pan-search';
 import type { LibraryStore } from './library/store';
 import type { ProgressTracker } from './library/progress';
 import { decideResume, formatClock } from '../shared/library';
@@ -35,6 +36,8 @@ export interface IpcContext {
   readonly live?: LiveService;
   /** 发现大厅（阶段 4）：豆瓣热门 + 搜索 + 海报代理 */
   readonly discover?: DiscoverService;
+  /** 公共夸克搜盘（v3.1.0）：多源聚合 + 缓存 */
+  readonly panSearch?: PanSearchService;
   /** 观看记录 / 我的收藏（阶段 4） */
   readonly library?: LibraryStore;
   /** 进度自动保存器（阶段 4） */
@@ -74,7 +77,7 @@ export function assertHandlers(): void {
 
 export function registerIpc(ctx: IpcContext): void {
   const { mainWindow, mpv, stage, mpvExePath, version, log } = ctx;
-  const { discover, library, progress } = ctx;
+  const { discover, library, progress, panSearch } = ctx;
 
   /**
    * **央视画面双击（主通道）**。
@@ -373,8 +376,18 @@ export function registerIpc(ctx: IpcContext): void {
    */
   handle('quark:playShare', async (req) => {
     if (!quark) return noQuark();
-    const prep = await quark.playShare(req.rawText);
-    if (!prep.ok) return prep;
+    log(`[play] 分享起播 → fast=${req.fast === true ? '是' : '否'}`);
+    const prep = await quark.playShare(req.rawText, { fast: req.fast === true });
+    if (!prep.ok) {
+      /**
+       * **detail 必须落盘**：真机上「分享起播准备失败：NETWORK/夸克接口返回 404」
+       * 不带 detail 就完全看不出是哪一步（换 stoken / 列目录 / 转存）挂的。
+       * 上一轮为此多花了一次完整真机复现。
+       */
+      log(`[play] 分享起播准备失败：${prep.error.code}/${prep.error.message}`
+        + (prep.error.detail ? `（${prep.error.detail}）` : ''));
+      return prep;
+    }
     return playPrepared(prep.data);
   });
 
@@ -758,6 +771,17 @@ export function registerIpc(ctx: IpcContext): void {
   handle('discover:stats', () => (discover
     ? discover.stats()
     : { mem: 0, posters: 0, details: 0, diskDir: null }));
+
+  /* ---- 公共夸克搜盘（v3.1.0）---- */
+  handle('discover:panSearch', async (q, opts2) => (panSearch
+    ? ok(await panSearch.search(String(q || ''), opts2 ?? {}))
+    : fail(appError('UNKNOWN', '搜盘未启用。'))));
+  handle('discover:panSources', () => (panSearch ? panSearch.listSources() : []));
+  handle('discover:savePanSources', (list) => {
+    if (!panSearch) return fail(appError('UNKNOWN', '搜盘未启用。'));
+    /** 整体覆盖；主进程内部会剔除非法 URL、补回内置源 */
+    return ok(panSearch.saveSources(Array.isArray(list) ? list : []));
+  });
 
   /* ============================================================
      阶段 4：观看记录 / 我的收藏

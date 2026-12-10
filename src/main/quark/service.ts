@@ -115,6 +115,14 @@ export class QuarkService {
   private current: MyPlayState | null = null;
   /** 最近一次解析结果（切集时复用，避免重复解析） */
   private lastResolution: { pwdId: string; stoken: string; res: ShareResolution; fidTokens: Map<string, string> } | null = null;
+  /**
+   * 上一次解析用的原文 + 是否快速模式。
+   *
+   * 用途：快速解析（搜盘一键播放）为了省请求会跳过部分目录，
+   * 导致某些 fid 的 `share_fid_token` 没记录 → 转存 404。
+   * 这时用这里的原文**退回完整解析一次**（慢 2~3 秒但不会失败）。
+   */
+  private lastRawShare: { raw: string; fast: boolean } = { raw: '', fast: false };
   private sweepDone = false;
   /** 速度采样点（两次调用之差算 B/s） */
   private speedSample: { token: string; at: number; served: number } | null = null;
@@ -420,10 +428,29 @@ export class QuarkService {
      ============================================================ */
 
   /** 只解析，不起播（界面上"先看看这个链接里有什么"用） */
-  async resolve(rawText: string): Promise<Result<ShareResolution>> {
+  async resolve(rawText: string, opts: { fast?: boolean } = {}): Promise<Result<ShareResolution>> {
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
-    const r = await resolveShare(rawText, this.api, { log: this.log });
-    if (!r.ok) return r;
+    const r = await resolveShare(rawText, this.api, {
+      log: this.log,
+      /** 快速模式：拿到第一个可播视频就停（搜盘一键播放用） */
+      ...(opts.fast ? { stopAtFirstVideo: true } : {}),
+    });
+    if (!r.ok) {
+      /**
+       * ⚠ **解析失败必须清掉上一次的缓存**。
+       *
+       * 真机事故（v3.1.0 搜盘验收）：点第二条分享时解析 404 失败，
+       * 但 `lastResolution` 还留着**上一条**的 pwdId/stoken；
+       * 下一条如果分享 id 恰好不同也不会被误用 —— 真正的问题是
+       * `playShare` 里"同一条分享复用解析结果"的分支会在失败后
+       * 继续信任旧数据，导致"点一下 373ms 就 404"（根本没发请求）。
+       */
+      this.lastResolution = null;
+      this.lastRawShare = { raw: '', fast: false };
+      return r;
+    }
+    /** 记住原文：快速解析可能缺 `share_fid_token`，转存前要能退回完整解析 */
+    this.lastRawShare = { raw: rawText, fast: opts.fast === true };
     this.lastResolution = {
       pwdId: r.data.pwdId,
       stoken: r.data.stoken,
@@ -445,14 +472,14 @@ export class QuarkService {
    * 而重复展开超大分享（600 条上限）还会白烧几十次请求 —— 风控最敏感的地方。
    * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
    */
-  async playShare(rawText: string): Promise<Result<SharePlayResult>> {
+  async playShare(rawText: string, opts: { fast?: boolean } = {}): Promise<Result<SharePlayResult>> {
     const parsed = parseShareText(rawText);
     const lr = this.lastResolution;
     if (parsed && lr && parsed.shareId === lr.pwdId) {
       this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
       return this.playResolved(lr.res, 0);
     }
-    const res = await this.resolve(rawText);
+    const res = await this.resolve(rawText, opts);
     if (!res.ok) return res;
     return this.playResolved(res.data, 0);
   }
@@ -626,6 +653,38 @@ export class QuarkService {
       const pick = pickFidsToSave(res, i);
       if (!pick.fids.length) return fail(appError('BAD_INPUT', pick.reason));
       this.log(`[quark] ${pick.reason}`);
+
+      /**
+       * **`share_fid_token` 缺一条，整次转存就会 404。**
+       *
+       * 真机实测（v3.1.0 搜盘快速模式）：快速解析只展开到"第一个有视频的目录"，
+       * 某些 fid 的 token 没被记录到，`fid_token_list` 里出现空串 →
+       * 夸克回 `404 file not found`，用户看到"起播失败"。
+       *
+       * 这里的处理：**缺 token 就退回完整解析一次**（慢 2~3 秒，但不会失败），
+       * 完整解析走的是同一条 `resolveShare`，只是不传 `stopAtFirstVideo`。
+       */
+      const missingToken = pick.fids.some((f) => !lr.fidTokens.get(f));
+      if (missingToken && this.lastRawShare.raw) {
+        this.log('[quark] share_fid_token 不完整（快速解析导致），退回完整解析一次');
+        const full = await this.resolve(this.lastRawShare.raw);
+        if (full.ok) {
+          /**
+           * 完整解析后如果**仍然没有 token**，说明这条分享本身就不给
+           * （夸克对某些资源不回 `share_fid_token`，转存必然 404）。
+           * 这时换一个**有 token 的集**去转存 —— 比让用户看到"起播失败"有用。
+           */
+          const lr2 = this.lastResolution;
+          const usable = full.data.episodes.findIndex((e) => lr2?.fidTokens.get(e.fid));
+          if (usable >= 0) {
+            if (usable !== i) this.log(`[quark] 第 ${i + 1} 集缺 token，改播第 ${usable + 1} 集（可转存）`);
+            return this.playResolved(full.data, usable);
+          }
+          this.log('[quark] 完整解析后仍没有可转存的集（源未提供 share_fid_token）');
+        } else {
+          this.log('[quark] 完整解析也失败：' + full.error.message);
+        }
+      }
 
       const fidTokens = pick.fids.map((f) => ({ fid: f, share_fid_token: lr.fidTokens.get(f) ?? '' }));
       const saveOnce = async (toDir: string) => this.api.saveShare({

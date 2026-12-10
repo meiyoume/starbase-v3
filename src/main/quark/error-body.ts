@@ -34,6 +34,28 @@ export function maskSecrets(s: string): string {
 }
 
 /**
+ * **分享已失效**的判定（纯函数，api / 单测共用同一口径）。
+ *
+ * 真机匿名实测（不带登录态直接打 `sharepage/token`）：
+ *   · `code=41012` → 「好友已取消了分享」（HTTP 404，72~80ms 返回）
+ *   · `code=41031` → 分享已过期/被删（HTTP 404）
+ * 这两种都表示**这条资源本身没了**，界面应自动换下一条；
+ * 误判成普通网络错误，用户只会对着同一条死链反复重试。
+ *
+ * ⚠ 限流（429 / 50003）、登录失效（3100x）、5xx **一律不算**。
+ */
+export function looksLikeDeadShare(text: string): boolean {
+  const s = String(text || '');
+  if (/41012|41031/.test(s)) return true;
+  /**
+   * 裸 404（响应体没带业务码）：路径是对的但分享没了，同样按失效处理。
+   * 三种写法都要认：`status=404`（detail 摘要）、`HTTP 404`、
+   * `返回 404`（只有 message、没有 detail 时）。
+   */
+  return /status=404|HTTP 404|返回 404/.test(s);
+}
+
+/**
  * 把一次失败响应的 `status` + `body` 压成一句可落盘的人话。
  *
  * @example

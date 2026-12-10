@@ -23,6 +23,7 @@ import { initNative, nativeStatus } from './win32/native-window';
 import { RateLimitedHttpClient, isLoopback } from './net/http-client';
 import { QuarkService } from './quark/service';
 import { DiscoverService } from './discover/service';
+import { PanSearchService } from './discover/pan-search';
 import { LibraryStore } from './library/store';
 import { ProgressTracker } from './library/progress';
 import { assertHandlers, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
@@ -528,11 +529,20 @@ app.whenReady().then(async () => {
    * 也让 `npm run audit:offline` 的"0 非本地建连"继续成立。
    */
   let discover: DiscoverService | null = null;
+  let panSearch: PanSearchService | null = null;
   let library: LibraryStore | null = null;
   let progress: ProgressTracker | null = null;
   try {
     discover = new DiscoverService({
       cacheDir: join(app.getPath('userData'), 'discover-cache'),
+      log: logLine,
+    });
+    /**
+     * 搜盘服务：**构造时零网络请求**（只有第一次 `search()` 才建连），
+     * 这是 `npm run audit:offline` 的「冷启动 0 外网」红线要求的。
+     */
+    panSearch = new PanSearchService({
+      userDataDir: app.getPath('userData'),
       log: logLine,
     });
     library = new LibraryStore({ userDataDir: app.getPath('userData'), log: logLine });
@@ -550,6 +560,7 @@ app.whenReady().then(async () => {
     ...(quark ? { quark } : {}),
     ...(live ? { live } : {}),
     ...(discover ? { discover } : {}),
+    ...(panSearch ? { panSearch } : {}),
     ...(library ? { library } : {}),
     ...(progress ? { progress } : {}),
     mpvExePath: MPV_EXE,

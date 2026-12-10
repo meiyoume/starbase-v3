@@ -188,8 +188,15 @@ function readRuntimeLog(tailBytes = 200000) {
   /* ---------- 窗口/图标 ---------- */
   const info = await cli.eval("window.star.invoke('app:info')", true, 20000).catch(() => null);
   note('appInfo', info);
-  ok('app:info 可用且版本为 3.0.0', !!(info && /3\.0\.0/.test(String(info.version || ''))),
-    info ? `version=${info.version}` : '(无)');
+  /**
+   * 版本断言**跟着 package.json 走**，不写死字面量 ——
+   * 每次升版都手改这里迟早会漏（v3.1.0 就漏了一次：
+   * 产品版本明明正确，却因为脚本里还写着 3.0.0 被判失败）。
+   */
+  const expectedVer = require('../package.json').version;
+  ok(`app:info 可用且版本为 ${expectedVer}`,
+    !!(info && String(info.version || '').startsWith(expectedVer)),
+    info ? `version=${info.version}（期望 ${expectedVer}）` : '(无)');
 
   /* ============================================================
      ② 发现大厅：真实豆瓣海报
