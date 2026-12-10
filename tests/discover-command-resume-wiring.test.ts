@@ -239,8 +239,8 @@ describe('发现大厅与记录页接线', () => {
     expect(discover).toContain('relative flex h-full min-h-0 flex-col');
   });
 
-  it('有观看记录时发现页顶部出现「继续观看」横条', () => {
-    expect(discover).toContain('data-role="resume-bar"');
+  it('有观看记录时发现页出现「继续观看」卡片（v3.2.0 改为紧凑卡片）', () => {
+    expect(discover).toContain('data-role="resume-card"');
     expect(discover).toContain('props.resume ?');
   });
 

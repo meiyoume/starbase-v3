@@ -109,6 +109,11 @@ export interface IpcMap {
   'mpv:setPaused': { args: [boolean]; ret: void };
   'mpv:togglePause': { args: []; ret: boolean };
   'mpv:seek': { args: [number]; ret: void };
+  /**
+   * **相对快进/快退**（v3.2.0）。一次 IPC 走完，不再 `await mpv:state` 再发第二条。
+   * 走 mpv 原生 `seek <delta> relative`，由引擎自己算落点，天然无竞态。
+   */
+  'mpv:seekBy': { args: [number]; ret: void };
   'mpv:setVolume': { args: [Volume]; ret: Volume };
   'mpv:setMuted': { args: [boolean]; ret: boolean };
   'mpv:setSpeed': { args: [number]; ret: number };
@@ -365,6 +370,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'mpv:setPaused',
   'mpv:togglePause',
   'mpv:seek',
+  'mpv:seekBy',
   'mpv:setVolume',
   'mpv:setMuted',
   'mpv:setSpeed',

@@ -432,6 +432,16 @@ app.whenReady().then(async () => {
           hiddenOverlays: info.hiddenOverlays,
           hasVideo: info.hasVideo,
           softKept: info.softKept,
+          /**
+           * ⚠ **`restricted` / `restrictionText` 必须透传**（v3.2.0 根因）。
+           *
+           * 这里原来只拷了前四个字段，把限播信息丢在了 `EmbedEngine` 里 ——
+           * 后果：页面内 `__SBX__.stats().restricted === true`（隔离脚本判定正确），
+           * 但 `live:embedDiag().restricted` 恒为 false，
+           * 于是「限播状态卡」和「自动顺延切台」永远不会触发（真机复现 42 秒）。
+           */
+          restricted: !!info.restricted,
+          ...(info.restrictionText ? { restrictionText: info.restrictionText } : {}),
         });
       },
     }),

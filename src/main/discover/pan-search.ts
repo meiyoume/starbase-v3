@@ -24,8 +24,34 @@ import type {
 } from '../../shared/discover';
 import { buildSearchUrl, normalizeKeyword, normalizePanSource, parsePansou, sortPanResources, summarizeSources } from './pan-parse';
 
-/** 单源超时（ms）—— 实测慢源 5.8s，留一点余量就够，超了就当它挂 */
-export const PAN_SOURCE_TIMEOUT_MS = 6000;
+/**
+ * 单源超时（ms）。
+ *
+ * v3.2.0 真机复测：上游 `so.252035.xyz` 的延迟**波动极大** ——
+ * 同一关键词连打三次拿到 400 / **200（5508ms）** / 502。
+ * 原来的 6000ms 只比成功那次的 5.5 秒多 0.5 秒余量，
+ * 网络稍抖就被判超时 → 用户看到"搜盘 0 条"（日志里
+ * `[pan] 搜索「流浪地球」→ 0 条（全部 1 个源都没响应）`）。
+ * 放宽到 12 秒，并在 5xx 时重试一次（见 `searchOne`）。
+ */
+export const PAN_SOURCE_TIMEOUT_MS = 12000;
+/**
+ * **单源最多发几次请求**（v3.2.0）。
+ *
+ * 真机实测（同日同机连续 4 次搜「流浪地球」，用真实 `PanSearchService`）：
+ * ```
+ * ① 5939ms → 40 条
+ * ② 7912ms → 35 条
+ * ③ 12016ms → 超时（12000ms）
+ * ④ 12016ms → 超时（12000ms）      ← 紧接着换个词也一样超时
+ * ```
+ * 上游边缘节点会**成段**变慢（不是单次抖动）。只打一次的话，
+ * 用户在那几秒里搜索就会看到"0 条"，而几十秒后自己就好了 ——
+ * 所以要给一次带退避的补打：首发超时/5xx → 退避 1.5s → 再打一次。
+ * 403/429 仍然**绝不重试**（那会加重频控，见 `http-client.ts` 的同类教训）。
+ */
+const MAX_TRIES = 2;
+const RETRY_BACKOFF_MS = 1500;
 /** 聚合结果缓存时长（ms） */
 export const PAN_CACHE_TTL_MS = 5 * 60 * 1000;
 /**
@@ -329,62 +355,69 @@ export class PanSearchService {
   private async searchOne(src: PanSourceConfig, q: string): Promise<{ items: PanResource[]; stat: PanSourceStat }> {
     const t0 = Date.now();
     const url = buildSearchUrl(src.endpoint, q);
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), PAN_SOURCE_TIMEOUT_MS);
-    try {
-      const res = await this.doFetch(url, {
-        method: 'GET',
-        headers: {
-          'User-Agent': UA,
-          Accept: 'application/json,text/plain,*/*',
-          'Accept-Language': 'zh-CN,zh;q=0.9',
-        },
-        signal: ac.signal,
-      });
-      if (!res.ok) {
-        /**
-         * **403 / 429 / 5xx 是搜盘源的常态**（公共接口有频控）。
-         * 文案要给用户"能做什么"，不是干巴巴的状态码。
-         */
-        const hint = res.status === 403 ? '（源站限流，等 1 分钟再试）'
-          : res.status === 429 ? '（请求太频繁，等 1 分钟再试）'
-            : res.status >= 500 ? '（源站故障，稍后重试）' : '';
-        return {
-          items: [],
-          stat: {
-            id: src.id, name: src.name, ok: false, count: 0,
-            error: `HTTP ${res.status}${hint}`, ms: Date.now() - t0,
-          },
-        };
+    const HEADERS = {
+      'User-Agent': UA,
+      Accept: 'application/json,text/plain,*/*',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+    } as const;
+    let lastErr = '';
+    /**
+     * **最多打 `MAX_TRIES` 次**：超时 / 5xx / 网络异常才补打；
+     * 403/429/4xx 与"返回非 JSON"（风控页）**立刻返回**，绝不重试。
+     * 每次重试都换新的 AbortController —— 上一轮的 signal 已经 abort 过了，
+     * 复用它会让第二次请求一发出就被取消（这是最初写成单次的隐患）。
+     */
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), PAN_SOURCE_TIMEOUT_MS);
+      try {
+        const res = await this.doFetch(url, { method: 'GET', headers: HEADERS, signal: ac.signal });
+        if (!res.ok) {
+          const retriable = res.status >= 500;
+          const hint = res.status === 403 ? '（源站限流，等 1 分钟再试）'
+            : res.status === 429 ? '（请求太频繁，等 1 分钟再试）'
+              : res.status >= 500 ? '（源站故障，稍后重试）' : '';
+          lastErr = `HTTP ${res.status}${hint}`;
+          if (!retriable) {
+            return {
+              items: [],
+              stat: { id: src.id, name: src.name, ok: false, count: 0, error: lastErr, ms: Date.now() - t0 },
+            };
+          }
+          this.log(`[pan] 上游 HTTP ${res.status}（第 ${attempt}/${MAX_TRIES} 次）`);
+        } else {
+          const text = await res.text();
+          let json: unknown = null;
+          try { json = JSON.parse(text); }
+          catch {
+            /** 风控页（Cloudflare challenge）重试也没用 */
+            return {
+              items: [],
+              stat: { id: src.id, name: src.name, ok: false, count: 0, error: '返回的不是 JSON（可能被风控）', ms: Date.now() - t0 },
+            };
+          }
+          const all = parsePansou(json, src.name);
+          const items = sortPanResources(all).slice(0, MAX_PER_SOURCE);
+          return {
+            items,
+            stat: { id: src.id, name: src.name, ok: true, count: items.length, error: '', ms: Date.now() - t0 },
+          };
+        }
+      } catch (e) {
+        const aborted = e instanceof Error && (e.name === 'AbortError' || /abort/i.test(e.message));
+        lastErr = aborted ? `超时（${PAN_SOURCE_TIMEOUT_MS}ms）` : (e instanceof Error ? e.message : String(e));
+        this.log(`[pan] 请求失败（第 ${attempt}/${MAX_TRIES} 次）：${lastErr}`);
+      } finally {
+        clearTimeout(timer);
       }
-      const text = await res.text();
-      let json: unknown = null;
-      try { json = JSON.parse(text); }
-      catch {
-        return {
-          items: [],
-          stat: { id: src.id, name: src.name, ok: false, count: 0, error: '返回的不是 JSON（可能被风控）', ms: Date.now() - t0 },
-        };
+      if (attempt < MAX_TRIES) {
+        await new Promise((r) => setTimeout(r, RETRY_BACKOFF_MS));
       }
-      const all = parsePansou(json, src.name);
-      const items = sortPanResources(all).slice(0, MAX_PER_SOURCE);
-      return {
-        items,
-        stat: { id: src.id, name: src.name, ok: true, count: items.length, error: '', ms: Date.now() - t0 },
-      };
-    } catch (e) {
-      const aborted = e instanceof Error && (e.name === 'AbortError' || /abort/i.test(e.message));
-      return {
-        items: [],
-        stat: {
-          id: src.id, name: src.name, ok: false, count: 0,
-          error: aborted ? `超时（${PAN_SOURCE_TIMEOUT_MS}ms）` : (e instanceof Error ? e.message : String(e)),
-          ms: Date.now() - t0,
-        },
-      };
-    } finally {
-      clearTimeout(timer);
     }
+    return {
+      items: [],
+      stat: { id: src.id, name: src.name, ok: false, count: 0, error: lastErr, ms: Date.now() - t0 },
+    };
   }
 
   /** 缓存诊断（验收断言"确实走了缓存"） */

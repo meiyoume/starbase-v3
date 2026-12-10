@@ -376,8 +376,12 @@ describe('PanSearchService 聚合', () => {
     const t0 = Date.now();
     const r = await svc.search('任意');
     const cost = Date.now() - t0;
-    /** 关键：慢源 60s 必须被 6s 超时切断，整体不能等它 */
-    expect(cost).toBeLessThan(15000);
+    /**
+     * 慢源 60s 必须被 `PAN_SOURCE_TIMEOUT_MS`（12s，v3.2.0 从 6s 放宽）切断，
+     * 整体不能等它。最坏路径 = 两次 12s 超时 + 1.5s 退避 ≈ 25.5s，上限给 30s。
+     */
+    expect(cost).toBeLessThan(30000);
+    expect(cost).toBeGreaterThan(20000);
     expect(r.items).toHaveLength(1);
     const byName = new Map(r.sources.map((s) => [s.name, s]));
     expect(byName.get('正常')!.ok).toBe(true);
@@ -386,7 +390,7 @@ describe('PanSearchService 聚合', () => {
     expect(byName.get('风控')!.ok).toBe(false);
     expect(byName.get('慢源')!.ok).toBe(false);
     expect(byName.get('慢源')!.error).toContain('超时');
-  }, 30000);
+  }, 60000);
 
   it('5 分钟缓存：第二次搜索不重复请求（force 会重打）', async () => {
     const { impl, calls } = mockFetch({
@@ -431,6 +435,10 @@ describe('PanSearchService 聚合', () => {
   }, 15000);
 
   it('所有源都失败时返回空列表 + 每个源的原因（不抛错）', async () => {
+    /**
+     * 502 会触发一次重试（v3.2.0 真机：边缘节点随机 502）。
+     * 两次都 502 才判失败 —— 断言错误文案里仍是 502。
+     */
     const { impl } = mockFetch({ 'x.test': { status: 502, body: {} } });
     const svc = new PanSearchService({ userDataDir: dir, fetchImpl: impl, log: () => { /* */ } });
     svc.saveSources([{ id: 'x', name: 'X', endpoint: 'https://x.test/s?kw={kw}', enabled: true, kind: 'custom' }]);
@@ -438,7 +446,46 @@ describe('PanSearchService 聚合', () => {
     expect(r.items).toEqual([]);
     expect(r.sources[0]!.ok).toBe(false);
     expect(r.sources[0]!.error).toContain('502');
-  });
+  }, 20000);
+
+  it('5xx 会重试一次，第二次成功就正常返回（v3.2.0）', async () => {
+    let n = 0;
+    const impl = (async () => {
+      n++;
+      const status = n === 1 ? 502 : 200;
+      const body = n === 1 ? {} : { data: { merged_by_type: { quark: [{ url: 'https://pan.quark.cn/s/retry00011122', note: '重试成功' }] } } };
+      const text = JSON.stringify(body);
+      return {
+        ok: status === 200, status,
+        headers: { get: () => 'application/json' },
+        text: async () => text,
+        json: async () => JSON.parse(text),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const svc = makeService(dir, impl, [{ id: 'r', name: 'R', endpoint: 'https://r.test/s?kw={kw}' }]);
+    const r = await svc.search('重试词');
+    expect(n).toBe(2);
+    expect(r.items).toHaveLength(1);
+    expect(r.sources[0]!.ok).toBe(true);
+  }, 20000);
+
+  it('403 绝不重试（避免加重上游频控）', async () => {
+    let n = 0;
+    const impl = (async () => {
+      n++;
+      const text = JSON.stringify({});
+      return {
+        ok: false, status: 403,
+        headers: { get: () => 'application/json' },
+        text: async () => text,
+        json: async () => JSON.parse(text),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const svc = makeService(dir, impl, [{ id: 'f', name: 'F', endpoint: 'https://f.test/s?kw={kw}' }]);
+    const r = await svc.search('频控词');
+    expect(n).toBe(1);
+    expect(r.sources[0]!.error).toContain('403');
+  }, 20000);
 });
 
 /* ============================================================

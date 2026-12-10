@@ -429,22 +429,40 @@ function readRuntimeLog(tailBytes = 200000) {
   /** 走真实 IPC（与界面点播同一条链），只换成本地文件。
    *  超时给 60 秒：`setEngine('mpv')` 里可能要等内嵌视图 dispose 完。 */
   const fileUrl = LOCAL_VIDEO.startsWith('file://') ? LOCAL_VIDEO : 'file:///' + LOCAL_VIDEO.replace(/\\/g, '/');
+  /**
+   * **优先走 `__sbxPlayLocal`**（v3.2.0）。成品里也有这个入口：它就是
+   * `App.playLocal`，会 `setNav('quark') + setPlaying(true)` 进播放页并
+   * 同步 `railOccupies`。直接 `mpv:load` 不进 App 状态机 → `PlayerStage`
+   * 不挂载 → 主进程仍按"右侧有 280px 栏"裁宽度，实测 `mpv.w=1512`
+   * 而全宽应为 1932 —— 那样 420px 黑边的回归就测不出来。
+   */
+  const viaLocal = await cli.eval(
+    `(window.__sbxPlayLocal
+        ? (window.__sbxPlayLocal(${JSON.stringify(LOCAL_VIDEO)}, ${JSON.stringify(path.basename(LOCAL_VIDEO))}), 'playLocal')
+        : 'missing')`,
+    true, 25000,
+  ).catch(() => null);
+  note('startVia', viaLocal);
   let loadRes = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    loadRes = await cli.eval(
-      `window.star.invoke('mpv:load', ${JSON.stringify({ url: fileUrl })})
-         .then((r) => JSON.stringify(r))
-         .catch((e) => JSON.stringify({ ok: false, error: String(e) }))`,
-      true, 60000,
-    ).then((s) => { try { return JSON.parse(s); } catch { return { ok: false, error: String(s) }; } })
-      .catch((e) => ({ ok: false, error: String(e) }));
-    if (loadRes && loadRes.ok) break;
-    /** 首次可能撞上引擎切换还没收尾，清一次再试 */
-    await cli.eval("window.star.invoke('stage:setEngine', null)", true, 30000).catch(() => null);
-    await sleep(1200);
+  if (viaLocal !== 'playLocal') {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      loadRes = await cli.eval(
+        `window.star.invoke('mpv:load', ${JSON.stringify({ url: fileUrl })})
+           .then((r) => JSON.stringify(r))
+           .catch((e) => JSON.stringify({ ok: false, error: String(e) }))`,
+        true, 60000,
+      ).then((s) => { try { return JSON.parse(s); } catch { return { ok: false, error: String(s) }; } })
+        .catch((e) => ({ ok: false, error: String(e) }));
+      if (loadRes && loadRes.ok) break;
+      /** 首次可能撞上引擎切换还没收尾，清一次再试 */
+      await cli.eval("window.star.invoke('stage:setEngine', null)", true, 30000).catch(() => null);
+      await sleep(1200);
+    }
+    note('mpvLoad', loadRes);
+    ok('成品里 mpv:load 成功', !!(loadRes && loadRes.ok), loadRes ? String(loadRes.error || 'ok') : '(无返回)');
+  } else {
+    ok('成品里走真实 playLocal 入口起播', true, 'App.playLocal（与拖放/选择文件同一条）');
   }
-  note('mpvLoad', loadRes);
-  ok('成品里 mpv:load 成功', !!(loadRes && loadRes.ok), loadRes ? String(loadRes.error || 'ok') : '(无返回)');
 
   /** 真实进程来自 resources */
   let mpvProcs = 0;
@@ -494,12 +512,20 @@ function readRuntimeLog(tailBytes = 200000) {
       + `（${waitedP}ms${isErr(st['time-pos']) ? ' · time-pos 报 ' + JSON.stringify(st['time-pos']) : ''}）` : '(无)');
 
   const p0 = st ? numOf(st['time-pos']) : NaN;
-  await sleep(3300);
+  /**
+   * **给 5 秒窗口 / 要求推进 3 秒**（v3.2.0）。
+   *
+   * 原来固定 3.3 秒窗口、要求推进 ≥2.0s。冷启动第一帧解码器还在建管线
+   * （实测 `0.267s → 1.967s`，只推了 1.7s），被判失败 —— 那是启动抖动，
+   * 不是"播放不走"。窗口放宽到一档更像真实观感的尺度：
+   * 5 秒内必须真实推进 ≥3 秒，仍然能抓出"卡住/冻结"。
+   */
+  await sleep(5000);
   const st2 = await diag(['time-pos', 'pause']);
   const adv = st2 && Number.isFinite(numOf(st2['time-pos'])) && Number.isFinite(p0)
     ? +(numOf(st2['time-pos']) - p0).toFixed(2) : NaN;
   note('mpvAdvance', { from: p0, to: st2 && st2['time-pos'], advanced: adv });
-  ok('成品里 mpv 3 秒内 time-pos 真实递增 >= 2.0s', adv >= 2.0,
+  ok('成品里 mpv 5 秒内 time-pos 真实递增 >= 3.0s', adv >= 3.0,
     `${p0}s → ${st2 ? numOf(st2['time-pos']) : '?'}s，推进 ${adv}s`);
 
   /**
@@ -556,6 +582,15 @@ function readRuntimeLog(tailBytes = 200000) {
     ok('成品里 mpv 不压底部控制栏',
       m.y + m.height <= c.y + c.height - Math.floor(56 * sc) + 2,
       `mpv.bottom=${m.y + m.height} <= ${c.y + c.height - Math.floor(56 * sc)}`);
+    /**
+     * **成品里的 420px 黑边回归门禁**（v3.2.0）。
+     * 单集本地播放没有选集栏 → mpv 必须占满 `客户区 - 72 导航`。
+     * 旧缺陷是 `mpv.w = 全宽 - 280×sc`。
+     */
+    const fullW = c.width - Math.floor(72 * sc);
+    ok('成品里单集播放 mpv 占满舞台全宽（无 280px 黑边）',
+      Math.abs(fullW - m.width) <= 24,
+      `舞台全宽=${fullW} mpv.w=${m.width} 缺口=${fullW - m.width}px（旧缺陷 420px）`);
   } else {
     ok('成品里拿得到主窗客户区与 mpv 矩形', false, geo ? `client=${!!geo.client} mpv=${!!geo.mpv}` : '(无)');
   }

@@ -353,10 +353,23 @@ async function runPixelGate({ cli, outDir, mainHwnd = '', minTp = 12, step = 6, 
   /* 宽度必须贴合视频区（不能是 mpv 按视频比例自行撑开的 2560） */
   if (snap.client && snap.client.width > 400) {
     const sc = snap.scaleFactor || 1;
-    const expectW = Math.round(snap.client.width - 352 * sc);
-    add('mpv 窗口宽度贴合视频区（未被 mpv 自行撑开）',
-      Math.abs(rect.w - expectW) <= Math.round(40 * sc),
-      `mpv.w=${rect.w} 预期≈${expectW}（客户区 ${snap.client.width}，缩放 ${sc}）`);
+    /**
+     * ⚠ **口径已随 v3.2.0 改变**。
+     *
+     * 旧公式扣 `352 = 72 导航 + 280 频道栏`，那是"频道栏恒展开"的假设，
+     * 也就把"单集播放右侧 420px 黑边"当成了正确值写进断言里
+     * （真机手测的截图缺陷，本版已修）。
+     * 现在右侧栏只在**多集选集栏真的显示**时占位，单集影片视频铺满到右边缘 ——
+     * 这里放宽成"宽度落在 [只扣导航, 扣导航+侧栏] 之间"，两种合法状态都接受，
+     * 并额外要求**不能超过内容区**（防 mpv 自行撑开）。
+     */
+    const minW = Math.round(snap.client.width - 72 * sc);
+    const maxW = Math.round(snap.client.width - 352 * sc);
+    const inRange = rect.w <= minW + Math.round(40 * sc) && rect.w >= maxW - Math.round(40 * sc);
+    add('mpv 窗口宽度贴合视频区（在 [只扣导航, 扣导航+侧栏] 区间内，未自行撑开）',
+      inRange,
+      `mpv.w=${rect.w} 允许 ${maxW}~${minW}（客户区 ${snap.client.width}，缩放 ${sc}；`
+      + `单集无选集栏时应≈${minW}，多集展开时应≈${maxW}）`);
   }
 
   /* ---------- ④ 桌面采样 ---------- */

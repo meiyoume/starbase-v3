@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail, PanResource, PanSearchResult, PanSourceStat } from '../../shared/discover';
 import {
   CATEGORY_LABEL, DISCOVER_CATEGORIES, DISCOVER_SORTS, SORT_LABEL,
-  cleanDoubanTitle, searchKeywordCandidates, sortPanResources,
+  beautifyMediaTitle, cleanDoubanTitle, searchKeywordCandidates, sortPanResources,
 } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
 import { formatClock as clock } from '../../shared/library';
 import { bridge } from './bridge';
-import { PanResultList, PanSearchBar, PanSourcesDialog } from './PanSearch';
+import { PanResultList, PanSourcesDialog } from './PanSearch';
 
 export interface DiscoverPageProps {
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
@@ -439,36 +439,78 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
      * 加上之后抽屉严格限制在本页容器内，也就是顶栏下方。
      */
     <div className="relative flex h-full min-h-0 flex-col" data-page="discover">
-      {/* ---------------- 继续观看（有记录才显示） ---------------- */}
-      {props.resume ? (
-        <button
-          data-role="resume-bar"
-          className="app-chrome mx-4 mt-2.5 flex shrink-0 items-center gap-3 rounded-xl px-3 py-2 text-left"
-          style={{ background: 'var(--accent-soft)', border: '1px solid var(--accent-line)' }}
-          onClick={() => props.onResume?.()}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" className="shrink-0"
-            style={{ color: 'var(--accent)' }} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="9" />
-            <path d="M10 8.5l6 3.5-6 3.5z" fill="currentColor" stroke="none" />
-          </svg>
-          <span className="min-w-0 flex-1 truncate text-[12.5px]" style={{ color: 'var(--ink)' }}>
-            继续观看 · {props.resume.title}
-          </span>
-          <span className="shrink-0 text-[11.5px] tabular-nums" style={{ color: 'var(--accent)' }}>
-            {clock(props.resume.atSec)} / {clock(props.resume.durationSec)}
-          </span>
-        </button>
-      ) : null}
+      {/*
+        ---------------- 极简顶栏（v3.2.0 重构） ----------------
 
-      {/* ---------------- 搜盘栏（v3.1.0） ---------------- */}
-      <PanSearchBar
-        value={panKw}
-        onValue={setPanKw}
-        onSearch={() => void runPanSearch(panKw)}
-        loading={panLoading}
-        onOpenSources={() => setSourcesOpen(true)}
-      />
+        真机反馈：「顶部堆了 4 层横栏 + 两个重复搜索框 + 继续观看露出种子名」。
+
+        现在这里**只有一层**：
+          · 左：柔和胶囊分类（热门电影 / 剧集 / 综艺 / 动漫 / 豆瓣高分）
+          · 右：极简排序切换（热度·评分·最新）+ 一个轻量「搜盘源」图标
+        搜索入口只剩顶部命令条那一个 —— 本页不再放大号搜盘栏。
+      */}
+      <div
+        className="app-chrome flex shrink-0 flex-wrap items-center gap-2 px-6 py-3"
+        style={{ borderBottom: '1px solid var(--line)', background: 'var(--surface)' }}
+        data-role="discover-nav"
+      >
+        <div className="flex flex-wrap items-center gap-1">
+          {DISCOVER_CATEGORIES.map((x) => (
+            <button
+              key={x}
+              data-cat={x}
+              data-active={!query && cat === x}
+              className="rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-all"
+              style={{
+                background: !query && cat === x ? 'var(--accent-soft)' : 'transparent',
+                color: !query && cat === x ? 'var(--accent)' : 'var(--ink-soft)',
+                border: '1px solid ' + (!query && cat === x ? 'var(--accent-line)' : 'transparent'),
+              }}
+              onClick={() => { setQuery(''); setCat(x); }}
+            >{CATEGORY_LABEL[x]}</button>
+          ))}
+        </div>
+
+        <div className="flex-1" />
+
+        <div className="flex items-center gap-0.5 rounded-full p-0.5"
+          style={{ background: 'var(--surface-2)', border: '1px solid var(--line)' }}>
+          {DISCOVER_SORTS.map((s) => (
+            <button
+              key={s}
+              data-sort={s}
+              data-active={sort === s}
+              className="rounded-full px-2.5 py-1 text-[11.5px] transition-colors"
+              style={{
+                background: sort === s ? 'var(--surface)' : 'transparent',
+                color: sort === s ? 'var(--ink)' : 'var(--ink-mute)',
+                boxShadow: sort === s ? '0 1px 3px rgba(0,0,0,.10)' : 'none',
+              }}
+              onClick={() => setSort(s)}
+            >{SORT_LABEL[s]}</button>
+          ))}
+        </div>
+
+        {/* 搜盘源管理：一个轻量图标，不再占一整行 */}
+        <button
+          data-role="pan-sources-btn"
+          className="ml-0.5 grid h-7 w-7 place-items-center rounded-full transition-colors"
+          style={{ color: 'var(--ink-mute)' }}
+          title="管理搜盘源"
+          onClick={() => setSourcesOpen(true)}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <ellipse cx="12" cy="6" rx="7.5" ry="3" />
+            <path d="M4.5 6v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6" />
+            <path d="M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6" />
+          </svg>
+        </button>
+      </div>
+
+      {/* ---------------- 继续观看（有记录才显示，紧凑卡片） ---------------- */}
+      {props.resume ? <ResumeCard resume={props.resume} onResume={() => props.onResume?.()} /> : null}
+
 
       {/*
         ---------------- 搜索结果双 Tab（v3.1.1） ----------------
@@ -584,71 +626,26 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
          * 两种都该看到海报墙，绝不显示空白。
          */
         <>
-      {/* ---------------- 顶部：分类 Tab + 排序 ---------------- */}
-      <div
-        className="app-chrome flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5"
-        style={{ borderBottom: '1px solid var(--line)', background: 'var(--surface)' }}
-      >
-        <div className="flex flex-wrap items-center gap-1">
-          {DISCOVER_CATEGORIES.map((c) => (
-            <button
-              key={c}
-              data-cat={c}
-              data-active={!query && cat === c}
-              className="rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition-colors"
-              style={{
-                background: !query && cat === c ? 'var(--accent-soft)' : 'transparent',
-                color: !query && cat === c ? 'var(--accent)' : 'var(--ink-soft)',
-                border: '1px solid ' + (!query && cat === c ? 'var(--accent-line)' : 'transparent'),
-              }}
-              onClick={() => { setQuery(''); setCat(c); }}
-            >
-              {CATEGORY_LABEL[c]}
-            </button>
-          ))}
+      {/* 搜索态提示条（分类/排序已在顶部那一层，这里不再重复堆一条横栏） */}
+      {query ? (
+        <div className="flex shrink-0 items-center gap-2 px-6 pt-3">
+          <span className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
+            搜索「{query}」· {items.length} 条
+          </span>
+          <button
+            className="rounded-md px-2 py-1 text-[11.5px]"
+            style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+            onClick={() => { setQuery(''); void loadList(); }}
+          >
+            回到热门
+          </button>
         </div>
+      ) : null}
 
-        <div className="flex-1" />
-
-        {/* 搜索态提示 */}
-        {query ? (
-          <div className="flex items-center gap-2">
-            <span className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              搜索「{query}」· {items.length} 条
-            </span>
-            <button
-              className="rounded-md px-2 py-1 text-[11.5px]"
-              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
-              onClick={() => { setQuery(''); void loadList(); }}
-            >
-              回到热门
-            </button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-1">
-            {DISCOVER_SORTS.map((s) => (
-              <button
-                key={s}
-                data-sort={s}
-                data-active={sort === s}
-                className="rounded-md px-2 py-1 text-[11.5px] transition-colors"
-                style={{
-                  background: sort === s ? 'var(--surface-2)' : 'transparent',
-                  color: sort === s ? 'var(--ink)' : 'var(--ink-mute)',
-                }}
-                onClick={() => setSort(s)}
-              >
-                {SORT_LABEL[s]}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* ---------------- 海报墙 ---------------- */}
-      <div className="app-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4" data-role="poster-grid">
+      {/* ---------------- 海报墙（v3.2.0：加宽留白 + 细腻投影） ---------------- */}
+      <div className="app-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5" data-role="poster-grid">
         {loading ? (
-          <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {Array.from({ length: 12 }).map((_, i) => (
               <div key={i} className="animate-pulse">
                 <div className="rounded-xl" style={{ aspectRatio: '2 / 3', background: 'var(--surface-2)' }} />
@@ -680,7 +677,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
               {items.map((it) => (
                 <PosterCard
                   key={it.id}
@@ -760,6 +757,73 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
 }
 
 /* ============================================================
+   继续观看卡片（v3.2.0）
+   ============================================================ */
+
+/**
+ * **紧凑的「继续观看」卡片**。
+ *
+ * 真机反馈：原来是一整条僵硬的横幅，而且直接显示种子名
+ * `The.Incredible.Hulk.2008.2160p.BluRay.REMUX...`，又长又难看。
+ * 现在：`beautifyMediaTitle` 剥掉技术后缀 → 干净片名 + `4K` 小标签
+ * + 细蓝色进度条 + 时间，圆角微阴影 + 播放角标。
+ */
+function ResumeCard(props: {
+  resume: { title: string; atSec: number; durationSec: number };
+  onResume: () => void;
+}): JSX.Element {
+  const { title, year, tag4k } = beautifyMediaTitle(props.resume.title);
+  const dur = props.resume.durationSec > 0 ? props.resume.durationSec : 0;
+  const pct = dur > 0 ? Math.min(100, (props.resume.atSec / dur) * 100) : 0;
+
+  return (
+    <div className="shrink-0 px-6 pt-4">
+      <button
+        data-role="resume-card"
+        className="group relative flex w-full max-w-[520px] items-stretch gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left transition-all"
+        style={{
+          background: 'var(--surface)',
+          boxShadow: '0 2px 12px rgba(15,23,42,.09), 0 1px 3px rgba(15,23,42,.05)',
+        }}
+        onClick={props.onResume}
+      >
+        {/* 播放角标 */}
+        <div className="grid h-11 w-11 shrink-0 place-items-center rounded-lg"
+          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M8 5l11 7-11 7z" />
+          </svg>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="min-w-0 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+              {title || '继续观看'}
+            </span>
+            {tag4k ? (
+              <span className="shrink-0 rounded px-1 py-[1px] text-[9.5px] font-semibold"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--accent-line)' }}>
+                4K
+              </span>
+            ) : null}
+            {year ? (
+              <span className="shrink-0 text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>{year}</span>
+            ) : null}
+          </div>
+          {/* 细进度条 */}
+          <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full" style={{ background: 'var(--line-strong)' }}>
+            <div className="h-full rounded-full" style={{ width: `${pct}%`, background: 'var(--accent)' }} />
+          </div>
+          <div className="mt-1 text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>
+            看到 {clock(props.resume.atSec)}{dur > 0 ? ` / ${clock(dur)}` : ''} · 点击继续
+          </div>
+        </div>
+      </button>
+    </div>
+  );
+}
+
+/* ============================================================
    海报卡片
    ============================================================ */
 
@@ -782,12 +846,12 @@ function PosterCard(props: {
       onClick={props.onClick}
     >
       <div
-        className="relative overflow-hidden rounded-xl transition-transform duration-200 group-hover:-translate-y-0.5"
+        className="relative overflow-hidden rounded-xl transition-all duration-200 group-hover:-translate-y-1"
         style={{
           aspectRatio: '2 / 3',
           background: 'var(--surface-2)',
-          boxShadow: '0 1px 3px rgba(15,23,42,.06)',
-          border: '1px solid var(--line)',
+          /* v3.2.0：去掉生硬灰框，改用细腻投影 + 悬停加深 */
+          boxShadow: '0 2px 10px rgba(15,23,42,.10), 0 1px 3px rgba(15,23,42,.06)',
         }}
       >
         {showFallback ? (
@@ -810,11 +874,16 @@ function PosterCard(props: {
           />
         )}
 
-        {/* 评分角标（右上） */}
+        {/* 评分角标（右上，毛玻璃小徽章） */}
         {item.score > 0 ? (
           <span
-            className="absolute right-1.5 top-1.5 rounded-md px-1.5 py-0.5 text-[11px] font-semibold tabular-nums"
-            style={{ background: 'rgba(15,23,42,.72)', color: '#fbbf24', backdropFilter: 'blur(4px)' }}
+            className="absolute right-2 top-2 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums"
+            style={{
+              background: 'rgba(10,12,16,.58)',
+              color: '#fcd34d',
+              backdropFilter: 'blur(8px) saturate(1.2)',
+              border: '1px solid rgba(255,255,255,.16)',
+            }}
           >
             {item.score.toFixed(1)}
           </span>

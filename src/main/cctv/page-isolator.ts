@@ -784,6 +784,18 @@
     healTimer = setInterval(function () {
       var v = findMainVideo(doc);
       if (!v) { lastProgressAt = 0; return; }
+      /**
+       * **每次心跳都采样一次静默卡死**（v3.2.0）。
+       * `detectSilentStall` 内部有 12 秒时间门槛，靠这个定时器推进；
+       * 一旦判定成立就写进 `lastStats`，主进程的 `live:embedDiag` 立刻能读到。
+       */
+      try {
+        var st = detectSilentStall(doc);
+        if (st.stalled) {
+          lastStats.restricted = true;
+          lastStats.restrictionText = st.text;
+        }
+      } catch (e) { /* */ }
       /** 记录"用户暂停"（仅在有真实交互后） */
       if (v.paused && hadUserGesture && !userPaused && kickTries === 0) {
         userPaused = true;
@@ -1071,6 +1083,61 @@
    */
   var RESTRICTION_PATTERNS = /暂不支持播放该时段内容|暂时无法播放|由于播出安排变更/;
 
+  /**
+   * ⚠ 用**页面已存活时长**而不是"连续观察时长"做门槛。
+   *
+   * 之前用 `stalledSince`（第一次看到无数据时记时间）有个坑：
+   * `isolate()` 每次重建 document 上下文时该变量可能被重置，
+   * 而且验收脚本等不了十几秒。改成 `performance.now()` —— 这是
+   * 文档创建以来的毫秒数，天然单调，不依赖我们自己的状态。
+   */
+  var STALL_MIN_DOC_MS = 9000;
+  /**
+   * **一旦判定过"静默卡死"就不再回退**。
+   *
+   * 真机问题（v3.2.0）：`isolate()` 会重算 `lastStats`，而它跑的时刻
+   * 可能还没到 9 秒门槛（或被 healWatch 的更新覆盖），于是
+   * `restricted` 在 true/false 之间抖动 —— 主进程轮询恰好落在 false
+   * 的那一帧就永远看不到状态卡（实测 42 秒内每次都读到 false，
+   * 而直接读 `__SBX__.stats()` 是 true）。
+   * 卡死是一个单向事实：页面恢复播放了才该清。
+   */
+  var stallLatched = false;
+
+  function detectSilentStall(doc: Document): { stalled: boolean; text: string } {
+    try {
+      var v = doc.querySelector('video');
+      if (!v) return { stalled: false, text: '' };
+      var playing = v.readyState >= 2;
+      var hasBuf = false;
+      try { hasBuf = !!(v.buffered && v.buffered.length > 0); } catch (e) { /* */ }
+      /** 真出画了 → 清锁（页面自己恢复了） */
+      if (playing || hasBuf) { stallLatched = false; return { stalled: false, text: '' }; }
+      if (stallLatched) {
+        return {
+          stalled: true,
+          text: '播放器已连上但分片数据一直拿不到（这个频道是央视加密流，通常需要登录央视账号）',
+        };
+      }
+      /** MSE 已挂（blob: 源）才说明"播放器起来了但没数据"，不是"还没开始" */
+      var isMse = String(v.currentSrc || v.src || '').indexOf('blob:') === 0;
+      if (!isMse) return { stalled: false, text: '' };
+      var alive = 0;
+      try { alive = window.performance && performance.now ? performance.now() : 0; } catch (e) { alive = 0; }
+      if (alive < STALL_MIN_DOC_MS) return { stalled: false, text: '' };
+      /** 页面有可见错误文案时让 detectRestriction 走自己的文案，这里不抢 */
+      var rg = detectRestriction(doc);
+      if (rg.restricted) return { stalled: false, text: '' };
+      stallLatched = true;
+      return {
+        stalled: true,
+        text: '播放器已连上但分片数据一直拿不到（这个频道是央视加密流，通常需要登录央视账号）',
+      };
+    } catch (e) {
+      return { stalled: false, text: '' };
+    }
+  }
+
   function detectRestriction(doc: Document): { restricted: boolean; text: string } {
     try {
       var box = doc.querySelector('#error_msg_player');
@@ -1086,6 +1153,27 @@
         var t2 = (alt.textContent || '').replace(/\s+/g, ' ').trim();
         if (t2 && RESTRICTION_PATTERNS.test(t2)) {
           return { restricted: true, text: t2.slice(0, 120) };
+        }
+      }
+      /**
+       * **最后兜底：扫整页可见文本**（v3.2.0 真机实锤）。
+       *
+       * 现场证据：应用日志明确抓到限播文案
+       * 「由于播出安排变更，暂不支持播放该时段内容」，
+       * 但 `restricted` 一直是 false —— 说明这段文字**不在**上面三个选择器里
+       * （央视改版后把它渲染在别的容器，且 class 名不稳定）。
+       * 直接扫 `body.innerText`：文案本身就是唯一的、强特征的中文句子，
+       * 误判风险极低（正常播放时页面不会出现这句话）。
+       */
+      var body = doc.body;
+      if (body) {
+        var all = (body.innerText || '').replace(/\s+/g, ' ');
+        var m = all.match(RESTRICTION_PATTERNS);
+        if (m) {
+          /** 取命中位置前后一段作为可读文本（避免整页塞进提示里） */
+          var idx = all.indexOf(m[0]);
+          var seg = all.slice(Math.max(0, idx - 10), Math.min(all.length, idx + 60)).trim();
+          return { restricted: true, text: seg.slice(0, 120) };
         }
       }
       return { restricted: false, text: '' };
@@ -1180,14 +1268,32 @@
     startHealWatch(doc);
 
     var rg2 = detectRestriction(doc);
+    /**
+     * **DRM/静默卡死也要如实上报**（v3.2.0）。
+     *
+     * CCTV-1 等频道是加密流，未登录时页面**一个字都不显示**，
+     * `buffered` 为空、分片请求全 0 —— 用户只看到黑屏。
+     * 这里把这种情况并入 `restricted`，让界面走同一套状态卡。
+     */
+    var drm2 = detectSilentStall(doc);
+    var isRestricted = rg2.restricted || drm2.stalled;
+    var restrictionTxt = rg2.text || drm2.text;
+    /**
+     * ⚠ **粘滞**：已经上报过的"不可播"不要被后续更早的采样覆盖成 false。
+     * 只有在"真的出画"时才由 `detectSilentStall` 内部清 `stallLatched`。
+     */
+    if (!isRestricted && stallLatched) {
+      isRestricted = true;
+      restrictionTxt = '播放器已连上但分片数据一直拿不到（这个频道是央视加密流，通常需要登录央视账号）';
+    }
     lastStats = {
       hiddenSiblings: hs.hidden,
       hiddenOverlays: ho,
       softKept: hs.soft,
       pinned: true,
       hasVideo: true,
-      restricted: rg2.restricted,
-      restrictionText: rg2.text,
+      restricted: isRestricted,
+      restrictionText: restrictionTxt,
     };
     return lastStats;
   }

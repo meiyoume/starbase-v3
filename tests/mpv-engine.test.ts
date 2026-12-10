@@ -127,10 +127,17 @@ describe('引擎启动参数与 dispose（源码级守卫）', () => {
     return readFileSync(join(__dirname, '..', 'src', 'main', 'stage', 'mpv-engine.ts'), 'utf8') as string;
   })();
 
-  it('启动参数包含必需的八项（且**不含 --wid**）', () => {
+  it('启动参数包含必需项（且**不含 --wid**）', () => {
+    /**
+     * v3.2.0 起 `--hwdec=auto-safe` → `--hwdec=d3d11va`（显式硬解），
+     * 缓冲 64MiB → 256MiB（4K 原盘）。这里跟着更新，并额外钉住新参数。
+     */
     const required = [
       '--idle=yes', '--no-border', '--no-window-dragging', '--no-osd-bar',
-      '--osc=no', '--hwdec=auto-safe', '--cache=yes', '--demuxer-max-bytes=64MiB', '--keep-open=yes',
+      '--osc=no', '--hwdec=d3d11va', '--cache=yes', '--demuxer-max-bytes=256MiB', '--keep-open=yes',
+      // v3.2.0 4K / HDR
+      '--vo=gpu-next', '--gpu-api=d3d11', '--tone-mapping=bt.2446a',
+      '--cache-pause-wait=1.5', '--demuxer-max-back-bytes=64MiB', '--demuxer-readahead-secs=30',
     ];
     for (const flag of required) expect(src).toContain(flag);
     expect(src).not.toMatch(/'--wid=/);

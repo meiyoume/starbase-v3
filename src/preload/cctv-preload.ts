@@ -50,12 +50,20 @@ import { ipcRenderer } from 'electron';
         configurable: true,
       });
     } catch { /* */ }
-    /** 页面自己读的全局变量：用 defineProperty 挡住后续被改回 true */
+    /**
+     * 页面自己读的全局变量：getter 恒返回 false + setter 吞掉写入。
+     *
+     * ⚠ **不能用 `value: false, writable: true`**（v3.2.0 真机实锤）：
+     * 那样页面脚本一句 `window.isFlashPlayer = true` 就改回去了 ——
+     * 实测 `__sbxFlashKilled === true`（preload 确实执行了）
+     * 但 `isFlashPlayer === true`（被页面覆盖），于是照样走 Flash 分支。
+     * getter + 空 setter 才真的改不动。
+     */
     for (const name of ['isFlashPlayer', 'isFlashPlayerForLive', 'hasFlashPlayer', 'hasFlash']) {
       try {
         Object.defineProperty(globalThis, name, {
-          value: false,
-          writable: true,
+          get: () => false,
+          set: () => { /* 吞掉页面写入，绝不让它变回 true */ },
           configurable: true,
         });
       } catch { /* */ }

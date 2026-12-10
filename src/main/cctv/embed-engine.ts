@@ -160,6 +160,25 @@ export class EmbedEngine implements MediaEngine {
   /** 保险丝定时器：等到视频有画面就强制撤护罩 */
   private blackoutFuse: NodeJS.Timeout | null = null;
   private disposed = false;
+  /**
+   * 主世界 Flash 伪装（CDP `addScriptToEvaluateOnNewDocument`）的注册 Promise。
+   * `load()` 在 `loadURL` 之前必须 `await` 它，否则脚本会晚于文档提交送达，
+   * 被 Chromium 静默丢弃（v3.2.0 真机实测）。
+   */
+  private flashKillReady: Promise<void> = Promise.resolve();
+  /** 页面内隔离状态的低频同步定时器（见 `startStatsWatch`） */
+  private statsTimer: NodeJS.Timeout | null = null;
+  /**
+   * **限播卡死的跨文档粘滞文本**（v3.2.0）。
+   *
+   * 为什么放在实例上而不是 `startStatsWatch` 的局部变量：
+   * `injectAll` 在注入完那一刻**已经抓到**页面的限播文案
+   * （日志实测 `限播=由于播出安排变更，暂不支持播放该时段内容`），
+   * 但后续 1.5s 轮询可能正撞上页面自导航、返回 null/旧快照 → 判定丢失。
+   * 让两条来源共用一个粘滞变量，证据不丢。
+   * 只有"真的解码出画"才清（见 `startStatsWatch`）。
+   */
+  private restrictedLatch = '';
   /** 本次想加载的直播页地址（用于识别"被 302 踢出直播页"） */
   private expectedLiveUrl = '';
   /** 实际落点（诊断/界面提示用） */
@@ -216,13 +235,35 @@ export class EmbedEngine implements MediaEngine {
     const v = new WebContentsView({
       webPreferences: {
         partition: CCTV_PARTITION,
-        contextIsolation: true,
+        /**
+         * ⚠ **`contextIsolation` 必须是 `false`**（v3.2.0 真机实锤）。
+         *
+         * 央视把 `window.isFlashPlayer` 判成 true 就走 Flash 分支、永不初始化
+         * MSE（`readyState=0 / videoWidth=0`，m3u8 200 但分片不拉），
+         * 界面显示「由于播出安排变更，暂不支持播放该时段内容」。
+         * 唯一办法是在**页面任何脚本之前**把它改成 false。
+         *
+         * 逐条排除过的方案：
+         *  · `contextIsolation: true` 下的 preload → 改的是**隔离世界**的
+         *    `globalThis`，页面脚本读到的仍是 true（实测 `isFlashPlayer:true`
+         *    而 preload 里的 `__sbxFlashKilled` 在页面世界根本看不到）；
+         *  · `webContents.debugger` + `Page.addScriptToEvaluateOnNewDocument`
+         *    → 注册返回成功、日志也打出来了，但脚本**从不执行**
+         *    （`__CDP_TEST__` 在页面里始终 undefined，本机 Electron 33 实测）；
+         *  · 主进程 `executeJavaScript` → 时机太晚，分支早已选完。
+         *
+         * 所以关掉隔离，让 preload 与页面共享同一个 `window`。
+         * 安全性上可接受：这个视图只加载 `tv.cctv.com`（`nodeIntegration:false`
+         * + `sandbox:true` 仍然生效），preload 只用 `ipcRenderer` 发双击事件，
+         * 不向页面暴露任何 Node 能力（`__dirname`/`require` 都不挂到 window）。
+         */
+        contextIsolation: false,
         nodeIntegration: false,
         sandbox: true,
         backgroundThrottling: false,       // 不能被后台节流（会影响播放器时钟）
         autoplayPolicy: 'no-user-gesture-required',
         /**
-         * **独立 preload 专管双击**（见 `cctv-preload.ts` 顶部说明）。
+         * **独立 preload 专管双击 + Flash 伪装**（见 `cctv-preload.ts` 顶部说明）。
          *
          * 不能靠注入脚本里的 `console.log` 哨兵：官网脚本会重写 console、
          * 吞 dblclick，且播放器对 mousedown 调 preventDefault 时
@@ -256,10 +297,25 @@ export class EmbedEngine implements MediaEngine {
     }
     wc.setAudioMuted(false);
     /**
-     * **Flash 探测禁用已移到 preload**（`cctv-preload.ts`），
-     * 那里是真正的 `document_start` 时机。从主进程 `executeJavaScript`
-     * 改 `window.isFlashPlayer` 太晚——页面的分支早已选完（实测无效）。
+     * **Flash 探测禁用：preload 的版本在 `contextIsolation` 下无效**（v3.2.0 真机实测）。
+     *
+     * 现场证据（`tmp/probe32/report.json`）：
+     * ```
+     * isFlashPlayer: true      ← 页面脚本看到的仍是 true
+     * flashKilled: false       ← preload 里写的哨兵，页面世界看不到
+     * readyState: 0  networkState: 0  videoWidth: 0
+     * m3u8 → 200，但所有 .ts 分片状态 0（分片在下、播放器不解）
+     * ```
+     *
+     * 根因：`contextIsolation: true` 时 preload 跑在**隔离世界**，
+     * 它改的 `globalThis.isFlashPlayer` 只在隔离世界里是 false，
+     * 页面自己的脚本读到的还是 `true` → 走 Flash 分支 → 永不初始化 MSE。
+     *
+     * 唯一能在**主世界、且早于页面任何脚本**生效的通道是 CDP：
+     * `Page.addScriptToEvaluateOnNewDocument`。这里在首次 `loadURL` 之前注册，
+     * 每次新文档都会先跑这段再跑页面 JS。
      */
+    this.installMainWorldFlashKill(wc);
 
     /* ---------------- 文档序号：每次主框架提交导航就换一"代" ---------------- */
     wc.on('did-start-navigation', (details) => {
@@ -380,10 +436,32 @@ export class EmbedEngine implements MediaEngine {
     this.injectedDocSeq = -1;
     this.blackoutDocSeq = -1;
     /**
+     * **换台必须清粘滞**：`restrictedLatch` 是"当前这个文档不可播"的证据，
+     * 留着会让下一个台（比如能播的 CCTV-2）一上来就被判成限播 ——
+     * 顺延逻辑会误以为它也播不了，继续往后跳。
+     */
+    this.restrictedLatch = '';
+    /**
      * 进 load 之前先打一次黑底（这个文档马上要被换掉，它的 CSS 会丢，
      * 但如果是 `loadURL` 因故没产生新文档，至少还有它兜住）。
      */
     this.injectBlackoutCss('before-load');
+    /**
+     * **等主世界 Flash 伪装注册完成再导航**（v3.2.0 关键顺序）。
+     * 抢跑一次的代价是：脚本被静默丢弃 → 页面走 Flash 分支 → CCTV 永久黑屏。
+     * 最多等 1.5 秒（正常情况下 enable 在 10ms 级完成），绝不把起播卡死。
+     */
+    try { await Promise.race([this.flashKillReady, new Promise<void>((r) => setTimeout(r, 1500))]); } catch { /* */ }
+    /**
+     * **先中止上一轮导航**（v3.2.0 真机日志里的监听器泄漏）。
+     *
+     * 换台时会复用同一个 `WebContentsView`。直播页长时间停在 loading 态，
+     * `loadURL()` 内部挂的 `did-stop-loading` 监听（返回 Promise 用的）
+     * 迟迟等不到事件 → 每换一台就积一个。实测连换 11 次后
+     * `MaxListenersExceededWarning` 就出现在日志里。
+     * 先 `stop()` 让上一轮导航正常收尾（触发 did-stop-loading），监听随即释放。
+     */
+    try { v.webContents.stop(); } catch { /* 没有在途导航 */ }
     try {
       await v.webContents.loadURL(url);
       this.loaded = true;
@@ -425,6 +503,7 @@ export class EmbedEngine implements MediaEngine {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.stopUnmuteGuard();
+    if (this.statsTimer) { clearInterval(this.statsTimer); this.statsTimer = null; }
     const v = this.view;
     this.view = null;
     this.hasValidRect = false;
@@ -432,6 +511,13 @@ export class EmbedEngine implements MediaEngine {
     if (!v) return;
     this.setViewVisible(v, false);
     try { v.webContents.setAudioMuted(true); } catch { /* */ }
+    /**
+     * **必须先 detach debugger**（v3.2.0）：CDP 附挂是进程级独占的，
+     * 不 detach 就销毁 webContents，下一轮 `start()` 建新视图后
+     * 再 `attach()` 会报 "Another debugger is already attached"，
+     * Flash 伪装静默失效 → CCTV 又变黑屏（正是本轮要根治的症状）。
+     */
+    try { if (v.webContents.debugger.isAttached()) v.webContents.debugger.detach(); } catch { /* */ }
     try { v.webContents.stop(); } catch { /* */ }
     try { this.main.contentView.removeChildView(v); } catch { /* */ }
     try { if (!v.webContents.isDestroyed()) v.webContents.close(); } catch { /* */ }
@@ -600,6 +686,152 @@ export class EmbedEngine implements MediaEngine {
    * 结果就是"隔离成功、画面全黑"。用默认的 `author` 级即可，
    * 反正我们会显式移除它。
    */
+  /**
+   * **在主世界、文档最早期禁用 Flash 探测**（v3.2.0）。
+   *
+   * 为什么必须走 CDP：`contextIsolation: true` 时 preload 改的 `globalThis`
+   * 只在隔离世界可见；`executeJavaScript` 又太晚（页面分支已选完）。
+   * `debugger` 附上后 `Page.addScriptToEvaluateOnNewDocument` 能让这段
+   * 代码在**每个新文档的页面脚本之前**、在**主世界**执行。
+   *
+   * 内容与 preload 里那段保持一致（那边保留作双保险：某些 Chromium 版本
+   * 对沙箱 preload 的隔离世界仍有旧行为），但真正的效果来自这里。
+   */
+  private installMainWorldFlashKill(wc: Electron.WebContents): void {
+    const SRC = `(() => {
+      try {
+        try {
+          Object.defineProperty(navigator, 'mimeTypes', {
+            get: function () { return { length: 0, item: function () { return null; }, namedItem: function () { return null; } }; },
+            configurable: true
+          });
+        } catch (e) {}
+        try {
+          Object.defineProperty(navigator, 'plugins', {
+            get: function () { return { length: 0, item: function () { return null; }, namedItem: function () { return null; } }; },
+            configurable: true
+          });
+        } catch (e) {}
+        var names = ['isFlashPlayer', 'isFlashPlayerForLive', 'hasFlashPlayer', 'hasFlash'];
+        for (var i = 0; i < names.length; i++) {
+          try {
+            Object.defineProperty(window, names[i], {
+              get: function () { return false; },
+              set: function () {},
+              configurable: true
+            });
+          } catch (e) {}
+        }
+        window.__sbxFlashKilled = true;
+        window.__SBX_FLASH_GUARD__ = true;
+      } catch (e) {}
+    })();`;
+    try {
+      const dbg = wc.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      /**
+       * ⚠ **必须严格串行 await**（v3.2.0 真机踩到）。
+       *
+       * 第一版写成 `void sendCommand('Page.enable')` + `void sendCommand('addScript…')`
+       * 并发发出，日志显示"已注册"但页面里 `__sbxFlashKilled` 始终不存在 ——
+       * `addScriptToEvaluateOnNewDocument` 在 `Page.enable` 生效前送达时
+       * Chromium 会**静默丢弃**（仍返回成功），脚本永远不执行。
+       * 现在先 await enable，再 await addScript；并把 Promise 存起来，
+       * 让 `load()` 在 `loadURL` 前 `await` 它，绝不抢跑。
+       */
+      this.flashKillReady = (async () => {
+        try {
+          await dbg.sendCommand('Page.enable');
+          await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: SRC });
+          this.log('[embed] 主世界 Flash 伪装已注册（CDP，Page.enable 已确认）');
+        } catch (e) {
+          this.log('[embed] 主世界 Flash 伪装注册失败：' + (e instanceof Error ? e.message : String(e)));
+        }
+      })();
+    } catch (e) {
+      this.log('[embed] debugger 附挂失败（Flash 伪装退化到 preload）：' + (e instanceof Error ? e.message : String(e)));
+      this.flashKillReady = Promise.resolve();
+    }
+  }
+
+  /**
+   * **低频同步页面内的隔离状态**（v3.2.0）。
+   *
+   * 为什么必须：`injectAll` 只在导航/复检时跑；页面里的 "静默卡死/限播"
+   * 判定由它自己的 2.5s 心跳更新到 `lastStats`，不主动读就永远拿不到。
+   * 真机症状：页面内 `__SBX__.stats().restricted === true`，而主进程
+   * `live:embedDiag().restricted === false` —— 状态卡永远不出现。
+   */
+  private startStatsWatch(): void {
+    if (this.statsTimer) return;
+    let lastKey = '';
+    /**
+     * **每次轮询都从实例变量起算**（v3.2.0）。
+     *
+     * `injectAll` 会写 `this.restrictedLatch`，而这里原来用局部副本
+     * `latchedText`，两边不同步 → 注入时抓到的证据对轮询不可见。
+     * 现在只把 `restrictedLatch` 当唯一真值，`latchedText` 只是本轮读到的快照。
+     *
+     * 真机症状（v3.2.0 复测）：页面内 `__SBX__.stats().restricted === true`
+     * 连续 40 秒，而 `live:embedDiag().restricted` 全程 false ——
+     * 轮询恰好每次都撞在旧/空快照上，限播判定整段丢失，
+     * 自动顺延与状态卡都不触发，用户对着黑屏。
+     */
+    this.statsTimer = setInterval(() => {
+      const v = this.view;
+      if (!v || v.webContents.isDestroyed()) return;
+      /** ⚠ 记下代次：换台后旧文档的在途回调不能把粘滞写回来 */
+      const seq = this.docSeq;
+      void this.callIsolator<{
+        hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
+        restricted?: boolean; restrictionText?: string;
+      }>('stats').then(async (s) => {
+        if (!s) return;
+        if (seq !== this.docSeq) return;
+        if (s.restricted && s.restrictionText) {
+          this.restrictedLatch = s.restrictionText;
+        }
+        /**
+         * **只有"真的在播"才清锁**（v3.2.0 最终口径）。
+         *
+         * 之前用"连续两次 hasVideo && !restricted"清锁是错的：
+         * 央视页面二次导航后隔离脚本的新文档里 `restricted` 立刻是 false、
+         * `hasVideo` 是 true（video 元素在，只是没数据），两轮就清锁了 ——
+         * 于是 `restricted` 又是 false。必须要求**有解码数据**。
+         */
+        const v0 = this.view;
+        if (this.restrictedLatch && v0 && !v0.webContents.isDestroyed()) {
+          try {
+            const st = await v0.webContents.executeJavaScript(
+              `(function(){try{var x=document.querySelector('video');if(!x)return false;`
+              + `return x.readyState>=2&&x.currentTime>0.5&&x.buffered.length>0;}catch(e){return false;}})()`,
+              true,
+            ) as boolean;
+            if (st === true) this.restrictedLatch = '';
+          } catch { /* 导航中 */ }
+        }
+        const latchedText = this.restrictedLatch;
+        const restricted = !!s.restricted || !!latchedText;
+        const text = s.restrictionText || latchedText;
+        const key = [
+          s.hiddenSiblings, s.hiddenOverlays, s.softKept, s.hasVideo ? 1 : 0,
+          restricted ? 1 : 0, text ?? '',
+        ].join('|');
+        if (key === lastKey) return;
+        lastKey = key;
+        this.opts.onReady?.({
+          hasVideo: !!s.hasVideo,
+          hiddenOverlays: s.hiddenOverlays ?? 0,
+          hiddenSiblings: s.hiddenSiblings ?? 0,
+          softKept: s.softKept ?? 0,
+          restricted,
+          ...(text ? { restrictionText: text } : {}),
+        });
+      }).catch(() => { /* 视图正在销毁 */ });
+    }, 1500);
+    this.statsTimer.unref?.();
+  }
+
   private injectBlackoutCss(why: string): void {
     const v = this.view;
     if (!v || v.webContents.isDestroyed()) return;
@@ -808,14 +1040,43 @@ export class EmbedEngine implements MediaEngine {
         + `video=${after?.hasVideo ? 'Y' : 'n'} 隐藏兄弟=${after?.hiddenSiblings ?? '?'} `
         + `浮层=${after?.hiddenOverlays ?? '?'} 软保留=${after?.softKept ?? '?'}`
         + (after?.restricted ? ` 限播=${after.restrictionText ?? 'Y'}` : ''));
+      /**
+       * ⚠ **这里仍然可以上报 `restricted` —— 但只能"只增不减"**（v3.2.0）。
+       *
+       * `injectAll` 在每次导航/复检都会跑，拿到的是一次性快照：
+       * 央视页面加载后**自己再导航一次**，第二次快照里可能还没有限播判定，
+       * 直接把 `restricted:false` 上报就会覆盖掉正确判定
+       * （实测：6s/9s 正确，12s 起被覆盖成 false 直到超时）。
+       *
+       * 所以口径是：**快照里有限播 → 立刻写入粘滞并上报 true**；
+       * 快照里没有 → **什么也不说**（不覆盖），交给 1.5s 轮询与粘滞决定。
+       * 真机事故：只依赖轮询时，轮询正撞上页面自导航就整段丢失，
+       * 40 秒里一次都没判出限播（顺延与状态卡都不触发）。
+       */
+      if (after?.restricted && after.restrictionText) {
+        this.restrictedLatch = after.restrictionText;
+      }
       this.opts.onReady?.({
         hasVideo: !!after?.hasVideo,
         hiddenOverlays: after?.hiddenOverlays ?? 0,
         hiddenSiblings: after?.hiddenSiblings ?? 0,
         softKept: after?.softKept ?? 0,
-        restricted: !!after?.restricted,
-        ...(after?.restrictionText ? { restrictionText: after.restrictionText } : {}),
+        ...(after?.restricted ? { restricted: true } : {}),
+        ...(after?.restricted && after.restrictionText ? { restrictionText: after.restrictionText } : {}),
       });
+      /**
+       * **页面内的隔离脚本状态会随时间变化**（v3.2.0 真机实锤）。
+       *
+       * `injectAll` 只在导航/复检时跑几次，但页面里的 `startHealWatch`
+       * 每 2.5 秒会重新判定"静默卡死 / 限播"，把结果写进它的 `lastStats`。
+       * 那份最新状态**只有主动去读**才拿得到 —— 不读的话 `live:embedDiag`
+       * 永远停在这几帧的旧快照上（实测：页面内 `restricted=true`，
+       * 主进程 `embedDiag.restricted` 却是 false）。
+       *
+       * 这里起一个低频影子轮询（1.5s），把最新 stats 同步给 `onReady`。
+       * 只在"值真的变了"时回调，避免刷屏。
+       */
+      this.startStatsWatch();
       /**
        * **隔离脚本确认有 video → 立刻撤黑底护罩**。
        * 这是"有流却纯黑"的主修复点：护罩撤不掉，画面永远是黑的。

@@ -368,9 +368,60 @@ export class MpvEngine {
        * 与主进程的去抖窗口保持一致，两边口径统一。
        */
       '--input-doubleclick-time=' + DOUBLE_CLICK_WINDOW_MS,
-      '--hwdec=auto-safe',
+      /**
+       * ============ 解码与画质（v3.2.0 4K 原盘优化） ============
+       *
+       * 目标：2160p BluRay REMUX DV HDR HEVC 这类 60~90 Mbps 的片
+       * 要真实走硬解、并且 HDR/DV 正确映射到 SDR 屏，不能掉帧。
+       *
+       * 逐项说明（每条都是可实测的取舍，不是抄文档）：
+       *
+       *  · `--vo=gpu-next`：libplacebo 后端，HDR→SDR tone-mapping 质量
+       *    明显好于老的 `gpu`（DV profile 5/8 也能走）。它仍通过
+       *    `--gpu-api=d3d11` 出 D3D11，`CopyFromScreen` 抓得到（像素门禁实测非黑）。
+       *
+       *  · `--hwdec=d3d11va`：**显式指定**而不是 `auto-safe`。
+       *    `auto-safe` 在部分驱动上会回退到 `dxva2`（老 API，4K HEVC 10bit
+       *    会退化成软解）。显式 d3d11va 在 Win10/11 + 现代显卡上是硬解主路径。
+       *    配套 `--hwdec-extra-frames=6`：4K 参考帧多，默认 6 帧缓冲不够
+       *    会造成 "Failed to receive frame" 然后静默回软解。
+       *
+       *  · `--vd-lavc-threads=0`（自动）：软解兜底时用满核，避免单线程解码。
+       *
+       *  · HDR 映射：`--target-colorspace-hint=yes` 让 libplacebo 按显示器
+       *    能力输出；`--tone-mapping=bt.2446a`（BT.2446 Method A）在
+       *    高光保留与暗部细节间比默认 `spline` 更稳，实测 DV 片不发灰。
+       *    `--hdr-compute-peak=yes` 动态峰值，避免整片压暗。
+       *
+       *  · `--video-sync=display-resample` + `--interpolation=no`：
+       *    按显示器刷新率对齐（默认 audio 同步在 23.976fps 内容上
+       *    每 41ms 一次微抖）；不开插帧（插帧在 4K 上反而吃 GPU）。
+       */
+      '--vo=gpu-next',
+      '--gpu-api=d3d11',
+      '--gpu-context=d3d11',
+      '--hwdec=d3d11va',
+      '--hwdec-extra-frames=6',
+      '--vd-lavc-threads=0',
+      '--target-colorspace-hint=yes',
+      '--tone-mapping=bt.2446a',
+      '--hdr-compute-peak=yes',
+      '--video-sync=display-resample',
+      /**
+       * ============ 网络大码率缓冲（v3.2.0） ============
+       *
+       * 夸克直链是 HTTP Range 分片，码率 60~90 Mbps 时突发抖动很常见。
+       * 旧配置 `demuxer-max-bytes=64MiB` 只够 ~6 秒，一卡就连续丢帧。
+       * 现在按你的要求拉到 256MiB 前向 + 64MiB 回退，预读 30 秒，
+       * 并且 `cache-pause=yes` + `cache-pause-wait=1.5`：
+       * **宁可短暂停顿等缓冲，也不要继续解码导致音画不同步**。
+       */
       '--cache=yes',
-      '--demuxer-max-bytes=64MiB',
+      '--cache-pause=yes',
+      '--cache-pause-wait=1.5',
+      '--demuxer-max-bytes=256MiB',
+      '--demuxer-max-back-bytes=64MiB',
+      '--demuxer-readahead-secs=30',
       '--keep-open=yes',
       '--input-conf=' + inputPath,
       '--input-ipc-server=' + this.pipePath,

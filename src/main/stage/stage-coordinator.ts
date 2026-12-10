@@ -820,10 +820,19 @@ export class StageCoordinator {
     this.trackingBound = true;
     const syncSoon = (why: string): void => {
       if (this.syncTimer) clearTimeout(this.syncTimer);
+      /**
+       * **16ms = 一帧**（v3.2.0 从 60ms 降下来）。
+       *
+       * 60ms 拖窗时代价是肉眼可见的"视频画面落后主窗半个身位"——
+       * 用户拖动窗口时能看到视频区边缘露出一条背景色。
+       * 16ms 在 60Hz 屏上正好一帧，拖动时视频紧贴窗框。
+       * 仍然保留防抖（同一帧内多次 resize 只摆一次），
+       * 避免每次鼠标移动都 `SetWindowPos` 把 mpv 抖成幻灯片。
+       */
       this.syncTimer = setTimeout(() => {
         this.syncTimer = null;
         try { this.syncMpvBounds(why); } catch { /* 窗口正在销毁时忽略 */ }
-      }, 60);
+      }, 16);
     };
 
     const onResize = (): void => { syncSoon('resize'); };
@@ -930,6 +939,17 @@ export class StageCoordinator {
     if (this.railOpen === open) return;
     this.railOpen = open;
     if (this.active?.kind === 'embed') this.applyEmbedBounds();
+    /**
+     * **`mpv` 也必须立刻重摆**（v3.2.0 修 420px 黑边）。
+     *
+     * 原来只重排 `embed`，`mpv` 要等下一次 `setVideoRect`/窗口事件才更新 ——
+     * 而播放页切到单集时（右侧选集栏消失）没有任何窗口事件，
+     * 于是 `mpv` 一直停在"扣了 280px"的旧宽度上，右边留一条大黑边。
+     * 这里用已存的 `videoDip` 重算一次物理矩形并摆位。
+     */
+    if (this.active?.kind === 'mpv' && this.videoRectValid) {
+      void this.relayoutActive();
+    }
   }
 
   /** 诊断：当前布局上下文（DIP） */

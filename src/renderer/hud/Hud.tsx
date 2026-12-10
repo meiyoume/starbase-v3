@@ -4,6 +4,120 @@ import type { MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import { HUD_HIT_LAYER_BG } from '../../shared/constants';
 
+/**
+ * **HUD 全屏进度条**（v3.2.0）。
+ *
+ * 与窗口态 `ProgressBar.tsx` 同一套手感，但这里是独立渲染进程、
+ * 独立样式表（HUD 不加载 Tailwind），所以全部内联：
+ *   · 热区 **20px**（原来 `hud-progress` 只有 3px，全屏时更难瞄）；
+ *   · `setPointerCapture` 实时拖动，拖出条外也不断；
+ *   · 悬停/拖动浮出深色时间气泡；
+ *   · 松手才 seek，且 400ms 内保持显示松手位置（不回弹）。
+ */
+function HudProgress(props: {
+  positionSec: number;
+  durationSec: number;
+  onSeek: (sec: number) => void;
+}): JSX.Element {
+  const dur = props.durationSec > 0 ? props.durationSec : 0;
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [drag, setDrag] = useState<number | null>(null);
+  const [hover, setHover] = useState<number | null>(null);
+  const dragging = useRef(false);
+  const pending = useRef(0);
+
+  const ratioAt = (clientX: number): number => {
+    const el = ref.current;
+    if (!el) return 0;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0) return 0;
+    return Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+  };
+
+  const real = dur > 0 ? Math.min(1, Math.max(0, props.positionSec / dur)) : 0;
+  const ratio = drag !== null ? drag : real;
+  const fmt = (s: number): string => {
+    if (!Number.isFinite(s) || s < 0) return '00:00';
+    const h = Math.floor(s / 3600);
+    const p = (n: number): string => String(n).padStart(2, '0');
+    const mm = Math.floor((s / 60) % 60);
+    const ss = Math.floor(s % 60);
+    return h > 0 ? `${h}:${p(mm)}:${p(ss)}` : `${p(mm)}:${p(ss)}`;
+  };
+  const hoverSec = hover !== null ? hover * dur : null;
+  const thick = drag !== null || hover !== null;
+
+  return (
+    <div
+      data-role="hud-progress-hit"
+      style={{
+        position: 'relative', height: 20, width: '100%', cursor: 'pointer',
+        display: 'flex', alignItems: 'center', marginBottom: 10,
+        touchAction: 'none', userSelect: 'none',
+      }}
+      onPointerDown={(e) => {
+        if (dur <= 0) return;
+        e.preventDefault();
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* */ }
+        const r = ratioAt(e.clientX);
+        dragging.current = true;
+        setDrag(r);
+        pending.current = r * dur;
+      }}
+      onPointerMove={(e) => {
+        const r = ratioAt(e.clientX);
+        setHover(r);
+        if (!dragging.current) return;
+        setDrag(r);
+        pending.current = r * dur;
+      }}
+      onPointerUp={(e) => {
+        if (!dragging.current) return;
+        dragging.current = false;
+        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* */ }
+        if (dur > 0) props.onSeek(pending.current);
+        window.setTimeout(() => setDrag(null), 400);
+      }}
+      onPointerLeave={() => { if (!dragging.current) setHover(null); }}
+      onClick={(e) => {
+        if (dragging.current || dur <= 0) return;
+        props.onSeek(ratioAt(e.clientX) * dur);
+      }}
+    >
+      <div ref={ref} style={{ position: 'relative', width: '100%', height: 4 }}>
+        <div style={{
+          position: 'absolute', left: 0, right: 0, borderRadius: 999,
+          height: thick ? 6 : 4, top: thick ? -1 : 0,
+          background: 'rgba(255,255,255,.24)', transition: 'height .15s, top .15s',
+        }} />
+        <div style={{
+          position: 'absolute', left: 0, borderRadius: 999,
+          width: `${ratio * 100}%`,
+          height: thick ? 6 : 4, top: thick ? -1 : 0,
+          background: '#5b9cff', boxShadow: '0 0 10px rgba(91,156,255,.65)',
+          transition: 'height .15s, top .15s',
+        }} />
+        <div style={{
+          position: 'absolute', width: 12, height: 12, borderRadius: '50%',
+          left: `calc(${ratio * 100}% - 6px)`, top: -4,
+          background: '#fff', boxShadow: '0 0 0 2px #5b9cff',
+          opacity: thick ? 1 : 0, transition: 'opacity .15s', pointerEvents: 'none',
+        }} />
+        {hoverSec !== null ? (
+          <div style={{
+            position: 'absolute', left: `calc(${(hover ?? 0) * 100}% - 22px)`, bottom: 15,
+            padding: '2px 6px', borderRadius: 6, fontSize: 11,
+            fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
+            background: 'rgba(12,14,18,.92)', color: '#fff',
+            border: '1px solid rgba(255,255,255,.16)',
+            boxShadow: '0 4px 14px rgba(0,0,0,.5)', pointerEvents: 'none',
+          }}>{fmt(hoverSec)}</div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 /* HUD preload 注入的桥（最小权限） */
 interface HudBridge {
   snapshot(): Promise<HudSnapshot>;
@@ -391,19 +505,17 @@ export function Hud(): JSX.Element {
       {/* ---------- 底部：控制条（仅全屏态；窗口态由主窗口承载） ---------- */}
       {isFullscreen ? (
         <div className="hud-bottom" data-open={menu !== null}>
-        {/* 进度条 */}
-        <div
-          className="hud-progress"
-          style={{ marginBottom: 10 }}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-            if (dur > 0) void window.hud.seek(ratio * dur);
-          }}
-        >
-          <div className="hud-progress__fill" style={{ width: `${pct}%` }} />
-          <div className="hud-progress__dot" style={{ left: `${pct}%` }} />
-        </div>
+        {/*
+          **进度条**（v3.2.0 与窗口态同步升级）。
+          HUD 是独立渲染进程、独立样式表，无法复用 `ProgressBar.tsx` 的
+          Tailwind 类，所以这里内联同一套交互：20px 热区 + PointerCapture
+          实时拖动 + 悬停时间气泡 + 松手前不回弹。
+        */}
+        <HudProgress
+          positionSec={pos}
+          durationSec={dur}
+          onSeek={(sec) => void window.hud.seek(sec)}
+        />
 
         <div className="hud-bar" ref={menuAnchor}>
           <button className="hud-btn" onClick={() => void window.hud.togglePause()} title="播放/暂停 (Space)">

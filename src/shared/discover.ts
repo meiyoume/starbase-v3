@@ -289,4 +289,109 @@ export function searchKeywordCandidates(rawTitle: string): string[] {
   return out;
 }
 
+/* ============================================================
+   v3.2.0：种子文件名 → 干净片名（「继续观看」卡片用）
+   ============================================================ */
+
+/**
+ * 技术标记词表（命中即从该位置往后整段丢弃）。
+ *
+ * 真机样本（用户截图里露出的那种）：
+ * ```
+ * The.Incredible.Hulk.2008.2160p.BluRay.REMUX.DV.HDR.HEVC.DTS-HD.MA.5.1-FGT.mkv
+ * 流浪地球2.2023.2160p.WEB-DL.H265.10bit.DDP5.1-ZmWeb.mp4
+ * ```
+ * 特征：点/下划线分隔，尾部全是画质/编码/音轨/压制组 token。
+ */
+const TECH_TOKENS = [
+  '2160p', '1080p', '720p', '480p', '4k', '8k', 'uhd',
+  'bluray', 'blu-ray', 'bdrip', 'brrip', 'webrip', 'web-dl', 'webdl', 'hdtv', 'dvdrip', 'remux',
+  'hdr', 'hdr10', 'hdr10+', 'dolby', 'dv', 'dovi', 'sdr',
+  'hevc', 'h265', 'h264', 'x265', 'x264', 'avc', 'av1',
+  'aac', 'ac3', 'dts', 'dts-hd', 'truehd', 'atmos', 'ddp', 'ddp5', 'dd5', 'flac', 'ma',
+  '10bit', '8bit', 'hq', 'proper', 'repack', 'extended', 'uncut', 'remastered',
+  'internal', 'limited', 'complete',
+];
+
+/**
+ * **把种子/文件名美化成干净片名**。
+ *
+ * 输入输出示例（都在 `tests/title-beautify.test.ts` 里钉死）：
+ * ```
+ * The.Incredible.Hulk.2008.2160p.BluRay.REMUX.DV.HDR.HEVC.DTS-HD.MA.5.1-FGT.mkv
+ *   → { title: 'The Incredible Hulk', year: 2008, tag4k: true }
+ * 流浪地球2.2023.2160p.WEB-DL.H265.10bit.DDP5.1-ZmWeb.mp4
+ *   → { title: '流浪地球2', year: 2023, tag4k: true }
+ * ```
+ *
+ * 算法（保守，宁可少切也不切坏）：
+ *  ① 去扩展名、去括号内年份（复用 `cleanDoubanTitle` 的年份逻辑）；
+ *  ② 按 `. _` 切 token，**从第一个技术标记处截断**；
+ *  ③ 同时丢弃「纯 4 位年份」token（但记下来当 `year`）；
+ *  ④ 剩下的 token 用空格拼回；中文之间不加空格；
+ *  ⑤ `4K` 标签看原串是否含 2160p/4K/UHD/REMUX。
+ */
+export function beautifyMediaTitle(raw: string): { title: string; year?: number; tag4k: boolean } {
+  const src = String(raw || '').trim();
+  if (!src) return { title: '', tag4k: false };
+
+  /** ① 去扩展名（只认常见的，避免把片名里的"."当扩展名） */
+  let s = src.replace(/\.(mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|webm|m4v|mpg|mpeg)$/i, '');
+  /**
+   * 去掉**任意位置**的方括号压制组（`[YYeTs]` / `【某某字幕组】`）。
+   * 真机踩到：原来只处理"尾部"，`庆余年 第二季 [YYeTs] 2160p` 这种
+   * 方括号在中间的就漏了，标签留在显示名里。
+   */
+  s = s.replace(/\s*[[【][^\]】]{1,24}[\]】]\s*/g, ' ');
+  /** 去尾部 `-FGT` 这类压制组后缀 */
+  s = s.replace(/[-_]\s*[A-Za-z0-9]{2,12}$/, '');
+
+  const tag4k = /(?:2160p|\b4k\b|\buhd\b|\bremux\b)/i.test(src);
+
+  /** ② 切 token 并截断 */
+  const parts = s.split(/[._\s]+/).filter(Boolean);
+  const kept: string[] = [];
+  let year: number | undefined;
+  for (const p of parts) {
+    const low = p.toLowerCase();
+    /** 纯年份 → 记为 year 并继续往后看（后面通常是技术串，会被下一步截断） */
+    if (/^(19|20)\d{2}$/.test(p)) {
+      year = Number(p);
+      break;
+    }
+    if (TECH_TOKENS.includes(low)) break;
+    /** 形如 `DDP5`、`DD5.1`、`H265-10bit` 的组合词 */
+    if (/^(?:ddp?|aac|ac3|dts|h)\.?\d/i.test(low) && /\d/.test(low)) break;
+    kept.push(p);
+  }
+
+  let title = kept.join(' ');
+  /**
+   * ③ 中文片名后面跟着的**英文副标题整段丢弃**。
+   *
+   * `花样年华 In the Mood for Love 2000 1080p` → 截到年份时 kept 是
+   * `['花样年华','In','the','Mood','for','Love']`，拼回后中文与英文粘在一起
+   * 变成 `花样年华IntheMoodforLove`（真机单测抓到）。
+   * 规则：出现第一个中文字符后，若后面还有纯 ASCII token，就从那里截断。
+   */
+  const CJK = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+  if (CJK.test(title)) {
+    /** 找到最后一个中文字符的位置，从它之后截断 */
+    let lastCjk = -1;
+    for (let i = 0; i < title.length; i++) {
+      if (CJK.test(title[i]!)) lastCjk = i;
+    }
+    if (lastCjk >= 0 && /[A-Za-z]{2,}/.test(title.slice(lastCjk + 1))) {
+      title = title.slice(0, lastCjk + 1);
+    }
+    /** 中文之间不加空格（`流浪地球 2` → `流浪地球2` 更自然） */
+    title = title.replace(/\s+/g, '');
+  }
+  /** ④ 兜底：全被切光就用原串（宁可丑也不空） */
+  if (!title) title = cleanDoubanTitle(s) || s;
+  title = title.replace(/\s{2,}/g, ' ').replace(/^[\s:：·\-—–_]+|[\s:：·\-—–_]+$/g, '').trim();
+
+  return year !== undefined ? { title, year, tag4k } : { title, tag4k };
+}
+
 

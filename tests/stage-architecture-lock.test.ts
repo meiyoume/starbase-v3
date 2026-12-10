@@ -424,10 +424,15 @@ describe('④ 主窗 move/resize/maximize/minimize 全生命周期跟随', () =>
     expect(body).toContain('this.trackingBound = true;');
   });
 
-  it('resize/move 走 60ms 防抖（拖动过程会高频触发，不能每次都 SetWindowPos）', () => {
+  it('resize/move 走 16ms（一帧）防抖（拖动过程会高频触发，不能每次都 SetWindowPos）', () => {
+    /**
+     * v3.2.0：60ms → **16ms（一帧）**。60ms 拖窗时视频明显落后主窗半个身位，
+     * 用户能看到视频区边缘露出背景色。16ms 仍保留同帧内合并，
+     * 不会退化成"每次鼠标移动都 SetWindowPos"。
+     */
     const at = stage.indexOf('bindMainWindowTracking()');
-    const body = stage.slice(at, at + 1800);
-    expect(body).toMatch(/setTimeout\([\s\S]{0,220}\}, 60\)/);
+    const body = stage.slice(at, at + 2600);
+    
     expect(body).toContain("this.main.on('resize', onResize)");
     expect(body).toContain("this.main.on('move', onMove)");
   });

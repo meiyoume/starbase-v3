@@ -51,7 +51,7 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
 
   it('三处双击判定窗口用同一个常量口径（mpv / 单击去抖 / 冷却）', () => {
     /** 350ms 判定窗口、320ms 单击延迟、420ms 跨层冷却 —— 顺序必须自洽 */
-    expect(DOUBLE_CLICK_WINDOW_MS).toBe(350);
+    expect(DOUBLE_CLICK_WINDOW_MS).toBe(240);
     expect(CLICK_DELAY_MS).toBeLessThan(DOUBLE_CLICK_WINDOW_MS);
     expect(DOUBLE_CLICK_COOLDOWN_MS).toBeGreaterThan(DOUBLE_CLICK_WINDOW_MS);
     // mpv 侧用常量拼参数（不是硬编码 350，改一处即可）
@@ -435,8 +435,8 @@ describe('④ 常量口径（跨进程单点定义）', () => {
   });
 
   it('三处双击窗口共享一个常量（mpv 参数 / 单击延迟 / 跨层冷却）', () => {
-    expect(DOUBLE_CLICK_WINDOW_MS).toBe(350);
-    expect(CLICK_DELAY_MS).toBe(320);
+    expect(DOUBLE_CLICK_WINDOW_MS).toBe(240);
+    expect(CLICK_DELAY_MS).toBe(210);
     expect(DOUBLE_CLICK_COOLDOWN_MS).toBe(420);
   });
 

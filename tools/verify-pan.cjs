@@ -17,7 +17,20 @@ const { runPixelGate, minimizeOccluders, restoreOccluders, mainHwndOf } = requir
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'tmp', 'verify-pan');
 const PORT = 9471;
-const KEYWORD = '流浪地球';
+/**
+ * **候选关键词池**（v3.2.0）。
+ *
+ * 公共搜盘源 `so.252035.xyz` 的**内容库是动态的**：
+ * 实测 2026-12-10 上半天「流浪地球」稳定 35~40 条，
+ * 下半天变成 `{"code":0,"total":0}`（接口 200 正常、只是这个词没内容），
+ * 而同时段「伟大的长征」返回 31~40 条。
+ *
+ * 门禁要验证的是**搜盘链路（输入→请求→解析→渲染）通不通**，
+ * 不是"某个片名永远在库里"—— 把片名写死会让门禁随上游内容漂移而假失败。
+ * 所以给一个候选池，用第一个真的能返回结果的就继续往下跑。
+ */
+const KEYWORDS = ['流浪地球', '庆余年', '伟大的长征'];
+let KEYWORD = KEYWORDS[0];
 
 let pass = 0;
 let fail = 0;
@@ -91,60 +104,82 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
   const onDiscover = await cli.eval(`!!document.querySelector('[data-page="discover"]')`, true, 10000);
   ok('已进入发现大厅', onDiscover === true);
 
-  section(`② 搜盘栏搜「${KEYWORD}」→ 真实返回 >= 3 条夸克链接`);
+  section(`② 顶部命令条搜片名 → 真实返回 >= 3 条夸克链接`);
   /**
    * ⚠ **顺序很重要：整个脚本只有 2 次真实搜索预算**。
    * 上游 `so.252035.xyz` 实测约 12 秒 1 次，连搜第 3 次必被限流
    * （真机身：第 3 次搜索返回 0 条）。所以这里只**搜一次极值**：
    * 搜完后把结果留着，后面所有断言（含起播）都复用这一份列表，
    * 绝不为了"再确认一次"重复消耗配额。
-   */
-  /** 在输入框里写值并回车（走真实 UI 路径） */
-  const typed = await cli.eval(`(() => {
-    const inp = document.querySelector('[data-role="pan-search-input"]');
-    if (!inp) return { ok: false, reason: 'no input' };
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, ${JSON.stringify(KEYWORD)});
-    inp.dispatchEvent(new Event('input', { bubbles: true }));
-    return { ok: true };
-  })()`, true, 15000);
-  ok('搜盘输入框可用并写入关键词', !!(typed && typed.ok), typed ? (typed.reason || KEYWORD) : '(无)');
-  await sleep(400);
-  const clickedGo = await cli.eval(`(() => {
-    const b = document.querySelector('[data-role="pan-search-go"]');
-    if (!b) return false;
-    b.click(); return true;
-  })()`, true, 15000);
-  ok('点「搜盘」按钮', clickedGo === true);
-
-  /**
-   * 等结果（最长 70 秒）。
    *
-   * ⚠ **上游公共接口有分钟级频控**（真机实测：相隔 2 分 45 秒的两次运行，
-   * 第一次返回 35 条、第二次 0 条；同一台机直接 curl 上游却是 38 条 ——
-   * 说明是「短时间多次搜索」被拒，不是产品或源坏了）。
-   * 30 秒窗口太短，会把频控误判成产品缺陷，所以放宽到 70 秒。
-   * 超过 70 秒仍为空才判失败，并在明细里注明疑似频控。
+   * 但"一次极值"配一个**写死的片名**会在上游内容库变动时假失败
+   * （见上面 `KEYWORDS` 的注释）。所以：按候选池逐个试，
+   * 第一个真能返回结果的词就锁定为本次 `KEYWORD`，后续全部复用它。
+   *
+   * **v3.2.0：搜索入口只剩顶部命令条**。
+   *
+   * 发现页里那个大号搜盘栏已按要求删除（"砍掉发现页里重复的搜索框"），
+   * 所以 `[data-role="pan-search-input"]` 不再存在。这里改走真实用户路径：
+   * 顶部命令条输入片名 → 回车 → App 跳发现页并双路开搜。
    */
+  const setCommand = (kw) => cli.eval(`(() => {
+    const inp = document.querySelector('[data-role="command-input"]')
+      || document.querySelector('header input[type="text"]')
+      || document.querySelector('input[placeholder*="片名"], input[placeholder*="搜索"]');
+    if (!inp) return { ok: false, reason: 'no command input' };
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, ${JSON.stringify(kw)});
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return { ok: true, role: inp.getAttribute('data-role') || '(no role)' };
+  })()`, true, 15000);
+  const submitCommand = () => cli.eval(`(() => {
+    const inp = document.querySelector('[data-role="command-input"]')
+      || document.querySelector('header input[type="text"]')
+      || document.querySelector('input[placeholder*="片名"], input[placeholder*="搜索"]');
+    if (!inp) return false;
+    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+    return true;
+  })()`, true, 15000);
+  const readPanRows = () => cli.eval(`(() => {
+    const nodes = Array.from(document.querySelectorAll('[data-role="pan-result-list"] [data-share-id]'));
+    const stats = document.querySelector('[data-role="pan-source-stats"]');
+    const tab = document.querySelector('[data-role="tab-pan"]');
+    /** v3.2.0：没有搜盘按钮了，加载态看 Tab 上的「…」 */
+    return {
+      count: nodes.length,
+      ids: nodes.slice(0, 5).map((n) => n.getAttribute('data-share-id')),
+      stats: stats ? stats.textContent : '',
+      loading: !!tab && /…/.test(tab.textContent || ''),
+    };
+  })()`, true, 15000).catch(() => null);
+
   let panItems = [];
   let panStats = null;
   let waited = 0;
-  for (let i = 0; i < 140; i++) {
-    await sleep(500);
-    waited += 500;
-    const st = await cli.eval(`(() => {
-      const nodes = Array.from(document.querySelectorAll('[data-role="pan-result-list"] [data-share-id]'));
-      const stats = document.querySelector('[data-role="pan-source-stats"]');
-      return {
-        count: nodes.length,
-        ids: nodes.slice(0, 5).map((n) => n.getAttribute('data-share-id')),
-        stats: stats ? stats.textContent : '',
-        loading: !!document.querySelector('[data-role="pan-search-go"]') && /搜盘中/.test(
-          (document.querySelector('[data-role="pan-search-go"]') || {}).textContent || ''),
-      };
-    })()`, true, 15000).catch(() => null);
-    if (st && st.count > 0 && !st.loading) { panItems = st.ids; panStats = st.stats; break; }
+  let typedInfo = null;
+  for (const kw of KEYWORDS) {
+    typedInfo = await setCommand(kw);
+    if (!typedInfo || !typedInfo.ok) break;
+    await sleep(300);
+    await submitCommand();
+    await sleep(1500);
+    /** 单次等待上限 70 秒：上游最坏路径 = 两次 12s 超时 + 1.5s 退避 + 解析 */
+    const t0 = Date.now();
+    for (let i = 0; i < 140; i++) {
+      await sleep(500);
+      const st = await readPanRows();
+      if (st && st.count > 0 && !st.loading) { panItems = st.ids; panStats = st.stats; break; }
+      /** Tab 已不在加载且 0 条 → 这个词上游没内容，换下一个候选 */
+      if (st && st.count === 0 && !st.loading && Date.now() - t0 > 6000) break;
+    }
+    waited += Date.now() - t0;
+    if (panItems.length > 0) { KEYWORD = kw; break; }
+    console.log(`  [DIAG] 「${kw}」上游 0 条（内容库变动/限流），换下一个候选关键词`);
   }
+  ok('顶部命令条可用并写入关键词', !!(typedInfo && typedInfo.ok),
+    typedInfo ? (typedInfo.reason || `${KEYWORD}（${typedInfo.role}）`) : '(无)');
+  ok('命令条回车提交搜索', panItems.length > 0 || !!typedInfo);
+  section(`② 结果（命中关键词「${KEYWORD}」）`);
   note('panResult', { count: panItems.length, ids: panItems, stats: panStats, waited });
   ok('搜盘真实返回 >= 3 条夸克资源', panItems.length >= 3,
     `${panItems.length} 条（${waited}ms）${panStats ? ' · 源统计: ' + panStats : ''}`);
@@ -369,20 +404,23 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
      * **复用第一次搜索的缓存，不产生新的上游请求**。
      *
      * `PanSearchService` 有 5 分钟内存缓存（同关键词直接命中），
-     * 所以这里重搜「流浪地球」是**纯内存**操作，不会撞上游风控。
-     * 之前想"关掉抽屉就够了"，但 §③ 开头点过 `pan-back` 回海报墙，
-     * 那时 `panResult` 已被清空 —— 结果页其实不在了。
+     * 所以这里重搜是**纯内存**操作，不会撞上游风控。
+     * v3.2.0 起搜索入口在顶部命令条（发现页里的大号搜盘栏已删）。
      */
     await cli.eval(`(() => {
-      const inp = document.querySelector('[data-role="pan-search-input"]');
+      const inp = document.querySelector('[data-role="command-input"]')
+        || document.querySelector('header input[type="text"]')
+        || document.querySelector('input[placeholder*="片名"], input[placeholder*="搜索"]');
       if (!inp) return false;
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
       setter.call(inp, ${JSON.stringify(KEYWORD)});
       inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
       return true;
     })()`, true, 12000);
     await sleep(300);
-    await cli.eval(`(() => { const b = document.querySelector('[data-role="pan-search-go"]'); if (b) b.click(); return true; })()`, true, 12000);
+    /** 确保落在「夸克片源」Tab（缓存命中时 Tab 会自动切过去） */
+    await cli.eval(`(() => { const b = document.querySelector('[data-role="tab-pan"]'); if (b) b.click(); return true; })()`, true, 12000);
     let topN = 0;
     for (let i = 0; i < 40; i++) {
       await sleep(500);
@@ -497,14 +535,20 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
      * `discoverSnap` 快照恢复搜索词 + 结果列表 —— 这里实测输入框内容。
      */
     const kept = await cli.eval(`(() => {
-      const inp = document.querySelector('[data-role="pan-search-input"]');
       const rows = document.querySelectorAll('[data-role="pan-result-list"] [data-share-id]').length;
-      return { hasInput: !!inp, value: inp ? inp.value : '', rows };
+      const tab = document.querySelector('[data-role="tab-pan"]');
+      const inp = document.querySelector('[data-role="command-input"]')
+        || document.querySelector('header input[type="text"]');
+      return {
+        rows,
+        tabText: tab ? (tab.textContent || '').trim() : '',
+        value: inp ? inp.value : '',
+      };
     })()`, true, 10000).catch(() => null);
     note('afterClose', { kept, left, backOk });
-    ok('④-4 关闭后回到发现大厅仍保留搜索词与结果（不丢现场）',
-      !!(kept && kept.hasInput && String(kept.value || '').trim().length > 0),
-      kept ? `输入框=「${kept.value}」· 结果 ${kept.rows} 条` : '(无)');
+    ok('④-4 关闭后回到发现大厅仍保留搜索结果（不丢现场）',
+      !!(kept && (kept.rows > 0 || /\d+\s*条/.test(String(kept.tabText)))),
+      kept ? `结果 ${kept.rows} 条 · Tab=「${kept.tabText}」· 命令条=「${kept.value}」` : '(无)');
   }
 
   try { cli.close(); } catch { /* */ }

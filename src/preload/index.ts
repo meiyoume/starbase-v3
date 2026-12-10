@@ -39,6 +39,7 @@ const CHANNELS: readonly string[] = [
   'mpv:setPaused',
   'mpv:togglePause',
   'mpv:seek',
+  'mpv:seekBy',
   'mpv:setVolume',
   'mpv:setMuted',
   'mpv:setSpeed',

@@ -511,7 +511,17 @@ export class LiveService {
     return ok(r);
   }
 
-  /** 记录隔离统计（由 EmbedEngine 的 onReady 回调注入） */
+  /**
+   * 记录隔离统计（由 EmbedEngine 的 `onReady` 回调注入）。
+   *
+   * ⚠ **`restricted` 只在显式传入时才覆盖**（v3.2.0）。
+   *
+   * 这个方法会被两个来源调用：
+   *  · `injectAll` 的结构性快照（每轮导航，**不带** restricted）；
+   *  · `startStatsWatch` 的 1.5s 轮询（带 restricted + 跨文档粘滞）。
+   * 如果每次整体替换，后者的判定会被前者的 `undefined` 冲掉 ——
+   * 真机症状就是"6 秒时状态卡正确出现，12 秒后消失"。
+   */
   noteIsolateStats(s: {
     hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean; softKept?: number;
     restricted?: boolean; restrictionText?: string;
@@ -521,8 +531,8 @@ export class LiveService {
       hiddenOverlays: s.hiddenOverlays,
       hasVideo: s.hasVideo,
       softKept: s.softKept ?? 0,
-      restricted: !!s.restricted,
-      restrictionText: s.restrictionText ?? '',
+      restricted: typeof s.restricted === 'boolean' ? s.restricted : this.lastIsolateStats.restricted,
+      restrictionText: s.restrictionText ?? this.lastIsolateStats.restrictionText,
     };
   }
 
@@ -548,7 +558,7 @@ export class LiveService {
       ...(bounds ? { viewBounds: bounds } : {}),
       softKept: this.lastIsolateStats.softKept ?? 0,
       restricted: !!this.lastIsolateStats.restricted,
-      ...(this.lastIsolateStats.restrictionText
+      ...(this.lastIsolateStats.restrictionText && this.lastIsolateStats.restricted
         ? { restrictionText: this.lastIsolateStats.restrictionText } : {}),
     } as LiveEmbedDiag;
   }

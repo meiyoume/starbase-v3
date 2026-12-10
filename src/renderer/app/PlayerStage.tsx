@@ -2,6 +2,8 @@ import type { JSX } from 'react';
 import type { PlaybackState } from '../../shared/types';
 import type { LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
+import { ProgressBar, VolumeSlider } from './ProgressBar';
+import { useOptimisticBool } from './use-optimistic';
 
 export interface PlayerStageProps {
   readonly stageRef: React.RefObject<HTMLDivElement>;
@@ -81,10 +83,22 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const { state } = props;
   const pos = state?.positionSec ?? 0;
   const dur = state?.durationSec ?? 0;
-  const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
   const ready = !!state?.ready;
   const episodes = props.episodes ?? [];
   const showRail = props.rightOpen && episodes.length > 1;
+  /**
+   * **乐观更新**（v3.2.0）：暂停/静音这两个按钮按下时立刻翻转图标，
+   * 不再等一个 IPC 来回（原来实测点完 300~500ms 图标才变，
+   * 用户感觉"点了没反应"）。
+   */
+  const pausedUI = useOptimisticBool(!!state?.paused);
+  const mutedUI = useOptimisticBool(!!state?.muted);
+  /**
+   * **超大码率原盘提示**（v3.2.0）：分辨率 ≥ 2500 宽（2K/4K）时给「切流畅档」入口。
+   * 只按分辨率判断（不猜码率）：2500 宽以上基本都是 4K/2K 原盘，
+   * 1080P 的片就算码率高也一般能硬解，不打扰用户。
+   */
+  const bigBitrate = (state?.width ?? 0) >= 2500;
   /**
    * 顶部返回按钮的文案/提示：按来源页区分（v3.1.1）。
    * 用户在发现大厅找到片子，点进去看，回来当然回发现大厅 —— 不是"网盘"。
@@ -297,29 +311,34 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           background: 'linear-gradient(180deg, var(--surface) 0%, var(--bg) 100%)',
         }}
       >
-        {/* 进度条 */}
-        <div
-          className="group relative h-[3px] w-full cursor-pointer overflow-hidden rounded-full"
-          style={{ background: 'var(--line-strong)' }}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-            if (dur > 0) void bridge().invoke('mpv:seek', ratio * dur);
-          }}
-        >
-          <div className="h-full rounded-full"
-            style={{ width: `${pct}%`, background: 'var(--accent)', boxShadow: '0 0 8px var(--glow)' }} />
-        </div>
+        {/* 进度条（v3.2.0：20px 热区 + PointerCapture 拖动 + 悬停时间气泡） */}
+        <ProgressBar
+          positionSec={pos}
+          durationSec={dur}
+          onSeek={(sec) => void bridge().invoke('mpv:seek', sec)}
+          onSeekPreview={(sec) => void bridge().invoke('mpv:seek', sec)}
+        />
 
         <div className="flex items-center gap-1">
           <button className="btn btn-ghost h-8 w-8 px-0" title="播放/暂停"
-            onClick={() => void bridge().invoke('mpv:togglePause')}>
+            onClick={() => {
+              /** 0ms 翻转图标，IPC 在后台跑（不 await） */
+              pausedUI.toggle();
+              void bridge().invoke('mpv:togglePause');
+            }}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-              {state?.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
+              {pausedUI.value ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
             </svg>
           </button>
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" onClick={() => void seekBy(-5)}>−5s</button>
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" onClick={() => void seekBy(5)}>+5s</button>
+          {/*
+            **一次 IPC 完成相对跳转**（v3.2.0）：原来 `seekBy` 先 `await mpv:state`
+            再发 `mpv:seek`，两次往返 ≈ 300ms，连点还会互相覆盖。
+            现在走 `mpv:seekBy`，由 mpv 原生 `seek <delta> relative` 算落点。
+          */}
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]"
+            onClick={() => void bridge().invoke('mpv:seekBy', -5)}>−5s</button>
+          <button className="btn btn-ghost h-8 px-2 text-[11.5px]"
+            onClick={() => void bridge().invoke('mpv:seekBy', 5)}>+5s</button>
 
           <span className="ml-1 text-[11px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
             {fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}
@@ -333,19 +352,21 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
             <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
           </svg>
-          <input
-            type="range" min={0} max={100} step={1}
+          <VolumeSlider
             value={state?.volume ?? 100}
-            className="w-20 accent-[var(--accent)]"
-            aria-label="音量"
-            onChange={(e) => void bridge().invoke('mpv:setVolume', Number(e.target.value) as never)}
+            onChange={(v) => void bridge().invoke('mpv:setVolume', v as never)}
           />
           <button className="btn btn-ghost h-8 w-8 px-0" title="静音"
-            onClick={() => void bridge().invoke('mpv:setMuted', !(state?.muted ?? false))}>
+            onClick={() => {
+              /** 0ms 翻转图标 */
+              const next = !mutedUI.value;
+              mutedUI.set(next);
+              void bridge().invoke('mpv:setMuted', next);
+            }}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
-              {state?.muted ? (
+              {mutedUI.value ? (
                 <path d="M16 9.5l5 5M21 9.5l-5 5" />
               ) : (
                 <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
@@ -358,6 +379,22 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             onClick={() => void openMenu('speed')}>{fmtSpeed(state?.speed ?? 1)}</button>
           <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="画质"
             onClick={() => void openMenu('quality')}>画质</button>
+          {/*
+            **4K 降档轻提示**（v3.2.0）。
+            4K REMUX / DV HDR 原盘码率可达 60~90 Mbps，网络跟不上时会持续缓冲。
+            这时在「画质」旁给一个轻量小徽章，一键切到转码流畅档。
+            判据：分辨率 ≥ 2500 宽（2K/4K）且已卡过（`stalled` 由外部传入）——
+            非卡不打扰（不主动劝用户降画质）。
+          */}
+          {bigBitrate ? (
+            <button
+              data-role="quality-suggest"
+              className="btn h-8 rounded-lg px-2 text-[11px] font-medium"
+              style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--accent-line)' }}
+              title="当前是超高清原盘，卡顿时可一键切流畅档"
+              onClick={() => void openMenu('quality')}
+            >切流畅档</button>
+          ) : null}
           <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="音轨"
             onClick={() => void openMenu('audio')}>音轨</button>
           <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="字幕"
@@ -387,12 +424,6 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 }
 
 /* ---------------- 小工具 ---------------- */
-
-async function seekBy(d: number): Promise<void> {
-  const b = bridge();
-  const st = await b.invoke('mpv:state');
-  await b.invoke('mpv:seek', Math.max(0, st.positionSec + d));
-}
 
 async function openMenu(kind: 'speed' | 'quality' | 'audio' | 'subtitle'): Promise<void> {
   await bridge().invoke('ui:openHudMenu', {

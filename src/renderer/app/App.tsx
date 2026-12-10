@@ -295,6 +295,19 @@ export function App(): JSX.Element {
   }, []);
 
   const showingStage = nav === 'live' || (nav === 'quark' && playing);
+  /**
+   * **右侧栏是否真的占位**（v3.2.0 根治 280px 黑边）。
+   *
+   * 真机事故：单集电影播放时右侧空出 `280 × 1.5 = 420px` 黑边。
+   * 根因：`StageCoordinator.railOpen` 默认 `true`，而**只有 `LivePage` 上报**
+   * `stage:setRailOpen`；`PlayerStage` 从不上报，于是播放单集（`episodes <= 1`
+   * → `showRail === false`，右侧栏根本不渲染）时，主进程仍按"换了 280px
+   * 频道栏"去裁 mpv 宽度。实测 `舞台全宽 1932，mpv 宽 1512，缺口 420px`。
+   *
+   * 口径必须与 `PlayerStage` 的 `showRail = rightOpen && episodes.length > 1`
+   * **完全一致**，否则还会出现"栏没显示但宽度被扣"或反向"栏显示了但被 mpv 盖住"。
+   */
+  const railOccupies = nav === 'live' ? false : episodes.length > 1 && rightRailOpen;
 
   useEffect(() => {
     if (!showingStage) return;
@@ -304,6 +317,18 @@ export function App(): JSX.Element {
      * 再加一次 160ms 兜底，覆盖 flex + 圆角过渡期间的那一帧抖动。
      */
     let alive = true;
+    /**
+     * **先同步右侧栏占位状态，再量矩形**。
+     *
+     * `clampForMpv` 在 setVideoRect 里就会用它裁宽度，所以顺序不能反：
+     * 先告诉主进程"右边到底有没有 280px 栏"，它再按正确宽度摆 mpv。
+     * `LivePage` 自己也会上报（它有自己的开合状态），这里只管播放页。
+     */
+    const syncRail = (): void => {
+      if (nav !== 'quark') return;
+      try { void bridge().invoke('stage:setRailOpen', railOccupies).catch(() => { /* 主进程没就绪 */ }); } catch { /* */ }
+    };
+    syncRail();
     const report = (): void => { if (alive) void reportVideoRect(); };
     const raf = window.requestAnimationFrame(() => {
       report();
@@ -319,7 +344,7 @@ export function App(): JSX.Element {
       window.removeEventListener('resize', onResize);
       ro.disconnect();
     };
-  }, [reportVideoRect, nav, playing, fullscreen, rightRailOpen, showingStage]);
+  }, [reportVideoRect, nav, playing, fullscreen, rightRailOpen, showingStage, railOccupies]);
 
   /* ---------------- 热键（主窗口焦点下） ---------------- */
   useEffect(() => {
@@ -478,6 +503,24 @@ export function App(): JSX.Element {
       pushToast(`打不开这个视频：${formatErrorMessage(e)}`, 'error');
     }
   }, [pushToast, reportVideoRect]);
+
+  /**
+   * **本地播放入口挂到 window**（仅用于自动化验收）。
+   *
+   * 为什么不走合成 `drop` 事件：Electron 的 `webUtils.getPathForFile`
+   * 只认真实磁盘文件，`new File([...])` 合成出来的拿不到路径 ——
+   * 于是 `playLocal` 根本不被调用，`nav` 停在原地、`PlayerStage` 不挂载
+   * （v3.2.0 验收脚本第一版就这样连锁假失败 3 条）。
+   *
+   * 这里暴露的是**与拖放/选择文件完全同一个函数**，不是旁路，
+   * 所以验收覆盖的仍是真实路径。生产环境无副作用（只是一个引用）。
+   */
+  useEffect(() => {
+    (window as unknown as { __sbxPlayLocal?: (p: string, n: string) => Promise<void> }).__sbxPlayLocal = playLocal;
+    return () => {
+      try { delete (window as unknown as { __sbxPlayLocal?: unknown }).__sbxPlayLocal; } catch { /* */ }
+    };
+  }, [playLocal]);
 
   /**
    * 夸克起播后的回调（QuarkPage 调）。

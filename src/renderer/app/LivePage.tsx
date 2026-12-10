@@ -56,6 +56,16 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const [srcUrl, setSrcUrl] = useState('');
   const [srcName, setSrcName] = useState('');
   const [qualityOpen, setQualityOpen] = useState(false);
+  /**
+   * **服务端限播状态卡**（v3.2.0）。
+   *
+   * 真机实锤：CCTV-1 在当前时段确实被央视服务端限制
+   * （`限播=由于播出安排变更，暂不支持播放该时段内容`），
+   * 且 `video.readyState` 恒为 0 —— 这不是我们的代码问题，也不能"修"。
+   * 但绝不能让用户对着黑屏发呆：这里存下受限频道 + 官方原话，
+   * 渲染一张清晰的中文状态卡，并给「一键切到下一可播频道」按钮。
+   */
+  const [restrictedCh, setRestrictedCh] = useState<{ id: string; name: string; text: string } | null>(null);
   const pollRef = useRef<number | null>(null);
 
   const active = props.liveMeta;
@@ -108,6 +118,11 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
   /* ---------------- 播放 / 切台 ---------------- */
   const [pendingChannel, setPendingChannel] = useState<string | null>(null);
+  /**
+   * `waitForRestriction` 定义在 `play` **之后**，直接调用会撞 TDZ
+   * （同 v3.1.1 的 `runPanSearchRef` 教训）。用 ref 间接调用。
+   */
+  const waitRestrictionRef = useRef<((id: string, ms: number) => Promise<{ restricted: boolean; text: string }>) | null>(null);
 
   const play = useCallback(async (ch: LiveChannel) => {
     if (!ch.available) { props.onToast('这个频道当前不可用', 'error'); return; }
@@ -136,6 +151,24 @@ export function LivePage(props: LivePageProps): JSX.Element {
       props.onToast(r.data.kind === 'cctv'
         ? (r.data.loggedIn ? '已登录，正在升到最高清…' : '正在起播（登录央视可解锁 1080P）')
         : `正在播放 ${r.data.channelName}`);
+      /**
+       * **用户手动点台：限播就如实展示状态卡**（v3.2.0）。
+       *
+       * 与自动起播不同 —— 自动起播会顺延切走，手动点必须尊重选择，
+       * 停在原地并给「一键切到下一可播频道」按钮。
+       */
+      if (ch.kind === 'cctv') {
+        void (async () => {
+          const lim = await (waitRestrictionRef.current?.(ch.id, 9000) ?? Promise.resolve({ restricted: false, text: '' }));
+          if (lim.restricted) {
+            setRestrictedCh({ id: ch.id, name: ch.name, text: lim.text });
+          } else {
+            setRestrictedCh(null);
+          }
+        })();
+      } else {
+        setRestrictedCh(null);
+      }
     } catch (e) {
       props.onToast(`「${ch.name}」起播失败：${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
@@ -336,6 +369,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
       const next = avail[i + 1];
       if (!next) {
         /** 没有下一台：**保留当前画面**，让限播提示如实留在界面上，不黑屏 */
+        setRestrictedCh({ id: ch.id, name: ch.name, text: limited.text });
         props.onToast(
           `${ch.name} 当前时段限播，其余频道也没能起播。${limited.text ? '（' + limited.text + '）' : ''}`,
           'error',
@@ -343,6 +377,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
         return;
       }
       // 限播：停掉当前台，试下一台
+      setRestrictedCh(null);
       try { await bridge().invoke('live:stop'); } catch { /* */ }
       props.onToast(`${ch.name} 当前时段限播，已自动切换至 ${next.name}`);
     }
@@ -383,6 +418,8 @@ export function LivePage(props: LivePageProps): JSX.Element {
     }
     return { restricted: false, text: '' };
   }, [props]);
+  /** 给 `play()` 用的间接入口（避免 TDZ） */
+  waitRestrictionRef.current = waitForRestriction;
 
   useEffect(() => {
     if (autoStartedRef.current) return;
@@ -462,6 +499,66 @@ export function LivePage(props: LivePageProps): JSX.Element {
                     </div>
                   </>
                 )}
+              </div>
+            </div>
+          ) : null}
+
+          {/*
+            **服务端限播状态卡**（v3.2.0）。
+            真机实锤 CCTV-1 当前时段被央视限播（`readyState` 恒 0，官方原话
+            「由于播出安排变更，暂不支持播放该时段内容」）。这不是代码问题，
+            但绝不能让用户对着黑屏——给出清晰中文说明 + 一键切到下一可播频道。
+            `pointer-events-auto` 是必须的：外层舞台是 pointer-events:none。
+          */}
+          {restrictedCh ? (
+            <div
+              data-role="live-restricted"
+              className="absolute inset-0 grid place-items-center"
+              style={{ background: 'rgba(12,14,18,.86)', pointerEvents: 'auto' }}
+            >
+              <div className="w-[min(440px,86%)] rounded-2xl p-5 text-center"
+                style={{ background: 'var(--surface)', border: '1px solid var(--line)', boxShadow: '0 18px 50px rgba(0,0,0,.45)' }}>
+                <div className="mb-2 text-[15px] font-semibold" style={{ color: 'var(--ink)' }}>
+                  {restrictedCh.name} 当前不可播
+                </div>
+                <div className="mb-1 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                  {/DRM|解密|登录央视/i.test(restrictedCh.text)
+                    ? '这个频道是央视加密（DRM）流，需要登录央视账号才能解密出画。'
+                    : '央视官网这一时段下发了限制，不是软件故障。'}
+                </div>
+                {restrictedCh.text ? (
+                  <div className="mb-3 rounded-lg px-2.5 py-1.5 text-[11.5px]"
+                    style={{ background: 'var(--surface-2)', color: 'var(--ink-mute)' }}>
+                    详情：{restrictedCh.text}
+                  </div>
+                ) : <div className="mb-3" />}
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {/DRM|解密|登录央视/i.test(restrictedCh.text) ? (
+                    <button
+                      data-role="live-restricted-login"
+                      className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
+                      style={{ background: 'var(--accent)', color: '#fff' }}
+                      onClick={() => { setRestrictedCh(null); void doLogin(); }}
+                    >登录央视解锁</button>
+                  ) : null}
+                  <button
+                    data-role="live-restricted-next"
+                    className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
+                    style={{ background: 'var(--accent)', color: '#fff' }}
+                    onClick={() => {
+                      const list = catalog.filter((c) => c.available);
+                      const idx = list.findIndex((c) => c.id === restrictedCh.id);
+                      const next = list[idx + 1] ?? list[0];
+                      setRestrictedCh(null);
+                      if (next) void play(next);
+                    }}
+                  >一键切到下一可播频道</button>
+                  <button
+                    className="rounded-lg px-3 py-1.5 text-[12.5px]"
+                    style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
+                    onClick={() => setRestrictedCh(null)}
+                  >知道了</button>
+                </div>
               </div>
             </div>
           ) : null}

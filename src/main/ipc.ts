@@ -257,6 +257,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); });
   handle('mpv:togglePause', () => mpv.togglePause());
   handle('mpv:seek', async (s: number) => { await mpv.seek(s); });
+  handle('mpv:seekBy', async (d: number) => { await mpv.seekBy(Number(d) || 0); });
   handle('mpv:setVolume', (v: Volume) => mpv.setVolume(mkVolume(Number(v))));
   handle('mpv:setMuted', (m: boolean) => mpv.setMuted(!!m));
   handle('mpv:setSpeed', (r: number) => mpv.setSpeed(Number(r)));
@@ -871,17 +872,49 @@ export function registerIpc(ctx: IpcContext): void {
  * 直接透传会把渲染进程淹掉。
  */
 export function startStatePump(ctx: IpcContext): () => void {
+  /**
+   * **高频状态泵**（v3.2.0：250ms → 100ms）。
+   *
+   * 真机反馈「进度条推进一卡一卡的」。mpv 的 `time-pos` 事件大约 4Hz，
+   * 原来再叠一层 250ms 节流，实际界面刷新只有 2~3Hz。
+   * 现在：
+   *   · 事件侧 100ms 节流（有事件就推，最多 10Hz）；
+   *   · **只在值真的变了才推**（`pushStateDeduped`）—— 静止时不发，
+   *     避免白白唤醒两个渲染进程做无意义的重渲染；
+   *   · 兜底定时器仍保留（暂停时 mpv 不发 time-pos），但同样去重。
+   */
   let last = 0;
+  let lastKey = '';
   const unsub = ctx.mpv.onEvent(() => {
     const now = Date.now();
-    if (now - last < 250) return;
+    if (now - last < 100) return;
     last = now;
+    const k = currentKey(ctx);
+    lastKey = k;
     pushState(ctx);
   });
-  // 兜底：即使没有事件也每 500ms 推一次（暂停时 mpv 不发 time-pos）
-  const timer = setInterval(() => pushState(ctx), 500);
+  const timer = setInterval(() => {
+    /** 未变化就不推（time-pos 每 100ms 变，其余字段稳定） */
+    const k = currentKey(ctx);
+    if (k === lastKey) return;
+    lastKey = k;
+    pushState(ctx);
+  }, 100);
   timer.unref?.();
   return () => { unsub(); clearInterval(timer); };
+}
+
+/** 状态指纹：进度取整到 0.1s，其余字段原样 —— 用来判断"是否真的变了" */
+function currentKey(ctx: IpcContext): string {
+  try {
+    const s = ctx.mpv.getState();
+    return [
+      s.playing ? 1 : 0, s.paused ? 1 : 0,
+      Math.round((s.positionSec ?? 0) * 10),
+      s.durationSec ?? 0, s.volume ?? 0, s.muted ? 1 : 0,
+      s.speed ?? 1, s.ready ? 1 : 0, s.width ?? 0, s.height ?? 0,
+    ].join('|');
+  } catch { return ''; }
 }
 
 /**
