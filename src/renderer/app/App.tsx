@@ -14,7 +14,8 @@ import { isRealDeadShare } from '../../shared/discover';
 import type { PanResource } from '../../shared/discover';
 import { HistoryPage } from './HistoryPage';
 import type { HistoryEntry, FavoriteEntry } from '../../shared/library';
-import { decideResume, formatClock } from '../../shared/library';
+import { decideResume, explainResumeFailure, formatClock } from '../../shared/library';
+import { normalizeShareKey } from '../../shared/share-link';
 import { formatErrorMessage, isAuthError } from '../../shared/format-error';
 import {
   EMPTY_TOAST_STATE, TOAST_TTL_MS,
@@ -878,12 +879,28 @@ export function App(): JSX.Element {
       }
       setNav('quark');
       enterStagePending(h.title);
-      const r = h.sourceType === 'quark-share' && h.shareKey
-        ? await bridge().invoke('quark:playShare', { rawText: h.shareKey })
+      /**
+       * **裸 `shareId` 自动补全**（v3.3.1）。
+       *
+       * v3.3.0 的历史记录里 `shareKey` 存的是裸 id（`0123456789ab`），
+       * 直接喂给 `quark:playShare` 会被解析器拒掉 → 卡片点了必然没反应。
+       * 主进程侧也有兜底，但这里先规整一次，日志里能看出是旧数据。
+       */
+      const shareKey = h.shareKey ? normalizeShareKey(h.shareKey) : '';
+      const useShare = h.sourceType === 'quark-share' && Boolean(shareKey);
+      if (!useShare && !h.fid) {
+        leaveStagePending();
+        setNav(from === 'discover' ? 'discover' : from === 'quark' ? 'quark' : 'library');
+        pushToast(`「${h.title}」缺少播放信息，无法续播。可以点卡片右上角 × 清掉这条记录。`, 'error');
+        return;
+      }
+      const r = useShare
+        ? await bridge().invoke('quark:playShare', { rawText: shareKey })
         : await bridge().invoke('quark:playFile', h.fid);
       if (!r.ok) {
         leaveStagePending();
-        pushToast(r.error.message, 'error');
+        setNav(from === 'discover' ? 'discover' : from === 'quark' ? 'quark' : 'library');
+        pushToast(explainResumeFailure(r.error, h.title), 'error');
         return;
       }
       settleStagePending();
@@ -932,6 +949,35 @@ export function App(): JSX.Element {
   const resumeBar = resumeEntry
     ? { title: resumeEntry.title, atSec: resumeEntry.currentTime, durationSec: resumeEntry.duration }
     : null;
+
+  /**
+   * **清掉这条「继续观看」记录**（v3.3.1）。
+   *
+   * 失效的分享（作者删了/换码了）会永远占着首页 C 位，点进去只报错。
+   * 卡片右上角「×」直接删历史记录并刷新横条：先乐观清空 UI，
+   * 再让 `librarySeed` 触发重新拉取（拿到下一条有效记录）。
+   */
+  const dismissResumeEntry = useCallback(() => {
+    const cur = resumeEntry;
+    if (!cur) return;
+    setResumeEntry(null);
+    void bridge().invoke('library:removeHistory', cur.id)
+      .then((removed) => {
+        if (removed === false) {
+          setResumeEntry(cur);
+          pushToast('删除失败，请稍后再试', 'error');
+        } else {
+          pushToast('已从「继续观看」移除');
+        }
+        setLibrarySeed((n) => n + 1);
+      })
+      .catch(() => {
+        /** 删失败就把卡片放回去，别让用户以为删成功了 */
+        setResumeEntry(cur);
+        setLibrarySeed((n) => n + 1);
+        pushToast('删除失败，请稍后再试', 'error');
+      });
+  }, [resumeEntry, pushToast]);
 
   /* ---------------- 拖拽视频 ---------------- */
   useEffect(() => {
@@ -1213,6 +1259,7 @@ export function App(): JSX.Element {
                 }}
                 resume={resumeBar}
                 onResume={() => { if (resumeEntry) void resumeFromHistory(resumeEntry, 'discover'); }}
+                onResumeDismiss={dismissResumeEntry}
                 /** v3.1.1：发现页点「直接播放」→ 由 App 切到完整 PlayerStage */
                 onPlayPan={(req) => { void startPanPlayback(req); }}
                 /** 跨页面共享的失效标记（起播失败/换源时登记） */

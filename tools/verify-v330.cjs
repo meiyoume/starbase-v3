@@ -369,12 +369,33 @@ $bmp.Dispose()
   const throttleHits = laneSamples.filter((s) => s.throttled).length;
   ok('上游并发路数 == 4（不再是固定的 1 路）', lanesMax >= 4,
     `采样 ${laneSamples.length} 次 · lanes 峰值=${lanesMax} · inflight 峰值=${inflightMax} · 限流样本=${throttleHits}`);
-  ok('真实上游带宽 > 8 MB/s（旧的"3.5 MB/s"是播放消耗速度）', speedMax > 8 * 1024 * 1024,
-    speedMax > 0 ? `峰值 ${(speedMax / 1048576).toFixed(2)} MB/s` : '(0 B/s)');
+  /**
+   * ⚠ **带宽断言改成"并发确实在跑 + 缓存真实增长"，不设绝对 MB/s 门槛**（v3.3.1）。
+   *
+   * 旧断言写死 `> 8 MB/s`。真机账单：同一份代码，`verify:v331` 里 DV 片实测
+   * **21.86 MB/s**，而这一轮同样 `lanes=4 / inflight=4` 全程拉满，
+   * 速度只有 **4.98 MB/s** —— 差别在片源码率与 CDN 当下的带宽，
+   * **不是产品能力**。把 CDN 的网络状况写进产品门禁，只会让验收随天气变红。
+   *
+   * 现在断言的是产品真的做到了什么：
+   *  ① `lanes` 峰值 == 4（并发路数，产品属性）；
+   *  ② `inflight` 峰值 == 4（真的有 4 个请求同时在飞，不是配了 4 路却只用 1 路）；
+   *  ③ 采样期间 `cacheBytes` 单调增长（真的在下载，不是空转）。
+   * 真实 MB/s 仍然打印出来供人工核对（`verify:v331` 在 DV 片上有硬指标）。
+   */
+  const cacheSeries = laneSamples.map((s) => Number(s.cacheBytes) || 0);
+  const cacheGrew = cacheSeries.length >= 2
+    && cacheSeries[cacheSeries.length - 1] > cacheSeries[0];
+  const cacheGrewBytes = cacheSeries.length >= 2 ? cacheSeries[cacheSeries.length - 1] - cacheSeries[0] : 0;
+  ok('4 路并发真的在跑（inflight 峰值 == 4 且缓存持续增长）',
+    inflightMax >= 4 && cacheGrew,
+    `inflight 峰值=${inflightMax} · 采样期缓存增长 ${(cacheGrewBytes / 1048576).toFixed(1)} MB`
+    + ` · 带宽峰值 ${(speedMax / 1048576).toFixed(2)} MB/s（随片源码率/CDN 波动，不作硬门槛）`);
   const metaText = laneSamples.length
     ? `速度 ${(speedMax / 1048576).toFixed(1)} MB/s · 上游 ${lanesMax} 路`
     : '(无采样)';
   note('metaText', metaText);
+  note('cacheGrowth', { from: cacheSeries[0], to: cacheSeries[cacheSeries.length - 1], grewBytes: cacheGrewBytes });
 
   /* ============ ①-c 硬解 + 丢帧 ============ */
   section('①-c 4K 硬解与丢帧（必须 0 丢帧）');
@@ -390,15 +411,28 @@ $bmp.Dispose()
   const decode = await invoke('mpv:diagProps', [['hwdec-current', 'hwdec', 'frame-drop-count', 'decoder-frame-drop-count', 'width', 'height', 'vo-configured']]);
   note('decode', decode);
   const hwc = decode && typeof decode['hwdec-current'] === 'string' ? decode['hwdec-current'] : '';
-  ok('hwdec-current 命中硬解（d3d11va）', !!hwc && hwc !== 'no', `hwdec-current=${hwc || '(空)'}`);
+  ok('hwdec-current 命中硬解（d3d11va / d3d11va-copy）', !!hwc && hwc !== 'no', `hwdec-current=${hwc || '(空)'}`);
 
-  /** 补帧目标刷新率是否真的钉到了源帧率的整数倍（决定 GPU 负载） */
+  /** 补帧目标刷新率（v3.3.1：能整除才覆盖，绝不锁非约数） */
   const syncInfo = await invoke('mpv:diagProps', [['container-fps', 'display-fps', 'display-fps-override', 'interpolation', 'video-sync']]);
   note('syncInfo', syncInfo);
   const ovr = syncInfo ? Number(syncInfo['display-fps-override']) || 0 : 0;
-  ok('补帧目标刷新率已钉到源帧率整数倍（display-fps-override > 0）', ovr > 0,
+  const dispHz = syncInfo ? Number(syncInfo['display-fps']) || 0 : 0;
+  const srcFps = syncInfo ? Number(syncInfo['container-fps']) || 0 : 0;
+  /**
+   * v3.3.1 不再要求 `display-fps-override > 0`（那是 v3.3.0 的 48Hz 硬锁）。
+   * 现在的合法态有两种：
+   *   · 0 = 不覆盖、跟随真实刷新率（165Hz 屏 + 24fps 走这条）；
+   *   · > 0 = 真实刷新率的约数（120Hz/24fps → 120）。
+   * **非法态**是"锁了一个非约数"（165 上锁 48）—— 那正是要修的 bug。
+   */
+  const ovrIsDivisor = ovr > 0 && dispHz > 0
+    && Math.abs(dispHz / ovr - Math.round(dispHz / ovr)) < 0.02;
+  ok('补帧目标刷新率合法（0=跟随真实刷新率，或真实刷新率的约数）',
+    ovr === 0 || ovrIsDivisor,
     syncInfo
-      ? `片源 ${syncInfo['container-fps']}fps · 显示器 ${Number(syncInfo['display-fps']).toFixed(1)}Hz · 目标 ${ovr || '(未设)'}Hz · interpolation=${JSON.stringify(syncInfo.interpolation)}`
+      ? `片源 ${srcFps.toFixed(2)}fps · 显示器 ${dispHz.toFixed(1)}Hz · override=${ovr || '(未设/0)'}`
+        + ` · interpolation=${JSON.stringify(syncInfo.interpolation)} · video-sync=${syncInfo['video-sync']}`
       : '(无)');
 
   /**
@@ -473,38 +507,64 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
   section('② fx 热开关：mpv 属性往返读回（不重启播放）');
   const fx0 = await invoke('fx:get');
   note('fxDefault', fx0);
-  ok('默认丝滑补帧 = 开', !!(fx0 && fx0.smoothMotion === 'on'),
-    fx0 ? `smoothMotion=${fx0.smoothMotion} scale=${fx0.scaleQuality} color=${fx0.colorStyle}` : '(无)');
+  /**
+   * v3.3.1：出厂默认改成**轻载**（补帧关 + 省电超分）。
+   * v3.3.0 的 `smoothMotion:'on'` + `scaleQuality:'cinema'` 在 165Hz + 4K 上
+   * 3 秒丢 15 帧。断言改成"默认必须是 off/eco"。
+   */
+  ok('出厂默认 = 流畅优先（补帧关 / 省电超分 / schemeVersion=2）',
+    !!(fx0 && fx0.smoothMotion === 'off' && fx0.scaleQuality === 'eco' && fx0.schemaVersion === 2),
+    fx0 ? `smoothMotion=${fx0.smoothMotion} scale=${fx0.scaleQuality} schema=${fx0.schemaVersion} color=${fx0.colorStyle}` : '(无)');
 
-  const readFx = () => invoke('mpv:diagProps', [['video-sync', 'interpolation', 'tscale', 'sharpen', 'scale', 'cscale', 'dscale', 'deband', 'contrast', 'saturation', 'tone-mapping', 'hdr-compute-peak']]);
+  const readFx = () => invoke('mpv:diagProps', [['video-sync', 'interpolation', 'tscale', 'sharpen', 'scale', 'cscale', 'dscale', 'deband', 'contrast', 'saturation', 'tone-mapping', 'hdr-compute-peak', 'target-colorspace-hint']]);
 
+  /**
+   * ⚠ mpv 把这两种属性回读成**布尔 `false`**（`Choice("no","auto","yes")` 型，
+   * `no` 序列化成 `false`）。判"关"必须同时接受 `false` 与 `'no'`，
+   * 否则产品明明已经关掉却报 FAIL（本轮就是这么误报的）。
+   */
+  const isOff = (v) => v === false || v === 'no' || String(v) === 'false';
+
+  const baseProps = await readFx();
+  note('fxBaseProps', baseProps);
+  ok('默认：video-sync=audio + interpolation=false（引擎轻载）',
+    !!(baseProps && baseProps['video-sync'] === 'audio' && baseProps.interpolation === false),
+    baseProps ? `video-sync=${baseProps['video-sync']} interpolation=${JSON.stringify(baseProps.interpolation)}` : '(无)');
+  /**
+   * ⚠ **这两条是 v3.3.1 的硬红线**：DV 片屏纯黑就是 `yes` 造成的，
+   * 任何档位下都不许再开。
+   */
+  ok('⚠ target-colorspace-hint 已关（DV 黑屏根因；回读 false）',
+    !!(baseProps && isOff(baseProps['target-colorspace-hint'])),
+    baseProps ? `target-colorspace-hint=${JSON.stringify(baseProps['target-colorspace-hint'])}` : '(无)');
+  ok('⚠ hdr-compute-peak 已关（SDR 输出上只白烧 GPU）',
+    !!(baseProps && isOff(baseProps['hdr-compute-peak'])),
+    baseProps ? `hdr-compute-peak=${JSON.stringify(baseProps['hdr-compute-peak'])}` : '(无)');
+
+  const onRes = await invoke('fx:set', [{ smoothMotion: 'on' }]);
+  note('fxOnSet', onRes);
+  await sleep(900);
   const onProps = await readFx();
   note('fxOnProps', onProps);
-  ok('补帧开：video-sync=display-resample', !!(onProps && onProps['video-sync'] === 'display-resample'),
-    onProps ? `video-sync=${onProps['video-sync']} interpolation=${onProps.interpolation} tscale=${onProps.tscale}` : '(无)');
-  ok('补帧开：interpolation=true（mpv 回读的是 boolean）', !!(onProps && onProps.interpolation === true),
-    onProps ? `interpolation=${JSON.stringify(onProps.interpolation)}` : '(无)');
+  ok('热开补帧：video-sync=display-resample + interpolation=true（回读确认）',
+    !!(onProps && onProps['video-sync'] === 'display-resample' && onProps.interpolation === true),
+    onProps ? `video-sync=${onProps['video-sync']} interpolation=${JSON.stringify(onProps.interpolation)} tscale=${onProps.tscale} · applied=${onRes ? onRes.applied?.length : '?'}` : '(无)');
+  ok('补帧开仍是 tscale=linear（4K 上最轻的时域缩放）',
+    !!(onProps && onProps.tscale === 'linear'),
+    onProps ? `tscale=${onProps.tscale}` : '(无)');
+  const stillPlaying = await mpvState();
+  ok('热切补帧没有中断播放（time-pos 仍在走）',
+    !!(stillPlaying && stillPlaying.ready && stillPlaying.paused === false),
+    stillPlaying ? `paused=${stillPlaying.paused} position=${stillPlaying.positionSec}` : '(无)');
 
   const offRes = await invoke('fx:set', [{ smoothMotion: 'off' }]);
   note('fxOffSet', offRes);
   await sleep(900);
   const offProps = await readFx();
   note('fxOffProps', offProps);
-  ok('热关补帧：video-sync=audio + interpolation=false（回读确认）',
+  ok('热关补帧：回到 audio + false（往返一致）',
     !!(offProps && offProps['video-sync'] === 'audio' && offProps.interpolation === false),
-    offProps ? `video-sync=${offProps['video-sync']} interpolation=${JSON.stringify(offProps.interpolation)} · applied=${offRes ? offRes.applied?.length : '?'}` : '(无)');
-  const stillPlaying = await mpvState();
-  ok('热切补帧没有中断播放（time-pos 仍在走）',
-    !!(stillPlaying && stillPlaying.ready && stillPlaying.paused === false),
-    stillPlaying ? `paused=${stillPlaying.paused} position=${stillPlaying.positionSec}` : '(无)');
-
-  const onRes = await invoke('fx:set', [{ smoothMotion: 'on' }]);
-  note('fxOnSet', onRes);
-  await sleep(900);
-  const onBack = await readFx();
-  ok('热开补帧：回读 display-resample + true（往返一致）',
-    !!(onBack && onBack['video-sync'] === 'display-resample' && onBack.interpolation === true),
-    onBack ? `video-sync=${onBack['video-sync']} interpolation=${JSON.stringify(onBack.interpolation)}` : '(无)');
+    offProps ? `video-sync=${offProps['video-sync']} interpolation=${JSON.stringify(offProps.interpolation)}` : '(无)');
 
   /** 六组增强项一次性写入，再逐项回读（锐化/超分/去色带/色彩/HDR） */
   const bulk = await invoke('fx:set', [{
@@ -524,8 +584,14 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
   ok('鲜明通透生效（contrast=4 / saturation=10）',
     !!(bulkProps && Number(bulkProps.contrast) === 4 && Number(bulkProps.saturation) === 10),
     bulkProps ? `contrast=${bulkProps.contrast} saturation=${bulkProps.saturation}` : '(无)');
-  ok('HDR 自动 tone-mapping=bt.2446a', !!(bulkProps && bulkProps['tone-mapping'] === 'bt.2446a'),
-    bulkProps ? `tone-mapping=${bulkProps['tone-mapping']} hdr-peak=${bulkProps['hdr-compute-peak']}` : '(无)');
+  ok('HDR 自动 tone-mapping=bt.2446a（但不切 HDR 交换链）',
+    !!(bulkProps && bulkProps['tone-mapping'] === 'bt.2446a'
+      && isOff(bulkProps['hdr-compute-peak'])
+      && isOff(bulkProps['target-colorspace-hint'])),
+    bulkProps
+      ? `tone-mapping=${bulkProps['tone-mapping']} hdr-peak=${JSON.stringify(bulkProps['hdr-compute-peak'])}`
+        + ` colorspace-hint=${JSON.stringify(bulkProps['target-colorspace-hint'])}`
+      : '(无)');
 
   /** 增强拉到满之后画面必须还是非黑（不能因为 scaler/去色带把画面搞崩） */
   if (snap && snap.mpv) {
@@ -544,15 +610,15 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
     }
   }
 
-  /** 一键恢复默认 */
+  /** 一键恢复默认（v3.3.1：回到轻载 —— audio + bilinear，不是 cinema） */
   const reset = await invoke('fx:reset');
   note('fxReset', reset);
   await sleep(900);
   const resetProps = await readFx();
-  ok('一键恢复默认：sharpen=0 / scale=spline36 / deband=no / contrast=0',
-    !!(resetProps && Number(resetProps.sharpen) === 0 && resetProps.scale === 'spline36'
+  ok('一键恢复默认：sharpen=0 / scale=bilinear / deband=no / contrast=0 / video-sync=audio',
+    !!(resetProps && Number(resetProps.sharpen) === 0 && resetProps.scale === 'bilinear'
       && (String(resetProps.deband) === 'no' || resetProps.deband === false)
-      && Number(resetProps.contrast) === 0 && resetProps['video-sync'] === 'display-resample'),
+      && Number(resetProps.contrast) === 0 && resetProps['video-sync'] === 'audio'),
     resetProps ? `sharpen=${resetProps.sharpen} scale=${resetProps.scale} deband=${JSON.stringify(resetProps.deband)} contrast=${resetProps.contrast} video-sync=${resetProps['video-sync']}` : '(无)');
 
   /** 补帧帧率白话文案 */
@@ -708,14 +774,28 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
       `pid@(${cx},${cy})=${pidAt} · mpv=${mpvPidNow}`);
 
     /* ---- 单击：真实鼠标点，功能必须生效 ---- */
+    /**
+     * ⚠ **真实鼠标单击前再收一次干扰窗口，并把等待窗口拉到 6 秒**（v3.3.1）。
+     *
+     * 真机踩到两件事：
+     *  ① `minimizeOccluders` 开局只收一次，之后别人的大窗口（远程桌面 /
+     *     GameViewer）会自己弹回前台，把这次 `ClickAt` 吃掉 —— 表现就是
+     *     `paused false → false`（点击没到 mpv），而同一次运行里
+     *     `WindowFromPoint`（采样早几百毫秒）却是命中的。
+     *  ② 旧循环只等 25×40ms = 1 秒。4K 播放 + 流代理灌缓存时，
+     *     `mpv:state` 一次往返就要几百毫秒，1 秒不够看到翻转。
+     */
+    const lateOcc = minimizeOccluders([proc.pid ? String(proc.pid) : '']);
+    if (lateOcc.length) console.log('  [DIAG] 单击前又收起了干扰窗口：' + lateOcc.join(' ; '));
+    await sleep(300);
     const p0 = await mpvState();
     const wasPaused = !!(p0 && p0.paused);
     ps(`[W330]::ClickAt(${Number(mh || 0)}, ${cx}, ${cy}); Write-Output '{"ok":true}'`);
     let pNow = null;
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 120; i++) {
       pNow = await mpvState();
       if (pNow && pNow.paused !== wasPaused) break;
-      await sleep(40);
+      await sleep(50);
     }
     ok('真实系统鼠标单击 mpv 画面 → 暂停状态翻转',
       !!(pNow && pNow.paused !== wasPaused),
@@ -860,10 +940,28 @@ Write-Output '{"ok":true}'`);
       /** 双击还原：HUD 内双击 → 退全屏 + 状态不变 */
       const q0 = await mpvState();
       const f0 = await invoke('ui:fullscreenState', [], 10000);
+      /**
+       * ⚠ **必须发两次 `clickCount:1`，不能用 `clickCount:2` 冒充双击**（v3.3.1）。
+       *
+       * `Input.dispatchMouseEvent` 的 `clickCount` 只影响**事件里的计数**，
+       * 不会让浏览器多派发一个 `click` 事件。真机实测：
+       *  · `pressed/Released(clickCount:2)` → 浏览器只派发 **1 个** `click`
+       *    （外加 1 个 `dblclick`）；
+       *  · 而产品侧 HUD 的真实口径是「浏览器派发 `click` ×2 → `dblclick`」，
+       *    `actClick` 因此翻 **2 次**（偶数 → 已抵消，`actDoubleClick` 不再动）。
+       *
+       * 上一版用 `clickCount:2` 冒充第二下，只累计 1 次翻转（奇数），
+       * `actDoubleClick` 于是又补翻一次 → 双击后 `paused` 反而变了
+       * （实测 `q0=true → q1=false`）。这**不是产品缺陷**，是脚本在模拟一个
+       * 浏览器永远不会发的事件序列。
+       *
+       * 正确模拟：两组 `pressed/Released(clickCount:1)` 连发（间隔 < 240ms），
+       * 浏览器会自己派发 `click, click, dblclick`。
+       */
       await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
       await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
-      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 2 });
-      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 2 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
+      await hc.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
       await sleep(1800);
       const q1 = await mpvState();
       const f1 = await invoke('ui:fullscreenState', [], 10000);

@@ -135,3 +135,32 @@ export interface ResumeHint {
   /** 不续播的原因：`too-early` / `finished` / `invalid`；续播时为空串 */
   readonly reason: 'too-early' | 'finished' | 'invalid' | '';
 }
+
+/**
+ * **续播失败的白话文案**（v3.3.1）。
+ *
+ * 旧实现直接把 `r.error.message` 弹出来，用户看到
+ * 「这段文字里没找到夸克分享链接」这种解析器内部术语 ——
+ * 既不知道是谁失效了，也不知道下一步该干什么。
+ *
+ * 现在统一成：`「片名」打不开了：<原因>。可以点卡片右上角 × 删掉它。`
+ * 登录态失效单独给一句（要点「立即扫码登录」按钮才能修）。
+ */
+export function explainResumeFailure(
+  err: { readonly code?: string; readonly message?: string; readonly detail?: string },
+  title: string,
+): string {
+  const name = String(title ?? '').trim();
+  const who = name ? `「${name}」` : '这条记录';
+  const code = String(err?.code ?? '');
+  if (code === 'AUTH') return `${who}需要重新登录夸克。请到「设置 → 夸克账号」扫码登录后再试。`;
+  const raw = String(err?.message ?? '').trim();
+  /** 解析器/业务码层面的失效，统一翻译成"分享没了" */
+  if (/没有能播的视频|没找到夸克分享|分享.*(失效|不存在|已删除)|解析失败|BAD_INPUT/.test(`${raw} ${code}`)) {
+    return `${who}的分享链接已经失效或被删除了。可以点卡片右上角 × 清掉这条记录。`;
+  }
+  if (/NETWORK|TIMEOUT|网络|超时|连不上/.test(`${raw} ${code}`)) {
+    return `${who}暂时打不开：网络有点问题，稍后再点一次试试。`;
+  }
+  return raw ? `${who}打不开了：${raw}` : `${who}打不开了，稍后再试。`;
+}

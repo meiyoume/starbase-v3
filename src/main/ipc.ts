@@ -241,12 +241,17 @@ export function registerIpc(ctx: IpcContext): void {
   };
 
   /**
-   * **把补帧目标刷新率钉到源帧率的整数倍**（v3.3.0）。
+   * **补帧目标刷新率**（v3.3.1 重写）。
    *
-   * 为什么必须有：`display-resample` 的默认目标就是**显示器真实刷新率**。
-   * 这台机器 165Hz，24fps 片要被插到 165fps —— 4K HEVC 每秒渲染
-   * 165 张 3840×2160 帧，GPU 跟不上，真机稳态仍持续丢帧。
-   * 钉到 24×2=48Hz 后 3:2 抖动消失，GPU 只多渲染一倍帧。
+   * v3.3.0 在这里把 24fps 片硬锁成 48Hz —— 这机器是 165Hz 屏，
+   * 48 不是 165 的约数，DWM 每 8 个周期才凑齐一次，
+   * 卡顿感比不补帧更明显（用户原话："别再硬锁 48Hz"）。
+   *
+   * 现在的口径（见 `smoothMotionTargetFps` 的注释）：
+   *  · 补帧关 → `display-fps-override=0`（跟随真实刷新率）；
+   *  · 补帧开但真实刷新率不是源帧率整数倍 → 也写 0（宁可不覆盖，
+   *    靠 `tscale=linear` 吸收抖动，也不锁一个非约数）；
+   *  · 只有能整除时才降到一个合理的整数倍。
    *
    * 三个播放入口都要调（本地/夸克/分享）—— 首轮只挂在 `mpv:load` 上，
    * 而夸克播放走的是 `playPrepared`，于是覆盖永远不生效（真机踩到）。
@@ -261,28 +266,28 @@ export function registerIpc(ctx: IpcContext): void {
         return;
       }
       /**
-       * `container-fps` 在 `file-loaded` 之后才有值；`stage.play` 返回时
-       * 可能还没就绪（真机实测返回 `{ error }`，`Number()` 变 NaN，
-       * 静默跳过 → `display-fps-override` 永远是 0）。
-       * 重试 10 次（每次 400ms）直到拿到数值。
+       * `container-fps` / `display-fps` 在 `file-loaded` 之后才有值；
+       * `stage.play` 返回时可能还没就绪（真机实测返回 `{ error }`，
+       * `Number()` 变 NaN，静默跳过 → 覆盖永远是 0）。重试 10 次 × 400ms。
        */
       let src = NaN;
+      let disp = NaN;
       for (let i = 0; i < 10; i++) {
-        const p = await mpv.readProps(['container-fps']);
-        const v = p['container-fps'];
-        src = typeof v === 'number' ? v : Number(v);
-        if (Number.isFinite(src) && src > 10) break;
+        const p = await mpv.readProps(['container-fps', 'display-fps']);
+        const sv = p['container-fps'];
+        const dv = p['display-fps'];
+        src = typeof sv === 'number' ? sv : Number(sv);
+        disp = typeof dv === 'number' ? dv : Number(dv);
+        if (Number.isFinite(src) && src > 10 && Number.isFinite(disp) && disp > 10) break;
         await new Promise<void>((r) => setTimeout(r, 400));
       }
-      const target = smoothMotionTargetFps(src);
-      rlog('fx', `补帧目标刷新率：片源 ${Number.isFinite(src) ? src.toFixed(2) : '?'}fps → ${target || '(不覆盖)'}Hz`);
-      if (target > 0) {
-        const a = await mpv.applyProps({ 'display-fps-override': target });
-        if (a.failed.length) {
-          rlog('fx', `目标刷新率写入失败：${a.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
-        } else {
-          rlog('fx', `已钉住 display-fps-override=${target}`);
-        }
+      const target = smoothMotionTargetFps(src, true, disp);
+      rlog('fx', `补帧目标刷新率：片源 ${Number.isFinite(src) ? src.toFixed(2) : '?'}fps`
+        + ` / 屏幕 ${Number.isFinite(disp) ? disp.toFixed(1) : '?'}Hz → ${target || '不覆盖（跟随真实刷新率）'}`);
+      /** 0 也要写：清掉可能残留的旧值（v3.3.0 留下的 48） */
+      const a = await mpv.applyProps({ 'display-fps-override': target });
+      if (a.failed.length) {
+        rlog('fx', `目标刷新率写入失败：${a.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
       }
     } catch (e) {
       rlog('fx', `补帧目标刷新率设置异常：${(e as Error).message}`);

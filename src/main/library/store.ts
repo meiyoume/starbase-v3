@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { join } from 'node:path';
 import type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
 import { HISTORY_LIMIT, percentOf } from '../../shared/library';
+import { shareKeyId, normalizeShareKey } from '../../shared/share-link';
 
 export type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
 export { formatClock, percentOf, decideResume, RESUME_MAX_PERCENT, RESUME_MIN_SEC } from '../../shared/library';
@@ -54,13 +55,19 @@ const NODE_FS: FsLike = {
  *
  * 优先级：`filePath`（本地）→ `shareKey`（分享）→ `fid`（网盘）。
  * 用 `|` 分隔，形状固定，便于单测断言。
+ *
+ * ⚠ **`shareKey` 必须归一成裸 id**（v3.3.1）：v3.3.0 落盘的是裸 id，
+ * v3.3.1 改成完整链接 `https://pan.quark.cn/s/<id>`。若直接拿原串拼键，
+ * 同一条视频会分裂成两条记录、老记录的进度再也读不到。
  */
 export function historyId(input: {
   sourceType: SourceType; fid?: string; filePath?: string; shareKey?: string;
 }): string {
   const pick = input.sourceType === 'local'
     ? (input.filePath || '')
-    : (input.shareKey || input.fid || '');
+    : input.shareKey
+      ? shareKeyId(input.shareKey)
+      : (input.fid || '');
   return `${input.sourceType}|${pick}`;
 }
 
@@ -96,6 +103,42 @@ export class LibraryStore {
     this.loaded = true;
     this.history = this.readList<HistoryEntry>(this.historyPath, 'history');
     this.favorites = this.readList<FavoriteEntry>(this.favPath, 'favorites');
+    this.migrateShareKeys();
+  }
+
+  /**
+   * **历史数据迁移**（v3.3.1）。
+   *
+   * v3.3.0 的 `shareKey` 是裸 `shareId`，而 `parseShareText` 只认完整链接
+   * → 首页「继续观看」点进去 100% 解析失败。这里就地升格成完整链接，
+   * 并把主键按裸 id 归一（`shareKeyId` 对新旧两种形态结果一致，所以
+   * 老记录不会因为这次迁移变成第二条记录、也不会丢进度）。
+   */
+  private migrateShareKeys(): void {
+    let dirty = false;
+    for (let i = 0; i < this.history.length; i++) {
+      const h = this.history[i];
+      if (!h || !h.shareKey || h.sourceType !== 'quark-share') continue;
+      const full = normalizeShareKey(h.shareKey);
+      const id = `quark-share|${shareKeyId(h.shareKey)}`;
+      if (full !== h.shareKey || id !== h.id) {
+        this.history[i] = { ...h, shareKey: full, id };
+        dirty = true;
+      }
+    }
+    for (let i = 0; i < this.favorites.length; i++) {
+      const f = this.favorites[i];
+      if (!f || !f.shareKey) continue;
+      const full = normalizeShareKey(f.shareKey);
+      if (full !== f.shareKey) {
+        this.favorites[i] = { ...f, shareKey: full };
+        dirty = true;
+      }
+    }
+    if (!dirty) return;
+    this.write(this.historyPath, this.history);
+    this.write(this.favPath, this.favorites);
+    this.log(`[library] 已迁移 shareKey → 完整分享链接（记录 ${this.history.length} / 收藏 ${this.favorites.length}）`);
   }
 
   /**
@@ -237,7 +280,8 @@ export class LibraryStore {
       fid: input.fid ?? '',
       filePath: input.filePath ?? '',
       dirFid: input.dirFid ?? '',
-      shareKey: input.shareKey ?? '',
+      /** 收藏也统一存完整链接，点收藏续播不会再被解析器拒 */
+      shareKey: normalizeShareKey(input.shareKey ?? ''),
       updatedAt: this.now(),
     };
     const at = this.favorites.findIndex((f) => f.id === id);

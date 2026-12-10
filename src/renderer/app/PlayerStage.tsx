@@ -291,6 +291,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
           {/* **关闭播放**：显眼、悬停微红，点击立刻停播 + 清缓存 + 回网盘 */}
           <button
+            data-role="stage-close"
             className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors"
             style={{
               background: 'var(--bg)',

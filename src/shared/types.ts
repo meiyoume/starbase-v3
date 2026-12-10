@@ -97,6 +97,16 @@ export interface FxSettings {
   readonly colorStyle: ColorStyle;
   /** HDR 自动防发灰（tone-mapping + hdr-compute-peak） */
   readonly hdrAuto: boolean;
+  /**
+   * **配置结构版本**（v3.3.1 新增）。
+   *
+   * 老版本（schemaVersion 缺失 = 1）的默认值是"影院重载"：
+   * `smoothMotion:'on'` + `scaleQuality:'cinema'` —— 真机 165Hz 屏 + 4K 上
+   * 3 秒丢 15 帧。光改 `DEFAULT_FX_SETTINGS` 不够：老用户盘上已经有
+   * `fx-settings.json`，读出来就是那套重配置，永远不会回落到新默认。
+   * 所以带版本号，读到 `< 2` 就整份重置成新的轻载默认。
+   */
+  readonly schemaVersion?: number;
 }
 
 /** 锐化档 → mpv `sharpen` 数值（0 / 0.35 / 0.7 / 1.1） */
@@ -121,15 +131,30 @@ export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number;
   warm: { contrast: 2, saturation: 4 },
 };
 
-/** 默认增强配置（**丝滑补帧默认开** —— 用户要求"默认可开启并记住选择"） */
+/**
+ * **默认增强配置：一律轻载**（v3.3.1 手术式修正）。
+ *
+ * v3.3.0 的默认值是 `smoothMotion:'on'` + `scaleQuality:'cinema'`，
+ * 真机账单：165Hz 屏 + 2160p DV 源，3 秒丢 15 帧、体感明显发卡。
+ * 补帧在 4K 上是"用 GPU 性能换一点点抖动改善"，不该作为出厂默认 ——
+ * 用户要的话在「增强」面板一键开，且选择会被记住。
+ *
+ * `hdrAuto: true` 仍然保留（但语义已收窄，见 `fxToProps`）：
+ * 它现在只意味着"用 bt.2446a 做稳定的 HDR→SDR 映射，
+ * **不**计算动态峰值、**不**要求系统切 HDR 交换链"。
+ */
 export const DEFAULT_FX_SETTINGS: FxSettings = {
-  smoothMotion: 'on',
+  smoothMotion: 'off',
   sharpen: 'off',
-  scaleQuality: 'cinema',
+  scaleQuality: 'eco',
   deband: false,
   colorStyle: 'natural',
   hdrAuto: true,
+  schemaVersion: 2,
 };
+
+/** 当前配置结构版本；读到更低版本时整份重置为默认 */
+export const FX_SCHEMA_VERSION = 2;
 
 /* ============================================================
    构造器（唯一合法的生产入口）

@@ -14,7 +14,7 @@ import {
   DEFAULT_FX_SETTINGS, SHARPEN_VALUE, SCALE_KERNELS, COLOR_STYLE_PARAMS,
   type FxSettings,
 } from '../src/shared/types';
-import { fxToProps, normalizeFx, patchFx, describeFps, FX_VERIFY_PROPS, smoothMotionTargetFps } from '../src/shared/fx-settings';
+import { fxToProps, normalizeFx, migrateFxFromDisk, patchFx, describeFps, FX_VERIFY_PROPS, smoothMotionTargetFps } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
 const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
@@ -133,7 +133,7 @@ describe('4 路并发预读：常量与实现', () => {
    ============================================================ */
 
 describe('画面增强：档位 → mpv 属性', () => {
-  it('补帧开：display-resample + interpolation(true) + tscale', () => {
+  it('补帧开：display-resample + interpolation(true) + tscale=linear', () => {
     const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' });
     expect(p['video-sync']).toBe('display-resample');
     /**
@@ -142,7 +142,8 @@ describe('画面增强：档位 → mpv 属性', () => {
      * 用户看到"补帧开关点了没反应"。`true` / `false` 才能真的生效。
      */
     expect(p['interpolation']).toBe(true);
-    expect(p['tscale']).toBe('oversample');
+    /** v3.3.1：oversample 在 4K/165Hz 上每帧全屏采样，换成最轻的 linear */
+    expect(p['tscale']).toBe('linear');
   });
 
   it('补帧关：audio + interpolation(false)（原生帧率直出）', () => {
@@ -184,7 +185,8 @@ describe('画面增强：档位 → mpv 属性', () => {
     expect(on['contrast']).toBe(COLOR_STYLE_PARAMS.vivid.contrast);
     expect(on['saturation']).toBe(COLOR_STYLE_PARAMS.vivid.saturation);
     expect(on['tone-mapping']).toBe('bt.2446a');
-    expect(on['hdr-compute-peak']).toBe('auto');
+    /** v3.3.1：动态峰值一律关（SDR 输出上只白烧 GPU） */
+    expect(on['hdr-compute-peak']).toBe('no');
 
     const off = fxToProps({ ...DEFAULT_FX_SETTINGS, deband: false, colorStyle: 'natural', hdrAuto: false });
     expect(off['deband']).toBe('no');
@@ -193,18 +195,39 @@ describe('画面增强：档位 → mpv 属性', () => {
     expect(off['tone-mapping']).toBe('spline');
   });
 
+  it('⚠ target-colorspace-hint 永远是 no（DV 黑屏根因）', () => {
+    /**
+     * v3.3.0 在这里给 `yes`，等于在 SDR 桌面上给 DV 片强开 HDR 交换链
+     * → D3D11 flip model 把帧塞进硬件覆盖层，桌面 CopyFromScreen 抓到纯黑，
+     * **用户肉眼看到的也是黑屏**。任何档位都不许再开。
+     */
+    for (const hdrAuto of [true, false]) {
+      for (const smoothMotion of ['on', 'off'] as const) {
+        const p = fxToProps({ ...DEFAULT_FX_SETTINGS, hdrAuto, smoothMotion });
+        expect(p['target-colorspace-hint']).toBe('no');
+        expect(p['hdr-compute-peak']).toBe('no');
+      }
+    }
+  });
+
   it('每个档位都会生成全部校验属性（真机回读清单一致）', () => {
     const p = fxToProps(DEFAULT_FX_SETTINGS);
     for (const name of FX_VERIFY_PROPS) expect(p[name]).toBeDefined();
   });
 
-  it('默认配置：补帧开、超分影院、HDR 开、其余关/原色', () => {
-    expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('on');
-    expect(DEFAULT_FX_SETTINGS.scaleQuality).toBe('cinema');
+  it('默认配置：补帧关、超分省电、HDR 开（只做 tone-mapping）、其余关/原色', () => {
+    /**
+     * v3.3.1 手术：v3.3.0 的「补帧开 + 影院超分」在 165Hz + 4K 上
+     * 3 秒丢 15 帧（用户体感"播放发卡"）。出厂一律轻载，
+     * 要画质由用户在「增强」面板自己开，选择会被记住。
+     */
+    expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
+    expect(DEFAULT_FX_SETTINGS.scaleQuality).toBe('eco');
     expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(true);
     expect(DEFAULT_FX_SETTINGS.sharpen).toBe('off');
     expect(DEFAULT_FX_SETTINGS.deband).toBe(false);
     expect(DEFAULT_FX_SETTINGS.colorStyle).toBe('natural');
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(2);
   });
 });
 
@@ -214,12 +237,41 @@ describe('画面增强：配置规整与持久化', () => {
     expect(bad).toEqual(DEFAULT_FX_SETTINGS);
   });
 
-  it('合法值原样保留', () => {
+  it('合法值原样保留（并补上 schemaVersion）', () => {
     const ok: FxSettings = {
       smoothMotion: 'off', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'warm', hdrAuto: false,
     };
-    expect(normalizeFx(ok)).toEqual(ok);
+    expect(normalizeFx(ok)).toEqual({ ...ok, schemaVersion: 2 });
+  });
+
+  it('⚠ 旧版重负载配置（无 schemaVersion）整份重置为轻载默认', () => {
+    /**
+     * 真机事故复盘：v3.3.0 把 `{smoothMotion:'on', scaleQuality:'cinema'}`
+     * 写进了 `userData/fx-settings.json`。如果 v3.3.1 只改
+     * `DEFAULT_FX_SETTINGS`，老用户读到的仍是那套重配置 —— 等于没修。
+     */
+    const legacy = {
+      smoothMotion: 'on', sharpen: 'off', scaleQuality: 'cinema',
+      deband: false, colorStyle: 'natural', hdrAuto: true,
+    };
+    const m = migrateFxFromDisk(legacy);
+    expect(m.migrated).toBe(true);
+    expect(m.settings.smoothMotion).toBe('off');
+    expect(m.settings.scaleQuality).toBe('eco');
+    expect(m.settings.schemaVersion).toBe(2);
+  });
+
+  it('已是 v2 的配置不会被误迁移（用户自己选的影院档要保住）', () => {
+    const v2 = {
+      smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'cinema',
+      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: 2,
+    };
+    const m = migrateFxFromDisk(v2);
+    expect(m.migrated).toBe(false);
+    expect(m.settings.smoothMotion).toBe('on');
+    expect(m.settings.scaleQuality).toBe('cinema');
+    expect(m.settings.sharpen).toBe('strong');
   });
 
   it('patchFx 只覆盖给出的字段', () => {
@@ -241,20 +293,28 @@ describe('画面增强：配置规整与持久化', () => {
 });
 
 describe('帧率白话文案', () => {
-  it('补帧目标 = 源帧率的整数倍（24 → 48，不是 165）', () => {
+  it('补帧目标：能整除才降档，绝不锁非约数（v3.3.1）', () => {
     /**
-     * 真机血泪：`display-resample` 默认插到显示器刷新率（165Hz），
-     * 4K HEVC 每秒渲染 165 张帧，GPU 跟不上 —— 8 秒丢 4~18 帧。
-     * 钉到源帧率整数倍（24→48）后 3:2 抖动消失、GPU 只多一倍负载。
+     * v3.3.0 硬锁 48Hz：165Hz 屏上 48 不是约数，DWM 每 8 个周期才凑齐，
+     * 卡顿比不补帧还明显。现在的规则是"只在能整除时才动"。
      */
-    expect(smoothMotionTargetFps(24)).toBe(48);
-    expect(smoothMotionTargetFps(23.976)).toBe(48);
-    expect(smoothMotionTargetFps(25)).toBe(50);
-    expect(smoothMotionTargetFps(30)).toBe(60);
-    expect(smoothMotionTargetFps(60)).toBe(120);
-    /** 未知/异常帧率不覆盖（返回 0） */
-    expect(smoothMotionTargetFps(0)).toBe(0);
-    expect(smoothMotionTargetFps(NaN)).toBe(0);
+    /** 关补帧 → 一律不覆盖 */
+    expect(smoothMotionTargetFps(24, false, 165)).toBe(0);
+    /** 165Hz / 24fps：165、82.5、55、33 都不是 24 的整数倍 → 不覆盖 */
+    expect(smoothMotionTargetFps(24, true, 165)).toBe(0);
+    expect(smoothMotionTargetFps(23.976, true, 165)).toBe(0);
+    /** 120Hz / 24fps：120 = 5×24，且 ≥ 2×24 → 取 120 */
+    expect(smoothMotionTargetFps(24, true, 120)).toBe(120);
+    /** 144Hz / 24fps：144 = 6×24，但 144/3 = 48 = 2×24 更轻 → 取 48 */
+    expect(smoothMotionTargetFps(24, true, 144)).toBe(48);
+    /** 60Hz / 30fps：60 = 2×30 → 取 60 */
+    expect(smoothMotionTargetFps(30, true, 60)).toBe(60);
+    /** 60Hz / 24fps：60 不是 24 的整数倍 → 不覆盖 */
+    expect(smoothMotionTargetFps(24, true, 60)).toBe(0);
+    /** 未知/异常输入不覆盖 */
+    expect(smoothMotionTargetFps(0, true, 165)).toBe(0);
+    expect(smoothMotionTargetFps(NaN, true, 165)).toBe(0);
+    expect(smoothMotionTargetFps(24, true, 0)).toBe(0);
   });
 
   it('片源 24 / 显示 60 / 丢帧 0', () => {

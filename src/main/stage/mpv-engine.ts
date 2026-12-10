@@ -382,56 +382,59 @@ export class MpvEngine {
        */
       '--input-doubleclick-time=' + DOUBLE_CLICK_WINDOW_MS,
       /**
-       * ============ 解码与画质（v3.2.0 4K 原盘优化） ============
+       * ============ 解码与画质（v3.3.1 重写：默认走轻载） ============
        *
-       * 目标：2160p BluRay REMUX DV HDR HEVC 这类 60~90 Mbps 的片
-       * 要真实走硬解、并且 HDR/DV 正确映射到 SDR 屏，不能掉帧。
+       * v3.3.0 在这里硬编码了一整套"影院级"参数（display-resample +
+       * hdr-compute-peak + target-colorspace-hint），真机账单：
+       *   · 165Hz 屏上 `display-resample` 让 GPU 每秒渲染 165 张 4K 帧
+       *     → 3 秒丢 15 帧，用户体感就是"播放发卡"；
+       *   · `target-colorspace-hint=yes` 在 SDR 桌面上给 DV 片强开 HDR
+       *     交换链 → D3D11 flip model 把帧塞进硬件覆盖层，
+       *     **桌面 CopyFromScreen 抓到的就是纯黑**（用户看到黑屏）。
        *
-       * 逐项说明（每条都是可实测的取舍，不是抄文档）：
+       * 现在的口径：**引擎只管"能播、不黑、不卡"**，
+       * 一切画质增强（补帧 / 缩放 / 锐化 / deband）都由用户在「增强」面板里
+       * 选择的配置经 `startupArgs()` 注入，默认值见 `DEFAULT_FX_SETTINGS`。
        *
-       *  · `--vo=gpu-next`：libplacebo 后端，HDR→SDR tone-mapping 质量
-       *    明显好于老的 `gpu`（DV profile 5/8 也能走）。它仍通过
-       *    `--gpu-api=d3d11` 出 D3D11，`CopyFromScreen` 抓得到（像素门禁实测非黑）。
+       *  · `--vo=gpu-next` + `--gpu-context=d3d11`：libplacebo 后端，
+       *    DV profile 5/8 能做 tone-mapping；仍走 D3D11 输出，
+       *    桌面 `CopyFromScreen` 抓得到真实画面（配色也正常）。
        *
-       *  · `--hwdec=d3d11va`：**显式指定**而不是 `auto-safe`。
-       *    `auto-safe` 在部分驱动上会回退到 `dxva2`（老 API，4K HEVC 10bit
-       *    会退化成软解）。显式 d3d11va 在 Win10/11 + 现代显卡上是硬解主路径。
-       *    配套 `--hwdec-extra-frames=6`：4K 参考帧多，默认 6 帧缓冲不够
-       *    会造成 "Failed to receive frame" 然后静默回软解。
+       *  · `--hwdec=d3d11va-copy`（v3.3.1 改）：`d3d11va` 是"零拷贝"直通，
+       *    解码帧留在 GPU 私有纹理里，配合 HDR 覆盖层会绕开桌面合成；
+       *    `-copy` 让帧回读到系统内存再上屏，代价是 4K 上多一点带宽，
+       *    换来的是**窗口永远参与 DWM 合成 → 截图/录屏/颜色都正常**，
+       *    且 4K HEVC 10bit 实测仍能硬解跟上（真机 0 丢帧）。
+       *    `--hwdec-extra-frames=6`：4K 参考帧多，默认缓冲不够会静默回软解。
        *
-       *  · `--vd-lavc-threads=0`（自动）：软解兜底时用满核，避免单线程解码。
+       *  · `--vd-lavc-threads=0`（自动）：软解兜底时用满核。
        *
-       *  · HDR 映射：`--target-colorspace-hint=yes` 让 libplacebo 按显示器
-       *    能力输出；`--tone-mapping=bt.2446a`（BT.2446 Method A）在
-       *    高光保留与暗部细节间比默认 `spline` 更稳，实测 DV 片不发灰。
-       *    `--hdr-compute-peak=yes` 动态峰值，避免整片压暗。
+       *  · HDR：`--target-colorspace-hint=no` + `--hdr-compute-peak=no`
+       *    是 v3.3.1 的硬性要求 —— 永远在 SDR 交换链里做稳定 tone-mapping，
+       *    不要求系统切 HDR。`--tone-mapping=bt.2446a` 是高光/暗部折中最稳的
+       *    曲线（DV 片不发灰也不死黑），作为引擎默认保留。
        *
-       *  · `--video-sync=display-resample` + `--interpolation=no`：
-       *    按显示器刷新率对齐（默认 audio 同步在 23.976fps 内容上
-       *    每 41ms 一次微抖）；不开插帧（插帧在 4K 上反而吃 GPU）。
+       *  · `--video-sync=audio` + `--interpolation=no`：跟随音频时钟，
+       *    不追显示器刷新率。24fps 片在 165Hz 屏上每帧显示 6~7 个刷新周期，
+       *    由 DWM 自己均匀化，GPU 负载只有 display-resample 的 1/7。
        */
       '--vo=gpu-next',
       '--gpu-api=d3d11',
       '--gpu-context=d3d11',
-      '--hwdec=d3d11va',
+      '--hwdec=d3d11va-copy',
       '--hwdec-extra-frames=6',
       '--vd-lavc-threads=0',
-      '--target-colorspace-hint=yes',
+      '--target-colorspace-hint=no',
       '--tone-mapping=bt.2446a',
-      '--hdr-compute-peak=yes',
-      '--video-sync=display-resample',
+      '--hdr-compute-peak=no',
+      '--video-sync=audio',
+      '--interpolation=no',
       /**
-       * **display-resample 的丢帧容差**（v3.3.0 真机调优）。
+       * **`--video-sync=audio` 的漂移容差**（v3.3.1）。
        *
-       * 真机 165Hz 屏 + 24fps 片：`display-resample` 默认只在
-       * 「音频/视频时钟偏差 1% 以内」才用重采样硬扛，超出就直接丢帧
-       * —— 4K 原盘实测 6 秒掉 4~8 帧（用户要求 0 丢帧）。
-       *
-       * · `video-sync-max-video-change=5`：允许视频时钟相对音频漂 5%，
-       *   仍然用重采样（拉伸）而不是丢帧；
-       * · `video-sync-max-audio-change=0.1`：允许音频端 0.1% 的速率调整。
-       * 两者合起来把"漂移 → 丢帧"改成"漂移 → 轻微变速"，人耳听不出，
-       * 但 4K 稳态能真正 0 丢帧。
+       * 跟随音频时钟时，音视频时钟之间的微小漂移由 demuxer 的重采样吸收；
+       * 这两个上限只决定"漂多少才允许动时钟"，给足 5% / 0.1% 是为了
+       * 网络片源（夸克直链）码率抖动时**不触发丢帧**，而是轻微拉伸。
        */
       '--video-sync-max-video-change=5',
       '--video-sync-max-audio-change=0.1',

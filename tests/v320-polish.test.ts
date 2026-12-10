@@ -198,17 +198,26 @@ describe('操控延迟：单击 0ms / 双击 240 / 泵 100ms / 同步 16ms', () 
 describe('4K 解码：gpu-next + d3d11va + 大缓冲', () => {
   const mpv = read('src/main/stage/mpv-engine.ts');
 
-  it('显式 d3d11va（不用 auto-safe，避免退化 dxva2）', () => {
-    expect(mpv).toContain("'--hwdec=d3d11va'");
+  it('显式 d3d11va-copy（不用 auto-safe，避免退化 dxva2）', () => {
+    /**
+     * v3.3.1：从 `d3d11va` 改成 `d3d11va-copy`。
+     * 零拷贝直通时解码帧留在 GPU 私有纹理、配合 HDR 覆盖层会绕开桌面合成，
+     * `CopyFromScreen` 与用户肉眼都看不到画面；`-copy` 回读内存再上屏，
+     * 窗口永远参与 DWM 合成，截图/录屏/颜色都正常，4K 仍能硬解。
+     */
+    expect(mpv).toContain("'--hwdec=d3d11va-copy'");
     expect(mpv).not.toContain("'--hwdec=auto-safe'");
     expect(mpv).toContain("'--hwdec-extra-frames=6'");
   });
 
-  it('HDR/DV 走 gpu-next + tone-mapping', () => {
+  it('HDR/DV 走 gpu-next + tone-mapping，但不强开 HDR 交换链', () => {
     expect(mpv).toContain("'--vo=gpu-next'");
     expect(mpv).toContain("'--gpu-api=d3d11'");
     expect(mpv).toContain("'--tone-mapping=bt.2446a'");
-    expect(mpv).toContain("'--hdr-compute-peak=yes'");
+    /** v3.3.1：动态峰值与 HDR 交换链一律关（DV 黑屏 + 掉帧双根因） */
+    expect(mpv).toContain("'--hdr-compute-peak=no'");
+    expect(mpv).toContain("'--target-colorspace-hint=no'");
+    expect(mpv).not.toContain("'--target-colorspace-hint=yes'");
   });
 
   it('缓冲 256MiB 前向 / 64MiB 回退 / 预读 30s', () => {

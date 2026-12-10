@@ -129,15 +129,18 @@ describe('引擎启动参数与 dispose（源码级守卫）', () => {
 
   it('启动参数包含必需项（且**不含 --wid**）', () => {
     /**
-     * v3.2.0 起 `--hwdec=auto-safe` → `--hwdec=d3d11va`（显式硬解），
-     * 缓冲 64MiB → 256MiB（4K 原盘）。这里跟着更新，并额外钉住新参数。
+     * v3.3.1：`--hwdec=d3d11va` → `--hwdec=d3d11va-copy`（帧回读内存再上屏，
+     * 保证窗口参与 DWM 合成、桌面截图抓得到真实画面）。
      */
     const required = [
       '--idle=yes', '--no-border', '--no-window-dragging', '--no-osd-bar',
-      '--osc=no', '--hwdec=d3d11va', '--cache=yes', '--demuxer-max-bytes=256MiB', '--keep-open=yes',
+      '--osc=no', '--hwdec=d3d11va-copy', '--cache=yes', '--demuxer-max-bytes=256MiB', '--keep-open=yes',
       // v3.2.0 4K / HDR
       '--vo=gpu-next', '--gpu-api=d3d11', '--tone-mapping=bt.2446a',
       '--cache-pause-wait=1.5', '--demuxer-max-back-bytes=64MiB', '--demuxer-readahead-secs=30',
+      // v3.3.1 轻载默认
+      '--video-sync=audio', '--interpolation=no',
+      '--hdr-compute-peak=no', '--target-colorspace-hint=no',
     ];
     for (const flag of required) expect(src).toContain(flag);
     expect(src).not.toMatch(/'--wid=/);

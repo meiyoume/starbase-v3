@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import type { FxSettings } from '../../shared/types';
 import { DEFAULT_FX_SETTINGS } from '../../shared/types';
-import { normalizeFx, patchFx } from '../../shared/fx-settings';
+import { migrateFxFromDisk, patchFx } from '../../shared/fx-settings';
 
 export interface FxStoreOptions {
   readonly userDataDir: string;
@@ -65,7 +65,21 @@ export class FxStore {
       if (!existsSync(this.file)) { this.cur = DEFAULT_FX_SETTINGS; return; }
       const txt = readFileSync(this.file, 'utf8');
       if (!txt.trim()) { this.cur = DEFAULT_FX_SETTINGS; return; }
-      this.cur = normalizeFx(JSON.parse(txt) as unknown);
+      /**
+       * **走版本迁移而不是单纯归一化**（v3.3.1）。
+       *
+       * v3.3.0 落盘的是 `{smoothMotion:'on', scaleQuality:'cinema'}` —— 那套
+       * 重负载默认在 165Hz + 4K 上 3 秒丢 15 帧。光改 `DEFAULT_FX_SETTINGS`
+       * 对它无效，因为盘上已经是"显式值"。`migrateFxFromDisk` 看 `schemaVersion`：
+       * 缺失（=1）就整份重置成新的轻载默认，并立刻回写新版本号。
+       */
+      const m = migrateFxFromDisk(JSON.parse(txt) as unknown);
+      this.cur = m.settings;
+      if (m.migrated) {
+        this.log('[fx] 检测到旧版重负载配置（无 schemaVersion），已重置为流畅优先默认：'
+          + `补帧=${this.cur.smoothMotion} 超分=${this.cur.scaleQuality}`);
+        this.save();
+      }
     } catch (e) {
       this.quarantine((e as Error).message);
       this.cur = DEFAULT_FX_SETTINGS;

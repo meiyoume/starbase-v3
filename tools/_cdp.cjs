@@ -44,11 +44,15 @@ class Cdp {
     this.ws = ws;
     this.id = 1;
     this.pending = new Map();
+    /** 已超时/作废的请求 id：迟到的响应必须丢弃，不能串到新请求上 */
+    this.abandoned = new Set();
     ws.addEventListener('message', (ev) => {
       let msg;
       try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); }
       catch { return; }
-      if (msg.id && this.pending.has(msg.id)) {
+      if (!msg.id) return;
+      if (this.abandoned.has(msg.id)) { this.abandoned.delete(msg.id); return; }
+      if (this.pending.has(msg.id)) {
         const p = this.pending.get(msg.id);
         this.pending.delete(msg.id);
         if (msg.error) p.reject(new Error(msg.error.message + ' ' + JSON.stringify(msg.error.data || '')));
@@ -71,7 +75,20 @@ class Cdp {
     const id = this.id++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        /**
+         * ⚠ **超时后必须把迟到的响应丢掉**（v3.3.1）。
+         *
+         * 旧实现只 `pending.delete(id)`，但 CDP 的响应**仍会回来**。
+         * 如果之后有新请求复用了同一个解析槽位（或上层重试时页面恰好
+         * 还在跑旧表达式），迟到的 `result` 就会被当成新请求的答案
+         * —— 真机表现是"双击成功了、日志也有 `sb-click`，
+         * 但 `mpv:state` 读出 `null`"，整条门禁因此假失败。
+         *
+         * 现在超时后保留一个"墓碑"标记：迟到的响应被静默丢弃，
+         * 绝不会串到别的请求上。
+         */
         this.pending.delete(id);
+        this.abandoned.add(id);
         reject(new Error('CDP 超时: ' + method));
       }, timeoutMs);
       this.pending.set(id, {
@@ -82,18 +99,43 @@ class Cdp {
     });
   }
 
-  /** 在页面里跑表达式，返回 JSON 值 */
+  /**
+   * 在页面里跑表达式，返回 JSON 值。
+   *
+   * **CDP 超时自动重试一次**（v3.3.1）。真机踩到：主进程在 `mpv:stop` /
+   * 4K 起播 / 流代理灌缓存期间忙住，渲染进程的 `Runtime.evaluate` 会
+   * 排队 20 秒不返回 —— 旧实现直接 `reject`，整份门禁在那一点 FATAL 退出，
+   * 后面所有断言全部作废（`verify:pan` 就这么废过一轮）。
+   * 超时属于"页面忙"，不是"页面坏了"：重发一次即可（表达式都是幂等查询）。
+   * 页面表达式**自己**抛错仍然照常抛（那是真的 bug，不能吞）。
+   */
   async eval(expression, awaitPromise = false, timeoutMs = 20000) {
-    const r = await this.send('Runtime.evaluate', {
-      expression,
-      returnByValue: true,
-      awaitPromise,
-      userGesture: true,
-    }, timeoutMs);
-    if (r.exceptionDetails) {
-      throw new Error('页面表达式抛错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    let lastErr = null;
+    /**
+     * 超时重试最多 2 次，但**整体预算封顶**：主进程真卡住时（上游请求挂死），
+     * 单次调用最多等 `timeoutMs`，重试再等一轮就返回；否则 60 次轮询 × 40 秒
+     * 会把门禁拖成十几分钟，看起来像"卡死"。
+     */
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await this.send('Runtime.evaluate', {
+          expression,
+          returnByValue: true,
+          awaitPromise,
+          userGesture: true,
+        }, timeoutMs);
+        if (r.exceptionDetails) {
+          throw new Error('页面表达式抛错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+        }
+        return r.result?.value;
+      } catch (e) {
+        lastErr = e;
+        /** 只有"超时"重试；页面抛错与其他协议错误立即上抛 */
+        if (!/CDP 超时/.test(String(e && e.message))) throw e;
+        await new Promise((r) => setTimeout(r, 400));
+      }
     }
-    return r.result?.value;
+    throw lastErr;
   }
 
   /** 真实鼠标点击页面元素中心（走 Input.dispatchMouseEvent，和真人点一样） */

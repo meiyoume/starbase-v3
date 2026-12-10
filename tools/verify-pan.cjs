@@ -217,23 +217,33 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
    * 「上游限流」与「产品没渲染」—— 前者不是缺陷，不能误判。
    */
   await sleep(30000);
+  /**
+   * ⚠ **点击类求值必须短超时**（v3.3.1）。
+   *
+   * 真机踩到：`card.click()` 触发豆瓣详情拉取，主进程在等上游时会把渲染进程
+   * 的 evaluate 排队十几秒；旧代码给 15 秒、`safeEval` 又可能再等一轮，
+   * 整份门禁就在这里 FATAL 退出（第 ③ 节「抽屉内搜夸克片源」永远走不到）。
+   * 点击本身是同步 DOM 操作，**3 秒足够**；超时说明主进程忙，
+   * 后面 30 秒的轮询会把结果等出来，不该在这里判死。
+   */
   const opened = await cli.eval(`(() => {
     const card = document.querySelector('[data-role="poster-card"]');
     if (!card) return { ok: false, reason: 'no card' };
     const title = (card.textContent || '').trim().slice(0, 40);
     card.click();
     return { ok: true, title };
-  })()`, true, 15000);
-  await sleep(2200);
-  ok('点海报后详情抽屉已打开', await cli.eval(`!!document.querySelector('[data-role="detail-drawer"]')`, true, 10000) === true,
-    opened ? opened.title : '(无)');
+  })()`, true, 3000).catch(() => null);
+  await sleep(2600);
+  ok('点海报后详情抽屉已打开', await cli.eval(`!!document.querySelector('[data-role="detail-drawer"]')`, true, 3000).catch(() => false) === true,
+    opened ? opened.title : '(点击超时 → 主进程忙，已进入轮询等待)');
 
   const drawerBtn = await cli.eval(`(() => {
     const b = document.querySelector('[data-role="drawer-pan-search"]');
     if (!b) return false;
     b.click(); return true;
-  })()`, true, 15000);
-  ok('抽屉内「搜夸克片源」按钮已点击', drawerBtn === true);
+  })()`, true, 3000).catch(() => null);
+  ok('抽屉内「搜夸克片源」按钮已点击', drawerBtn === true,
+    drawerBtn === null ? '(点击超时 → 主进程忙，下方轮询会继续等结果)' : '');
 
   let drawerItems = [];
   let dWaited = 0;
@@ -241,6 +251,14 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
   for (let i = 0; i < 60; i++) {
     await sleep(500);
     dWaited += 500;
+    /**
+     * ⚠ **轮询要短超时**（v3.3.1）。
+     *
+     * 上一轮真机卡死在这里：抽屉的搜盘请求打到公共盘搜上游，某个关键词
+     * 上游长时间不返包，主进程在等，渲染进程的 `Runtime.evaluate` 随之排队。
+     * 旧代码每次给 12 秒，卡两次就 24 秒，60 轮轮询能把门禁拖成"看起来死掉"。
+     * 轮询只是"看一眼 DOM"，3 秒足够；超时就当这一轮没看到，继续下一轮。
+     */
     const st = await cli.eval(`(() => {
       const block = document.querySelector('[data-role="drawer-pan-block"]');
       if (!block) return { open: false, count: 0, state: 'no-block' };
@@ -251,7 +269,7 @@ const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 
         : /正在搜全网|搜夸克片源…/.test(txt) ? 'loading'
           : 'empty';
       return { open: true, count: rows.length, state, txt: txt.slice(0, 80), ids: rows.slice(0, 5).map((r) => r.getAttribute('data-share-id')) };
-    })()`, true, 12000).catch(() => null);
+    })()`, true, 3000).catch(() => null);
     if (st && st.open && st.state === 'items') { drawerItems = st.ids || []; dState = 'items'; break; }
     if (st && st.open && st.state === 'empty' && dWaited > 6000) { dState = 'empty'; break; }
   }

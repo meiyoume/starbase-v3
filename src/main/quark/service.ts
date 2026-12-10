@@ -33,7 +33,7 @@ import { QuarkApi, friendlyRateLimit, QUARK_PC_CLIENT_UA,
 import { QuarkAuth, QUARK_PARTITION, buildCookieHeader } from './auth';
 import { CloudCleaner } from './cloud-cleaner';
 import { resolveShare, pickFidsToSave } from './share-resolver';
-import { parseShareText } from './share-parser';
+import { buildShareLink, normalizeShareKey, parseShareText } from './share-parser';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
 import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
@@ -499,13 +499,24 @@ export class QuarkService {
    * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
    */
   async playShare(rawText: string, opts: { fast?: boolean } = {}): Promise<Result<SharePlayResult>> {
-    const parsed = parseShareText(rawText);
+    /**
+     * **历史记录里的裸 `shareId` 也要能播**（v3.3.1）。
+     *
+     * v3.3.0 把 `res.shareId`（如 `0123456789ab`）直接写进了 `shareKey`，
+     * 而解析器只认 `pan.quark.cn/s/<id>` → 首页「继续观看」点进去 100% 失败。
+     * 这里补一层：裸 id 自动拼成完整链接（解析器内部也有兜底，双保险）。
+     */
+    const normalized = normalizeShareKey(rawText);
+    if (normalized !== rawText.trim()) {
+      this.log(`[quark] shareKey 是裸 id，已补全为完整链接（${normalized.length} 字符）`);
+    }
+    const parsed = parseShareText(normalized);
     const lr = this.lastResolution;
     if (parsed && lr && parsed.shareId === lr.pwdId) {
       this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
       return this.playResolved(lr.res, 0);
     }
-    const res = await this.resolve(rawText, opts);
+    const res = await this.resolve(normalized, opts);
     if (!res.ok) return res;
     return this.playResolved(res.data, 0);
   }
@@ -821,13 +832,19 @@ export class QuarkService {
       episodes: res.episodes,
       streamUrl,
       qualities,
-      /**
-       * **续播去重键**：分享视频用 `shareKey`（重新解析要它），
-       * 同时带上当前这一集的 `fid` 便于精确匹配。
-       */
+      /** 当前这一集的云端 fid（断点续播按它去重） */
       fid: cloudFid,
-      /** `ShareResolution` 只有 `shareId`（分享 pwd_id），它才是重新解析的稳定键 */
-      shareKey: res.shareId ?? '',
+      /**
+       * **续播去重键 + 重新解析用的完整分享链接**（v3.3.1 修正）。
+       *
+       * 旧实现存的是裸 `res.shareId`（不带域名、丢了提取码），而
+       * `parseShareText` 只认 `pan.quark.cn/s/<id>` —— 于是
+       * 「首页继续观看」点进去 100% 解析失败、永远播不了。
+       *
+       * 现在一律存完整链接 `https://pan.quark.cn/s/<id>[?pwd=<code>]`：
+       * 历史记录/收藏直接喂回 `quark:playShare` 就能重新解析。
+       */
+      shareKey: buildShareLink(res.shareId, res.passcode),
     });
   }
 

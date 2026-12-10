@@ -8,6 +8,7 @@
 import {
   COLOR_STYLE_PARAMS,
   DEFAULT_FX_SETTINGS,
+  FX_SCHEMA_VERSION,
   SCALE_KERNELS,
   SHARPEN_VALUE,
   type ColorStyle,
@@ -62,27 +63,32 @@ export function fxToProps(fx: FxSettings): Record<string, unknown> {
   /* ---- ① 丝滑补帧 ---- */
   if (fx.smoothMotion === 'on') {
     /**
-     * `display-resample` + `interpolation` + `tscale=oversample`：
-     * 24fps → 显示刷新率的重采样，消除 3:2 抖动。
-     * `tscale=oversample` 是 mpv 官方推荐的"低成本、无振铃"选择。
+     * `display-resample` + `interpolation` + `tscale=linear`：
+     * 按显示器刷新率重采样，消除 3:2 抖动。
      *
      * ⚠ `interpolation` **必须传 boolean**（v3.3.0 真机踩到）：
      * 传字符串 `'yes'` 时 mpv 的 `set_property` 被接受但回读恒为 `false`；
      * 真机表现就是"开关点了没反应"。
      *
-     * ⚠ **不能真的补到 165Hz**：4K HEVC 插帧到 165fps 意味着 GPU 每秒
-     * 渲染 165 张 4K 帧 —— 这台机器扛不住，真机 8 秒丢 4~18 帧。
-     * 补帧的正确目标是**源帧率的整数倍**（24 → 48），既消除 3:2 抖动，
-     * GPU 负载又只有 2 倍。倍数由 `smoothMotionTargetFps()` 在起播后
-     * 按真实片源帧率算，写进 `display-fps-override`。
+     * ⚠ **`tscale` 用 `linear` 而不是 `oversample`**（v3.3.1）：
+     * `oversample` 在 4K 上每帧都要做一次全屏采样，165Hz 屏上等于
+     * 每秒 165 次 4K 重采样 —— 这就是"3 秒丢 15 帧"的一部分。
+     * `linear` 是 mpv 里最轻的时域缩放（一次双线性混合），
+     * 视觉上同样消除抖动，GPU 开销低一个量级。
+     *
+     * ⚠ **目标刷新率不再在这里硬锁**：`display-fps-override` 由
+     * `smoothMotionTargetFps()` 按「真实刷新率 + 片源帧率」算，
+     * 只在能整除时才覆盖，否则跟随真实刷新率（见该函数注释）。
      */
     out['video-sync'] = 'display-resample';
     out['interpolation'] = true;
-    out['tscale'] = 'oversample';
+    out['tscale'] = 'linear';
   } else {
     /** 关闭：回到音频主时钟，原生帧率直出（最省电） */
     out['video-sync'] = 'audio';
     out['interpolation'] = false;
+    /** `tscale` 在补帧关时不参与渲染，但**始终下发**，真机回读清单才能逐项校验 */
+    out['tscale'] = 'linear';
   }
 
   /* ---- ② 清晰度锐化 ---- */
@@ -103,21 +109,29 @@ export function fxToProps(fx: FxSettings): Record<string, unknown> {
   out['saturation'] = c.saturation;
 
   /* ---- ⑥ HDR 自动防发灰 ---- */
+  /**
+   * **v3.3.1：`target-colorspace-hint` 一律 `no`**。
+   *
+   * 这是「4K DV 片屏纯黑」的根因修复。旧配置在 `vo=gpu-next` + `gpu-api=d3d11`
+   * 下把 `target-colorspace-hint` 设成 `yes`，等于要求系统按内容色彩空间
+   * 切到 HDR 交换链；这台机器是 SDR 桌面，Windows 会给 D3D11 flip model
+   * 挂一层硬件覆盖层承载 HDR 帧 —— 桌面合成看不到它，
+   * **用户看到的就是纯黑**（`CopyFromScreen` 也是纯黑，不是抓不到，是真的没画）。
+   *
+   * 现在的口径：永远在 SDR 交换链里做 tone-mapping，
+   * `hdrAuto` 只控制用哪条曲线：
+   *  · 开：`bt.2446a`（高光/暗部折中最稳，DV 不发灰不死黑）
+   *  · 关：mpv 默认 `spline`
+   * 两种情况都 `hdr-compute-peak=no`（动态峰值在 SDR 输出上没有意义，
+   * 只白烧 GPU，也是 v3.3.0 掉帧的帮手）。
+   */
   if (fx.hdrAuto) {
-    /**
-     * `tone-mapping=bt.2446a`：HDR→SDR 的高光保留与暗部细节比默认 spline 稳，
-     * 实测 DV 片不发灰。`hdr-compute-peak=auto` 让 libplacebo 自己判断
-     * 要不要测峰值（固定 yes 在 SDR 片上会多花 GPU）。
-     */
     out['tone-mapping'] = 'bt.2446a';
-    out['hdr-compute-peak'] = 'auto';
-    out['target-colorspace-hint'] = 'yes';
   } else {
-    /** 关闭自动：交回 mpv 默认（gpu-next 的 spline + 固定峰值） */
     out['tone-mapping'] = 'spline';
-    out['hdr-compute-peak'] = 'no';
-    out['target-colorspace-hint'] = 'no';
   }
+  out['hdr-compute-peak'] = 'no';
+  out['target-colorspace-hint'] = 'no';
 
   return out;
 }
@@ -137,32 +151,63 @@ export const FX_FPS_PROPS: readonly string[] = [
 /**
  * **补帧的目标刷新率**（写进 `display-fps-override`）。
  *
- * 为什么需要它（v3.3.0 真机血泪）：`display-resample` 的默认目标就是
- * **显示器真实刷新率**。这台机器是 165Hz，24fps 片要插到 165fps ——
- * 4K HEVC 每秒渲染 165 张 3840×2160 帧，GPU 跟不上，真机 8 秒丢 4~18 帧。
+ * v3.3.0 的旧实现在这里硬锁 `max(48, fps×2)`：165Hz 屏 + 24fps 片
+ * 得到 48Hz —— 48 不是 165 的约数，DWM 每 8 个刷新周期才凑齐一次，
+ * 卡顿感比不补帧还明显。用户原话："别再硬锁 48Hz"。
  *
- * 正确做法是把目标钉到**源帧率的整数倍**（24 → 48）：3:2 抖动消失，
- * GPU 只多渲染一倍帧，4K 也稳得住。倍数取满足"≥ 2 倍源帧率"的最小整数倍，
- * 并夹在 [48, 120] 之间（低于 48 补帧没意义，高于 120 这台机器扛不住）。
+ * 现在的规则（按优先级）：
+ *  ① 补帧关闭 → 返回 **0**（调用方据此把 `display-fps-override` 清成 0，
+ *     mpv 跟随真实刷新率，不做任何覆盖）；
+ *  ② 片源帧率未知 → 0（不覆盖）；
+ *  ③ 真实刷新率已知，且是片源帧率的**整数倍** → 跟随真实刷新率（返回 0，
+ *     因为"不覆盖"天然就等于跟随）；
+ *  ④ 真实刷新率不是整数倍 → 取「真实刷新率 / N」里最接近源帧率整数倍、
+ *     且 **能整除真实刷新率** 的那一档（165 → 55 = 165/3，24fps 在 55Hz 上
+ *     2.29 倍、仍非整数，也不理想；所以真正可用的只有"能被整除且 ≥ 2×源"）；
+ *  ⑤ 找不到可整除档 → 0（跟随真实刷新率，由 `tscale=linear` 吸收抖动）。
  *
- * @param sourceFps 片源帧率（mpv `container-fps`）；未知时返回 0（不覆盖）
- * @returns 目标刷新率；0 表示"不要改 display-fps-override"
+ * 一句话：**只在能整除时才降刷新率，绝不锁一个非约数**。
+ *
+ * @param sourceFps 片源帧率（mpv `container-fps`）
+ * @param smoothOn  补帧是否开启
+ * @param displayFps 显示器真实刷新率（mpv `display-fps`），未知传 0
+ * @returns 目标刷新率；0 表示"清掉 display-fps-override，跟随真实刷新率"
  */
-export function smoothMotionTargetFps(sourceFps: number): number {
+export function smoothMotionTargetFps(sourceFps: number, smoothOn = true, displayFps = 0): number {
+  /** ① 补帧关：绝不动刷新率 */
+  if (!smoothOn) return 0;
+  /** ② 片源帧率未知：不覆盖 */
   if (!Number.isFinite(sourceFps) || sourceFps < 10) return 0;
+  const disp = Number.isFinite(displayFps) && displayFps >= 24 ? displayFps : 0;
+
   /**
-   * **只取最小整数倍**（24 → 48，不取 72/96/120）。
-   *
-   * 补帧的收益是"消除 3:2 抖动"—— 2 倍就够了，再往上只是成倍烧 GPU。
-   * 4K 上 3 倍（72fps）实测已经开始丢帧，所以这里就取 2 倍，
-   * 上限 120（60fps 源 → 120）。
+   * ③/⑤ 没有真实刷新率可依据 → 不覆盖。
+   * （v3.3.0 在这里凭空造了个 48，正是"非约数硬锁"的来源。）
    */
-  const doubled = sourceFps * 2;
-  if (doubled < 48) {
-    /** 极低帧率（< 24fps）：补到 48 才有意义 */
-    return 48;
+  if (disp <= 0) return 0;
+
+  /**
+   * ④ 在真实刷新率的整数分之一里找"最接近源帧率 2 倍"的档，
+   * 且该档必须是源帧率的整数倍（否则补帧后仍有 3:2 抖动）。
+   *
+   * 165Hz / 24fps → 候选 165/1=165, 165/2=82.5, 165/3=55, 165/5=33, 165/11=15
+   * 其中 55 不是 24 的整数倍、33 也不是 → 一个都不合格 → 返回 0（跟随 165Hz）。
+   * 120Hz / 24fps → 120/1=120（5×24 ✓）→ 120 是 24 的整数倍，但它太贵；
+   * 优先挑「≥ 2× 源帧率」的最小合格档 → 120 只有 2 档不合格时才会选它。
+   * 60Hz / 24fps → 60 不是 24 的整数倍 → 0（跟随 60Hz，由 tscale 吸收）。
+   */
+  const minTarget = sourceFps * 2;
+  let best = 0;
+  for (let div = 1; div <= 6; div++) {
+    const cand = disp / div;
+    if (cand < minTarget) break;
+    if (cand > 144) continue;
+    /** 必须是源帧率的整数倍（容差 0.5%，覆盖 23.976 这类） */
+    const ratio = cand / sourceFps;
+    if (Math.abs(ratio - Math.round(ratio)) > 0.005) continue;
+    if (best === 0 || cand < best) best = cand;
   }
-  return doubled <= 120 ? Math.round(doubled) : 0;
+  return best > 0 ? Math.round(best) : 0;
 }
 
 /**
@@ -183,7 +228,29 @@ export function normalizeFx(raw: unknown): FxSettings {
     deband: typeof o['deband'] === 'boolean' ? o['deband'] : DEFAULT_FX_SETTINGS.deband,
     colorStyle: pick(o['colorStyle'], ['natural', 'vivid', 'warm'] as const, DEFAULT_FX_SETTINGS.colorStyle),
     hdrAuto: typeof o['hdrAuto'] === 'boolean' ? o['hdrAuto'] : DEFAULT_FX_SETTINGS.hdrAuto,
+    schemaVersion: FX_SCHEMA_VERSION,
   };
+}
+
+/**
+ * **读盘时的迁移入口**（v3.3.1）：带 schemaVersion 判定，老配置整份重置。
+ *
+ * 与 `normalizeFx` 的分工：
+ *  · `normalizeFx` 只管"字段值合法不合法"，用于**运行时局部更新**（`patchFx`）；
+ *  · `migrateFxFromDisk` 管**版本**，只有读 `fx-settings.json` 时用 ——
+ *    因为只有那里才可能是 v3.3.0 留下的重载默认。
+ */
+export function migrateFxFromDisk(raw: unknown): { settings: FxSettings; migrated: boolean } {
+  const o = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+  const v = Number(o['schemaVersion']);
+  const version = Number.isFinite(v) && v > 0 ? v : 1;
+  if (version >= FX_SCHEMA_VERSION) return { settings: normalizeFx(o), migrated: false };
+  /**
+   * 版本过低：整份重置。旧文件里 `smoothMotion:'on'` + `scaleQuality:'cinema'`
+   * 是 v3.3.0 的出厂值（面板上线一版，实际没人改过），
+   * 逐字段迁移无法区分"用户主动选的"和"坏默认"，重置最安全。
+   */
+  return { settings: DEFAULT_FX_SETTINGS, migrated: true };
 }
 
 /** 局部更新（只覆盖显式给出的字段，其余保持） */

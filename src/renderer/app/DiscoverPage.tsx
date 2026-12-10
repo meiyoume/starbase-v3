@@ -25,6 +25,8 @@ export interface DiscoverPageProps {
   readonly resume?: { title: string; atSec: number; durationSec: number } | null;
   /** 点「继续观看」→ 续播 */
   readonly onResume?: () => void;
+  /** 点「继续观看」卡片右上角的「×」→ 删掉这条记录（失效卡片清理用） */
+  readonly onResumeDismiss?: () => void;
   /**
    * **在发现页点「直接播放」**（v3.1.1）。
    *
@@ -509,7 +511,13 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       </div>
 
       {/* ---------------- 继续观看（有记录才显示，紧凑卡片） ---------------- */}
-      {props.resume ? <ResumeCard resume={props.resume} onResume={() => props.onResume?.()} /> : null}
+      {props.resume ? (
+        <ResumeCard
+          resume={props.resume}
+          onResume={() => props.onResume?.()}
+          onDismiss={() => props.onResumeDismiss?.()}
+        />
+      ) : null}
 
 
       {/*
@@ -771,6 +779,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
 function ResumeCard(props: {
   resume: { title: string; atSec: number; durationSec: number };
   onResume: () => void;
+  /** 「×」清掉这条续播记录（v3.3.1：失效卡片要能一键删掉，不用跑去记录页） */
+  onDismiss?: () => void;
 }): JSX.Element {
   const { title, year, tag4k } = beautifyMediaTitle(props.resume.title);
   const dur = props.resume.durationSec > 0 ? props.resume.durationSec : 0;
@@ -778,14 +788,24 @@ function ResumeCard(props: {
 
   return (
     <div className="shrink-0 px-6 pt-4">
-      <button
+      {/*
+        ⚠ 外层不能是 <button>：右上角的「×」也是按钮，按钮不能嵌按钮
+        （React 会警告、点击事件也会被内层吞掉）。改成带 role 的 div，
+        键盘可访问性用 tabIndex + onKeyDown 补上。
+      */}
+      <div
         data-role="resume-card"
-        className="group relative flex w-full max-w-[520px] items-stretch gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left transition-all"
+        role="button"
+        tabIndex={0}
+        className="group relative flex w-full max-w-[520px] cursor-pointer items-stretch gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left transition-all"
         style={{
           background: 'var(--surface)',
           boxShadow: '0 2px 12px rgba(15,23,42,.09), 0 1px 3px rgba(15,23,42,.05)',
         }}
         onClick={props.onResume}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); props.onResume(); }
+        }}
       >
         {/* 播放角标 */}
         <div className="grid h-11 w-11 shrink-0 place-items-center rounded-lg"
@@ -795,7 +815,7 @@ function ResumeCard(props: {
           </svg>
         </div>
 
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 pr-5">
           <div className="flex items-center gap-1.5">
             <span className="min-w-0 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
               {title || '继续观看'}
@@ -818,7 +838,28 @@ function ResumeCard(props: {
             看到 {clock(props.resume.atSec)}{dur > 0 ? ` / ${clock(dur)}` : ''} · 点击继续
           </div>
         </div>
-      </button>
+
+        {props.onDismiss ? (
+          <button
+            data-role="resume-dismiss"
+            type="button"
+            title="不看这条了，删掉记录"
+            aria-label="删除这条继续观看记录"
+            className="absolute right-1 top-1 grid h-6 w-6 place-items-center rounded-full opacity-0 transition-opacity hover:opacity-100 focus:opacity-100 group-hover:opacity-100"
+            style={{ background: 'var(--line-strong)', color: 'var(--ink-mute)' }}
+            onClick={(e) => {
+              /** 必须掐断冒泡，否则会同时触发整张卡片的「继续播放」 */
+              e.stopPropagation();
+              props.onDismiss?.();
+            }}
+          >
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6"
+              strokeLinecap="round">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        ) : null}
+      </div>
     </div>
   );
 }

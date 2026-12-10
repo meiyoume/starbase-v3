@@ -18,6 +18,7 @@
  */
 import type { QuarkEntry, ShareEpisode } from '../../shared/ipc-contract';
 import { QUARK_AD_JUNK_MAX_BYTES, QUARK_SUBTITLE_EXTS, QUARK_VIDEO_EXTS } from '../../shared/constants';
+import { isBareShareId } from '../../shared/share-link';
 
 export interface ParsedShareLink {
   /** pan.quark.cn/s/<id> 里的 id */
@@ -29,6 +30,12 @@ export interface ParsedShareLink {
 }
 
 /**
+ * 裸 id / 分享链接的规整逻辑统一在 `shared/share-link.ts`（渲染层也要用），
+ * 这里只做再导出，保证主进程侧的 import 路径不变。
+ */
+export { buildShareLink, isBareShareId, isShareLink, normalizeShareKey } from '../../shared/share-link';
+
+/**
  * 从任意文本里抽夸克分享信息。
  * 抽不到返回 null（调用方据此提示"这段文字里没找到夸克分享链接"）。
  */
@@ -37,12 +44,22 @@ export function parseShareText(raw: string): ParsedShareLink | null {
   const text = raw.replace(/\r\n?/g, '\n');
 
   // ---- 1. 找分享 id ----
-  // 允许无协议头、允许 http/https、允许 pan.quark.cn 前面带子域
+  /**
+   * **裸 shareId 也要认**（v3.3.1）：历史记录的 `shareKey` 就是裸 id，
+   * 直接喂进来时必须能解析，否则「继续观看」永远打不开。
+   * 先按链接匹配；匹配不到再看整段文本是不是"只有一个裸 id"。
+   */
   const idMatch = text.match(
     /(?:https?:\/\/)?(?:[\w.-]*\.)?pan\.quark\.cn\/s\/([0-9a-zA-Z]{6,32})/,
   );
-  if (!idMatch || !idMatch[1]) return null;
-  const shareId = idMatch[1];
+  let shareId = '';
+  if (idMatch && idMatch[1]) {
+    shareId = idMatch[1];
+  } else {
+    const bare = text.trim();
+    if (isBareShareId(bare)) shareId = bare;
+  }
+  if (!shareId) return null;
 
   // ---- 2. 找提取码 ----
   // 优先级：?pwd=xxx > 「提取码/密码/口令」后面的 4 位

@@ -423,6 +423,32 @@ Write-Output '{"ok":true}'`);
   console.log('  [DIAG] 桌面干扰窗口：'
     + (platformOccluders.length ? '已临时最小化 → ' + platformOccluders.join(' ; ') : '无'));
 
+  /**
+   * **干扰物看门狗**（v3.3.1）。
+   *
+   * 真机实测：网易 `GameViewer`（远程桌面客户端）有两个窗口，
+   * 一个 920×680、另一个 1707×960 铺满屏幕。`minimizeOccluders` 开局只收到小的那个，
+   * 而大的那个会在运行中途变成前台 —— 于是后面所有 `SendInput` 双击
+   * （⑥ 夸克全屏 / ⑦ Escape / ③ 央视全屏）和 `WindowFromPoint`
+   * 全部打在它身上，一次性造假 6 条失败。
+   *
+   * 它是会自己抢回前台的常驻程序，开局收一次不够。这里挂一个**幂等**的
+   * 周期性收紧（只对"不是被测进程族"的大窗口做 `SW_MINIMIZE`，不做 kill），
+   * 每 2.5 秒一次；收尾会把它原样 `SW_RESTORE` 回来（新增的 PID 也并入清单）。
+   */
+  let watchdogTimer = null;
+  const sweepOccluders = (why) => {
+    try {
+      const extra = minimizeOccluders([proc.pid]).filter((x) => !platformOccluders.includes(x));
+      if (extra.length) {
+        platformOccluders.push(...extra);
+        console.log(`  [DIAG] ${why} 又收起了干扰窗口：` + extra.join(' ; '));
+      }
+    } catch { /* 扫地失败不影响跑测 */ }
+  };
+  watchdogTimer = setInterval(() => sweepOccluders('看门狗'), 2500);
+  if (watchdogTimer.unref) watchdogTimer.unref();
+
   const snap = async () => cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000);
   const fsState = async () => cli.eval("window.star.invoke('ui:fullscreenState')", true, 15000);
 
@@ -786,6 +812,13 @@ Write-Output '{"ok":true}'`);
 
     const before = await fsState();
     await focusMain();
+    /** 真实双击前重新收起别人的大窗口（GameViewer 会自己回来，同 ⑥） */
+    const late3 = minimizeOccluders([proc.pid]);
+    if (late3.length) {
+      platformOccluders.push(...late3);
+      console.log('  [DIAG] 央视双击前又收起了干扰窗口：' + late3.join(' ; '));
+    }
+    await sleep(400);
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
     await sleep(1200);
     const afterIn = await fsState();
@@ -1089,6 +1122,21 @@ Write-Output '{"ok":true}'`);
       m ? `${cx},${cy}（mpv ${m.x},${m.y} ${m.width}x${m.height}）` : '(mpv 矩形/客户区无效)');
 
     await focusMain();
+    /**
+     * **真实输入前再收一次别人的大窗口**（v3.3.1 真机踩到）。
+     *
+     * 第 421 行只收了一次，但网易 `GameViewer`（Qt 窗口，1.7k×960）
+     * 会在运行中途把自己还原回前台 z-order —— 于是这次 `DblClick`
+     * 打在 GameViewer 上，`fullscreen` 一直是 false，
+     * 连带把 ⑦「Escape 退全屏」也带崩（6 条假失败）。
+     * 真实鼠标输入前面必须重新扫一遍，新收起的窗口也记下、收尾一并还原。
+     */
+    const lateOccluders = minimizeOccluders([proc.pid]);
+    if (lateOccluders.length) {
+      platformOccluders.push(...lateOccluders);
+      console.log('  [DIAG] 双击前又收起了干扰窗口：' + lateOccluders.join(' ; '));
+    }
+    await sleep(400);
     ps(`[W]::DblClick(${cx}, ${cy}); Write-Output '{"ok":true}'`);
     /**
      * **轮询等待而不是死等 1.1 秒**（v3.3.0）。
@@ -1149,6 +1197,13 @@ Write-Output '{"ok":true}'`);
       let inFs = null;
       for (let attempt = 0; attempt < 4; attempt++) {
         await focusMain();
+        /** 同 ⑥：真实双击前重新收起别人的大窗口（GameViewer 会自己回来） */
+        const late2 = minimizeOccluders([proc.pid]);
+        if (late2.length) {
+          platformOccluders.push(...late2);
+          console.log('  [DIAG] Escape 前又收起了干扰窗口：' + late2.join(' ; '));
+        }
+        await sleep(400);
         const sNow = await snap();
         const mNow = sNow && sNow.mpv ? sNow.mpv : m;
         if (sNow && sNow.fullscreen === true) { inFs = { fullscreen: true }; break; }
@@ -1278,6 +1333,9 @@ Write-Output '{"ok":true}'
   /* ---------- 收尾 ---------- */
   await killAll();
   await sleep(800);
+
+  /** 停掉看门狗：之后不再动桌面窗口，只做还原 */
+  if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
 
   /** 还原被临时最小化的系统窗口（不留任何副作用） */
   if (platformOccluders.length) {
