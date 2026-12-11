@@ -1577,3 +1577,72 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   background: #5b9cff;
   box-shadow: 0 0 6px rgba(91, 156, 255, .8);
 }
+
+/* ============================================================
+   影院暗色抽屉（v3.7.2）
+   ============================================================
+   播放页右侧的「画面增强」与「选集」抽屉，**不管主软件是白天白还是
+   暗黑主题，一律用同一套深邃影院配色** —— 它属于播放器的一部分，
+   与 #111318 的顶栏/底栏、rgba(20,24,31,.92) 的全屏 HUD 菜单是同一块玻璃。
+   旧实现直接吃 --surface / --ink，白天模式下整个抽屉变成纯白，
+   跟左边的黑舞台拼在一起像两个软件。
+
+   色值口径（与 hud.css 对齐）：
+     底色 #14171e · 分割线 rgba(255,255,255,.08)
+     主文字 #eef2f8 · 副文字 #9aa4b5
+     未选胶囊 rgba(255,255,255,.08) + 边 rgba(255,255,255,.12)
+     选中胶囊 #3b6cf6 / #5b9cff + 白字
+   ============================================================ */
+.cinema-drawer {
+  background: #14171e;
+  border-left: 1px solid rgba(255, 255, 255, .08);
+  color: #eef2f8;
+}
+.cinema-drawer * { box-sizing: border-box; }
+
+.cinema-drawer button {
+  color: #dbe2ec;
+  border-radius: 8px;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.cinema-drawer [data-role='fx-opt'] {
+  background: rgba(255, 255, 255, .08);
+  border: 1px solid rgba(255, 255, 255, .12);
+  color: #cfd8e6;
+}
+.cinema-drawer [data-role='fx-opt']:hover {
+  background: rgba(255, 255, 255, .14);
+  color: #fff;
+}
+.cinema-drawer [data-role='fx-opt'][data-on='true'] {
+  background: #3b6cf6;
+  border-color: #5b9cff;
+  color: #fff;
+  font-weight: 600;
+}
+.cinema-drawer [data-role='fx-fps'] {
+  background: rgba(255, 255, 255, .06) !important;
+  color: #9aa4b5 !important;
+}
+
+/* 抽屉内的选集行：与全屏 HUD 菜单项同尺寸/同悬停 */
+.cinema-drawer .ch-card {
+  color: #cfd8e6;
+  border-radius: 8px;
+}
+.cinema-drawer .ch-card:hover { background: rgba(255, 255, 255, .1); color: #fff; }
+.cinema-drawer .ch-card[data-active='true'] { background: #3b6cf6; color: #fff; }
+.cinema-drawer .ch-index { color: #7d8798; }
+.cinema-drawer .ch-card[data-active='true'] .ch-index { color: rgba(255, 255, 255, .75); }
+.cinema-drawer .tag {
+  background: rgba(255, 255, 255, .12);
+  border: 0;
+  color: #c8d3e2;
+}
+
+.cinema-drawer .btn-ghost {
+  background: rgba(255, 255, 255, .06);
+  border: 1px solid rgba(255, 255, 255, .12);
+  color: #cfd8e6;
+}
+.cinema-drawer .btn-ghost:hover { background: rgba(255, 255, 255, .12); color: #fff; }

@@ -1609,6 +1609,19 @@ Write-Output '{"ok":true}'`);
         }
         await sleep(1100);
         /**
+         * **等 `fx:set` 真的落地再判断**（v3.7.2）。
+         *
+         * `fx:set` 会重建 mpv 视频输出链，4K 片源实测 1~3 秒；
+         * 1100ms 内读完就判"没生效"会把"还没完成"误判成"点不动"，
+         * 紧接着的重试又会把已经生效的档位再点一次（切换语义）。
+         * 这里轮询到 `fx:get.smoothMotion` 变成目标值，或超时 4 秒。
+         */
+        for (let w = 0; w < 8; w++) {
+          const fxw = await fxGet2();
+          if (fxw && fxw.smoothMotion === e.k) break;
+          await sleep(500);
+        }
+        /**
          * **点完核对 + 未命中就重点一次**（v3.7.1）。
          *
          * 「关闭」这一档尤其容易失手：它要改 `video-sync`（display-resample → audio），
@@ -1619,6 +1632,17 @@ Write-Output '{"ok":true}'`);
         let on2 = await drawerRect(`p.querySelector('[data-role="fx-opt"][data-k="${e.k}"]')`, e.label);
         for (let retry = 0; retry < 2 && (!on2 || on2.on !== 'true'); retry++) {
           await sleep(500);
+          /**
+           * **重试也要重新提前台**（v3.7.2）。
+           *
+           * 首点没中通常就是"被拿去激活窗口"了 —— 那一刻 mpv 已经重新
+           * 变成前台窗，于是**后续每一次重试都会被同样吞掉**，三轮全落空。
+           * 真机本轮实测：窗口态「标准」3 次点击全被吞（`on=false fx=light`），
+           * 而同一轮全屏 HUD 的「标准」一次过 —— 产品逻辑同一条 `fx:set`，
+           * 差别只在窗口态会被 mpv 抢前台。这里每轮都 `focusMain()`。
+           */
+          try { await focusMain(); } catch { /* */ }
+          await sleep(200);
           const r2 = await cli.eval(`(async () => {
             const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
             if (!p) return null;
@@ -2349,6 +2373,388 @@ Write-Output '{"ok":true}'`);
       await sleep(1200);
     }
   }
+
+/* ---------- ④-e 全屏底栏真实点击：一次都不许误翻转 paused（v3.7.2） ---------- */
+  section('④-e 全屏底栏逐个真实点击 → paused 恒为 false（v3.7.2）');
+  {
+    /**
+     * **v3.7.2 的核心回归门禁。**
+     *
+     * 根因：全屏 HUD 的命中层 `[data-role="hud-hit-layer"]` 铺满整屏，`.hud-top` /
+     * `.hud-bottom` / `.hud-menu` 全都渲染在它**里面**，而命中层挂着
+     * `onClick → sbxClick()`（= `stage:click` = 翻暂停）。于是「点倍速 / 画质 / 静音」
+     * 这类纯打开菜单的动作顺着冒泡一路点到命中层 —— 真机表现就是"点倍速，视频停了"。
+     *
+     * v3.7.2 两道防线：① `useHitLayerClicks` 用 `e.target.closest(...)` 硬过滤；
+     * ② 三个容器各自 `stopPropagation`。本段用**系统级真实鼠标**逐个点下去，
+     * 每次点完从 mpv 回读 `paused`，必须严格 `false`。
+     */
+    if (!mainHwnd) {
+      ok('④-e 需要主窗口句柄（全屏底栏真实点击）', false, '(mainHwnd 为空)');
+    } else {
+      /* ---------- 准备：进全屏 + 保证在播 ---------- */
+      const fsBefore = await snap();
+      if (!(fsBefore && fsBefore.fullscreen)) {
+        await cli.eval("window.star.invoke('stage:setFullscreen', true)", true, 25000).catch(() => null);
+      }
+      let sFs = null;
+      for (let i = 0; i < 40; i++) {
+        sFs = await snap();
+        if (sFs && sFs.fullscreen === true) break;
+        await sleep(300);
+      }
+      ok('④-e 已进入全屏（底栏渲染在 HUD 上）', !!(sFs && sFs.fullscreen === true),
+        'fullscreen=' + (sFs && sFs.fullscreen));
+
+      await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
+      await sleep(700);
+
+      const mpvState = async () => {
+        try { return await tryEval(cli, "window.star.invoke('mpv:state')", { tries: 2, timeoutMs: 15000 }); }
+        catch { return null; }
+      };
+      const pausedNow = async () => {
+        const st = await mpvState();
+        return st && typeof st.paused === 'boolean' ? st.paused : null;
+      };
+
+      const p0 = await pausedNow();
+      ok('④-e 起点 paused === false（后续每次点击都以此为基准）', p0 === false,
+        'paused=' + JSON.stringify(p0));
+
+      /* ---------- 连 HUD ---------- */
+      const hudC = await (async () => {
+        try {
+          const list = await listTargets();
+          const t = list.find((x) => /hud\/index\.html/i.test(x.url || ''));
+          if (!t) return null;
+          const c = await Cdp.connect(t.webSocketDebuggerUrl);
+          await c.send('Runtime.enable');
+          return c;
+        } catch { return null; }
+      })();
+      ok('④-e HUD 渲染进程可连', !!hudC, hudC ? '已连接' : '(没有 hud/index.html 目标)');
+
+      if (hudC) {
+        /**
+         * **HUD 侧事件记录只装一次**（capture 阶段）。
+         * 每次点击后 drain 清空即可 —— 重复注册会让计数翻倍，看着像"命中层被点了 N 次"。
+         */
+        await hudC.eval(`(() => {
+          if (window.__v372Armed) return true;
+          window.__v372Armed = true;
+          window.__v372 = [];
+          const rec = (ty) => (e) => {
+            const t = e.target;
+            const role = t && t.closest ? (t.closest('[data-role]') || {}).getAttribute?.('data-role') : '';
+            const hitLayerEl = document.querySelector('[data-role="hud-hit-layer"]');
+            window.__v372.push({
+              ty: ty,
+              role: role || '',
+              inTop: !!(t && t.closest && t.closest('.hud-top')),
+              inBottom: !!(t && t.closest && t.closest('.hud-bottom')),
+              inMenu: !!(t && t.closest && t.closest('.hud-menu')),
+              targetIsHitLayer: !!(t && hitLayerEl && t === hitLayerEl),
+            });
+            if (window.__v372.length > 200) window.__v372.shift();
+          };
+          ['pointerdown', 'mousedown', 'click'].forEach((ty) => {
+            document.addEventListener(ty, rec(ty), true);
+          });
+          return true;
+        })()`, true, 10000).catch(() => null);
+
+        const drainProbe = async () => {
+          const raw = await hudC.eval('(() => JSON.stringify(window.__v372 || []))()', true, 8000).catch(() => '[]');
+          let arr = [];
+          try { arr = JSON.parse(raw); } catch { arr = []; }
+          await hudC.eval('(() => { window.__v372 = []; return true; })()', true, 6000).catch(() => null);
+          return Array.isArray(arr) ? arr : [];
+        };
+
+        /** 现量某个 data-role 按钮的中心（HUD 局部 DIP） */
+        const hudBtnRect = async (role) => hudC.eval(
+          '(() => {'
+          + ' const b = document.querySelector(\'[data-role="' + role + '"]\');'
+          + ' if (!b) return null;'
+          + ' const r = b.getBoundingClientRect();'
+          + ' if (r.width <= 0 || r.height <= 0) return null;'
+          + ' return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };'
+          + '})()', true, 10000,
+        ).catch(() => null);
+
+        /**
+         * 当前几何 + 全屏判定。
+         * **全屏态 HUD 铺满整屏 → 原点就是屏幕原点**（与 ④-c2 同口径，
+         * `videoDip` 全屏时仍报窗口态值，拿它加会把每个点往下多算 66px）。
+         */
+        const geoOnce = async () => {
+          const w = await snap();
+          const cl = w && w.client;
+          const sc = (w && w.scaleFactor) || 1;
+          return {
+            sc: sc,
+            fs: !!(w && w.fullscreen),
+            toX: (x) => Math.round((cl ? cl.x : 0) + x * sc),
+            toY: (y) => Math.round((cl ? cl.y : 0) + y * sc),
+            ok: !!cl,
+          };
+        };
+
+        /**
+         * **用系统级光标移动把 HUD 叫回来**（静止 2.5s 它会自己隐身，
+         * 隐身时真实点击会落到 mpv 上，断言就变成假红）。
+         * 走 `SetCursorPos` 而不是 IPC：产品里叫醒 HUD 的正是光标轮询本身。
+         */
+        const wakeHud = async () => {
+          /** 合成输入被禁时走的是 DOM 点击，HUD 的 Win32 可见与否不影响判据 */
+          if (!canSynth) return true;
+          const s = await snap();
+          if (s && s.hudVisible === true) return true;
+          const g = await geoOnce();
+          for (let i = 0; i < 8; i++) {
+            const x = g.toX(40 + i * 17);
+            const y = g.toY(40 + i * 13);
+            try { ps('[W]::SetCursorPos(' + x + ', ' + y + ') | Out-Null; Write-Output \'{"ok":true}\''); } catch { /* 提不上就按现状跑 */ }
+            await sleep(220);
+            const s2 = await snap();
+            if (s2 && s2.hudVisible === true) return true;
+          }
+          return false;
+        };
+
+        /** 点一个 HUD 按钮 → 回读 paused / 菜单 / DOM 事件 */
+        const clickHudRole = async (role, opts) => {
+          const o = opts || {};
+          await wakeHud();
+          let g = await geoOnce();
+          if (!g.fs) {
+            /** 中途掉出全屏就地补回，否则坐标全错 */
+            await cli.eval("window.star.invoke('stage:setFullscreen', true)", true, 25000).catch(() => null);
+            for (let i = 0; i < 30; i++) {
+              const s = await snap();
+              if (s && s.fullscreen) break;
+              await sleep(300);
+            }
+            g = await geoOnce();
+          }
+          /** 现量 + `elementFromPoint` 自检：点到空隙会落到命中层上，那是假红 */
+          let r = null;
+          let selfHit = false;
+          for (let i = 0; i < 6; i++) {
+            r = await hudBtnRect(role);
+            if (!r) break;
+            selfHit = await hudC.eval(
+              '(() => {'
+              + ' const el = document.elementFromPoint(' + r.cx + ', ' + r.cy + ');'
+              + ' if (!el || !el.closest) return false;'
+              + ' const b = el.closest(\'[data-role]\');'
+              + ' return !!(b && b.getAttribute(\'data-role\') === ' + JSON.stringify(role) + ');'
+              + '})()', true, 8000,
+            ).catch(() => false);
+            if (selfHit) break;
+            await sleep(220);
+          }
+          if (!r) return { role: role, label: o.label || role, err: 'no-rect' };
+          await drainProbe();
+          /**
+           * **真实系统鼠标优先**；会话禁用合成输入时降级成 DOM 点击。
+           *
+           * 降级依然有效：`el.click()` 产生的 click **照样从按钮冒泡到命中层**
+           * （这正是本 bug 的传播路径），"paused 是否被误翻"这条判据不变。
+           * Win32 层的命中（Airspace / z 序）另由 ④-c2 的 `WindowFromPoint` 覆盖。
+           */
+          let via = 'sendinput';
+          if (canSynth) {
+            try {
+              ps('Write-Output ([W]::ClickAt(' + g.toX(r.cx) + ', ' + g.toY(r.cy) + '))');
+            } catch { return { role: role, label: o.label || role, err: 'sendinput-failed', selfHit: selfHit }; }
+          } else {
+            via = 'dom';
+            console.log('  [DIAG] 会话禁用合成鼠标 → 「' + (o.label || role) + '」改走 DOM 点击（冒泡路径相同）');
+            await hudC.eval(
+              '(() => {'
+              + ' const el = document.querySelector(\'[data-role="' + role + '"]\');'
+              + ' if (!el) return false;'
+              + ' el.click();'
+              + ' return true;'
+              + '})()', true, 8000,
+            ).catch(() => null);
+          }
+          await sleep(750);
+          const paused = await pausedNow();
+          const evts = await drainProbe();
+          const menuOpen = await hudC.eval(
+            '(() => !!document.querySelector(\'[data-role="hud-menu"]\'))()', true, 8000,
+          ).catch(() => null);
+          const rec = {
+            role: role,
+            label: o.label || role,
+            rect: r,
+            selfHit: selfHit,
+            via: via,
+            paused: paused,
+            menuOpen: menuOpen,
+            hitLayerClicks: evts.filter((e) => e.ty === 'click' && e.targetIsHitLayer).length,
+            buttonClicks: evts.filter((e) => e.ty === 'click' && (e.inTop || e.inBottom)).length,
+            events: evts.slice(0, 6),
+          };
+          note('v372_' + role, rec);
+          return rec;
+        };
+
+        /* ---------- A 组：纯打开菜单的 5 个按钮 ---------- */
+        const MENU_BTNS = [
+          { role: 'hud-speed-btn', label: '倍速' },
+          { role: 'hud-quality-btn', label: '画质' },
+          { role: 'hud-enhance-btn', label: '增强' },
+          { role: 'hud-audio-btn', label: '音轨' },
+          { role: 'hud-subtitle-btn', label: '字幕' },
+        ];
+        const menuRows = [];
+        for (const b of MENU_BTNS) {
+          const rec = await clickHudRole(b.role, { label: b.label });
+          menuRows.push(rec);
+          ok('全屏点「' + b.label + '」→ paused 严格保持 false', rec.paused === false,
+            'paused=' + JSON.stringify(rec.paused)
+            + ' · 命中层直接吃到 click=' + rec.hitLayerClicks
+            + ' · 按钮收到 click=' + rec.buttonClicks
+            + (rec.err ? ' · err=' + rec.err : ''));
+          ok('全屏点「' + b.label + '」→ 菜单真的弹出来了', rec.menuOpen === true,
+            'hud-menu 存在=' + rec.menuOpen);
+          /** 同键 Toggle 关掉，保持状态干净再点下一个 */
+          await hudC.eval(
+            '(() => {'
+            + ' const el = document.querySelector(\'[data-role="' + b.role + '"]\');'
+            + ' if (el && el.getAttribute(\'data-on\') === \'true\') el.click();'
+            + ' return true;'
+            + '})()', true, 8000,
+          ).catch(() => null);
+          await sleep(520);
+        }
+        note('v372MenuButtons', menuRows.map((r) => ({ role: r.role, paused: r.paused, hitLayer: r.hitLayerClicks })));
+        ok('⑤ 个菜单按钮逐个真实点击 → paused 一次都没翻（v3.7.2 主修复）',
+          menuRows.length === 5 && menuRows.every((r) => r.paused === false),
+          menuRows.map((r) => r.label + '=' + JSON.stringify(r.paused)).join(' · '));
+
+        /* ---------- B 组：有副作用但不该动暂停的 3 个 ---------- */
+        const posOf = async () => {
+          const st = await mpvState();
+          return st && typeof st.positionSec === 'number' ? st.positionSec : null;
+        };
+        const mutedOf = async () => {
+          const st = await mpvState();
+          return st && typeof st.muted === 'boolean' ? st.muted : null;
+        };
+
+        /** 静音：muted 必须真翻转，paused 必须不动 */
+        const mutedBefore = await mutedOf();
+        const recMute = await clickHudRole('hud-mute', { label: '静音' });
+        const mutedAfter = await mutedOf();
+        ok('全屏点「静音」→ paused 严格保持 false', recMute.paused === false,
+          'paused=' + JSON.stringify(recMute.paused) + ' · 命中层直接 click=' + recMute.hitLayerClicks);
+        ok('全屏点「静音」→ muted 真的翻转（按钮不是死的）',
+          mutedBefore !== null && mutedAfter !== null && mutedAfter !== mutedBefore,
+          'muted ' + JSON.stringify(mutedBefore) + ' → ' + JSON.stringify(mutedAfter));
+        if (mutedBefore !== null && mutedAfter !== mutedBefore) {
+          await cli.eval('window.star.invoke(\'mpv:setMuted\', ' + JSON.stringify(mutedBefore) + ')', true, 10000).catch(() => null);
+        }
+        await sleep(420);
+
+        /** −10s：走原生 mpv:seekBy，位置要往回，paused 不许动 */
+        const posB1 = await posOf();
+        const recBack = await clickHudRole('hud-seek-back', { label: '−10s' });
+        const posA1 = await posOf();
+        ok('全屏点「−10s」→ paused 严格保持 false', recBack.paused === false,
+          'paused=' + JSON.stringify(recBack.paused) + ' · 命中层直接 click=' + recBack.hitLayerClicks);
+        ok('全屏点「−10s」→ 位置真的往回跳（原生 mpv:seekBy，不再先查 state）',
+          Number.isFinite(posB1) && Number.isFinite(posA1) && posA1 < posB1 - 1,
+          (Number.isFinite(posB1) ? posB1.toFixed(1) : '?') + 's → ' + (Number.isFinite(posA1) ? posA1.toFixed(1) : '?') + 's');
+        await sleep(900);
+
+        /** +10s */
+        const posB2 = await posOf();
+        const recFwd = await clickHudRole('hud-seek-fwd', { label: '+10s' });
+        const posA2 = await posOf();
+        ok('全屏点「+10s」→ paused 严格保持 false', recFwd.paused === false,
+          'paused=' + JSON.stringify(recFwd.paused) + ' · 命中层直接 click=' + recFwd.hitLayerClicks);
+        ok('全屏点「+10s」→ 位置真的往前跳（±10s 与窗口态一致）',
+          Number.isFinite(posB2) && Number.isFinite(posA2) && posA2 > posB2 + 1,
+          (Number.isFinite(posB2) ? posB2.toFixed(1) : '?') + 's → ' + (Number.isFinite(posA2) ? posA2.toFixed(1) : '?') + 's');
+
+        /* ---------- C 组：唯一该翻暂停的「播放/暂停」 ---------- */
+        await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
+        await sleep(620);
+        const recP1 = await clickHudRole('hud-play-pause', { label: '播放/暂停#1' });
+        ok('全屏点「播放/暂停」第 1 次 → paused 精准变 true', recP1.paused === true,
+          'paused=' + JSON.stringify(recP1.paused) + '（期望 true）');
+        await sleep(700);
+        const recP2 = await clickHudRole('hud-play-pause', { label: '播放/暂停#2' });
+        ok('全屏点「播放/暂停」第 2 次 → paused 精准回到 false', recP2.paused === false,
+          'paused=' + JSON.stringify(recP2.paused) + '（期望 false）');
+
+        /* ---------- 命中层本体仍然工作（过滤没写太狠） ---------- */
+        await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
+        await sleep(620);
+        const g2 = await geoOnce();
+        const winW = await hudC.eval('(() => window.innerWidth)()', true, 8000).catch(() => 1600);
+        const winH = await hudC.eval('(() => window.innerHeight)()', true, 8000).catch(() => 900);
+        const midX = Math.round(Number(winW) / 2);
+        const midY = Math.round(Number(winH) * 0.45);
+        const blankOk = await hudC.eval(
+          '(() => {'
+          + ' const el = document.elementFromPoint(' + midX + ', ' + midY + ');'
+          + ' if (!el || !el.closest) return false;'
+          + ' return !el.closest(\'.hud-top\') && !el.closest(\'.hud-bottom\')'
+          + ' && !el.closest(\'.hud-menu\') && !el.closest(\'button\');'
+          + '})()', true, 8000,
+        ).catch(() => false);
+        ok('画面中央取到的是纯画面空白处（命中层本体，不在任何控件上）', blankOk === true,
+          '点=(' + midX + ',' + midY + ') 空白=' + blankOk);
+        await drainProbe();
+        if (canSynth) {
+          try {
+            ps('Write-Output ([W]::ClickAt(' + g2.toX(midX) + ', ' + g2.toY(midY) + '))');
+          } catch { /* 断言会如实失败 */ }
+        } else {
+          /** 降级：直接对命中层派发一次 click（与真实鼠标冒泡到命中层的路径一致） */
+          console.log('  [DIAG] 会话禁用合成鼠标 → 画面中央改走命中层 DOM click');
+          await hudC.eval(
+            '(() => {'
+            + ' const el = document.querySelector(\'[data-role="hud-hit-layer"]\');'
+            + ' if (!el) return false;'
+            + ' el.click();'
+            + ' return true;'
+            + '})()', true, 8000,
+          ).catch(() => null);
+        }
+        await sleep(800);
+        const pausedBlank = await pausedNow();
+        const evtsBlank = await drainProbe();
+        note('v372BlankCenter', { at: [midX, midY], paused: pausedBlank, events: evtsBlank.slice(0, 4) });
+        ok('真实单击画面中央 → paused 0ms 翻成 true（过滤没误伤点画面）',
+          pausedBlank === true, 'paused=' + JSON.stringify(pausedBlank));
+        await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
+        await sleep(620);
+
+        /* ---------- 收尾：关菜单 + 退全屏（给 ④-d 拖动段正确前提） ---------- */
+        await cli.eval("window.star.invoke('ui:closeMenus')", true, 10000).catch(() => null);
+        await cli.eval("window.star.invoke('stage:setFullscreen', false)", true, 25000).catch(() => null);
+        let backWin = false;
+        for (let i = 0; i < 40; i++) {
+          const s = await snap();
+          if (s && s.fullscreen === false) { backWin = true; break; }
+          await sleep(300);
+        }
+        ok('④-e 收尾：已退出全屏回到窗口态（给 ④-d 拖动段正确前提）', backWin,
+          backWin ? 'fullscreen=false ✓' : '仍停留在全屏');
+        await sleep(1200);
+
+        try { hudC.close(); } catch { /* */ }
+      }
+    }
+  }
+
 
   /* ---------- v3.5.1：首页滚动 + 侧栏底脚（真机阻塞级回归） ---------- */
   /* ---------- v3.6.0：底栏交互（菜单 Toggle / 对齐 / 拖动单次 seek / 让开 72px） ---------- */

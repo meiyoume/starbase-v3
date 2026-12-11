@@ -242,26 +242,46 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const HIT_BG = HUD_HIT_LAYER_BG;
 
 /**
- * **点击画面暂停/开始（v3.3.0）**。
+ * **命中层上"点画面"的判定**（v3.3.0 引入，v3.7.2 修掉冒泡误停）。
  *
- * 三条路径全部要能点：
- *  ① 窗口态 mpv 画面 —— 走 mpv 的 `MBTN_LEFT` → `sb-click`（主进程处理）；
- *  ② 全屏 mpv 画面 —— 同上；
- *  ③ **全屏 HUD 透明命中层** —— 就是这个 `div`：它盖在 mpv 之上，
- *     不接事件的话鼠标根本到不了 mpv（用户实测"全屏 HUD 出现时点画面不暂停"）。
+ * 真机 bug（v3.7.1 手测）：全屏时点底栏任何按钮（倍速/画质/增强/音轨/
+ * 字幕/静音/+10s…）都会**顺带把视频暂停**，点「播放」有时又翻回上一态。
+ * 根因：`.hud-top` / `.hud-bottom` / `.hud-menu` 全都画在这个
+ * `[data-role="hud-hit-layer"]` 里，而命中层上挂着 `onClick → sbxClick()`
+ * —— DOM 事件冒泡把所有控件点击都当成了"点了画面"。
  *
- * 单击/双击的区分只在主进程做（`actClick` / `actDoubleClick`），
- * HUD 这里只负责**把"点了"这件事转过去**，并区分单击与双击。
- * 用 `sbxClick` / `sbxToggleFullscreen` 两个专用出口，语义与 mpv 侧一致。
+ * 双保险：
+ *  ① **事件目标硬过滤**（这里）：`e.target` 命中任何控件/控制条/菜单就
+ *    直接返回，绝不转发；
+ *  ② **控件层拦截冒泡**（`.hud-top/.hud-bottom/.hud-menu` 上的
+ *     `stopPropagation`）：连到不了命中层，连上面的过滤都不必跑。
+ *
+ * 只放行"真正点在半透明画面上"的那些点击 —— 那才是切换播放/暂停的语义。
  */
+const HUD_CONTROL_SELECTOR = [
+  '.hud-top', '.hud-bottom', '.hud-menu',
+  '[data-menu-keep]',
+  'button', 'input', 'select', 'textarea',
+  '[role="button"]', '[role="slider"]',
+].join(', ');
+
+/** 事件目标是否落在 HUD 的控件上（是 → 不是"点画面"） */
+function isHudControl(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  try { return !!el.closest(HUD_CONTROL_SELECTOR); } catch { return false; }
+}
+
 function useHitLayerClicks(enabled: boolean): {
-  onClick: () => void;
-  onDoubleClick: () => void;
+  onClick: (e: React.MouseEvent) => void;
+  onDoubleClick: (e: React.MouseEvent) => void;
 } {
   const lastDbl = useRef(0);
   return {
-    onClick: () => {
+    onClick: (e) => {
       if (!enabled) return;
+      /** ① 硬过滤：控件上的点击绝不转发（否则按钮点了会顺带暂停） */
+      if (isHudControl(e.target)) return;
       /**
        * **立刻转发，0ms**（v3.3.0）。
        *
@@ -273,8 +293,10 @@ function useHitLayerClicks(enabled: boolean): {
        */
       window.sbxClick?.();
     },
-    onDoubleClick: () => {
+    onDoubleClick: (e) => {
       if (!enabled) return;
+      /** ① 同样的硬过滤：双击控件（如双击进度条）不许切全屏 */
+      if (isHudControl(e.target)) return;
       /** 与主进程那边的冷却窗口同口径，防止一次双击被算两次 */
       const now = Date.now();
       if (now - lastDbl.current < DOUBLE_CLICK_COOLDOWN_MS) return;
@@ -588,6 +610,38 @@ export function Hud(): JSX.Element {
 
   /** 夸克画质档（只有通过夸克播放时才有；本地视频为空 → 退回 mpv 内部视频轨） */
   const quarkQualityList = snap?.quark?.qualities ?? [];
+
+  /**
+   * **当前画质档的按钮文案**（v3.7.2）。
+   *
+   * 旧实现只看 `videoTracks.length > 1` —— 夸克播放时 mpv 只有一条视频轨，
+   * 于是底栏永远显示「画质·单档」，哪怕画质菜单里明明列着
+   * 原画 / 4K / 超清 / 高清 / 流畅 五档（真机截图实锤）。
+   *
+   * 现在与窗口态 `PlayerStage` 同口径：
+   *  ① 有夸克档位 → 直接显示**当前真实档位名**（「原画（会员直链）」→「原画」）；
+   *  ② 非夸克且多轨 → 「画质」；
+   *  ③ 非夸克且单轨 → 「画质·单档」。
+   */
+  const quarkQualityLabel = (() => {
+    if (!quarkQualityList.length) return '';
+    const sel = snap?.quark?.selectedQuality ?? 'original';
+    const hit = quarkQualityList.find((q) => q.id === sel);
+    if (!hit) return '原画';
+    /** 「原画（会员直链）」太长，底栏只留「原画」 */
+    return hit.label.replace(/（.*?）/g, '');
+  })();
+  const qualityBtnText = quarkQualityLabel
+    ? quarkQualityLabel
+    : (videoTracks.length > 1 ? '画质' : '画质·单档');
+
+  /**
+   * **增强按钮的小蓝点**（v3.7.2）。
+   * 旧实现把「·补帧」拼进按钮文字，宽度一跳一跳、还跟窗口态不一致；
+   * 现在与 `PlayerStage` 一样：文字固定「增强」，开着补帧或锐化时挂一颗点。
+   */
+  const fxActive = !!(fxState && (fxState.smoothMotion !== 'off' || fxState.sharpen !== 'off'));
+
   /** 画质菜单底部那行缓存/缓冲说明 */
   const quarkNote = (() => {
     const q = snap?.quark;
@@ -660,7 +714,14 @@ export function Hud(): JSX.Element {
     return (
       <div style={{ position: 'absolute', inset: 0, background: HIT_BG }}>
         {/* 顶部：频道名 + 真实分辨率 + 退出 */}
-        <div className="hud-top" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div
+          className="hud-top"
+          data-menu-keep="1"
+          style={{ display: 'flex', alignItems: 'center', gap: 12 }}
+          /** 直播控制条同样要拦冒泡（v3.7.2）—— 命中层会把点击当"点画面" */
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
           <div className="hud-title">{live.channelName}</div>
           <span className="hud-tag">{live.index + 1}/{live.total}</span>
           {live.videoWidth > 0 ? (
@@ -675,8 +736,15 @@ export function Hud(): JSX.Element {
         </div>
 
         {/* 底部：频道切换 / 音量 / 画质 / 登录 / 退出 */}
-        <div className="hud-bottom" data-open={menu !== null}>
-          <div className="hud-bar" ref={menuAnchor}>
+        <div
+          className="hud-bottom"
+          data-open={menu !== null}
+          data-menu-keep="1"
+          /** 直播底栏同样吃掉冒泡（v3.7.2） */
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <div className="hud-bar" ref={menuAnchor} data-menu-keep="1">
             <button className="hud-btn" onClick={() => void stepLive(-1)} title="上一台">◀ 上一台</button>
             <button className="hud-btn" onClick={() => void stepLive(1)} title="下一台">下一台 ▶</button>
 
@@ -684,9 +752,25 @@ export function Hud(): JSX.Element {
 
             <div style={{ flex: 1 }} />
 
-            {/* 音量（0~100 直接传，主进程负责转成 0~1） */}
-            <button className="hud-btn" disabled title="直播静音由音量拉到 0 实现">
-              {live.volume === 0 ? '🔇' : '🔊'}
+            {/* 音量（0~100 直接传，主进程负责转成 0~1）—— SVG 喇叭，与点播底栏同款 */}
+            <button
+              className="hud-btn hud-btn--icon"
+              data-role="hud-live-mute"
+              disabled
+              title="直播静音由音量拉到 0 实现"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
+                {live.volume === 0 ? (
+                  <path d="M16 9.5l5 5M21 9.5l-5 5" />
+                ) : (
+                  <>
+                    <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+                    <path d="M18.4 6.4a8.5 8.5 0 0 1 0 11.2" />
+                  </>
+                )}
+              </svg>
             </button>
             <input
               className="hud-vol"
@@ -728,7 +812,16 @@ export function Hud(): JSX.Element {
 
         {/* 画质菜单（直播版：带锁标记 + 登录解锁入口；位置同样走 anchorDip） */}
         {menu === 'quality' ? (
-          <div className="hud-menu" data-fs={isFullscreen} data-role="hud-menu" data-menu-keep="1" style={menuStyle}>
+          <div
+            className="hud-menu"
+            data-fs={isFullscreen}
+            data-role="hud-menu"
+            data-menu-keep="1"
+            style={menuStyle}
+            /** 直播画质菜单也吃掉冒泡（v3.7.2） */
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
             {live.qualities.length === 0 ? (
               <button className="hud-menu__item" disabled>播放器还没给出清晰度列表</button>
             ) : (
@@ -813,7 +906,18 @@ export function Hud(): JSX.Element {
 
       {/* ---------- 顶部：片名 + 退出全屏（仅全屏态） ---------- */}
       {isFullscreen ? (
-        <div className="hud-top" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div
+          className="hud-top"
+          data-menu-keep="1"
+          style={{ display: 'flex', alignItems: 'center', gap: 12 }}
+          /**
+           * **控制条自己吃掉冒泡**（v3.7.2）：命中层上挂着
+           * `onClick → sbxClick()`（点画面暂停），不拦的话点「退出全屏」
+           * 会顺带把视频暂停一次。
+           */
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
           <div className="hud-title">{snap?.title ? shortTitle(snap.title) : '星幕影院'}</div>
           {state && state.height > 0 ? (
             <span className="hud-tag">{state.width}x{state.height}</span>
@@ -827,7 +931,14 @@ export function Hud(): JSX.Element {
 
       {/* ---------- 底部：控制条（仅全屏态；窗口态由主窗口承载） ---------- */}
       {isFullscreen ? (
-        <div className="hud-bottom" data-open={menu !== null}>
+        <div
+          className="hud-bottom"
+          data-open={menu !== null}
+          data-menu-keep="1"
+          /** 底部控制条整块吃掉冒泡（v3.7.2）—— 点进度条/按钮都不许暂停 */
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
         {/*
           **进度条**（v3.2.0 与窗口态同步升级）。
           HUD 是独立渲染进程、独立样式表，无法复用 `ProgressBar.tsx` 的
@@ -841,18 +952,71 @@ export function Hud(): JSX.Element {
         />
 
         <div className="hud-bar" ref={menuAnchor} data-menu-keep="1">
-          <button className="hud-btn" onClick={() => void window.hud.togglePause()} title="播放/暂停 (Space)">
-            {state?.paused ? '▶' : '❚❚'}
+          {/*
+            **左组：与窗口态底栏同款的 SVG 图标键**（v3.7.2）。
+            旧版是 `▶` / `❚❚` / `−5s` / `+5s` 这类文字符号 —— 全屏和窗口
+            两套观感完全割裂，且 ±5s 与窗口态 ±10s 不一致。
+          */}
+          <button
+            className="hud-btn hud-btn--icon"
+            data-role="hud-play-pause"
+            onClick={() => void window.hud.togglePause()}
+            title="播放/暂停 (Space)"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              {state?.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
+            </svg>
           </button>
-          <button className="hud-btn" onClick={() => void window.hud.seekBy(-5)} title="快退 5 秒">−5s</button>
-          <button className="hud-btn" onClick={() => void window.hud.seekBy(5)} title="快进 5 秒">+5s</button>
+          <button
+            className="hud-btn hud-btn--icon"
+            data-role="hud-seek-back"
+            onClick={() => void window.hud.seekBy(-10)}
+            title="后退 10 秒 (←)"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M11 12a7 7 0 1 0 2.1-5" />
+              <path d="M11 4.5V9h-4.5" />
+            </svg>
+            <span style={{ fontSize: 10 }}>10</span>
+          </button>
+          <button
+            className="hud-btn hud-btn--icon"
+            data-role="hud-seek-fwd"
+            onClick={() => void window.hud.seekBy(10)}
+            title="前进 10 秒 (→)"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M13 12a7 7 0 1 1-2.1-5" />
+              <path d="M13 4.5V9h4.5" />
+            </svg>
+            <span style={{ fontSize: 10 }}>10</span>
+          </button>
           <span className="hud-time">{fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}</span>
 
           <div style={{ flex: 1 }} />
 
-          {/* 音量 */}
-          <button className="hud-btn" onClick={() => void window.hud.setMuted(!(state?.muted ?? false))} title="静音 (M)">
-            {state?.muted ? '🔇' : '🔊'}
+          {/* 音量：与窗口态同款精致喇叭 SVG（不再用 emoji） */}
+          <button
+            className="hud-btn hud-btn--icon"
+            data-role="hud-mute"
+            data-muted={!!(state?.muted || (state?.volume ?? 100) === 0)}
+            onClick={() => void window.hud.setMuted(!(state?.muted ?? false))}
+            title={state?.muted ? '取消静音 (M)' : '静音 (M)'}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
+              {state?.muted ? (
+                <path d="M16 9.5l5 5M21 9.5l-5 5" />
+              ) : (
+                <>
+                  <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+                  <path d="M18.4 6.4a8.5 8.5 0 0 1 0 11.2" />
+                </>
+              )}
+            </svg>
           </button>
           <input
             className="hud-vol"
@@ -862,14 +1026,28 @@ export function Hud(): JSX.Element {
             aria-label="音量"
           />
 
-          {/* 倍速 / 画质 / 音轨 / 字幕 */}
-          <button className="hud-btn" data-on={menu === 'speed'} onClick={() => openMenu('speed')} title="倍速">
+          {/* 倍速 / 画质 / 增强 / 音轨 / 字幕 */}
+          <button
+            className="hud-btn"
+            data-role="hud-speed-btn"
+            data-on={menu === 'speed'}
+            onClick={() => openMenu('speed')}
+            title="倍速"
+          >
             {fmtSpeed(state?.speed ?? 1)}
           </button>
-          <button className="hud-btn" data-on={menu === 'quality'} onClick={() => openMenu('quality')} title="画质">
-            {videoTracks.length > 1 ? '画质' : '画质·单档'}
+          <button
+            className="hud-btn"
+            data-role="hud-quality-btn"
+            data-on={menu === 'quality'}
+            onClick={() => openMenu('quality')}
+            title={quarkQualityLabel
+              ? `当前 ${quarkQualityLabel}（共 ${quarkQualityList.length} 档）`
+              : '画质'}
+          >
+            {qualityBtnText}
           </button>
-          {/* v3.3.0：画面增强（补帧/锐化/超分/去色带/色彩/HDR），画在 HUD 上防被 mpv 盖住 */}
+          {/* 画面增强（补帧/锐化/超分/去色带/色彩/HDR）—— 开着时挂小蓝点，不再拼「·补帧」 */}
           <button
             className="hud-btn"
             data-on={menu === 'enhance'}
@@ -877,16 +1055,34 @@ export function Hud(): JSX.Element {
             onClick={() => openMenu('enhance')}
             title="画面增强（补帧 / 锐化 / 超分 / 去色带 / 色彩）"
           >
-            增强{fxState && fxState.smoothMotion !== 'off' ? '·补帧' : ''}
+            增强
+            {fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
           </button>
-          <button className="hud-btn" data-on={menu === 'audio'} onClick={() => openMenu('audio')} title="音轨">
+          <button
+            className="hud-btn"
+            data-role="hud-audio-btn"
+            data-on={menu === 'audio'}
+            onClick={() => openMenu('audio')}
+            title="音轨"
+          >
             音轨
           </button>
-          <button className="hud-btn" data-on={menu === 'subtitle'} onClick={() => openMenu('subtitle')} title="字幕">
+          <button
+            className="hud-btn"
+            data-role="hud-subtitle-btn"
+            data-on={menu === 'subtitle'}
+            onClick={() => openMenu('subtitle')}
+            title="字幕"
+          >
             字幕
           </button>
 
-          <button className="hud-btn" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">
+          <button
+            className="hud-btn"
+            data-role="hud-exit-fs"
+            onClick={() => void window.hud.exitFullscreen()}
+            title="退出全屏 (Esc)"
+          >
             退出
           </button>
         </div>
@@ -909,6 +1105,9 @@ export function Hud(): JSX.Element {
           data-role="hud-menu"
           data-menu-keep="1"
           style={menuStyle}
+          /** 菜单本体吃掉冒泡（v3.7.2）—— 点菜单项不许暂停 */
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
         >
           {menu === 'enhance'
             ? (

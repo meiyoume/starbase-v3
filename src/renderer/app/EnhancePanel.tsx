@@ -24,6 +24,37 @@ export interface EnhancePanelProps {
   readonly onClose: () => void;
 }
 
+/**
+ * **影院暗色配色**（v3.7.2）。
+ *
+ * 这个面板属于播放器的一部分 —— 不管主软件是白天白还是暗黑主题，
+ * 底色/文字/胶囊一律用同一套深邃影院色值，与全屏 HUD 菜单、
+ * `.cinema-drawer`、`#111318` 的顶栏底栏是同一块玻璃。
+ *
+ * 旧实现吃 `var(--ink)` / `var(--surface-2)` / `var(--accent)`，
+ * 白天模式下整个抽屉变成纯白，跟左边的黑舞台拼在一起像两个软件。
+ */
+const CINEMA = {
+  /** 主文字 */
+  ink: '#eef2f8',
+  /** 副文字 / 说明 */
+  inkSoft: '#9aa4b5',
+  /** 更弱的说明文字 */
+  inkMute: '#7d8798',
+  /** 分割线 */
+  line: 'rgba(255,255,255,.08)',
+  /** 未选胶囊底 */
+  pillOff: 'rgba(255,255,255,.08)',
+  /** 未选胶囊描边 */
+  pillLine: 'rgba(255,255,255,.12)',
+  /** 选中胶囊（与 HUD 的 #3b6cf6 同源） */
+  pillOn: '#3b6cf6',
+  /** 强调色（忙碌提示） */
+  accent: '#5b9cff',
+  /** 帧率行底色 */
+  fpsBg: 'rgba(255,255,255,.06)',
+} as const;
+
 const SHARPEN_ORDER: readonly SharpenLevel[] = ['off', 'light', 'standard', 'strong'];
 const SCALE_ORDER: readonly ScaleQuality[] = ['eco', 'cinema', 'extreme'];
 const COLOR_ORDER: readonly ColorStyle[] = ['natural', 'vivid', 'warm'];
@@ -100,12 +131,12 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   const Row = (p: { title: string; hint?: string; children: JSX.Element | JSX.Element[] }): JSX.Element => (
     <div className="flex items-center justify-between gap-3 py-2">
       <div className="min-w-0">
-        <div className="text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>{p.title}</div>
+        <div className="text-[12.5px] font-medium" style={{ color: CINEMA.ink }}>{p.title}</div>
         {p.hint ? (
           <div
             className="mt-0.5 text-[11px]"
             style={{
-              color: 'var(--ink-mute)',
+              color: CINEMA.inkMute,
               height: 15, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis',
             }}
             title={p.hint}
@@ -129,9 +160,9 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
       data-on={p.on}
       className="rounded-lg px-2 py-1 text-[11.5px] font-medium transition-colors"
       style={{
-        background: p.on ? 'var(--accent)' : 'var(--surface-2)',
-        color: p.on ? '#fff' : 'var(--ink-soft)',
-        border: '1px solid ' + (p.on ? 'var(--accent)' : 'var(--line)'),
+        background: p.on ? CINEMA.pillOn : CINEMA.pillOff,
+        color: p.on ? '#fff' : CINEMA.inkSoft,
+        border: '1px solid ' + (p.on ? CINEMA.pillOn : CINEMA.pillLine),
       }}
       title={p.title}
       onClick={p.onClick}
@@ -140,7 +171,7 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
 
   if (!fx) {
     return (
-      <div className="p-4 text-[12px]" style={{ color: 'var(--ink-soft)' }}>正在读取画面设置…</div>
+      <div className="p-4 text-[12px]" style={{ color: CINEMA.inkSoft }}>正在读取画面设置…</div>
     );
   }
 
@@ -151,7 +182,7 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
      */
     <div data-role="enhance-panel" className="w-full box-border p-3">
       <div className="mb-1 flex items-center justify-between">
-        <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>画面增强</div>
+        <div className="text-[13px] font-semibold" style={{ color: CINEMA.ink }}>画面增强</div>
         <button
           className="btn btn-ghost h-6 px-2 text-[11px]"
           onClick={props.onClose}
@@ -163,7 +194,7 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
         data-role="fx-fps"
         className="mb-2 rounded-lg px-2.5 py-1.5 text-[11.5px] tabular-nums"
         style={{
-          background: 'var(--surface-2)', color: 'var(--ink-soft)',
+          background: CINEMA.fpsBg, color: CINEMA.inkSoft,
           /**
            * **固定两行高 + 不换行**（v3.7.1）。
            *
@@ -236,8 +267,8 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
         <Pill k="on" on={fx.hdrAuto} onClick={() => void apply({ hdrAuto: true }, '开启 HDR 优化')}>开</Pill>
       </Row>
 
-      <div className="mt-1 flex items-center justify-between border-t pt-2" style={{ borderColor: 'var(--line)' }}>
-        <span className="text-[11px]" style={{ color: busy ? 'var(--accent)' : 'var(--ink-mute)' }}>
+      <div className="mt-1 flex items-center justify-between border-t pt-2" style={{ borderColor: CINEMA.line }}>
+        <span className="text-[11px]" style={{ color: busy ? CINEMA.accent : CINEMA.inkMute }}>
           {busy ? `正在应用「${busy}」…` : '改动立刻生效，不用重新起播'}
         </span>
         <button

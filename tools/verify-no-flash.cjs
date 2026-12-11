@@ -323,19 +323,127 @@ async function main() {
   await safeEval(`(() => { const e=document.querySelector('[data-nav="quark"]'); if(e)e.click(); return !!e; })()`, true, 15000);
   await sleep(2600);
 
-  /** 找一条能点的视频行（data-kind="video"）；找不到就退回「继续观看」卡 */
-  const clickTarget = async () => {
+  /**
+   * **先在云盘里找一条真实存在的视频**（v3.7.2）。
+   *
+   * 原实现只认根目录的 `.ft-row[data-kind="video"]`，根目录通常只有文件夹，
+   * 于是回退到发现页「继续观看」卡 —— 那张卡指向的历史记录可能已失效
+   * （真机：夸克 `file not found` 404/21001，重新转存拿回同一个死 fid），
+   * 起播永远失败，把"防闪跳"结论一起污染。
+   *
+   * 这里用 `quark:list`（只读）找一条真视频，记下它的目录链，
+   * 然后**在界面里点文件夹逐层进去、再点视频行** —— 起播仍是真实点击。
+   */
+  const videoPath = await (async () => {
+    const listDir = async (fid) => {
+      const r = await safeEval(`window.star.invoke('quark:list', ${JSON.stringify(fid)})`, true, 30000);
+      return r && r.ok ? r.data : null;
+    };
+    const root = await listDir('0');
+    if (!root) return null;
+    const vids = (root.entries || []).filter((e) => e.isVideo);
+    if (vids.length) {
+      note('素材来源', '云盘根目录');
+      return { dirs: [], dirFids: [], dirFid: '0', video: vids[0] };
+    }
+    /** 根目录没有视频 → 逐个子目录找（深度 2，足够覆盖"星幕缓存/临时影院"这类布局） */
+    for (const d of (root.entries || []).filter((e) => e.isDir)) {
+      const sub = await listDir(d.fid);
+      if (!sub) continue;
+      const vs = (sub.entries || []).filter((e) => e.isVideo);
+      if (vs.length) {
+        note('素材来源', `云盘 /${d.name}`);
+        return { dirs: [d.name], dirFids: [d.fid], dirFid: d.fid, video: vs[0] };
+      }
+      for (const sd of (sub.entries || []).filter((e) => e.isDir)) {
+        const s2 = await listDir(sd.fid);
+        if (!s2) continue;
+        const v2 = (s2.entries || []).filter((e) => e.isVideo);
+        if (v2.length) {
+          note('素材来源', `云盘 /${d.name}/${sd.name}`);
+          return { dirs: [d.name, sd.name], dirFids: [d.fid, sd.fid], dirFid: sd.fid, video: v2[0] };
+        }
+      }
+    }
+    return null;
+  })();
+  if (videoPath) {
+    note('云盘素材', `${videoPath.video.name} (${videoPath.video.sizeBytes} bytes)`);
+    console.log(`  [DIAG] 云盘可用素材：${videoPath.dirs.length ? '/' + videoPath.dirs.join('/') + ' → ' : ''}${videoPath.video.name}`);
+  }
+
+  /** 在网盘页点开某一行：优先用 fid 精确定位（不受名字渲染差异影响），退化为名字包含 */
+  const clickRow = async (kind, name, fid) => {
     const r = await safeEval(`(() => {
-      const v = document.querySelector('.ft-row[data-kind="video"]')
+      const rows = Array.from(document.querySelectorAll('.ft-row[data-kind="${kind}"]'));
+      let v = null;
+      if (${fid ? JSON.stringify(fid) : 'null'}) {
+        v = rows.find((x) => x.getAttribute('data-fid') === ${fid ? JSON.stringify(fid) : 'null'});
+      }
+      if (!v && ${name === null ? 'false' : 'true'}) {
+        v = rows.find((x) => (x.textContent || '').includes(${name === null ? 'null' : JSON.stringify(name)}));
+      }
+      if (!v) v = rows[0];
+      if (!v) return null;
+      v.scrollIntoView({ block: 'center' });
+      const b = v.getBoundingClientRect();
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), txt: (v.textContent || '').trim().slice(0, 40), count: rows.length };
+    })()`, true, 12000);
+    return r || null;
+  };
+
+  /** 找一条能点的视频行（data-kind="video"）；找不到就退回「继续观看」卡 */
+  const clickTarget = async (idx = 0) => {
+    const r = await safeEval(`(() => {
+      const list = Array.from(document.querySelectorAll('.ft-row[data-kind="video"]'));
+      const v = list[${idx}]
         || document.querySelector('[data-role="history-row"]')
         || document.querySelector('[data-role="resume-card"]');
       if (!v) return null;
       const b = v.getBoundingClientRect();
-      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), txt: (v.textContent || '').slice(0, 40) };
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), txt: (v.textContent || '').slice(0, 40), idx: ${idx}, count: list.length };
     })()`, true, 12000);
     return r || null;
   };
-  let click = await clickTarget();
+
+  /** 点一次（CDP 两段按下/抬起，clickCount=1） */
+  const realClick = async (p) => {
+    await cli.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none' });
+    await sleep(60);
+    await cli.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: p.x, y: p.y, button: 'left', clickCount: 1 });
+    await cli.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: p.x, y: p.y, button: 'left', clickCount: 1 });
+  };
+
+  /**
+   * **按目录链走进目标文件夹，再定位目标视频行**（真实点击文件夹）。
+   * 抽成函数：第三次（最大化态）起播复用同一条路径，不再靠"继续观看"卡。
+   */
+  const navigateAndLocate = async () => {
+    if (videoPath && videoPath.dirs.length) {
+      for (let i = 0; i < videoPath.dirs.length; i++) {
+        const name = videoPath.dirs[i];
+        const fid = videoPath.dirFids ? videoPath.dirFids[i] : null;
+        let row = null;
+        for (let t = 0; t < 8; t++) {
+          row = await clickRow('dir', name, fid);
+          if (row) break;
+          await sleep(500);
+        }
+        if (!row) { console.log(`  [DIAG] 界面上找不到文件夹「${name}」→ 退回当前目录找视频行`); break; }
+        console.log(`  [DIAG] 进入文件夹「${row.txt}」（共 ${row.count} 个目录行）`);
+        await realClick(row);
+        await sleep(2400);
+      }
+    }
+    /** 优先点**云盘里那条确认存在的视频**（fid 精确定位），否则退化为第一个视频行 */
+    if (videoPath && videoPath.video) {
+      const named = await clickRow('video', videoPath.video.name, videoPath.video.fid);
+      if (named) return named;
+    }
+    return clickTarget();
+  };
+
+  let click = await navigateAndLocate();
   if (!click) {
     /** 网盘可能未登录/为空 —— 退回发现页的「继续观看」卡（同一套起播链路） */
     await safeEval(`(() => { const e=document.querySelector('[data-nav="discover"]'); if(e)e.click(); return !!e; })()`, true, 15000);
@@ -387,27 +495,59 @@ async function main() {
     }
   })();
 
-  /** 真实点击（CDP 两段按下/抬起，clickCount=1） */
-  await cli.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: click.x, y: click.y, button: 'none' });
-  await sleep(60);
-  await cli.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: click.x, y: click.y, button: 'left', clickCount: 1 });
-  await cli.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: click.x, y: click.y, button: 'left', clickCount: 1 });
+  /**
+   * **真实点击一次并等首帧稳定**。
+   *
+   * 起播失败时要能**换一条素材重试**：历史记录里躺着指向已删除分享的条目
+   * （真机日志：`file not found`，上游 404/21001，重新转存还拿回同一个失效 fid），
+   * 那种素材永远起不了播 —— 它跟"防闪跳有没有做对"毫无关系，
+   * 拿它判失败会污染门禁结论。
+   */
+  const playOnce = async (target) => {
+    await realClick(target);
 
-  /** 等首帧稳定：`mpv:state` 有 width/height 且 time-pos 在推进 */
-  let stableAt = null;
-  const tClick = Date.now();
-  let lastPos = -1;
-  for (let i = 0; i < 60; i++) {
-    await sleep(250);
-    const st = await safeEval('window.star.invoke("mpv:state")', true, 8000);
-    if (st && st.width > 0 && st.height > 0 && st.positionSec > lastPos + 0.05) {
-      /** 连续两次推进才算稳定 */
-      if (lastPos > 0) { stableAt = Date.now() - tClick; break; }
+    /** 等首帧稳定：`mpv:state` 有 width/height 且 time-pos 在推进 */
+    let stableAt = null;
+    const tClick = Date.now();
+    let lastPos = -1;
+    for (let i = 0; i < 60; i++) {
+      await sleep(250);
+      const st = await safeEval('window.star.invoke("mpv:state")', true, 8000);
+      if (st && st.width > 0 && st.height > 0 && st.positionSec > lastPos + 0.05) {
+        /** 连续两次推进才算稳定 */
+        if (lastPos > 0) { stableAt = Date.now() - tClick; break; }
+      }
+      if (st) lastPos = st.positionSec;
     }
-    if (st) lastPos = st.positionSec;
-  }
+    return stableAt;
+  };
+
+  let stableAt = await playOnce(click);
   note('首帧稳定耗时（ms）', stableAt === null ? '未稳定' : stableAt);
-  ok('起播后首帧稳定（画面在推进）', stableAt !== null, stableAt === null ? 'time-pos 没有推进' : `${stableAt}ms`);
+
+  /**
+   * 起播失败 → 换同目录的下一条视频（最多再试 2 条）。
+   * 只在"确实没起播"时换：单条素材损坏/失效很常见，换一条往往就能过。
+   */
+  if (stableAt === null) {
+    let triedIdx = Number.isFinite(click.idx) ? click.idx : 0;
+    for (let attempt = 0; attempt < 2 && stableAt === null; attempt++) {
+      triedIdx += 1;
+      const next = await clickTarget(triedIdx);
+      if (!next) { console.log('  [DIAG] 当前目录没有更多素材可换'); break; }
+      console.log(`  [DIAG] 素材起播失败 → 换第 ${triedIdx + 1} 条：${next.txt}`);
+      note('换素材重试', { idx: triedIdx, txt: next.txt });
+      /** 关掉可能弹着的错误提示，避免挡住下一次点击 */
+      await safeEval(`(() => { const b=document.querySelector('[data-role="toast-close"], [data-role="close-panel"]'); if(b)b.click(); return true; })()`, true, 8000);
+      await sleep(700);
+      stableAt = await playOnce(next);
+      click = next;
+      note('首帧稳定耗时（ms）', stableAt === null ? '未稳定' : stableAt);
+    }
+  }
+
+  ok('起播后首帧稳定（画面在推进）', stableAt !== null,
+    stableAt === null ? 'time-pos 没有推进（换过素材仍失败：库里素材可能都指向已删除的分享）' : `${stableAt}ms`);
   /** 稳定后再采 2 秒，然后收工 */
   await sleep(2000);
   stopped = true;
@@ -585,10 +725,10 @@ if (!$p) { @{ found = $false } | ConvertTo-Json -Compress } else {
   const afterStop = await psJson(`@{ n = @(Get-Process mpv -ErrorAction SilentlyContinue).Count } | ConvertTo-Json -Compress`);
   ok('关播后 mpv 进程已退出（零残留）', !!afterStop && afterStop.n === 0, `mpv 进程数=${afterStop && afterStop.n}`);
 
-  /** 二次起播：同一条入口再点一次（这次窗口在最大化态下） */
+  /** 二次起播：走同一条"云盘目录 → 目标视频行"的真实点击路径 */
   await safeEval(`(() => { const e=document.querySelector('[data-nav="quark"]'); if(e)e.click(); return !!e; })()`, true, 15000);
-  await sleep(2200);
-  let click2 = await clickTarget();
+  await sleep(2400);
+  let click2 = await navigateAndLocate();
   if (!click2) {
     await safeEval(`(() => { const e=document.querySelector('[data-nav="discover"]'); if(e)e.click(); return !!e; })()`, true, 15000);
     await sleep(2000);

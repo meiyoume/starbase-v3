@@ -481,8 +481,12 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           <aside
             data-role="right-panel"
             data-panel="episodes"
-            className="app-chrome flex w-[260px] shrink-0 flex-col"
-            style={{ borderLeft: '1px solid var(--line)', background: 'var(--surface)' }}
+            className="app-chrome cinema-drawer flex w-[260px] shrink-0 flex-col"
+            /**
+             * **强制影院暗色**（v3.7.2）：吃 `--surface` 会在白天模式下变纯白，
+             * 跟左边的黑舞台拼成两个软件。`.cinema-drawer` 把底色/文字/悬停
+             * 全部钉死在 #14171e 那套口径，与全屏 HUD 菜单同一块玻璃。
+             */
           >
             <div className="flex items-center justify-between px-3 pb-1.5 pt-3">
               <div className="text-[12px] font-semibold">
@@ -529,16 +533,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           <aside
             data-role="right-panel"
             data-panel="enhance"
-            className="app-chrome flex shrink-0 flex-col"
+            className="app-chrome cinema-drawer flex shrink-0 flex-col"
             /**
              * 宽度取 `--rail-w`（340）= `CHROME_DIP.railW`：主进程裁 mpv 宽度用的
              * 就是这个常量，两边同宽才能做到 **mpv.right === 面板.left**（0 遮挡 0 缝）。
+             * 配色由 `.cinema-drawer` 钉死成影院暗色（v3.7.2）。
              */
-            style={{
-              width: 'var(--rail-w)',
-              borderLeft: '1px solid var(--line)',
-              background: 'var(--surface)',
-            }}
+            style={{ width: 'var(--rail-w)' }}
           >
             <div className="min-h-0 flex-1 overflow-auto">
               <EnhancePanel onToast={props.onToast} onClose={() => props.onSetRightPanel('none')} />

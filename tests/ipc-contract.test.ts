@@ -131,9 +131,15 @@ describe('IPC 契约', () => {
 
   it('HUD 在窗口态只渲染菜单，不渲染顶部/底部常驻栏', () => {
     const src = readFileSync(join(ROOT, 'src', 'renderer', 'hud', 'Hud.tsx'), 'utf8');
-    // isFullscreen 门禁必须包住 hud-top 与 hud-bottom
-    expect(src).toMatch(/\{isFullscreen \? \(\s*<div className="hud-top"/);
-    expect(src).toMatch(/\{isFullscreen \? \(\s*<div className="hud-bottom"/);
+    /**
+     * `isFullscreen` 门禁必须包住 hud-top 与 hud-bottom。
+     *
+     * v3.7.2 起这两个容器多了 `data-menu-keep` / `onClick` / `onDoubleClick`
+     * （拦冒泡，防点按钮顺带暂停），`className` 后面不再紧跟 `>` ——
+     * 匹配放宽到"门禁之后 300 字内出现该 className"。
+     */
+    expect(src).toMatch(/\{isFullscreen \? \(\s*<div[\s\S]{0,300}?className="hud-top"/);
+    expect(src).toMatch(/\{isFullscreen \? \(\s*<div[\s\S]{0,300}?className="hud-bottom"/);
     /**
      * 菜单本身不受 fullscreen 门禁（窗口态也要能弹）。
      * v3.6.0 起多了 `ref` / `data-role` / `data-menu-keep` / `style={menuStyle}`

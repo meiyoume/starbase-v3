@@ -173,3 +173,42 @@ body {
   line-height: 20px;
   color: #c8d3e2;
 }
+
+/* ============================================================
+   底栏图标键 + 增强小蓝点（v3.7.2）
+   ============================================================
+   与窗口态 .pbtn 同尺寸/同手感的 SVG 图标键。旧版全屏底栏用的是
+   文字符号与 emoji 喇叭 —— 字号、粗细、基线与窗口态完全对不上，
+   用户一眼就能看出是"两套底栏"。
+   ============================================================ */
+.hud-btn--icon {
+  min-width: 34px;
+  height: 32px;
+  padding: 0 6px;
+  gap: 2px;
+  flex-direction: row;
+  position: relative;
+}
+.hud-btn--icon > svg { flex: none; }
+.hud-btn--icon > span {
+  line-height: 1;
+  color: inherit;
+  opacity: .82;
+}
+.hud-btn--icon[data-muted="true"] { color: #ff8b8b; }
+
+/* 增强按钮上的小蓝点（与窗口态 .pbtn-dot 同色同尺寸） */
+.hud-btn-dot {
+  position: absolute;
+  top: 6px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #5b9cff;
+  box-shadow: 0 0 6px rgba(91, 156, 255, .85);
+  pointer-events: none;
+}
+
+/* 增强按钮本身要能定位小蓝点 */
+.hud-btn[data-role='hud-enhance-btn'] { position: relative; }

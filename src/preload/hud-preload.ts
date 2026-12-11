@@ -12,7 +12,7 @@ import type { PlaybackState, Result, Volume } from '../shared/types';
 const ALLOWED = new Set<string>([
   'hud:state', 'ui:fullscreenState', 'ui:closeMenus', 'ui:openHudMenu', 'hud:menuChanged',
   'stage:setFullscreen', 'stage:toggleFullscreen', 'stage:click', 'stage:doubleClick', 'stage:escape',
-  'mpv:setPaused', 'mpv:togglePause', 'mpv:seek',
+  'mpv:setPaused', 'mpv:togglePause', 'mpv:seek', 'mpv:seekBy',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
   'quark:setQuality',
   /* ---- 直播（全屏时控制条要能切台/调音量/切画质/登录）---- */
@@ -33,11 +33,15 @@ const bridge = {
   setPaused: async (p: boolean) => { await call<void>('mpv:setPaused', p); },
   togglePause: () => call<boolean>('mpv:togglePause'),
   seek: async (s: number) => { await call<void>('mpv:seek', s); },
-  seekBy: async (d: number) => {
-    const snap = await call<HudSnapshot>('hud:state');
-    const target = Math.max(0, snap.state.positionSec + d);
-    await call<void>('mpv:seek', target);
-  },
+  /**
+   * **相对跳转走原生 `mpv:seekBy`**（v3.7.2）。
+   *
+   * 旧实现先 `hud:state` 拿 `positionSec` 再算 `pos + d` 发绝对 seek ——
+   * 两次 IPC 之间视频还在跑，落点必然滞后（快进 10 秒实际只走了 9 秒多），
+   * 而且多一次跨进程往返。`mpv seek <delta> relative` 由 mpv 自己算，
+   * 与窗口态 `PlayerStage` 的 `mpv:seekBy` 完全同一条链路。
+   */
+  seekBy: async (d: number) => { await call<void>('mpv:seekBy', d); },
   setVolume: (v: Volume) => call<Volume>('mpv:setVolume', v),
   setMuted: (m: boolean) => call<boolean>('mpv:setMuted', m),
   setSpeed: (r: number) => call<number>('mpv:setSpeed', r),
