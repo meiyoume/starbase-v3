@@ -82,6 +82,13 @@ export function App(): JSX.Element {
    * 首帧由 `main.tsx` 从 localStorage 读回来，避免闪一帧另一套配色。
    */
   const [theme, setTheme] = useState<ThemeMode>('light');
+  /**
+   * **有新版本待处理**（v3.5.0）：驱动侧栏「设置」旁的小圆点。
+   *
+   * 订阅 `evt:updateState` 全量快照：只有 `available` / `downloaded` 两个
+   * 相位才置真 —— 检查中、已是最新、网络异常都保持静默（不打扰）。
+   */
+  const [updateReady, setUpdateReady] = useState(false);
   /** 点播（夸克/本地视频）是否在播 —— **不再用它当路由门禁** */
   const [playing, setPlaying] = useState(false);
   /**
@@ -270,7 +277,20 @@ export function App(): JSX.Element {
      * 才会推这条事件。走到同一条 `backToQuark` 闭环：停播 + 清缓存 + 切回列表。
      */
     const offClose = b.on('evt:closePlayback', () => { closePlaybackRef.current(); });
-    return () => { offState(); offFs(); offErr(); offClose(); };
+    /**
+     * **更新状态 → 侧栏红点**（v3.5.0）。
+     * 只有"真的准备好让用户动手"的两个相位才点亮：
+     * `available`（有新版本待下载）/ `downloaded`（已下好待安装）。
+     * 检查中、已是最新、网络异常一律不亮 —— 不打扰是硬要求。
+     */
+    const offUpd = b.on('evt:updateState', (s) => {
+      setUpdateReady(s.phase === 'available' || s.phase === 'downloaded');
+    });
+    /** 挂载时补拉一次，避免错过启动静默检查推来的那一条 */
+    void b.invoke('updater:state')
+      .then((s) => setUpdateReady(s.phase === 'available' || s.phase === 'downloaded'))
+      .catch(() => { /* 更新服务未就绪 */ });
+    return () => { offState(); offFs(); offErr(); offClose(); offUpd(); };
   }, [pushToast]);
 
   /* ---------------- 视频区上报 ----------------
@@ -704,20 +724,52 @@ export function App(): JSX.Element {
   const runCommand = useCallback(async (text: string) => {
     const raw = text.trim();
     if (!raw) return;
-    /** ① 链接 → 直接开播（原有行为，一行都不改） */
+    /** ① 链接 → 直接开播 */
     if (/pan\.quark\.cn\/s\//.test(raw) || /^https?:\/\//i.test(raw)) {
       try {
+        /**
+         * ⚠ **必须先同步挂载 PlayerStage**（v3.5.0 修）。
+         *
+         * 旧写法只 `setNav('quark')`：`playing` 仍是 false，`PlayerStage`
+         * 根本没渲染 → `stageRef` 为 null → 渲染层从不上报舞台矩形 →
+         * 主进程只能拿 `safeMpvDip()` 的兜底盒子摆 mpv。
+         * 而 mpv 那一下已经按自己的默认几何建了窗 —— 于是"在没舞台的时候起播"，
+         * 表现为跳出一个不贴合界面的独立大窗。
+         *
+         * 与 `startPanPlayback` 完全同一套顺序：先挂舞台、再起播，
+         * 中间不留任何 await 的空档。
+         */
+        setPlayOrigin('discover');
         setNav('quark');
+        setPlaying(true);
+        setParsing(true);
+        setTitle('');
+        setEpisodes([]);
+        setEpIndex(0);
+        setLiveMeta(null);
         clearToasts();
+        /** 舞台一挂上就开始上报矩形（120/260/700ms 连续三次，与播放页同节奏） */
+        setTimeout(() => { void reportVideoRect(); }, 120);
+        setTimeout(() => { void reportVideoRect(); }, 260);
+        setTimeout(() => { void reportVideoRect(); }, 700);
         const r = await bridge().invoke('quark:playShare', { rawText: raw });
-        if (!r.ok) { pushToast(r.error.message, 'error'); return; }
+        if (!r.ok) {
+          /** 起播失败要把舞台收掉，否则留一块空舞台 + 解析中遮罩 */
+          setPlaying(false);
+          setParsing(false);
+          pushToast(r.error.message, 'error');
+          return;
+        }
         setGlobalPaste('');
+        setParsing(false);
         onQuarkPlayed({
           title: r.data.title, episodes: r.data.episodes,
           index: r.data.index, total: r.data.total,
         });
         pushToast(r.data.total > 1 ? `共 ${r.data.total} 集，从第 ${r.data.index + 1} 集开始` : '开始播放');
       } catch (e) {
+        setPlaying(false);
+        setParsing(false);
         pushError(e);
       }
       return;
@@ -728,7 +780,7 @@ export function App(): JSX.Element {
     setDiscoverSearchSeed(raw);
     setNav('discover');
     pushToast(`正在豆瓣搜索「${raw}」`);
-  }, [clearToasts, onQuarkPlayed, pushToast, pushError]);
+  }, [clearToasts, onQuarkPlayed, pushToast, pushError, reportVideoRect]);
 
   /** 让剪贴板 effect 调到最新的 `runCommand` */
   runCommandRef.current = (t: string) => { void runCommand(t); };
@@ -1120,6 +1172,7 @@ export function App(): JSX.Element {
          * 240 常规 / 76 折叠两种态下视频区左边界永远贴合侧栏右边缘。
          */
         onWidthChange={(w) => { void bridge().invoke('stage:setSidebarWidth', w).catch(() => { /* 主进程没就绪 */ }); }}
+        updateReady={updateReady}
       />
 
       <main className="flex min-w-0 flex-1 flex-col" style={{ background: 'var(--bg)' }}>

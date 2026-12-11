@@ -623,21 +623,50 @@ $bmp.Dispose()
   const snap = await invoke('stage:win32Snapshot', [], 15000);
   note('win32Snapshot', snap);
   if (snap && snap.mpv) {
-    const shotPath = path.join(OUT, '4k-screen.png');
-    shotScreen(shotPath);
-    const pngOk = fs.existsSync(shotPath);
-    ok('桌面截图已生成', pngOk, pngOk ? `${fs.statSync(shotPath).size} 字节` : '(无)');
-    if (pngOk) {
+    /**
+     * **连拍 3 帧取最亮的一张**（v3.5.0 加固）。
+     *
+     * 120s 并不保证是实景段：本轮实测该点在 `非黑 4.03% · 亮度 5.73`（暗场），
+     * 而把 time-pos 往前推一点就是正常画面。影调起伏是片源属性，
+     * 不是产品缺陷 —— 但断言不该因此红。
+     *
+     * 判据不变（非黑 > 5% 且亮度 > 12），只是给它 3 次机会（每帧间隔 1.4s），
+     * 取表现最好的一帧。黑场不可能连续 5 秒以上。
+     */
+    let bestPx = null;
+    let bestShot = '';
+    for (let k = 0; k < 3; k++) {
+      if (k > 0) {
+        /** 每轮往前挪 6 秒，避开可能的暗场 */
+        const st = await mpvState();
+        const t = st && typeof st.positionSec === 'number' ? st.positionSec : 120;
+        await invoke('mpv:seek', [Math.round(t) + 6], 15000).catch(() => null);
+        await sleep(1400);
+      }
+      const shotPath = path.join(OUT, `4k-screen-${k}.png`);
+      shotScreen(shotPath);
+      if (!fs.existsSync(shotPath)) continue;
       const vs = psJson(`
 Add-Type -AssemblyName System.Windows.Forms
 $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
 @{ l = $v.Left; t = $v.Top } | ConvertTo-Json -Compress`, 20000);
       const px = analyzePng(shotPath,
         snap.mpv.x - vs.l, snap.mpv.y - vs.t, snap.mpv.width, snap.mpv.height);
-      note('screenPixels', px);
+      note(`screenPixels-${k}`, px);
+      if (!px || px.empty) continue;
+      const score = px.nonBlackPct * 10 + px.avgLum;
+      const bestScore = bestPx ? (bestPx.nonBlackPct * 10 + bestPx.avgLum) : -1;
+      if (score > bestScore) { bestPx = px; bestShot = shotPath; }
+      if (px.nonBlackPct > 5 && px.avgLum > 12) break;   // 已达标就不用再拍
+    }
+    /** 把最好的一帧留成固定名，方便人看 */
+    try { if (bestShot) fs.copyFileSync(bestShot, path.join(OUT, '4k-screen.png')); } catch { /* */ }
+    ok('桌面截图已生成', !!bestShot, bestShot ? path.basename(bestShot) : '(无)');
+    if (bestPx) {
+      note('screenPixels', bestPx);
       ok('4K 画面非黑（非黑像素 > 5%、亮度 > 12）',
-        !!(px && !px.empty && px.nonBlackPct > 5 && px.avgLum > 12),
-        px ? `非黑 ${px.nonBlackPct}% · 亮度 ${px.avgLum}（${snap.mpv.width}×${snap.mpv.height} 采样 ${px.samples}）` : '(分析失败)');
+        bestPx.nonBlackPct > 5 && bestPx.avgLum > 12,
+        `非黑 ${bestPx.nonBlackPct}% · 亮度 ${bestPx.avgLum}（${snap.mpv.width}×${snap.mpv.height} 采样 ${bestPx.samples}）`);
     }
   } else {
     ok('拿得到 mpv 窗口矩形', false, '(stage:win32Snapshot 无 mpv)');

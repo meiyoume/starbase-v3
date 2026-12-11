@@ -62,6 +62,81 @@ const note = (k, v) => { data[k] = v; console.log(`  [DATA] ${k} = ${typeof v ==
 const kill = (n) => { try { execFileSync('taskkill', ['/F', '/IM', n], { stdio: 'ignore', windowsHide: true }); } catch { /* */ } };
 
 /* ============================================================
+   PowerShell 侧 Win32（查 mpv 的属主链 / topmost / 样式）
+   ============================================================ */
+
+/** DPI 缩放（判定"顶栏 + 44px"时要把 DIP 换成物理像素） */
+let SCALE_HINT = 1;
+
+const W5_HEAD = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class W5 {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct R { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int idx);
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  /**
+   * Per-Monitor V2 = -4。必须在任何窗口查询之前调用，否则 Windows 会对
+   * GetWindowRect 做 DPI 虚拟化：150% 缩放下所有坐标被除以 1.5，
+   * 1680x1044@620,201 会被读成 1120x696@413,134（本轮实测踩到）。
+   */
+  public static void MakeDpiAware() {
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
+  public static IntPtr FindTopByPid(uint pid) {
+    IntPtr h = GetTopWindow(IntPtr.Zero);
+    IntPtr best = IntPtr.Zero; int bestArea = -1;
+    int guard = 0;
+    while (h != IntPtr.Zero && guard++ < 20000) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid && IsWindowVisible(h)) {
+        R r;
+        if (GetWindowRect(h, out r)) {
+          int w = r.Right - r.Left, hh = r.Bottom - r.Top;
+          int area = w * hh;
+          if (w >= 60 && hh >= 60 && area > bestArea) { bestArea = area; best = h; }
+        }
+      }
+      h = GetWindow(h, 2);
+    }
+    return best;
+  }
+}
+'@
+[W5]::MakeDpiAware() | Out-Null
+`;
+
+/** 跑一段 PowerShell 并解析 JSON（失败返回 null） */
+function psJson(body, timeoutMs = 30000) {
+  const script = W5_HEAD + '\n' + body;
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    }).trim();
+    /** 只取最后一行 JSON（PowerShell 可能多打空行/警告） */
+    const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const last = lines[lines.length - 1] || '{}';
+    return JSON.parse(last);
+  } catch (e) {
+    try { console.log('  [PS] ' + (e && e.message ? e.message.split('\n')[0] : String(e))); } catch { /* */ }
+    return null;
+  }
+}
+
+/* ============================================================
    Win32：直接 koffi（与应用同一套，物理像素、DPI-aware）
    ============================================================ */
 let win32 = null;
@@ -321,11 +396,17 @@ async function main() {
    * 直接用主进程算好的那个矩形对面（那是产品的真值来源）。
    * 用它而不是自己反算，避免"验收脚本和产品算法不一致"。
    */
-  const snapAfter = await safeEval('window.star.invoke("stage:win32Snapshot")', true, 12000);
-  const mpvRect = snapAfter && snapAfter.mpv;
+  const snapAfter = await safeEval('window.star.invoke("stage:win32Snapshot")', true, 12000);  const mpvRect = snapAfter && snapAfter.mpv;
   const target = mpvRect || (snapAfter && snapAfter.client) || client0;
   note('目标舞台（主进程真值）', target);
   ok('拿到目标舞台矩形', !!target && target.width > 0, target ? `${target.width}x${target.height}@${target.x},${target.y}` : '(null)');
+
+  /** DPI 缩放：`stage:geometry` 的 scaleFactor（判 44px 标题栏时用） */
+  try {
+    const g = await safeEval('window.star.invoke("stage:geometry")', true, 10000);
+    if (g && g.scaleFactor > 0) SCALE_HINT = g.scaleFactor;
+  } catch { /* 拿不到按 1 */ }
+  note('DPI 缩放', SCALE_HINT);
 
   const tgtW = Number(target.width) || 0;
   const tgtH = Number(target.height) || 0;
@@ -378,6 +459,201 @@ async function main() {
   const grew = maxW - tgtW;
   console.log(`\n  【结论】首帧 ${first.width}x${first.height} @ ${first.t}ms，目标 ${tgtW}x${tgtH}；`
     + `全程峰值 ${maxW}x${maxH}（比目标最多宽 ${grew > 0 ? '+' : ''}${grew}px）。`);
+
+  /* ============================================================
+     ⑤ v3.5.0：最大化态 + 二次连续播放 + 属主链 / topmost
+     ============================================================ */
+  section('⑤ v3.5.0 回归：最大化态起播 + 关播再起播');
+
+  /**
+   * 读一次 mpv 的真实 Win32 状态：几何 / 属主 / topmost / 样式。
+   * 全部走 PowerShell 侧（koffi 在 Node 里枚举不了 mpv 的窗口）。
+   */
+  const mpvWin32 = async (tag) => {
+    const r = psJson(`$p = @(Get-Process mpv -ErrorAction SilentlyContinue)
+if ($p.Count -eq 0) { @{ found = $false } | ConvertTo-Json -Compress } else {
+  $h = [W5]::FindTopByPid([uint32]$p[0].Id)
+  if ($h -eq [IntPtr]::Zero) { @{ found = $false } | ConvertTo-Json -Compress } else {
+    $r = New-Object W5+R
+    [W5]::GetWindowRect($h, [ref]$r) | Out-Null
+    $own = [W5]::GetWindow($h, 4)
+    $ownPid = 0
+    if ($own -ne [IntPtr]::Zero) { $tmp = [uint32]0; [W5]::GetWindowThreadProcessId($own, [ref]$tmp) | Out-Null; $ownPid = [int64]$tmp }
+    $ex = [int64][W5]::GetWindowLongPtr($h, -20)
+    $st = [int64][W5]::GetWindowLongPtr($h, -16)
+    @{
+      found = $true; hwnd = [int64]$h
+      x = $r.Left; y = $r.Top; w = ($r.Right - $r.Left); h = ($r.Bottom - $r.Top)
+      ownerPid = $ownPid
+      topmost = (($ex -band 0x8) -ne 0)
+      thick = (($st -band 0x40000) -ne 0)
+      caption = (($st -band 0xc00000) -ne 0)
+      maxbox = (($st -band 0x10000) -ne 0)
+    } | ConvertTo-Json -Compress
+  }
+}`);
+    note(`mpvWin32(${tag})`, r);
+    return r || null;
+  };
+
+  /** 主窗的 pid + hwnd（属主链要比对） */
+  const mainWin = psJson(`$p = Get-Process electron -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if (!$p) { @{ found = $false } | ConvertTo-Json -Compress } else {
+  $tmp = [uint32]0
+  [W5]::GetWindowThreadProcessId([IntPtr]$p.MainWindowHandle, [ref]$tmp) | Out-Null
+  @{ found = $true; pid = [int64]$tmp; hwnd = [int64]$p.MainWindowHandle } | ConvertTo-Json -Compress
+}`);
+  note('主窗', mainWin);
+
+  /** 判定一组几何：必须落在舞台内（左≥侧栏、上≥顶栏+44、下≤底栏上沿） */
+  const judgeStage = (win, tag, stage) => {
+    if (!win || !win.found) { ok(`${tag}：拿得到 mpv 窗口`, false, '(mpv 进程或窗口不存在)'); return; }
+    const snap = stage || snapAfter || {};
+    const mpvR = snap.mpv || {};
+    const cliR = snap.client || client0;
+    /**
+     * 舞台目标 = 主进程算的 `snap.mpv`（产品真值）。
+     * 这里额外验的是"**真的**贴合"，容差 2px —— 与守卫同口径。
+     */
+    const dx = Math.abs(win.x - (mpvR.x ?? win.x));
+    const dy = Math.abs(win.y - (mpvR.y ?? win.y));
+    const dw = Math.abs(win.w - (mpvR.width ?? win.w));
+    const dh = Math.abs(win.h - (mpvR.height ?? win.h));
+    ok(`${tag}：mpv 几何贴合舞台（误差 ≤ 2px）`,
+      dx <= 2 && dy <= 2 && dw <= 2 && dh <= 2,
+      `mpv=${win.x},${win.y} ${win.w}x${win.h} vs 舞台=${mpvR.x},${mpvR.y} ${mpvR.width}x${mpvR.height}`
+      + `（差 ${dx}/${dy}/${dw}/${dh}px）`);
+
+    /** 左边界 ≥ 侧栏；顶边界 ≥ 顶栏 + 44px 标题栏（用客户区坐标算） */
+    ok(`${tag}：不压左侧栏（mpv.x ≥ 客户区 x）`,
+      win.x >= cliR.x - 2, `mpv.x=${win.x} ≥ ${cliR.x}`);
+    ok(`${tag}：不压顶栏 + 44px 播放标题栏`,
+      win.y >= cliR.y + Math.round((64 + 44) * (SCALE_HINT || 1)) - 4,
+      `mpv.y=${win.y} ≥ 客户区 y + 108DIP`);
+    ok(`${tag}：不压底部控制栏`,
+      win.y + win.h <= cliR.y + cliR.height + 2,
+      `mpv.bottom=${win.y + win.h} ≤ ${cliR.y + cliR.height + 2}`);
+
+    ok(`${tag}：属主链 = 主窗（切去别的软件时会一起沉下去）`,
+      !!mainWin && win.ownerPid === mainWin.pid,
+      `ownerPid=${win.ownerPid} vs 主窗 pid=${mainWin && mainWin.pid}`);
+    ok(`${tag}：不是置顶窗（绝不压在别的软件上）`, win.topmost === false,
+      `WS_EX_TOPMOST=${win.topmost}`);
+    ok(`${tag}：已剥可撑大边框 / 标题 / 最大化按钮`,
+      win.thick === false && win.caption === false && win.maxbox === false,
+      `THICKFRAME=${win.thick} CAPTION=${win.caption} MAXBOX=${win.maxbox}`);
+  };
+
+  /** 第一次播放的窗口状态 */
+  const win1 = await mpvWin32('第一次播放');
+  judgeStage(win1, '第一次播放');
+
+  /* ---- 关播 → 第二次起播 ---- */
+  await invoke('mpv:stop', []);
+  await sleep(2600);
+  const afterStop = await psJson(`@{ n = @(Get-Process mpv -ErrorAction SilentlyContinue).Count } | ConvertTo-Json -Compress`);
+  ok('关播后 mpv 进程已退出（零残留）', !!afterStop && afterStop.n === 0, `mpv 进程数=${afterStop && afterStop.n}`);
+
+  /** 二次起播：同一条入口再点一次（这次窗口在最大化态下） */
+  await safeEval(`(() => { const e=document.querySelector('[data-nav="quark"]'); if(e)e.click(); return !!e; })()`, true, 15000);
+  await sleep(2200);
+  let click2 = await clickTarget();
+  if (!click2) {
+    await safeEval(`(() => { const e=document.querySelector('[data-nav="discover"]'); if(e)e.click(); return !!e; })()`, true, 15000);
+    await sleep(2000);
+    click2 = await safeEval(`(() => {
+      const v = document.querySelector('[data-role="resume-card"]');
+      if (!v) return null;
+      const b = v.getBoundingClientRect();
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), txt: (v.textContent || '').slice(0, 40) };
+    })()`, true, 12000);
+  }
+  ok('第二次起播：找到入口', !!click2, click2 ? `${click2.txt} @ ${click2.x},${click2.y}` : '(没有入口)');
+  /** 判定用的"当前舞台真值"，随第二次起播更新 */
+  let stageNow = snapAfter;
+
+  if (click2) {
+    /**
+     * **把主窗切到最大化再起播** —— 这是用户实测"变成全屏大窗"的场景。
+     *
+     * 用 CDP 的 `Emulation.setDeviceMetricsOverride` 不行（那只改视口不改窗口），
+     * 这里直接调产品自己的窗口控制：`stage:win32Snapshot` 之后用
+     * Electron 主进程的 `maximize()`（通过 `ui:` 通道没有暴露，退而求其次
+     * 用 CDP `Browser.setWindowBounds`，Chromium 110+ 支持）。
+     */
+    let maximized = false;
+    try {
+      const wf = await cli.send('Browser.getWindowForTarget');
+      if (wf && wf.windowId) {
+        await cli.send('Browser.setWindowBounds', { windowId: wf.windowId, bounds: { windowState: 'maximized' } });
+        maximized = true;
+      }
+    } catch { /* 不支持就按普通窗口态跑，下面的断言仍有效 */ }
+    note('主窗是否已最大化', maximized);
+    await sleep(1500);
+
+    const maxSnap = await safeEval('window.star.invoke("stage:win32Snapshot")', true, 12000);
+    note('最大化后主窗客户区', maxSnap && maxSnap.client);
+
+    await cli.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: click2.x, y: click2.y, button: 'none' });
+    await sleep(60);
+    await cli.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: click2.x, y: click2.y, button: 'left', clickCount: 1 });
+    await cli.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: click2.x, y: click2.y, button: 'left', clickCount: 1 });
+
+    /** 等首帧稳定（最大化后 4K 片首帧更久，给 15 秒） */
+    let stable2 = null;
+    let last2 = -1;
+    for (let i = 0; i < 60; i++) {
+      await sleep(250);
+      const st = await safeEval('window.star.invoke("mpv:state")', true, 8000);
+      if (st && st.width > 0 && st.height > 0 && st.positionSec > last2 + 0.05) {
+        if (last2 > 0) { stable2 = true; break; }
+      }
+      if (st) last2 = st.positionSec;
+    }
+    ok('第二次起播（最大化态）首帧稳定', !!stable2, stable2 ? '画面在推进' : 'time-pos 没有推进');
+
+    /** 给认领守卫留出收敛时间（每 100ms 复查，正常 1~2 秒内四项全齐） */
+    await sleep(2400);
+    const snapMax = await safeEval('window.star.invoke("stage:win32Snapshot")', true, 12000);
+    note('第二次播放的舞台真值', snapMax && snapMax.mpv);
+    if (snapMax && snapMax.mpv) stageNow = snapMax;
+    const win2 = await mpvWin32('最大化态第二次播放');
+    judgeStage(win2, '最大化态第二次播放', stageNow);
+  }
+
+  /**
+   * **外部窗口防覆盖**：把主窗拉回前台，再看 mpv 会不会自己抢回来。
+   *
+   * 判据不能是"mpv 现在是不是前台"—— 起播后焦点本来就在 mpv 上，
+   * 那是正常交互（用户刚点了播放）。真正要证的是：
+   * **把焦点交给主窗之后，mpv 不会把焦点抢回去**（它没有独立置顶/抢焦点）。
+   */
+  const fgTest = await psJson(`$mpv = @(Get-Process mpv -ErrorAction SilentlyContinue)
+$main = Get-Process electron -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($mpv.Count -eq 0 -or !$main) { @{ skip = $true } | ConvertTo-Json -Compress } else {
+  $h = [W5]::FindTopByPid([uint32]$mpv[0].Id)
+  $mh = [IntPtr]$main.MainWindowHandle
+  $before = ([W5]::GetForegroundWindow() -eq $h)
+  [W5]::SetForegroundWindow($mh) | Out-Null
+  Start-Sleep -Milliseconds 700
+  $fg = [W5]::GetForegroundWindow()
+  $mpvStole = ($fg -eq $h)
+  $mainHolds = ($fg -eq $mh)
+  $ex = [int64][W5]::GetWindowLongPtr($h, -20)
+  @{ skip = $false; mpvWasFg = $before; mpvStoleFocus = $mpvStole; mainHoldsFocus = $mainHolds
+     topmost = (($ex -band 0x8) -ne 0) } | ConvertTo-Json -Compress
+}`);
+  note('前台切换探测', fgTest);
+  if (fgTest && !fgTest.skip) {
+    ok('把焦点交给主窗后 mpv 不抢回来（不是抢焦点窗）',
+      fgTest.mpvStoleFocus === false,
+      `mpvStoleFocus=${fgTest.mpvStoleFocus}（切换前 mpvWasFg=${fgTest.mpvWasFg}）`);
+    ok('主窗能正常拿到焦点（焦点链没被 mpv 卡住）',
+      fgTest.mainHoldsFocus === true,
+      `mainHoldsFocus=${fgTest.mainHoldsFocus}`);
+    ok('mpv 始终不是置顶窗', fgTest.topmost === false, `WS_EX_TOPMOST=${fgTest.topmost}`);
+  }
 
   done();
   return finish();

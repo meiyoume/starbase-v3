@@ -25,6 +25,8 @@ import { historyId } from './library/store';
 import { nativeStatus } from './win32/native-window';
 import { rlog, runtimeLogPath } from './log/runtime-log';
 import type { FxStore } from './stage/fx-store';
+import type { UpdateService } from './updater/service';
+import { INITIAL_UPDATE_STATE } from './updater/service';
 import { fxToProps, describeFps, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 
@@ -47,6 +49,8 @@ export interface IpcContext {
   readonly progress?: ProgressTracker;
   /** 画面增强配置（v3.3.0）：持久化 + 热应用到 mpv */
   readonly fx?: FxStore;
+  /** 应用内更新（v3.5.0）。未注入时更新通道返回白话错误 */
+  readonly updater?: UpdateService;
   readonly mpvExePath: string;
   readonly version: string;
   readonly log: (msg: string) => void;
@@ -168,6 +172,33 @@ export function registerIpc(ctx: IpcContext): void {
       return fail(appError('NATIVE', '打开浏览器失败：' + (e instanceof Error ? e.message : String(e))));
     }
   });
+  /* ---------------- 应用内更新（v3.5.0）---------------- */
+  /**
+   * 更新服务由 `main.ts` 注入。未注入时（单测 / 精简启动）返回白话错误，
+   * 不抛异常穿过 IPC。
+   */
+  const updater = ctx.updater;
+  handle('updater:state', () => (updater
+    ? updater.getState()
+    : { ...INITIAL_UPDATE_STATE, currentVersion: version }));
+  handle('updater:check', async (silent: boolean) => {
+    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
+    return updater.check({ silent: !!silent });
+  });
+  handle('updater:download', async () => {
+    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
+    return updater.download();
+  });
+  handle('updater:cancel', () => {
+    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
+    updater.cancel();
+    return ok(updater.getState());
+  });
+  handle('updater:install', async () => {
+    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
+    return updater.install();
+  });
+
   /* ---------------- stage ---------------- */
   handle('stage:geometry', () => stage.getGeometry());
 
@@ -350,8 +381,21 @@ export function registerIpc(ctx: IpcContext): void {
      * **必须同时让协调器忘掉窗口句柄**：进程都没了，它缓存的那个 HWND 是死的。
      * 不清掉的话，下次起播时 `applyLayerOrder()` 会以为窗口还在，
      * 新窗口既不被摆位也不配样式（真机表现：关了再续播，画面跑偏）。
+     *
+     * v3.5.0 起它还会**清空 `pendingInitialGeometry` 并停掉窗口认领守卫** ——
+     * 用户可能在这期间移动/最大化了主窗，第二次起播必须按新舞台重算坐标。
      */
     try { stage.forgetMpvWindow(); } catch { /* */ }
+    /**
+     * **把活跃引擎也置空**（v3.5.0）。
+     *
+     * `dispose()` 退掉的是 mpv 进程，但协调器里 `active` 仍指着那个
+     * 已经不存在的引擎。残留的后果是 `applyLayerOrder()` 继续按
+     * "mpv 还活着"走分支，去 `findWindowByPid` 找一个永不出现的窗口，
+     * 并且对之后任何一次「重排」都做无效工作。
+     * 显式 `setEngine(null)` 把 active / hwnd / styledHwnd / 守卫一次性收干净。
+     */
+    try { await stage.setEngine(null); } catch { /* 收尾失败不影响关播 */ }
     if (quark) await quark.stopPlayback();
     try { stage.hideHudForIdle('mpv:stop 收尾'); } catch { /* */ }
   });

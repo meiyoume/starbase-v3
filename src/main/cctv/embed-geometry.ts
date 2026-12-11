@@ -37,6 +37,17 @@ export const CHROME_DIP = {
   bottomBarH: 56,
 } as const;
 
+/**
+ * **播放页标题栏高度（DIP）** —— v3.5.0。
+ *
+ * 顶栏 64px 之下还有一条「← 返回 / 片名 / × 关闭」的 44px 栏。
+ * mpv 的兜底摆位（渲染层还没量到舞台时）必须再让开这一条，
+ * 否则窗口正好压在返回/关闭上 —— 用户点不到出口。
+ *
+ * 与 `styles.css` 的 `.pl-topbar { height: 44px }` 一致，单测会比对。
+ */
+export const PLAYER_TITLEBAR_DIP = 44;
+
 /** 侧栏折叠断点（与 styles.css 的 `@media (max-width: 980px)` 一致） */
 export const SIDEBAR_COLLAPSE_BREAKPOINT = 980;
 

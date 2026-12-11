@@ -17,6 +17,12 @@ export interface SidebarProps {
   readonly onPanManage?: () => void;
   /** 渲染层量到的侧栏真实宽度（DIP）变化时回调（主进程几何护栏靠它） */
   readonly onWidthChange?: (dip: number) => void;
+  /**
+   * **有新版本待处理**（v3.5.0）。
+   * 为 true 时「设置」旁显示一个小圆点 —— 只在有新版本（待下载或待安装）时出现，
+   * 已是最新 / 网络异常时完全静默。
+   */
+  readonly updateReady?: boolean;
 }
 
 /* ============================================================
@@ -241,11 +247,15 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           className="side-item"
           data-nav="settings"
           data-active={props.nav === 'settings'}
-          title="设置"
+          title={props.updateReady ? '设置 · 有新版本可安装' : '设置'}
           onClick={() => props.onNav('settings')}
         >
           <Ic d={ICON.settings} />
           <span className="lbl">设置</span>
+          {/* 有新版本待下载/待安装时的小圆点（v3.5.0） */}
+          {props.updateReady ? (
+            <span className="side-dot" data-role="update-dot" aria-label="有新版本" />
+          ) : null}
         </button>
         <button
           type="button"

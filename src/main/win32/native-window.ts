@@ -55,6 +55,14 @@ export const SWP_FRAMECHANGED = 0x0020;
 export const SWP_NOMOVE = 0x0002;
 export const SWP_NOSIZE = 0x0001;
 
+/**
+ * `GetWindow(h, GW_HWNDNEXT)` 用的方向常量（v3.5.0 链式遍历）。
+ *
+ * `GW_HWNDNEXT = 2` 取 Z 序里**下一个更低**的兄弟窗；
+ * `GetTopWindow(NULL)` 拿到 Z 序最顶的顶层窗，两者配合就是"零回调 EnumWindows"。
+ */
+export const GW_HWNDNEXT = 2;
+
 /** 放置窗口时的 z-order 锚点：只是"插在某窗口之后"，**不是置顶** */
 export const HWND_TOP: bigint = 0n;
 export const HWND_BOTTOM: bigint = 1n;
@@ -131,6 +139,9 @@ interface NativeBindings {
      * 正确姿势：`koffi.proto` 声明原型 → `koffi.register(fn, proto)` → 传给这个函数。
      */
     EnumWindows: (cbPtr: unknown, lparam: bigint) => boolean;
+    /** 链式遍历用（v3.5.0 起 findWindowsByPid 走这条路，不再依赖回调） */
+    GetTopWindow: (hwnd: bigint) => bigint;
+    GetWindow: (hwnd: bigint, cmd: number) => bigint;
     /** 标量出参用**单元素数组**承载（koffi 规则：struct 用对象、标量用数组） */
     GetWindowThreadProcessId: (hwnd: bigint, out: number[]) => number;
     IsWindowVisible: (hwnd: bigint) => boolean;
@@ -242,6 +253,8 @@ export function initNative(): boolean {
 
     const fns: NativeBindings['fns'] = {
       EnumWindows: user32.func('EnumWindows', 'bool', [koffi.pointer(EnumProc), 'intptr']) as unknown as NativeBindings['fns']['EnumWindows'],
+      GetTopWindow: user32.func('GetTopWindow', 'void*', ['void*']) as unknown as NativeBindings['fns']['GetTopWindow'],
+      GetWindow: user32.func('GetWindow', 'void*', ['void*', 'uint32']) as unknown as NativeBindings['fns']['GetWindow'],
       GetWindowThreadProcessId: user32.func('GetWindowThreadProcessId', 'uint32', ['void*', '_Out_ uint32*']) as unknown as NativeBindings['fns']['GetWindowThreadProcessId'],
       IsWindowVisible: user32.func('IsWindowVisible', 'bool', ['void*']) as unknown as NativeBindings['fns']['IsWindowVisible'],
       IsWindow: user32.func('IsWindow', 'bool', ['void*']) as unknown as NativeBindings['fns']['IsWindow'],
@@ -325,41 +338,35 @@ export function findWindowsByPid(pid: number, opts: { visibleOnly?: boolean } = 
   const visibleOnly = opts.visibleOnly !== false;
   const n = need();
   const out: bigint[] = [];
-  let hwnds: bigint[] = [];
 
-  // koffi.register 的回调：返回值会被当 BOOL 用
-  const cb = (hwnd: unknown): boolean => {
+  /**
+   * **零回调的链式遍历**（v3.5.0）。
+   *
+   * 这版 koffi 的 `EnumWindows` + `koffi.register` 回调**随时可能静默失效**：
+   * 回调本身不抛错，只是永远不被调用，于是枚举结果为空、mpv 窗口永远找不到，
+   * 而且在日志里留不下任何痕迹 —— `tools/verify-no-flash.cjs` 里已经实锤过。
+   *
+   * 换成 `GetTopWindow(0)` 拿到 Z 序最顶的顶层窗，再一路 `GetWindow(h, GW_HWNDNEXT)`
+   * 往下走：纯标量入参/返回值，没有函数指针，没有回调生命周期，
+   * 也就没有"注册成功但从不回调"这种状态。
+   */
+  let h: bigint = 0n;
+  try { h = asHwnd(n.fns.GetTopWindow(0n)); } catch { return out; }
+  /** 防御：窗口数异常时别把主线程卡死（正常桌面 < 2000 个顶层窗） */
+  for (let guard = 0; h !== 0n && guard < 20000; guard++) {
     try {
-      // koffi 给 void* 是 null 或外部指针对象；能 stringify 出数值就用
-      const h = toBigInt(hwnd);
-      if (h !== 0n) hwnds.push(h);
-    } catch { /* 单个窗口出错不影响枚举 */ }
-    return true;
-  };
-
-  let ptr: unknown = null;
-  try {
-    ptr = n.koffi.register(cb, n.koffi.pointer(n.enumProcProto));
-    const ok = n.fns.EnumWindows(ptr, 0n);
-    if (!ok) {
-      // EnumWindows 返回 false 通常是回调中途出错；已收集到的仍然可用
+      if (!visibleOnly || n.fns.IsWindowVisible(h)) {
+        // **标量出参必须传数组**（实测：传 {value:0} 抛
+        // `Unexpected Object value, expected uint32_t *`，
+        // 导致 findWindowsByPid 永远返回空 → mpv 窗口永远找不到）
+        const holder: number[] = [0];
+        n.fns.GetWindowThreadProcessId(h, holder);
+        if (holder[0] === pid) out.push(h);
+      }
+      h = asHwnd(n.fns.GetWindow(h, GW_HWNDNEXT));
+    } catch {
+      break;
     }
-  } catch (e) {
-    initError = `EnumWindows 失败：${e instanceof Error ? e.message : String(e)}`;
-  } finally {
-    if (ptr) { try { n.koffi.unregister(ptr); } catch { /* */ } }
-  }
-
-  for (const h of hwnds) {
-    try {
-      if (visibleOnly && !n.fns.IsWindowVisible(h)) continue;
-      // **标量出参必须传数组**（实测：传 {value:0} 抛
-      // `Unexpected Object value, expected uint32_t *`，
-      // 导致 findWindowsByPid 永远返回空 → mpv 窗口永远找不到）
-      const holder: number[] = [0];
-      n.fns.GetWindowThreadProcessId(h, holder);
-      if (holder[0] === pid) out.push(h);
-    } catch { /* */ }
   }
   return out;
 }
@@ -399,6 +406,16 @@ export function isWindowVisible(hwnd: bigint): boolean {
 
 export function getExStyle(hwnd: bigint): number {
   try { return Number(need().fns.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)); } catch { return 0; }
+}
+
+/**
+ * 普通样式位（`GWL_STYLE`，v3.5.0）。
+ *
+ * 认领守卫用它复核 `WS_THICKFRAME / WS_CAPTION / WS_MAXIMIZEBOX` 是否真的清干净了 ——
+ * 只看"我调过 stripResizableFrame"不够，mpv 可能在同一帧里把样式又改回去。
+ */
+export function getStyle(hwnd: bigint): number {
+  try { return Number(need().fns.GetWindowLongPtrW(hwnd, GWL_STYLE)); } catch { return 0; }
 }
 
 export function getOwner(hwnd: bigint): bigint {

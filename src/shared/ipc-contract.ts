@@ -23,6 +23,7 @@ import type {
   TrackType,
   Volume,
   FxSettings,
+  UpdateState,
 } from './types';
 import type {
   DiscoverCategory, DiscoverItem, DiscoverListPage, DiscoverSort, DiscoverSubjectDetail,
@@ -47,6 +48,23 @@ export interface IpcMap {
    * `file://` / `javascript:` / 自定义协议 —— 那是本地文件读取与命令执行的口子。
    */
   'app:openExternal': { args: [string]; ret: Result<void> };
+  /* ---- 应用内更新（v3.5.0，对接 GitHub Releases）---- */
+  /**
+   * 检查更新。
+   *
+   * `silent=true` 时是**启动后台检查**：没有新版本 / 网络异常都完全静默，
+   * 只在真发现新版本时把状态推给渲染层（那里弹一次柔和提示）。
+   * 手动点「检查更新」传 `silent=false`，失败会把白话错误显示出来。
+   */
+  'updater:check': { args: [boolean]; ret: Result<UpdateState> };
+  /** 开始流式下载安装包（进度走 `evt:updateState`） */
+  'updater:download': { args: []; ret: Result<UpdateState> };
+  /** 取消下载（幂等） */
+  'updater:cancel': { args: []; ret: Result<UpdateState> };
+  /** 拉起已校验的 Setup.exe 并退出当前进程 */
+  'updater:install': { args: []; ret: Result<{ launched: boolean; setupPath: string }> };
+  /** 读当前状态（渲染层挂载时补一次，避免错过事件） */
+  'updater:state': { args: []; ret: UpdateState };
   /* ---- 显示器 ---- */
   'display:list': { args: []; ret: DisplayInfo[] };
 
@@ -397,6 +415,11 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'app:info',
   'app:theme',
   'app:openExternal',
+  'updater:check',
+  'updater:download',
+  'updater:cancel',
+  'updater:install',
+  'updater:state',
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',
@@ -531,6 +554,13 @@ export interface IpcEvents {
    * 「原画 + 4K/2K/1080P/720P/流畅」，不用重开这一集。
    */
   'evt:quarkQuality': { readonly qualities: readonly { readonly id: string; readonly label: string }[]; readonly selectedQuality: string };
+  /**
+   * **更新模块状态变化**（v3.5.0）。
+   *
+   * 每次变化推一份**完整快照**（不是增量）：7 个相位 + 进度字段一起走，
+   * 渲染层不需要合并、也不会因为乱序而显示错误状态。
+   */
+  'evt:updateState': UpdateState;
 }
 
 export type IpcEventName = keyof IpcEvents;
@@ -538,7 +568,7 @@ export type IpcEventName = keyof IpcEvents;
 export const IPC_EVENTS: readonly IpcEventName[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
-  'evt:quarkQuality',
+  'evt:quarkQuality', 'evt:updateState',
 ] as const;
 
 /* ============================================================

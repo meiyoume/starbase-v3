@@ -843,10 +843,32 @@ export class MpvEngine {
     const x = Math.round(rect.x);
     const y = Math.round(rect.y);
     const size = `${w}x${h}`;
+    /**
+     * ⚠ **负坐标必须原样拼，不能无脑加 `+`**（v3.5.0 修）。
+     *
+     * 主窗口被拖到副屏左侧 / 虚拟桌面负坐标区时，`x` 是负数。
+     * 旧写法 `+${x}` 会拼出 `--geometry=1280x720+-1920+0` —— mpv 直接解析失败，
+     * `--geometry` 整条被丢弃，窗口退回它自己的默认几何，
+     * 也就是用户看到的"独立大窗"。
+     */
+    const sx = x >= 0 ? `+${x}` : `${x}`;
+    const sy = y >= 0 ? `+${y}` : `${y}`;
     return [
-      `--geometry=${size}+${x}+${y}`,
+      `--geometry=${size}${sx}${sy}`,
       `--autofit=${size}`,
       `--autofit-larger=${size}`,
+      /**
+       * **显式关掉三种"让窗口脱离舞台"的状态位**（v3.5.0）。
+       *
+       * mpv 会从配置文件（`mpv.conf` / `input.conf` / 用户 `%APPDATA%\mpv`）
+       * 读取这些选项；用户机器上若存在 `window-maximized=yes` 或
+       * `ontop=yes`，我们精心算好的 `--geometry` 会被直接覆盖成
+       * 最大化/置顶大窗 —— 这正是"覆盖软件窗口与其他应用"的直因之一。
+       * 命令行参数的优先级高于配置文件，所以显式写 `no` 就能压住。
+       */
+      '--window-maximized=no',
+      '--window-minimized=no',
+      '--ontop=no',
     ];
   }
   /** 读一组属性（热切换后回读校验；失败项不抛错） */

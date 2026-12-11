@@ -130,6 +130,12 @@ const CHANNELS: readonly string[] = [
   'library:toggleFavorite',
   'library:stats',
   'library:trackingId',
+  /* ---- 应用内更新（v3.5.0）---- */
+  'updater:check',
+  'updater:download',
+  'updater:cancel',
+  'updater:install',
+  'updater:state',
   /* ---- 诊断（仅自动化验收用）---- */
   'live:captureFrame',
   'live:embedDiag',
@@ -139,6 +145,7 @@ const CHANNELS: readonly string[] = [
 const EVENTS: readonly string[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
+  'evt:updateState',
 ];
 
 const CHANNEL_SET = new Set(CHANNELS);

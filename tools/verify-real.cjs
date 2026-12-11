@@ -62,6 +62,15 @@ public class W {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+  /**
+   * Per-Monitor V2 = -4（v3.5.0）。不做这一步的话，150% 缩放下
+   * GetWindowRect 会被 DPI 虚拟化：真实 1680x1044@620,201 会读成 1120x696@413,134。
+   */
+  public static void MakeDpiAware() {
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
@@ -88,6 +97,32 @@ public class W {
       if (area > bestArea) { bestArea = area; best = h; }
       return true;
     }, IntPtr.Zero);
+    return best;
+  }
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr h);
+  /**
+   * 按 PID 找面积最大的可见顶层窗（v3.5.0）。
+   * 与主程序一致走 GetTopWindow + GW_HWNDNEXT 链式遍历：零回调，不会静默失效。
+   * 不要求 WS_CAPTION —— mpv 的窗口被剥了标题栏，FindMainByPid 找不到它。
+   */
+  public static IntPtr FindTopByPid(uint pid) {
+    IntPtr h = GetTopWindow(IntPtr.Zero);
+    IntPtr best = IntPtr.Zero; long bestArea = 0; int guard = 0;
+    while (h != IntPtr.Zero && guard++ < 20000) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid && IsWindowVisible(h)) {
+        RECT r;
+        if (GetWindowRect(h, out r)) {
+          int w = r.Right - r.Left, hh = r.Bottom - r.Top;
+          if (w >= 60 && hh >= 60) {
+            long area = (long)w * hh;
+            if (area > bestArea) { bestArea = area; best = h; }
+          }
+        }
+      }
+      h = GetWindow(h, 2);
+    }
     return best;
   }
   public static string TitleOf(IntPtr h) {
@@ -125,7 +160,7 @@ public class W {
   }
 }
 "@
-[W]::SetProcessDPIAware() | Out-Null
+[W]::MakeDpiAware() | Out-Null
 `;
 
 /** 跑一段 PowerShell（返回 stdout 文本） */
@@ -146,6 +181,49 @@ function psJson(script, timeoutMs = 30000) {
   const start = at === -1 ? arrAt : (arrAt === -1 ? at : Math.min(at, arrAt));
   if (start === -1) throw new Error('PowerShell 没有 JSON 输出：' + txt.slice(0, 300));
   return JSON.parse(txt.slice(start));
+}
+
+/**
+ * **mpv 窗口的属主链 / topmost / 样式 / 前台状态**（v3.5.0）。
+ *
+ * 这是"mpv 变成独立大窗、压在别的软件上"的直接判据：
+ *   · `ownerPid` 必须等于主窗 pid（属主链生效 → 切去别的软件时一起沉下去）
+ *   · `topmost` 必须为 false（绝不压在其他软件上）
+ *   · `thick/caption/maxbox` 必须全为 false（不会被系统当普通窗口最大化）
+ *   · `isForeground` 必须为 false（不抢焦点）
+ */
+function mpvOwnerInfo() {
+  try {
+    return psJson(`
+$mpv = @(Get-Process mpv -ErrorAction SilentlyContinue)
+$main = Get-Process electron -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($mpv.Count -eq 0 -or !$main) { @{ found = $false } | ConvertTo-Json -Compress } else {
+  $h = [W]::FindTopByPid([uint32]$mpv[0].Id)
+  if ($h -eq [IntPtr]::Zero) { @{ found = $false } | ConvertTo-Json -Compress } else {
+    $own = [W]::GetWindow($h, 4)
+    $ownPid = 0
+    if ($own -ne [IntPtr]::Zero) { $t = [uint32]0; [W]::GetWindowThreadProcessId($own, [ref]$t) | Out-Null; $ownPid = [int64]$t }
+    $mp = [uint32]0
+    [W]::GetWindowThreadProcessId([IntPtr]$main.MainWindowHandle, [ref]$mp) | Out-Null
+    $ex = [int64][W]::GetWindowLong($h, -20)
+    $st = [int64][W]::GetWindowLong($h, -16)
+    $fg = [W]::GetForegroundWindow()
+    @{
+      found = $true; hwnd = [int64]$h
+      ownerPid = $ownPid; mainPid = [int64]$mp
+      topmost = (($ex -band 0x8) -ne 0)
+      thick = (($st -band 0x40000) -ne 0)
+      caption = (($st -band 0xc00000) -ne 0)
+      maxbox = (($st -band 0x10000) -ne 0)
+      isForeground = ($h -eq $fg)
+    } | ConvertTo-Json -Compress
+  }
+}
+`);
+  } catch (e) {
+    console.log('  [PS] mpvOwnerInfo 失败：' + (e && e.message ? e.message.split('\n')[0] : String(e)));
+    return null;
+  }
 }
 
 /**
@@ -882,7 +960,24 @@ Write-Output '{"ok":true}'`);
 
     await sleep(400);
     await focusMain();
-    await dblclickAt(cx, cy);
+    /**
+     * ⚠ **退出全屏前必须重新算点击坐标**（v3.5.0 修）。
+     *
+     * 进全屏后主窗变成整屏（客户区从 2040x1290 变成 1707x960），
+     * 客户区原点也变了。沿用进全屏之前的 `cx,cy` 会点到窗口外 ——
+     * 双击落空，`fullscreen` 一直是 true（本轮实测踩到）。
+     * 这里现量一次客户区中心。
+     */
+    {
+      const sNow = await snap();
+      if (sNow && sNow.client && sNow.client.width > 400) {
+        c = sNow.client;
+      }
+    }
+    const cxFs = c ? Math.round(c.x + c.width / 2) : 0;
+    const cyFs = c ? Math.round(c.y + c.height / 2) : 0;
+    note('退全屏双击坐标', { x: cxFs, y: cyFs, client: c });
+    await dblclickAt(cxFs, cyFs);
     await sleep(1200);
     const afterOut = await fsState();
     const sOut = await snap();
@@ -1123,10 +1218,17 @@ Write-Output '{"ok":true}'`);
   if (gs && gs.client && gs.mpv) {
     const sc = gs.scaleFactor || 1;
     const c = gs.client; const m = gs.mpv;
-    const minLeft = c.x + Math.floor(72 * sc);
+    /**
+     * ⚠ 侧栏宽度读**真实上报值**（v3.4.0 起 240 常规 / 76 折叠），
+     * 不能再写死 72 —— 那会凭空多出 (240-72)*1.5 = 252px 的"缺口"。
+     */
+    const layer = await cli.eval("window.star.invoke('stage:layoutSnapshot')", true, 15000).catch(() => null);
+    const sidebarDip = layer && layer.videoDip && layer.videoDip.left > 0 ? layer.videoDip.left : 240;
+    note('sidebarDip', sidebarDip);
+    const minLeft = c.x + Math.floor(sidebarDip * sc);
     const minTop = c.y + Math.floor((52 + 44) * sc);
     const maxBottom = c.y + c.height - Math.floor(56 * sc);
-    ok('mpv.left >= 客户区 + 72*scale（不盖左侧导航栏）', m.x >= minLeft,
+    ok(`mpv.left >= 客户区 + ${sidebarDip}*scale（不盖左侧导航栏）`, m.x >= minLeft,
       `mpv.left=${m.x} >= ${minLeft}`);
     ok('mpv.top >= 客户区 + (52+44)*scale（不盖顶栏与播放标题栏）', m.y >= minTop,
       `mpv.top=${m.y} >= ${minTop}`);
@@ -1136,6 +1238,31 @@ Write-Output '{"ok":true}'`);
     ok('窗口态 HUD 真实不可见（无黑块/灰框压界面）', gs.hudVisible === false,
       `hudVisible=${gs.hudVisible} hud=${gs.hud ? `${gs.hud.x},${gs.hud.y} ${gs.hud.width}x${gs.hud.height}` : 'null'}`);
     note('geomAudit', { client: c, mpv: m, minLeft, minTop, maxBottom, hudVisible: gs.hudVisible, hud: gs.hud });
+
+    /* ---------- v3.5.0：属主链 / topmost / 窗口样式 ---------- */
+    /**
+     * **这三条是"mpv 变成独立大窗、压在别的软件上"的直接判据**：
+     *   ① 属主链 = 主窗 → 切去 Chrome 时 mpv 会随主窗一起沉下去；
+     *   ② 不是 topmost → 绝不压在别的软件上面；
+     *   ③ 已剥 THICKFRAME/CAPTION/MAXIMIZEBOX → 不会被系统当普通窗口最大化。
+     */
+    const own = mpvOwnerInfo();
+    note('mpvOwnerInfo', own);
+    if (own && own.found) {
+      const mainPid = own.mainPid;
+      ok('mpv 属主链 = 主窗（切去别的软件时会一起沉下去）',
+        !!mainPid && own.ownerPid === mainPid,
+        `ownerPid=${own.ownerPid} vs 主窗 pid=${mainPid}`);
+      ok('mpv 不是置顶窗（不会压在别的软件上）', own.topmost === false,
+        `WS_EX_TOPMOST=${own.topmost}`);
+      ok('mpv 已剥可撑大边框 / 标题 / 最大化按钮',
+        own.thick === false && own.caption === false && own.maxbox === false,
+        `THICKFRAME=${own.thick} CAPTION=${own.caption} MAXBOX=${own.maxbox}`);
+      ok('mpv 不是前台窗口（不抢焦点）', own.isForeground === false,
+        `isForeground=${own.isForeground}`);
+    } else {
+      ok('读得到 mpv 的属主链 / topmost / 样式', false, '(窗口不存在或查询失败)');
+    }
   }
 
   /** 真实截屏采样：底栏左/中段 + 侧栏 */

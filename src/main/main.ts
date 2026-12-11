@@ -27,6 +27,7 @@ import { PanSearchService } from './discover/pan-search';
 import { LibraryStore } from './library/store';
 import { ProgressTracker } from './library/progress';
 import { FxStore } from './stage/fx-store';
+import { UpdateService } from './updater/service';
 import { fxToProps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 import { assertHandlers, evtName, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
@@ -225,6 +226,14 @@ let live: LiveService | null = null;
  * 下面的 `registerIpc` 闭包还没执行到初始化点。
  */
 let fx: FxStore | null = null;
+/**
+ * 应用内更新引擎（v3.5.0）。
+ *
+ * **模块级**：`ipc.ts` 的 updater 通道与启动静默检查都要用，
+ * 且构造时**零网络请求**（首次 `check()` 才建连）——
+ * 这是 `audit:offline` 的「冷启动 0 外网」红线。
+ */
+let updater: UpdateService | null = null;
   /**
    * HUD：**第二层输入收口**。
    *
@@ -608,6 +617,37 @@ app.whenReady().then(async () => {
     fx = new FxStore({ userDataDir: app.getPath('userData'), log: logLine });
     logLine(`[main] 观影记录目录：${library.stats().dir}`);
     logLine(`[main] 画面增强配置：${fx.path}`);
+    /**
+     * **更新引擎**（v3.5.0）。
+     *
+     * 构造零网络；`onState` 把完整快照推给主窗渲染层（`evt:updateState`）。
+     * `beforeInstall` 是安装前的收尾：停 mpv、落盘播放记录，
+     * 避免 Setup 覆盖文件时还有 mpv.exe 占着 resources。
+     */
+    updater = new UpdateService({
+      currentVersion: app.getVersion(),
+      updatesDir: join(app.getPath('userData'), 'updates'),
+      log: logLine,
+      /**
+       * ⚠ **本仓是私有仓库**：匿名调 `releases/latest` 一律 404，
+       * 资产也下不动。令牌由 `readGithubToken()` 按
+       * `STARBASE_GH_TOKEN` → `GH_TOKEN` → `GITHUB_TOKEN` → `gh auth token`
+       * 的顺序取（这台机器上前三条都没有，走的是 gh 的凭据管理器）。
+       * 只在内存里，不落盘、不进日志。
+       */
+      onState: (s) => {
+        try { mainWindow?.webContents.send('evt:updateState', s); } catch { /* 窗口可能已销毁 */ }
+      },
+      beforeInstall: async () => {
+        /** 干净停掉引擎（mpv.exe 退掉才能覆盖 resources 下的文件） */
+        try { await stage?.setEngine(null); } catch { /* */ }
+        try { await mpv.dispose(); } catch { /* */ }
+        /** 播放进度落盘（安装重启后「继续观看」还在） */
+        try { progress?.flush('安装更新'); } catch { /* */ }
+      },
+      quit: () => { try { app.quit(); } catch { /* */ } },
+    });
+    logLine(`[main] 更新目录：${join(app.getPath('userData'), 'updates')}`);
   } catch (e) {
     console.error('[main] 发现大厅/记录初始化失败: ' + (e instanceof Error ? e.message : String(e)));
   }
@@ -624,6 +664,7 @@ app.whenReady().then(async () => {
     ...(library ? { library } : {}),
     ...(progress ? { progress } : {}),
     ...(fx ? { fx } : {}),
+    ...(updater ? { updater } : {}),
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,
@@ -643,6 +684,24 @@ app.whenReady().then(async () => {
 
   // handler 齐了之后才创建 HUD（它一加载就会 invoke hud:state）
   await hud.create(mainWindow);
+
+  /**
+   * **启动 8 秒后静默检查一次更新**（v3.5.0）。
+   *
+   * 三个"不打扰"的约束：
+   *  ① 延迟 8 秒 —— 起来就联网会跟发现页 / 央视预热抢带宽，也拖慢首屏；
+   *  ② `silent: true` —— 没有新版本 / 网络异常**完全静默**，连状态都不改；
+   *  ③ 只有真发现新版本才推 `evt:updateState`（渲染层弹一次柔和提示）。
+   * 离线模式（`STARBASE_OFFLINE=1`）在服务内部就挡掉了，一行请求都不会发。
+   */
+  if (updater) {
+    const t = setTimeout(() => {
+      void (async () => {
+        try { await updater!.check({ silent: true }); } catch { /* 静默 */ }
+      })();
+    }, 8000);
+    t.unref?.();
+  }
 
   const stopPump = startStatePump(ipcCtx);
 

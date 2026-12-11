@@ -319,6 +319,50 @@ export type Ok<T> = { readonly ok: true; readonly data: T };
 export type Fail = { readonly ok: false; readonly error: AppError };
 export type Result<T> = Ok<T> | Fail;
 
+/* ============================================================
+   应用内更新（v3.5.0）
+   ============================================================ */
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'uptodate'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+/**
+ * 更新模块的**完整状态快照**。
+ *
+ * 每次变化都整体推一次（而不是增量打补丁）：状态机只有 7 个相位，
+ * 全量推让渲染层永远不需要猜"我漏了哪条消息"，也天然免疫乱序。
+ */
+export interface UpdateState {
+  readonly phase: UpdatePhase;
+  /** 当前应用版本（不含 v 前缀） */
+  readonly currentVersion: string;
+  /** 远端最新版本（未知为空） */
+  readonly latestVersion: string;
+  readonly releaseTitle: string;
+  readonly releaseNotes: string;
+  /** release 页面（"手动下载"入口） */
+  readonly releaseUrl: string;
+  readonly publishedAt: string;
+  /** 安装包体积（字节，未知 0） */
+  readonly assetSize: number;
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
+  /** 0..100；未知/不可用 -1 */
+  readonly percent: number;
+  /** 字节/秒（0 = 还没算出来） */
+  readonly bytesPerSec: number;
+  /** 白话错误消息（phase='error'） */
+  readonly message: string;
+  /** 上次成功检查的时间戳（ms，0 = 从未） */
+  readonly lastCheckedAt: number;
+}
+
 export function ok<T>(data: T): Ok<T> {
   return { ok: true, data };
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { QuarkCacheConfig, QuarkCacheStats } from '../../shared/ipc-contract';
-import type { ThemeMode } from '../../shared/types';
+import type { ThemeMode, UpdateState } from '../../shared/types';
 import { bridge } from './bridge';
 
 export interface SettingsPanelProps {
@@ -33,6 +33,12 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
   const [dirDraft, setDirDraft] = useState('');
   const [busy, setBusy] = useState('');
   const [autoSaved, setAutoSaved] = useState('');
+  const [upd, setUpd] = useState<UpdateState>({
+    phase: 'idle', currentVersion: '', latestVersion: '', releaseTitle: '',
+    releaseNotes: '', releaseUrl: '', publishedAt: '', assetSize: 0,
+    downloadedBytes: 0, totalBytes: 0, percent: -1, bytesPerSec: 0,
+    message: '', lastCheckedAt: 0,
+  });
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -55,6 +61,69 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
     })();
     return () => { alive = false; };
   }, [props]);
+
+  /**
+   * **更新状态订阅**（v3.5.0）。
+   *
+   * 挂载时先补拉一次 `updater:state`（避免错过之前的事件），
+   * 之后靠 `evt:updateState` 全量快照驱动 —— 不需要自己合并增量。
+   */
+  useEffect(() => {
+    let alive = true;
+    void bridge().invoke('updater:state').then((s) => { if (alive) setUpd(s); }).catch(() => { /* 服务未就绪 */ });
+    const off = bridge().on('evt:updateState', (s) => { if (alive) setUpd(s); });
+    return () => { alive = false; off(); };
+  }, []);
+
+  const onCheck = useCallback(async () => {
+    setBusy('check');
+    try {
+      const r = await bridge().invoke('updater:check', false);
+      setUpd(r.ok ? r.data : { ...upd, phase: 'error', message: r.error.message });
+      if (r.ok) {
+        if (r.data.phase === 'uptodate') props.onToast('已经是最新版本了');
+        else if (r.data.phase === 'available') props.onToast(`发现新版本 v${r.data.latestVersion}`);
+      } else {
+        props.onToast(r.error.message, 'error');
+      }
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : '检查更新失败', 'error');
+    } finally { setBusy(''); }
+  }, [props, upd]);
+
+  const onDownload = useCallback(async () => {
+    setBusy('download');
+    try {
+      const r = await bridge().invoke('updater:download');
+      if (!r.ok) { setUpd((s) => ({ ...s, phase: 'error', message: r.error.message })); props.onToast(r.error.message, 'error'); }
+      else props.onToast('下载完成，校验通过');
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : '下载失败', 'error');
+    } finally { setBusy(''); }
+  }, [props]);
+
+  const onCancelDownload = useCallback(async () => {
+    try { await bridge().invoke('updater:cancel'); } catch { /* 幂等 */ }
+  }, []);
+
+  const onInstall = useCallback(async () => {
+    setBusy('install');
+    try {
+      const r = await bridge().invoke('updater:install');
+      if (!r.ok) { props.onToast(r.error.message, 'error'); setBusy(''); return; }
+      props.onToast('正在启动安装程序，应用即将退出…');
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : '启动安装程序失败', 'error');
+      setBusy('');
+    }
+  }, [props]);
+
+  /** 手动下载兜底：用系统浏览器打开 release 页 */
+  const openManual = useCallback(async () => {
+    const url = upd.releaseUrl || 'https://github.com/meiyoume/starbase-v3/releases';
+    try { await bridge().invoke('app:openExternal', url); }
+    catch { props.onToast('打开浏览器失败，地址：' + url, 'error'); }
+  }, [props, upd.releaseUrl]);
 
   /** 缓存占用每 2 秒刷一次（只在设置页打开时跑） */
   useEffect(() => {
@@ -371,10 +440,121 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
             </p>
           </div>
         </div>
+
+        {/*
+          ---------------- 更新（v3.5.0）----------------
+          状态机七个相位全部有对应界面，不出现"卡在某个状态没反馈"：
+           idle / checking / uptodate / available / downloading / downloaded / error
+        */}
+        <div className="upd" data-role="updater">
+          <div className="upd-row">
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="upd-head">
+                {updTitle(upd)}
+              </div>
+              <div className="upd-sub">{updSub(upd, info?.version)}</div>
+            </div>
+            {upd.phase === 'downloading' ? (
+              <button className="btn ghost" type="button" onClick={() => { void onCancelDownload(); }}>
+                取消
+              </button>
+            ) : upd.phase === 'downloaded' ? (
+              <button className="btn primary" type="button" disabled={busy === 'install'} onClick={() => { void onInstall(); }}>
+                {busy === 'install' ? '正在启动…' : '立即重启并安装'}
+              </button>
+            ) : upd.phase === 'available' ? (
+              <button className="btn primary" type="button" disabled={busy === 'download'} onClick={() => { void onDownload(); }}>
+                立即下载更新
+              </button>
+            ) : (
+              <button
+                className="btn ghost"
+                type="button"
+                disabled={upd.phase === 'checking' || busy === 'check'}
+                onClick={() => { void onCheck(); }}
+              >
+                {upd.phase === 'checking' || busy === 'check' ? '检查中…' : '检查更新'}
+              </button>
+            )}
+          </div>
+
+          {/* 下载进度条（只在下载中/下载完成时出现） */}
+          {(upd.phase === 'downloading' || upd.phase === 'downloaded') && upd.percent >= 0 ? (
+            <div className="upd-bar" data-role="updater-progress">
+              <i style={{ width: `${Math.max(2, Math.min(100, upd.percent))}%` }} />
+            </div>
+          ) : null}
+
+          {/* 更新要点摘要（有新版本时） */}
+          {upd.phase === 'available' && upd.releaseNotes ? (
+            <div className="upd-notes" data-role="updater-notes">{summarize(upd.releaseNotes)}</div>
+          ) : null}
+
+          {/* 手动下载兜底（网络受限 / 下载老是失败） */}
+          {upd.phase === 'available' || upd.phase === 'error' || upd.phase === 'downloaded' ? (
+            <button
+              className="upd-link"
+              type="button"
+              onClick={() => { void openManual(); }}
+            >
+              打不开？在浏览器中手动下载
+            </button>
+          ) : null}
+        </div>
       </div>
       </div>
     </div>
   );
+}
+
+/* ---------------- 更新卡片的小工具 ---------------- */
+
+function updTitle(u: UpdateState): string {
+  switch (u.phase) {
+    case 'checking': return '正在检查更新…';
+    case 'uptodate': return '已是最新版本';
+    case 'available': return `发现新版本 v${u.latestVersion}`;
+    case 'downloading': return `正在下载 v${u.latestVersion}`;
+    case 'downloaded': return `v${u.latestVersion} 已就绪`;
+    case 'error': return '更新检查失败';
+    default: return '检查更新';
+  }
+}
+
+function updSub(u: UpdateState, cur: string | undefined): string {
+  const now = `当前 v${cur ?? u.currentVersion ?? '—'}`;
+  switch (u.phase) {
+    case 'checking': return now;
+    case 'uptodate':
+      return u.lastCheckedAt > 0 ? `${now} · 刚刚检查过` : now;
+    case 'available': {
+      const size = u.assetSize > 0 ? ` · 安装包 ${fmtBytes(u.assetSize)}` : '';
+      const when = u.publishedAt ? ` · 发布于 ${u.publishedAt.slice(0, 10)}` : '';
+      return `${now} → v${u.latestVersion}${size}${when}`;
+    }
+    case 'downloading': {
+      const pct = u.percent >= 0 ? `${u.percent}%` : '';
+      const done = `${fmtBytes(u.downloadedBytes)} / ${u.totalBytes > 0 ? fmtBytes(u.totalBytes) : '…'}`;
+      const spd = u.bytesPerSec > 0 ? ` · ${fmtBytes(u.bytesPerSec)}/s` : '';
+      return `${pct} ${done}${spd}`.trim();
+    }
+    case 'downloaded':
+      return `${now} → v${u.latestVersion} · 校验通过，可以安装`;
+    case 'error':
+      return u.message || '网络异常，稍后再试';
+    default:
+      return now;
+  }
+}
+
+/** 更新日志只取前 3 条有意义的行，避免把整篇 release note 塞进小卡片 */
+function summarize(notes: string): string {
+  const lines = notes.split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter((x) => x && !x.startsWith('#') && !/^[-=]{3,}$/.test(x))
+    .slice(0, 3)
+    .map((x) => x.replace(/^[-*]\s*/, ''));
+  return lines.join('\n');
 }
 
 function fmtBytes(n: number): string {

@@ -105,12 +105,25 @@ describe('零 PowerShell 子进程', () => {
     expect(src).not.toMatch(/GetCursorPos[\s\S]{0,80}koffi\.pointer/);
   });
 
-  it('EnumWindows 用 proto + register，且 register 走 koffi 模块（不是库对象）', () => {
-    // **必须剥注释**：解释性注释里就写着 "之前写成 n.user32.register(...)" 这个反例
+  /**
+   * v3.5.0 起 `findWindowsByPid` **不再用 EnumWindows 回调**。
+   *
+   * 这版 koffi 的 `register` + `proto` 回调会静默失效（注册成功但从不被调用），
+   * 枚举结果为空、mpv 窗口永远找不到，而日志里毫无痕迹 ——
+   * `tools/verify-no-flash.cjs` 里已经实测确认过。
+   * 现在走 `GetTopWindow(0)` + `GetWindow(h, GW_HWNDNEXT)` 链式遍历：零回调。
+   */
+  it('findWindowsByPid 用 GetTopWindow + GW_HWNDNEXT 链式遍历（零回调）', () => {
     const src = stripComments(readFileSync(join(SRC, 'main', 'win32', 'native-window.ts'), 'utf8'));
-    expect(src).toMatch(/koffi\.proto\('bool SBX_EnumProc/);
-    expect(src).toMatch(/n\.koffi\.register\(/);
-    expect(src).not.toMatch(/n\.user32\.register\(/);
+    /** 必须真的用上链式遍历的两把钥匙 */
+    expect(src).toMatch(/'GetTopWindow'/);
+    expect(src).toMatch(/'GetWindow'/);
+    expect(src).toMatch(/GW_HWNDNEXT/);
+    /** 枚举函数体内不许再出现回调注册 */
+    const body = src.slice(src.indexOf('export function findWindowsByPid'));
+    const fn = body.slice(0, body.indexOf('\n}\n'));
+    expect(fn).not.toMatch(/koffi\.register\(/);
+    expect(fn).not.toMatch(/EnumWindows\(/);
   });
 
   it('标量出参用数组承载（传 {value:0} 会抛 Unexpected Object value）', () => {

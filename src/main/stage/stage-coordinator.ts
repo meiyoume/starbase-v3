@@ -23,11 +23,12 @@ import { HudWindow, readHwndFromBuffer } from './hud-window';
 import { MpvEngine } from './mpv-engine';
 import {
   configureVideoWindow,
-  findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getRoot,
-  isWindowVisible, placeWindow, setOwner, setWindowVisible, stripResizableFrame, getVisibleBounds,
+  findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getOwner, getRoot,
+  getExStyle, getStyle, isWindowVisible, placeWindow, setOwner, setWindowVisible,
+  stripResizableFrame, getVisibleBounds, WS_EX_TOPMOST, WS_THICKFRAME, WS_CAPTION, WS_MAXIMIZEBOX,
 } from '../win32/native-window';
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
-import { CHROME_DIP, clampEmbedRect, isPlausibleStageRect } from '../cctv/embed-geometry';
+import { CHROME_DIP, PLAYER_TITLEBAR_DIP, clampEmbedRect, isPlausibleStageRect } from '../cctv/embed-geometry';
 
 /** 媒体源统一接口（阶段 3 的 EmbedEngine 实现它即可接入） */
 export interface MediaEngine {
@@ -149,6 +150,20 @@ export class StageCoordinator {
    * 引擎通过 `initialGeometry()` 回调读走，作为 `--geometry` 传给 spawn。
    */
   private pendingInitialGeometry: PhysicalRect | null = null;
+
+  /**
+   * **窗口认领守卫的定时器**（v3.5.0）。
+   *
+   * `--force-window=no` 下 mpv 要解出第一帧才建窗口 —— 真机 4K 片长到 4~8 秒，
+   * 而旧版只在起播后 80/220/500ms 对账三次，窗口还没出生就已经超时收工，
+   * 于是 mpv 永远停在它自己按视频原分辨率建的默认大窗上 —— 就是用户看到的
+   * "独立大窗、还压在别的软件上"。
+   *
+   * 现在改成**持续到 15 秒**的轻量守卫：每 100ms 复查一次，四项全部满足才停。
+   */
+  private claimGuardTimer: NodeJS.Timeout | null = null;
+  /** 守卫起始时刻（用来算 15s 上限） */
+  private claimGuardStartAt = 0;
 
   private fullscreen = false;
   private menuOpen = false;
@@ -289,18 +304,39 @@ export class StageCoordinator {
     };
   }
 
-  /** 允许播放的安全盒子（DIP）：从内容区减去左侧栏 / 顶栏 / 频道栏 / 底栏 */
+  /**
+   * 允许播放的安全盒子（DIP）：从内容区减去左侧栏 / 顶栏 / 频道栏 / 底栏。
+   *
+   * 点播（mpv）模式还要再让开 **44px 播放标题栏**（v3.5.0）：
+   * 播放页顶部有「← 返回 / 片名 / × 关闭」那条 44px 的栏。
+   * 兜底估算要是从 `topbarH` 就开始，mpv 窗口会正好压在这条栏上，
+   * 用户点不到返回和关闭 —— 这不是"画面小一圈"，是**直接失去出口**。
+   */
   private safeVideoDip(): DipRect {
+    const base = this.safeBoxDip();
+    return base;
+  }
+
+  /**
+   * **点播（mpv）专用的兜底盒子**：在通用安全区上再让开 44px 播放标题栏。
+   *
+   * 播放页顶部那条「← 返回 / 片名 / × 关闭」的栏高 44 DIP。兜底估算
+   * （渲染层还没量过舞台时）如果从 `topbarH` 就开始摆 mpv，
+   * 窗口会正好压在这条栏上 —— 用户点不到返回和关闭，等于没有出口。
+   *
+   * 内嵌（央视）不走这里：它在页面里自己排版，不需要额外让位。
+   */
+  private safeMpvDip(): DipRect {
+    const base = this.safeBoxDip();
+    const top = base.top + PLAYER_TITLEBAR_DIP;
+    return dipRect(base.left, top, base.width, Math.max(1, base.height - PLAYER_TITLEBAR_DIP));
+  }
+
+  /** 内容区减侧栏/顶栏/频道栏/底栏的通用安全盒子（不含 44px 标题栏） */
+  private safeBoxDip(): DipRect {
     const size = this.main.getContentSize();
     const cw = Number(size[0]) || 0;
     const ch = Number(size[1]) || 0;
-    /**
-     * 与 `embed-geometry.ts` 的 CHROME_DIP 保持一致（单测会比对）：
-     * 侧栏 240 / 顶栏 64 / 频道栏 280 / 底栏 56。
-     *
-     * ⚠ **侧栏宽度是动态的**（v3.4.0）：≤980px 窗口会自动折叠成 76px 图标模式，
-     * 此时 `this.sidebarDip` 由渲染层实时上报。仍是"不写死 72"的那条口径。
-     */
     const left = this.sidebarDip > 0 ? this.sidebarDip : CHROME_DIP.sidebarW;
     const top = CHROME_DIP.topbarH;
     const w = Math.max(1, cw - left - (this.railOpen ? CHROME_DIP.railW : 0));
@@ -322,7 +358,11 @@ export class StageCoordinator {
    */
   private targetStagePhysical(): PhysicalRect | null {
     if (this.fullscreen) return this.fullscreenPhysical();
-    const safe = this.videoRectValid ? this.clampForMpv(this.videoDip) : this.safeVideoDip();
+    /**
+     * 兜底走 `safeMpvDip()`（v3.5.0）：渲染层没量过舞台时，
+     * 必须再让开 44px 播放标题栏，否则 mpv 会盖住「← 返回 / × 关闭」。
+     */
+    const safe = this.videoRectValid ? this.clampForMpv(this.videoDip) : this.safeMpvDip();
     if (!safe) return null;
     try { return this.videoPhysicalOf(safe); } catch { return null; }
   }
@@ -439,6 +479,8 @@ export class StageCoordinator {
       try { await this.active.dispose(); } catch { /* */ }
       this.active = null;
     }
+    /** 切引擎时旧的守卫必须立刻作废，否则它会继续摆一个已经不存在的窗口 */
+    this.stopClaimGuard();
     this.mpvHwnd = null;
     this.styledHwnd = null;
 
@@ -513,6 +555,24 @@ export class StageCoordinator {
       const k = await this.setEngine('mpv');
       if (k !== 'mpv') return { ok: false, error: '播放内核启动失败' };
     }
+    /**
+     * ⚠ **每次 `load()` 之前都实时重算初始几何**（v3.5.0）。
+     *
+     * `pendingInitialGeometry` 是 `setEngine` 时算的缓存值。但同一个 mpv 进程
+     * 会连着播好几部片：中途用户可能移动窗口、最大化、拖到别的显示器，
+     * 或者切了片集/开了频道栏。沿用上一次的矩形，第二部片的 `--geometry`
+     * 就会指向**旧舞台** —— 真机表现是"第二部起播偏到一边/出了安全区"。
+     * 这里无条件重算，保证每次 `loadfile` 用的都是此刻的舞台。
+     */
+    {
+      const fresh = this.targetStagePhysical();
+      if (fresh) {
+        this.pendingInitialGeometry = fresh;
+        this.log(`[stage] 起播前刷新窗口几何 → ${fresh.x},${fresh.y} ${fresh.width}x${fresh.height}`);
+      }
+    }
+    /** 切播时先作废旧守卫，起播成功后再重新挂 */
+    this.stopClaimGuard();
     const r = await this.mpv.load(opts);
     /**
      * `load()` 现在**发完 `loadfile` 就返回**（v3.4.0）；续播 seek 在后台跑。
@@ -544,6 +604,145 @@ export class StageCoordinator {
       }, delay);
       t.unref?.();
     }
+    this.startClaimGuard();
+  }
+
+  /* ============================================================
+     窗口认领守卫（v3.5.0）
+     ============================================================ */
+
+  /** 守卫上限：真机 4K 首帧最久 8 秒，留一手到 15 秒 */
+  private static readonly CLAIM_GUARD_MS = 15000;
+  /** 守卫轮询间隔：100ms（比 16ms 的 resize 防抖重得多，几乎不占 CPU） */
+  private static readonly CLAIM_GUARD_GAP_MS = 100;
+
+  /**
+   * **持续到 15 秒的 mpv 窗口认领守卫**（v3.5.0）。
+   *
+   * 为什么必须有它：`--force-window=no` 下 mpv **解出第一帧才建窗口**，
+   * 真机 4K 片首帧要 4~8 秒。旧版只对账 80/220/500ms 三次，
+   * 那时窗口根本还没出生 —— 等它终于出现时早已无人接管，
+   * 于是保持 mpv 自己的默认几何（视频原分辨率、居中、可能置顶），
+   * 表现为"点播放后蹦出一个独立大窗，压在软件甚至别的应用上"。
+   *
+   * 四项条件**同时满足**才停：
+   *   ① 拿到 `mpvHwnd` 且宽高 ≥ 60px（排除 mpv 的 1x1 占位窗）；
+   *   ② `getOwner(mpvHwnd) === mainHwnd`（属主链生效 —— 这条决定了
+   *      "切去 Chrome 时 mpv 会随主窗沉下去"）；
+   *   ③ 已去掉 `WS_THICKFRAME / WS_CAPTION / WS_MAXIMIZEBOX`，且无 `WS_EX_TOPMOST`；
+   *   ④ `GetWindowRect` 命中目标舞台矩形，误差 ≤ 2px。
+   */
+  private startClaimGuard(): void {
+    this.stopClaimGuard();
+    if (this.active?.kind !== 'mpv') return;
+    this.claimGuardStartAt = Date.now();
+    const tick = (): void => {
+      if (this.disposed) { this.claimGuardTimer = null; return; }
+      /** 引擎切走了（换央视 / 停播）就立刻收工 */
+      if (this.active?.kind !== 'mpv') { this.claimGuardTimer = null; return; }
+      let done = false;
+      try { done = this.claimGuardOnce(); } catch { /* 单轮异常不终止守卫 */ }
+      if (done) {
+        this.claimGuardTimer = null;
+        this.log('[stage] 窗口认领完成（几何 / 属主 / 样式 / topmost 全部达标）');
+        return;
+      }
+      if (Date.now() - this.claimGuardStartAt >= StageCoordinator.CLAIM_GUARD_MS) {
+        this.claimGuardTimer = null;
+        this.log('[stage] 窗口认领守卫超时 15s（mpv 迟迟不出首帧）');
+        return;
+      }
+      const t = setTimeout(tick, StageCoordinator.CLAIM_GUARD_GAP_MS);
+      t.unref?.();
+      this.claimGuardTimer = t;
+    };
+    const t = setTimeout(tick, StageCoordinator.CLAIM_GUARD_GAP_MS);
+    t.unref?.();
+    this.claimGuardTimer = t;
+  }
+
+  /** 立刻取消守卫（停播 / 切播 / 切引擎时调用） */
+  stopClaimGuard(): void {
+    if (this.claimGuardTimer) {
+      clearTimeout(this.claimGuardTimer);
+      this.claimGuardTimer = null;
+    }
+  }
+
+  /**
+   * 守卫单轮：不满足就**顺手修一次**（认领 + 配样式 + 摆位），返回是否已全部达标。
+   *
+   * 幂等，可以被任意次数调用。
+   */
+  private claimGuardOnce(): boolean {
+    if (this.active?.kind !== 'mpv') return true;
+    const pid = (() => { try { return this.mpv.getPid(); } catch { return null; } })();
+    if (pid === null) return false;
+
+    /** ① 拿到一个"能装画面"的句柄 */
+    let h = this.mpvHwnd;
+    let size: { width: number; height: number } | null = null;
+    if (h) { try { size = getVisibleBounds(h); } catch { size = null; } }
+    if (!h || !size || size.width < 60 || size.height < 60) {
+      let found: bigint | null = null;
+      try { found = findWindowByPid(pid); } catch { found = null; }
+      if (!found) return false;                 // 窗口还没出生，等下一轮
+      h = found;
+      this.mpvHwnd = found;
+      this.log('[stage] 守卫认领 mpv 窗口 ' + String(found));
+      try { size = getVisibleBounds(found); } catch { size = null; }
+      if (!size || size.width < 60 || size.height < 60) return false;  // 占位窗，继续等
+    }
+
+    /** ③ 样式（新句柄只配一次，避免反复 FRAMECHANGED 打坏输入层） */
+    const needStyle = this.styledHwnd !== h;
+    if (needStyle) {
+      configureVideoWindow(h);
+      if (process.env['STARBASE_NO_FRAMECHANGE'] !== '1') stripResizableFrame(h);
+      this.styledHwnd = h;
+    }
+
+    /** ② 属主链：切去别的软件时 mpv 必须随主窗沉下去 */
+    let ownerOk = false;
+    if (this.mainHwnd) {
+      try {
+        if (getOwner(h) !== this.mainHwnd) {
+          if (process.env['STARBASE_NO_OWNER'] !== '1') setOwner(h, this.mainHwnd);
+        }
+        ownerOk = getOwner(h) === this.mainHwnd;
+      } catch { ownerOk = false; }
+    }
+
+    /** ④ 摆到目标舞台，并核对误差 ≤ 2px */
+    const want = this.targetStagePhysical();
+    let geometryOk = false;
+    if (want) {
+      let got: PhysicalRect | null = null;
+      try { got = placeWindow(h, want); } catch { got = null; }
+      if (got) {
+        geometryOk = Math.abs(got.x - want.x) <= 2
+          && Math.abs(got.y - want.y) <= 2
+          && Math.abs(got.width - want.width) <= 2
+          && Math.abs(got.height - want.height) <= 2;
+      }
+    }
+
+    /** ③-b 无 topmost（这是"压在别的软件上"的直接来源） */
+    let topmostOk = false;
+    try { topmostOk = (getExStyle(h) & WS_EX_TOPMOST) === 0; } catch { topmostOk = true; }
+
+    /** 样式满足性：位已清干净 */
+    let frameOk = true;
+    if (!needStyle) {
+      try {
+        const st = getStyle(h);
+        frameOk = (st & (WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZEBOX)) === 0;
+      } catch { frameOk = true; }
+    } else {
+      frameOk = false;   // 刚配完，下一轮复核
+    }
+
+    return ownerOk && geometryOk && topmostOk && frameOk;
   }
 
   /**
@@ -744,7 +943,16 @@ export class StageCoordinator {
          * 表现为"刚起播时画面比视频区大一圈、随后才缩回去"。
          * 这里在**发现新窗口的第一时间**就按当前模式摆一次，不等下一个事件。
          */
-        const want = this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+        /**
+         * ⚠ 用 **已裁剪** 的目标矩形（v3.5.0 修正）。
+         *
+         * `videoPhysical()` 是**未裁剪**的 `this.videoDip` 换算结果；
+         * 渲染层某一帧上报 `left=0, top=0, 宽=内容区-1` 这种"几乎整窗"的矩形时，
+         * 它会把 mpv 摆成盖住整个侧栏 + 顶栏 + 标题栏的大窗。
+         * `targetStagePhysical()` 内部走 `clampForMpv` + `safeMpvDip()`，
+         * 与 `syncMpvBounds` 完全同口径 —— 首帧摆位与后续对齐。
+         */
+        const want = this.fullscreen ? this.fullscreenPhysical() : (this.targetStagePhysical() ?? this.videoPhysical());
         try {
           const got = placeWindow(this.mpvHwnd, want);
           if (got && (got.width !== want.width || got.height !== want.height)) {
@@ -889,7 +1097,10 @@ export class StageCoordinator {
       target = this.fullscreenPhysical();
     } else {
       const safe = this.clampForMpv(this.videoDip);
-      target = safe ? this.videoPhysicalOf(safe) : this.videoPhysical();
+      /** 裁不出安全矩形时退回 `safeMpvDip()`（会再让开 44px 标题栏），绝不裸用 videoPhysical */
+      target = safe
+        ? this.videoPhysicalOf(safe)
+        : this.videoPhysicalOf(this.safeMpvDip());
     }
     if (this.mpvHwnd) {
       const got = placeWindow(this.mpvHwnd, target);
@@ -1057,7 +1268,7 @@ export class StageCoordinator {
      * `videoDip` 在 `setVideoRect` 里已经裁过，这里再裁一次是幂等兜底
      * （`relayoutActive` / `video-reconfig` 可能在 setVideoRect 之前就触发）。
      */
-    const safeDip = this.videoRectValid ? this.clampForMpv(this.videoDip) : this.safeVideoDip();
+    const safeDip = this.videoRectValid ? this.clampForMpv(this.videoDip) : this.safeMpvDip();
     if (!safeDip) {
       this.log('[stage] syncMpvBounds 放弃：没有可用的安全矩形');
       return;
@@ -1274,8 +1485,11 @@ export class StageCoordinator {
    * "关了再续播，画面跑到别处 / 诊断接口回 `mpv: null`"。
    */
   forgetMpvWindow(): void {
+    /** 关播就立刻停守卫，别让它继续摆一个已死的窗口 */
+    this.stopClaimGuard();
     this.mpvHwnd = null;
     this.styledHwnd = null;
+    this.pendingInitialGeometry = null;
   }
 
   win32Snapshot(): import('../../shared/ipc-contract').StageWin32Snapshot {
@@ -1439,7 +1653,9 @@ export class StageCoordinator {
       if (this.mpvHwnd) placeWindow(this.mpvHwnd, this.fullscreenPhysical());
     } else {
       const safe = this.clampForMpv(this.videoDip);
-      if (this.mpvHwnd) placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysical());
+      if (this.mpvHwnd) {
+        placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysicalOf(this.safeMpvDip()));
+      }
     }
     await this.applyLayerOrder();
     this.layoutHud();
@@ -1683,7 +1899,10 @@ export class StageCoordinator {
 
   /** HUD 布局：全屏=整块屏；窗口态=视频区（仅菜单打开时可见） */
   private layoutHud(): void {
-    const rect = this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+    /** HUD 必须与 mpv 严丝合缝地重合，所以同样走裁剪后的目标矩形（v3.5.0） */
+    const rect = this.fullscreen
+      ? this.fullscreenPhysical()
+      : (this.targetStagePhysical() ?? this.videoPhysical());
     this.hud.place(rect);
   }
 
