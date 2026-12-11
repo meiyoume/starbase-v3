@@ -45,6 +45,23 @@ export const COLOR_LABELS: Readonly<Record<ColorStyle, string>> = {
 };
 
 /**
+ * **高帧率片源阈值**（v3.5.1）。
+ *
+ * 补帧的唯一价值是把 24/25/30fps 电影/动画的 3:2 抖动抹平。
+ * 片源本身就是 48fps 以上（50 / 60fps 的体育、动漫、高码流）时，
+ * 人眼已经看不到抖动，而 `display-resample` + `interpolation` 仍会把
+ * 每一帧重采样到显示器刷新率 —— 4K 60fps 在 165Hz 屏上等于每秒 165 次
+ * 4K 全屏重采样，真机实测直接打爆显卡（3 秒丢 2839 帧）。
+ * 所以 `container-fps >= 48` 时**无论开关如何都不插帧**。
+ */
+export const SMOOTH_MOTION_MAX_SOURCE_FPS = 48;
+
+/** 该片源是否属于"已够滑、无需补帧"的高帧率片源 */
+export function isHighFrameSource(sourceFps: number): boolean {
+  return Number.isFinite(sourceFps) && sourceFps >= SMOOTH_MOTION_MAX_SOURCE_FPS;
+}
+
+/**
  * 把增强配置翻译成一组 `mpv` 属性。
  *
  * **每一项都对应一个真实存在的 mpv 属性**（不是装饰）：
@@ -56,12 +73,27 @@ export const COLOR_LABELS: Readonly<Record<ColorStyle, string>> = {
  *  · HDR 防发灰：`tone-mapping` / `hdr-compute-peak` / `target-colorspace-hint`
  *
  * 返回的键名会原样进 `set_property`，所以**顺序无所谓**（mpv 逐条生效）。
+ *
+ * @param sourceFps 当前片源帧率（mpv `container-fps`），未知传 0。
+ *   **≥ 48 时强制不插帧**（见 `SMOOTH_MOTION_MAX_SOURCE_FPS`）。
  */
-export function fxToProps(fx: FxSettings): Record<string, unknown> {
+export function fxToProps(fx: FxSettings, sourceFps = 0): Record<string, unknown> {
   const out: Record<string, unknown> = {};
 
   /* ---- ① 丝滑补帧 ---- */
-  if (fx.smoothMotion === 'on') {
+  /**
+   * ⚠ **高帧率片源强制跳过**（v3.5.1 真机阻塞级缺陷）。
+   *
+   * 用户播 `4K 60.0 fps` + `165Hz` 屏，开关在「开」：
+   * `display-resample` + `interpolation` 会把 60fps 重采样到 165Hz，
+   * 即每秒 165 次 4K 全屏混合 —— 显卡直接崩，实测丢 2839 帧，
+   * 且完播时连"关掉开关"都卡不进去（IPC 管道被 video-reconfig 堵死）。
+   *
+   * 60fps 本来就不抖，补帧在这一档没有任何收益。所以：
+   * `container-fps >= SMOOTH_MOTION_MAX_SOURCE_FPS` 时**一律走关闭分支**。
+   */
+  const wantSmooth = fx.smoothMotion === 'on' && !isHighFrameSource(sourceFps);
+  if (wantSmooth) {
     /**
      * `display-resample` + `interpolation` + `tscale=linear`：
      * 按显示器刷新率重采样，消除 3:2 抖动。
@@ -264,10 +296,15 @@ export function patchFx(cur: FxSettings, patch: Partial<FxSettings>): FxSettings
  * 数据来源是 mpv 的 `container-fps`（片源声明帧率）、`estimated-vf-fps`
  * （实际输出帧率）、`display-fps`（显示器刷新率）与 `frame-drop-count`。
  * 任何一项缺失都不编造，直接省略那一段。
+ *
+ * @param highFps 片源是否已属高帧率（≥48fps）。为 true 时**不说"补帧已开"** ——
+ *   那种片源无论如何都不会插帧（见 `SMOOTH_MOTION_MAX_SOURCE_FPS`），
+ *   如实写成「已是高帧率，无需补帧」，否则用户会以为开关坏了。
  */
 export function describeFps(
   props: Readonly<Record<string, unknown>>,
   smoothOn: boolean,
+  highFps = false,
 ): string {
   const num = (v: unknown): number => {
     const n = typeof v === 'number' ? v : Number(v);
@@ -292,7 +329,14 @@ export function describeFps(
     ? disp
     : (Number.isFinite(outFps) && outFps > 0 ? outFps : NaN);
   if (Number.isFinite(shown) && shown > 0) parts.push(`显示 ${shown.toFixed(1)} fps`);
-  if (parts.length) parts.push(smoothOn ? '（补帧已开）' : '（补帧已关）');
+  if (parts.length) {
+    /**
+     * 高帧率片源单独一句：`（已是高帧率，无需补帧）`。
+     * 这是用户能看到的"为什么我开了补帧却没生效"的答案。
+     */
+    if (highFps) parts.push('（已是高帧率，无需补帧）');
+    else parts.push(smoothOn ? '（补帧已开）' : '（补帧已关）');
+  }
   if (Number.isFinite(drops) && drops >= 0) parts.push(`丢帧 ${Math.round(drops)}`);
 
   return parts.length ? parts.join(' · ').replace(' · （', '（') : '';

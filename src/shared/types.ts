@@ -150,11 +150,18 @@ export const DEFAULT_FX_SETTINGS: FxSettings = {
   deband: false,
   colorStyle: 'natural',
   hdrAuto: true,
-  schemaVersion: 2,
+  schemaVersion: 3,
 };
 
-/** 当前配置结构版本；读到更低版本时整份重置为默认 */
-export const FX_SCHEMA_VERSION = 2;
+/**
+ * 当前配置结构版本；读到更低版本时整份重置为默认。
+ *
+ * **v3 → v3.5.1**：v3.5.0 及更早的用户可能把 `smoothMotion:'on'` 持久化在
+ * `userData/fx-settings.json` 里。那种配置在 4K 60fps + 高刷屏上会直接
+ * 打爆显卡（实测丢 2839 帧，且卡到关不掉）。升版本号让旧文件整份重置回
+ * 默认流畅态（`smoothMotion:'off'`），用户主动再开才会生效。
+ */
+export const FX_SCHEMA_VERSION = 3;
 
 /* ============================================================
    构造器（唯一合法的生产入口）

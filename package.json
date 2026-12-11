@@ -1,6 +1,6 @@
 {
   "name": "starbase-v3",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "private": true,
   "description": "星幕影院 V3 —— 干净架构重建",
   "main": "dist/main/main.js",

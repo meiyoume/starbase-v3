@@ -27,7 +27,7 @@ import { rlog, runtimeLogPath } from './log/runtime-log';
 import type { FxStore } from './stage/fx-store';
 import type { UpdateService } from './updater/service';
 import { INITIAL_UPDATE_STATE } from './updater/service';
-import { fxToProps, describeFps, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
+import { fxToProps, describeFps, isHighFrameSource, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 
 export interface IpcContext {
@@ -269,20 +269,101 @@ export function registerIpc(ctx: IpcContext): void {
   });
 
   const fx = ctx.fx;
-  /** 把配置写进正在播放的 mpv（没在播就只落盘，起播时再应用） */
-  const applyFx = async (settings: ReturnType<typeof normalizeFx>): Promise<{
-    applied: string[]; failed: { name: string; error: string }[];
-  }> => {
-    if (!mpv.isReady()) return { applied: [], failed: [] };
-    const r = await mpv.applyProps(fxToProps(settings));
-    if (r.failed.length) {
-      rlog('fx', `部分属性写入失败：${r.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
-    }
-    rlog('fx', `已热应用：补帧=${settings.smoothMotion} 锐化=${settings.sharpen} `
-      + `超分=${settings.scaleQuality} 去色带=${settings.deband ? 'on' : 'off'} `
-      + `色彩=${settings.colorStyle} HDR=${settings.hdrAuto ? 'auto' : 'off'}`);
-    return r;
+
+  /**
+   * **高丢帧自动熔断**（v3.5.1）。
+   *
+   * 背景：用户播 `4K 60fps` + `165Hz` 屏并开着补帧，真机丢 2839 帧，
+   * 且卡到连"关开关"都进不去。`fxToProps` 的 48fps 阈值已经堵住这条路，
+   * 但**任何组合都可能踩坑**（8K、HDR、老显卡、双屏不同刷新率…）。
+   * 所以再加一层保底：一旦补帧确实在跑且持续猛丢帧，**自动关掉**，
+   * 让画面立刻回到流畅 —— 软件永远不该卡到关不掉。
+   *
+   * 判据：补帧属性确实生效（`interpolation === true`）时，
+   * 每 3 秒采样一次 `frame-drop-count`，增量 ≥ 25 即熔断。
+   * 熔断动作 = 落盘 `smoothMotion:'off'` + 极速通道关补帧 + 推中文 Toast。
+   */
+  const FX_DROP_WINDOW_MS = 3000;
+  const FX_DROP_THRESHOLD = 25;
+  let fxDropTimer: NodeJS.Timeout | null = null;
+  let fxDropBase: number | null = null;
+  let fxDropBaseAt = 0;
+  /** 已经熔断过就不要连锁触发（等用户主动再开） */
+  let fxBreakerTripped = false;
+
+  const tripFxBreaker = async (dropped: number): Promise<void> => {
+    if (fxBreakerTripped) return;
+    fxBreakerTripped = true;
+    rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}，自动关闭补帧`);
+    /** ① 落盘关闭（下次起播也不会再开） */
+    try { fx?.set({ smoothMotion: 'off' }); } catch { /* */ }
+    /** ② 极速通道立刻撤插帧 */
+    try { await fastDisableSmooth(); } catch { /* */ }
+    /** ③ 中文 Toast（走主窗渲染层） */
+    try {
+      mainWindow.webContents.send(evtName('error'),
+        '当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅');
+    } catch { /* 窗口可能已销毁 */ }
+    /** ④ 通知渲染层 fx 状态变了（HUD 与设置页据此刷新开关） */
+    try {
+      if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState());
+    } catch { /* */ }
   };
+
+  const stopFxDropWatch = (): void => {
+    if (fxDropTimer) { clearInterval(fxDropTimer); fxDropTimer = null; }
+    fxDropBase = null;
+    fxDropBaseAt = 0;
+  };
+
+  /**
+   * 起监视（幂等）。只有"补帧确实生效"时才真正采样 ——
+   * 补帧没开的时候多干活没有意义，还会白占 IPC。
+   */
+  const startFxDropWatch = (): void => {
+    if (fxDropTimer) return;
+    const tick = async (): Promise<void> => {
+      try {
+        if (!mpv.isReady()) { stopFxDropWatch(); return; }
+        const p = await mpv.readProps(['interpolation', 'frame-drop-count', 'container-fps']);
+        const on = p['interpolation'] === true || String(p['interpolation']) === 'true';
+        /**
+         * **补帧没真开就停监视**：用户关了 / 高帧率片源被自动跳过，
+         * 都不该继续每 3 秒敲一次 mpv。
+         */
+        if (!on) { fxDropBase = null; return; }
+        const dropped = Number(p['frame-drop-count']);
+        if (!Number.isFinite(dropped)) return;
+        const now = Date.now();
+        if (fxDropBase === null) { fxDropBase = dropped; fxDropBaseAt = now; return; }
+        /** 窗口还没走满 3 秒就继续攒（首次采样后 3 秒才判定） */
+        if (now - fxDropBaseAt < FX_DROP_WINDOW_MS) return;
+        const delta = dropped - fxDropBase;
+        fxDropBase = dropped;
+        fxDropBaseAt = now;
+        if (delta >= FX_DROP_THRESHOLD) {
+          await tripFxBreaker(delta);
+          stopFxDropWatch();
+        }
+      } catch { /* 单轮失败不影响下一轮 */ }
+    };
+    fxDropTimer = setInterval(() => { void tick(); }, 1000);
+    fxDropTimer.unref?.();
+  };
+
+  /** 补帧开启后启动监视（起播 / 用户开补帧两处都调） */
+  const armFxDropWatch = (smoothOn: boolean): void => {
+    fxBreakerTripped = false;
+    if (smoothOn) { fxDropBase = null; startFxDropWatch(); }
+    else stopFxDropWatch();
+  };
+
+  /**
+   * ⚠ 旧的 `applyFx()`（**每次全量下发 12 个属性**）已在 v3.5.1 删除。
+   * 改一个补帧开关也重发 scaler/sharpen/tone-mapping，任何一条都会让 mpv
+   * 重建视频输出链 —— 这是"4K 60fps 开补帧后卡到关不掉"的一半成因。
+   * 现在统一走下面的 `applyFxDiff()`（只下发变更项 + 关补帧极速通道）。
+   */
 
   /**
    * **补帧目标刷新率**（v3.3.1 重写）。
@@ -352,6 +433,20 @@ export function registerIpc(ctx: IpcContext): void {
     if (r.ok) {
       await afterLiveStarted();
       await applySmoothMotionTarget();
+      /**
+       * **起播后挂上高丢帧监视**（v3.5.1）。
+       *
+       * 只有"配置开着补帧且片源不是高帧率"时才真正采样 ——
+       * 高帧率片源已被 `fxToProps` 自动跳过，这里不必白敲 IPC。
+       */
+      const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+      let srcFps = 0;
+      try {
+        const p = await mpv.readProps(['container-fps']);
+        const v = p['container-fps'];
+        srcFps = typeof v === 'number' ? v : Number(v);
+      } catch { srcFps = 0; }
+      armFxDropWatch(cur.smoothMotion === 'on' && !isHighFrameSource(srcFps));
     }
     return r;
   });
@@ -433,19 +528,136 @@ export function registerIpc(ctx: IpcContext): void {
      v3.3.0：画面增强 / 丝滑补帧
      ============================================================ */
 
+  /**
+   * **补帧极速逃生通道**（v3.5.1）。
+   *
+   * 用户点「关补帧」时，最坏情况是 `mpv` 正被 `display-resample` 压得
+   * IPC 管道都堵着 —— 此时**绝不能**再去等 `applySmoothMotionTarget()`
+   * 里那个 `10 × 400ms` 的 `container-fps` 轮询（那正是"卡到关不掉"的直接成因）。
+   *
+   * 只发三条让渲染链立刻回到最轻的直出：并行、每条 1 秒超时、失败无所谓。
+   * 顺序无关（三条都是独立属性），所以可以并行。
+   */
+  const fastDisableSmooth = async (): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> => {
+    if (!mpv.isReady()) return { applied: [], failed: [] };
+    const props: Record<string, unknown> = {
+      /** 先撤插帧：这一条一落地 GPU 立刻不再每帧重采样 */
+      interpolation: false,
+      'video-sync': 'audio',
+      'display-fps-override': 0,
+    };
+    const entries = Object.entries(props);
+    const results = await Promise.all(entries.map(async ([name, value]) => {
+      try {
+        await Promise.race([
+          mpv.applyProps({ [name]: value }),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), 1000)),
+        ]);
+        return { name, ok: true as const };
+      } catch (e) {
+        return { name, ok: false as const, error: (e as Error).message };
+      }
+    }));
+    const applied = results.filter((x) => x.ok).map((x) => x.name);
+    const failed = results.filter((x) => !x.ok).map((x) => ({ name: x.name, error: (x as { error: string }).error }));
+    rlog('fx', `关补帧极速通道：${applied.length}/${entries.length} 条已下发`
+      + (failed.length ? `（失败 ${failed.map((f) => f.name).join('/')}）` : ''));
+    return { applied, failed };
+  };
+
+  /**
+   * **只下发真正变化的属性**（v3.5.1 Diff Apply）。
+   *
+   * 旧实现每次 `fx:set` 都把全部 12 个属性串行写进 mpv —— 改一个补帧开关
+   * 也会重发 `scale / cscale / dscale / sharpen / tone-mapping`，
+   * 而其中任何一条都会让 mpv **重建视频输出链**。4K 片上一次重建就是
+   * 几百毫秒的掉帧，改两下配置就积成"卡死"。
+   *
+   * 现在先算出新旧配置的属性差异，只写变化项。
+   * 拿不到 mpv 当前真实值时（刚起播 / 读失败）保守地全量下发 —— 宁慢不错。
+   */
+  const applyFxDiff = async (
+    next: ReturnType<typeof normalizeFx>,
+    prev: ReturnType<typeof normalizeFx> | null,
+  ): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> => {
+    if (!mpv.isReady()) return { applied: [], failed: [] };
+    /** 读真实片源帧率：≥48fps 时 `fxToProps` 会自动跳过补帧 */
+    let srcFps = 0;
+    try {
+      const p = await mpv.readProps(['container-fps']);
+      const v = p['container-fps'];
+      srcFps = typeof v === 'number' ? v : Number(v);
+    } catch { srcFps = 0; }
+    const nextProps = fxToProps(next, srcFps);
+    const prevProps = prev ? fxToProps(prev, srcFps) : null;
+    const diff: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(nextProps)) {
+      if (!prevProps || prevProps[k] !== v) diff[k] = v;
+    }
+    const keys = Object.keys(diff);
+    if (!keys.length) {
+      rlog('fx', '配置无实际变化，不下发任何 mpv 属性');
+      return { applied: [], failed: [] };
+    }
+    /**
+     * **关补帧走极速通道**：这是"卡到关不掉"的逃生口，
+     * 绝不能被 scaler 之类的大重建拖住。
+     */
+    if (prev && prev.smoothMotion === 'on' && next.smoothMotion === 'off') {
+      const r = await fastDisableSmooth();
+      /** 其余 diff（如果有）单独补发，失败也只记日志 */
+      const rest: Record<string, unknown> = { ...diff };
+      delete rest['interpolation'];
+      delete rest['video-sync'];
+      delete rest['display-fps-override'];
+      if (Object.keys(rest).length) {
+        try { await mpv.applyProps(rest); } catch { /* 极速通道优先 */ }
+      }
+      rlog('fx', `热应用（仅变更 ${keys.length} 项 · 关补帧极速通道）：${keys.join(', ')}`
+        + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
+      return r;
+    }
+    const r = await mpv.applyProps(diff);
+    rlog('fx', `热应用（仅变更 ${keys.length}/${Object.keys(nextProps).length} 项）：${keys.join(', ')}`
+      + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
+    if (r.failed.length) {
+      rlog('fx', `部分属性写入失败：${r.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+    }
+    return r;
+  };
+
   handle('fx:get', () => (fx ? fx.get() : DEFAULT_FX_SETTINGS));
 
   handle('fx:set', async (patch) => {
+    /** ① 先取旧值（用于算 diff），再落盘新配置 */
+    const prev = fx ? fx.get() : null;
     const settings = fx ? fx.set(patch ?? {}) : normalizeFx({ ...DEFAULT_FX_SETTINGS, ...patch });
-    const r = await applyFx(settings);
-    /** 切补帧开关时必须同步改目标刷新率（关 → 清覆盖回真实刷新率） */
-    await applySmoothMotionTarget();
+    /**
+     * ② **落盘已完成，立刻返回 diff 下发结果**。
+     * 切补帧开关时同步改目标刷新率 —— 但**关补帧已由极速通道处理**，
+     * 这里只有"开补帧"才需要那条带轮询的路径。
+     */
+    const r = await applyFxDiff(settings, prev);
+    if (settings.smoothMotion === 'on') {
+      await applySmoothMotionTarget();
+    }
+    /** 用户主动切补帧开关时同步挂/撤监视（v3.5.1） */
+    {
+      let srcFps = 0;
+      try {
+        const p = await mpv.readProps(['container-fps']);
+        const v = p['container-fps'];
+        srcFps = typeof v === 'number' ? v : Number(v);
+      } catch { srcFps = 0; }
+      armFxDropWatch(settings.smoothMotion === 'on' && !isHighFrameSource(srcFps));
+    }
     return { settings, applied: r.applied, failed: r.failed };
   });
 
   handle('fx:reset', async () => {
+    const prev = fx ? fx.get() : null;
     const settings = fx ? fx.reset() : DEFAULT_FX_SETTINGS;
-    const r = await applyFx(settings);
+    const r = await applyFxDiff(settings, prev);
     return { settings, applied: r.applied };
   });
 
@@ -455,6 +667,7 @@ export function registerIpc(ctx: IpcContext): void {
    * 读的是 mpv 自己的 `container-fps` / `estimated-vf-fps` / `display-fps` /
    * `frame-drop-count` —— 不是估算值，所以用户能看到开关的真实效果。
    */
+
   handle('fx:fps', async () => {
     const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
     const p = mpv.isReady()
@@ -464,14 +677,23 @@ export function registerIpc(ctx: IpcContext): void {
       const n = typeof v === 'number' ? v : Number(v);
       return Number.isFinite(n) ? n : 0;
     };
+    const sourceFps = num(p['container-fps']);
+    /**
+     * **实际是否在插帧**（v3.5.1）：开关在「开」但片源 ≥48fps 时是**跳过**的。
+     * 界面要如实显示"高帧率无需补帧"，不能还写着"补帧已开"。
+     */
+    const highFps = isHighFrameSource(sourceFps);
+    const effective = cur.smoothMotion === 'on' && !highFps;
     return {
-      sourceFps: num(p['container-fps']),
+      sourceFps,
       outputFps: num(p['estimated-vf-fps']),
       displayFps: num(p['display-fps']),
       droppedFrames: num(p['frame-drop-count']),
       decoderDropped: num(p['decoder-frame-drop-count']),
-      smoothMotion: cur.smoothMotion === 'on',
-      text: describeFps(p, cur.smoothMotion === 'on'),
+      smoothMotion: effective,
+      /** 开关在开、但因高帧率被跳过（界面据此显示专门文案） */
+      smoothSkippedByHighFps: cur.smoothMotion === 'on' && highFps,
+      text: describeFps(p, cur.smoothMotion === 'on', highFps),
     };
   });
 
@@ -680,6 +902,29 @@ export function registerIpc(ctx: IpcContext): void {
           await mpv.seek(pos);
         }
       } catch { /* 补 seek 失败就按现状继续播 */ }
+      /**
+       * **换档后 2.5 秒复核**（v3.5.1 真机）。
+       *
+       * 上面那次核对只能看到"seek 刚落下"的瞬时值。实测还有一条更晚的支路：
+       * 转码流的 seek 先正常落在 134.3s，0.8 秒后 mpv 自己把播放头推到
+       * 6168.5s（≈ 片尾）并 `pause=true` —— 用户换完画质直接被扔到片尾。
+       * 目标位置离片尾很远、播放头却贴到 ≥95% 时，补一发 seek 拉回来并解除暂停。
+       */
+      const guard = setTimeout(() => {
+        void (async () => {
+          try {
+            const st = Number(mpv.getState().positionSec);
+            const dur = Number(mpv.getState().durationSec);
+            if (!Number.isFinite(st) || !Number.isFinite(dur) || dur <= 0) return;
+            const nearEnd = (t: number): boolean => t >= dur * 0.95;
+            if (nearEnd(pos) || !nearEnd(st)) return;
+            rlog('quark', `换档后播放头跳到片尾（${st.toFixed(1)}s/${dur.toFixed(1)}s，目标 ${pos.toFixed(1)}s），拉回`);
+            await mpv.seek(pos);
+            await mpv.setPaused(false);
+          } catch { /* 拉不回来就按现状继续播 */ }
+        })();
+      }, 2500);
+      guard.unref?.();
     }
     await stage.relayoutActive();
     /** 换档后片源帧率/分辨率可能都变了，重算补帧目标刷新率 */

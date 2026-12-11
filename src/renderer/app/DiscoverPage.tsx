@@ -549,43 +549,16 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       </div>
 
       {/*
-        ---------------- 继续观看（v3.4.0：横排多卡） ----------------
-        数据来自 `library:history`（App 传入真实记录），每张卡可单独续播或移除。
-        只有一条且没有 `resumeList` 时退回旧单卡（向后兼容历史调用点）。
-      */}
-      {resumeRows.length > 0 ? (
-        <div className="shrink-0 px-6 pt-4" data-role="resume-row">
-          <div className="sec-h" style={{ marginBottom: 12 }}>
-            <h3 style={{ fontSize: 17 }}>
-              继续观看 <small>{resumeRows.length} 部进行中</small>
-            </h3>
-          </div>
-          <div className="row-scroll">
-            {resumeRows.map((h) => (
-              <ResumeCard
-                key={h.id}
-                entry={h}
-                poster={posters[h.poster] ?? ''}
-                onResume={() => props.onResumeEntry?.(h)}
-                onDismiss={() => props.onRemoveResumeEntry?.(h)}
-              />
-            ))}
-          </div>
-        </div>
-      ) : props.resume ? (
-        <ResumeCard
-          resume={props.resume}
-          onResume={() => props.onResume?.()}
-          onDismiss={() => props.onResumeDismiss?.()}
-        />
-      ) : null}
+        ---------------- 继续观看 ----------------
+        ⚠ **v3.5.1 起移入 `.app-scroll > .page` 内部**，不再钉在顶部。
 
-
-      {/*
-        ---------------- 搜索结果双 Tab（v3.1.1） ----------------
-        从顶栏命令条搜片名进来时，同时开搜豆瓣与夸克片源，
-        用两个 Tab 明确分开：Tab 上直接带条数，用户一眼看到"有几条能播"。
+        旧结构把它放在滚动容器**外面**并且 `shrink-0`，等于永久占掉
+        顶部约 140px —— 窗口一矮，海报墙的可视区域就被压到几乎没有，
+        用户看到的就是"完全不能往下滚"。现在它跟着整页一起滚，
+        既不挡海报，也不再吃掉固定高度。
       */}
+
+      {/* ---------------- 搜索结果双 Tab（v3.1.1） ---------------- */}
       {panResult || panLoading || panError || query ? (
         <div className="app-chrome flex shrink-0 items-center gap-1.5 px-4 py-2" data-role="result-tabs">
           <button
@@ -714,6 +687,39 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       {/* ---------------- 海报墙 + Hero（v3.4.0 设计稿） ---------------- */}
       <div className="app-scroll min-h-0 flex-1 overflow-y-auto" data-role="poster-grid">
         <div className="page">
+          {/*
+            继续观看（v3.5.1：移进滚动区内）。
+            跟着整页滚，不再 `shrink-0` 钉死占掉顶部 140px。
+          */}
+          {resumeRows.length > 0 ? (
+            <div className="pt-2" data-role="resume-row">
+              <div className="sec-h" style={{ marginBottom: 12 }}>
+                <h3 style={{ fontSize: 17 }}>
+                  继续观看 <small>{resumeRows.length} 部进行中</small>
+                </h3>
+              </div>
+              <div className="row-scroll">
+                {resumeRows.map((h) => (
+                  <ResumeCard
+                    key={h.id}
+                    entry={h}
+                    poster={posters[h.poster] ?? ''}
+                    onResume={() => props.onResumeEntry?.(h)}
+                    onDismiss={() => props.onRemoveResumeEntry?.(h)}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : props.resume ? (
+            <div className="pt-2" data-role="resume-row">
+              <ResumeCard
+                resume={props.resume}
+                onResume={() => props.onResume?.()}
+                onDismiss={() => props.onResumeDismiss?.()}
+              />
+            </div>
+          ) : null}
+
           {/* 搜索态提示条 */}
           {query ? (
             <div className="mb-4 flex items-center gap-3 rounded-2xl px-5 py-4"

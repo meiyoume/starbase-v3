@@ -26,6 +26,18 @@ const { Cdp, waitTargets, sleep } = require('./_cdp.cjs');
 const { restoreMain, minimizeOccluders, mainHwndOf } = require('./_pixel-gate.cjs');
 
 const ROOT = path.join(__dirname, '..');
+
+/** 从 src/shared/types.ts 现读 FX_SCHEMA_VERSION（别再把它硬编码进断言里） */
+const FX_SCHEMA_VERSION = (() => {
+  try {
+    const src = fs.readFileSync(path.join(ROOT, 'src', 'shared', 'types.ts'), 'utf8');
+    const m = /export const FX_SCHEMA_VERSION = (\d+)/.exec(src);
+    return m ? Number(m[1]) : NaN;
+  } catch {
+    return NaN;
+  }
+})();
+
 const OUT = path.join(ROOT, 'tmp', 'verify-v330');
 const PORT = Number(process.env.STARBASE_DEBUG_PORT || 9561);
 
@@ -681,8 +693,9 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
    * v3.3.0 的 `smoothMotion:'on'` + `scaleQuality:'cinema'` 在 165Hz + 4K 上
    * 3 秒丢 15 帧。断言改成"默认必须是 off/eco"。
    */
-  ok('出厂默认 = 流畅优先（补帧关 / 省电超分 / schemeVersion=2）',
-    !!(fx0 && fx0.smoothMotion === 'off' && fx0.scaleQuality === 'eco' && fx0.schemaVersion === 2),
+  ok(`出厂默认 = 流畅优先（补帧关 / 省电超分 / schemaVersion=${FX_SCHEMA_VERSION}）`,
+    !!(fx0 && fx0.smoothMotion === 'off' && fx0.scaleQuality === 'eco'
+      && fx0.schemaVersion === FX_SCHEMA_VERSION),
     fx0 ? `smoothMotion=${fx0.smoothMotion} scale=${fx0.scaleQuality} schema=${fx0.schemaVersion} color=${fx0.colorStyle}` : '(无)');
 
   const readFx = () => invoke('mpv:diagProps', [['video-sync', 'interpolation', 'tscale', 'sharpen', 'scale', 'cscale', 'dscale', 'deband', 'contrast', 'saturation', 'tone-mapping', 'hdr-compute-peak', 'target-colorspace-hint']]);

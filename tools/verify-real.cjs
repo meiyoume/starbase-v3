@@ -1201,6 +1201,7 @@ Write-Output '{"ok":true}'`);
   for (const c of gate.checks) ok(c.name, c.cond, c.detail);
   note('pixelGate', gate.data);
 
+  /* ---------- v3.5.1：首页滚动 + 侧栏底脚（真机阻塞级回归） ---------- */
   /* ---------- 真实几何 + 真实截屏防遮挡 ---------- */
   section('⑤ 几何审计：mpv 不压侧栏 / 不压底栏 / HUD 不可见');
   /**
@@ -1356,25 +1357,48 @@ Write-Output '{"ok":true}'`);
     }
 
     await sleep(800);
-    const s2 = await snap();
-    const m2 = s2 && s2.mpv;
-    const cx2 = m2 ? Math.round(m2.x + m2.width / 2) : Math.round((s2 && s2.client ? s2.client.x + s2.client.width / 2 : cx));
-    const cy2 = m2 ? Math.round(m2.y + m2.height / 2) : Math.round((s2 && s2.client ? s2.client.y + s2.client.height / 2 : cy));
-    await focusMain();
-    await dblclickAt(cx2, cy2);
-    await sleep(1500);
-    const sOut = await snap();
+    /**
+     * **退全屏要重试**（v3.5.1）。
+     *
+     * 进全屏走了 20 次轮询，退却只有「双击 + 死等 1.5 秒」——
+     * 4K 播放中这条链实测要 1.5~3 秒，固定等待会偶发失败
+     * （本轮实测：双击确实发出去了，但 `fullscreen` 仍是 true）。
+     * 这里改成最多 3 次尝试、每次之后轮询 12×300ms。
+     */
+    let sOut = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const s2 = await snap();
+      const m2 = s2 && s2.mpv;
+      const cx2 = m2
+        ? Math.round(m2.x + m2.width / 2)
+        : Math.round((s2 && s2.client ? s2.client.x + s2.client.width / 2 : cx));
+      const cy2 = m2
+        ? Math.round(m2.y + m2.height / 2)
+        : Math.round((s2 && s2.client ? s2.client.y + s2.client.height / 2 : cy));
+      await focusMain();
+      await sleep(300);
+      await dblclickAt(cx2, cy2);
+      for (let i = 0; i < 12; i++) {
+        await sleep(300);
+        sOut = await snap();
+        if (sOut && sOut.fullscreen === false) break;
+      }
+      if (sOut && sOut.fullscreen === false) break;
+    }
     ok('夸克：再次真实双击 → 退出全屏', !!(sOut && sOut.fullscreen === false),
       `fullscreen=${sOut && sOut.fullscreen}`);
     note('quarkDblExit', { fullscreen: sOut && sOut.fullscreen, mpv: sOut && sOut.mpv });
     if (sOut && sOut.client && sOut.mpv) {
       const sc = sOut.scaleFactor || 1;
       const c = sOut.client; const m3 = sOut.mpv;
+      /** 侧栏宽度用真实上报值（v3.4.0 起 240 常规 / 76 折叠），不写死 72 */
+      const layer = await cli.eval("window.star.invoke('stage:layoutSnapshot')", true, 15000).catch(() => null);
+      const sidebarDip = layer && layer.videoDip && layer.videoDip.left > 0 ? layer.videoDip.left : 240;
       ok('退出全屏后 mpv 回到窗口舞台（不压侧栏/不压底栏）',
-        m3.x >= c.x + Math.floor(72 * sc)
+        m3.x >= c.x + Math.floor(sidebarDip * sc)
           && m3.y >= c.y + Math.floor((52 + 44) * sc)
           && m3.y + m3.height <= c.y + c.height - Math.floor(56 * sc) + 2,
-        `mpv=${m3.x},${m3.y} ${m3.width}x${m3.height}`);
+        `mpv=${m3.x},${m3.y} ${m3.width}x${m3.height}（侧栏 ${sidebarDip} DIP）`);
     }
   }
 
@@ -1533,7 +1557,123 @@ Write-Output '{"ok":true}'
       clickable ? '' : (listState ? `页面=${listState.bodyHead}` : '(采样失败)'));
   }
 
-  /* ---------- 收尾 ---------- */
+  section('④-c 首页滚动与侧栏底脚（v3.5.1）');
+  {
+    /**
+     * **这一段必须放在所有播放断言之后**（⑧ 已关闭播放，这里只量 UI）。
+     *
+     * 第一版把它插在 ④-b 与 ⑤ 之间，里面调了 `mpv:stop` 想"干净地回发现页"——
+     * 结果后面 ⑤ 的几何审计、⑥/⑦ 的双击与 Escape 全部失去被测对象
+     * （`mpv=null`、`hasStage=false`，实测连锁红 5 条）。
+     * 挪到末尾之后不需要停播放，也就没有任何副作用。
+     */
+    /**
+     * 切到发现页：⑧ 刚关播，列表/抽屉可能还在收尾，
+     * 侧栏按钮有一小段时间点不到 —— 重试 6 次、每次先等 400ms。
+     */
+    await sleep(800);
+    let wentDiscover = false;
+    for (let i = 0; i < 6 && !wentDiscover; i++) {
+      wentDiscover = await cli.eval(`(() => {
+        const el = document.querySelector('[data-nav="discover"]');
+        if (!el) return false;
+        el.click();
+        return true;
+      })()`, true, 15000).catch(() => false);
+      if (!wentDiscover) await sleep(400);
+    }
+    ok('能切到发现页', !!wentDiscover);
+    /** 等到发现页真的挂上（`data-page="discover"` 出现） */
+    let onDiscover = false;
+    for (let i = 0; i < 20; i++) {
+      onDiscover = await cli.eval("!!document.querySelector('[data-page=\"discover\"]')", true, 10000).catch(() => false);
+      if (onDiscover) break;
+      await sleep(400);
+    }
+    ok('发现页已挂载', !!onDiscover);
+    await sleep(1200);
+
+    /** 等海报墙真的出内容（最多 20 秒） */
+    let nCards = 0;
+    for (let i = 0; i < 40; i++) {
+      nCards = await cli.eval("document.querySelectorAll('[data-role=\"poster-card\"]').length", true, 15000).catch(() => 0);
+      if (nCards >= 8) break;
+      await sleep(500);
+    }
+    note('discoverCards', nCards);
+    ok('发现页有海报卡（>= 8）', nCards >= 8, `卡片数=${nCards}`);
+
+    const readScroll = () => cli.eval(`(() => {
+      const el = document.querySelector('[data-role="poster-grid"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        scrollTop: Math.round(el.scrollTop),
+        rectH: Math.round(r.height),
+        winH: window.innerHeight,
+      };
+    })()`, true, 15000).catch(() => null);
+
+    const st0 = await readScroll();
+    note('discoverScroll', st0);
+    ok('滚动容器高度受控（不撑破视口）',
+      !!st0 && st0.rectH <= st0.winH + 2,
+      st0 ? `容器高=${st0.rectH} ≤ 视口=${st0.winH}` : '(找不到滚动容器)');
+    ok('内容超出一屏（scrollHeight > clientHeight + 200）',
+      !!st0 && st0.scrollHeight > st0.clientHeight + 200,
+      st0 ? `scrollHeight=${st0.scrollHeight} vs clientHeight=${st0.clientHeight}` : '(无)');
+
+    const setTop = await cli.eval(`(() => {
+      const el = document.querySelector('[data-role="poster-grid"]');
+      if (!el) return null;
+      el.scrollTop = 600;
+      return Math.round(el.scrollTop);
+    })()`, true, 15000).catch(() => null);
+    await sleep(500);
+    const st1 = await readScroll();
+    note('discoverScrollAfter', st1 && { scrollTop: st1.scrollTop });
+    ok('scrollTop=600 后确实滚下去了（>= 400）',
+      typeof setTop === 'number' && setTop >= 400 && !!st1 && st1.scrollTop >= 400,
+      `设置=${setTop} 实测=${st1 ? st1.scrollTop : '?'}`);
+
+    /** 还原滚动位置 */
+    await cli.eval(`(() => { const el=document.querySelector('[data-role="poster-grid"]'); if(el) el.scrollTop=0; return true; })()`, true, 10000).catch(() => null);
+    await sleep(300);
+
+    /**
+     * 侧栏底脚：账号卡与「设置」必须在视口内。
+     * 这是 v3.5.1 修的那条 —— 网格行被内容撑破时它们会被拉出屏幕。
+     */
+    const foot = await cli.eval(`(() => {
+      const winH = window.innerHeight;
+      const get = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom), h: Math.round(r.height) };
+      };
+      return {
+        winH,
+        settings: get('[data-nav="settings"]'),
+        account: get('[data-role="account-card"]'),
+        sidebar: get('[data-role="sidebar"]'),
+      };
+    })()`, true, 15000).catch(() => null);
+    note('sidebarFoot', foot);
+    ok('侧栏「设置」按钮完整落在视口内',
+      !!(foot && foot.settings && foot.settings.bottom <= foot.winH + 1),
+      foot && foot.settings ? `bottom=${foot.settings.bottom} ≤ 视口=${foot.winH}` : '(找不到)');
+    ok('侧栏账号卡完整落在视口内',
+      !!(foot && foot.account && foot.account.bottom <= foot.winH + 1),
+      foot && foot.account ? `bottom=${foot.account.bottom} ≤ 视口=${foot.winH}` : '(找不到)');
+    ok('侧栏容器未撑破视口',
+      !!(foot && foot.sidebar && foot.sidebar.bottom <= foot.winH + 1),
+      foot && foot.sidebar ? `bottom=${foot.sidebar.bottom} ≤ 视口=${foot.winH}` : '(找不到)');
+  }
+
+/* ---------- 收尾 ---------- */
   await killAll();
   await sleep(800);
 
@@ -1545,7 +1685,6 @@ Write-Output '{"ok":true}'
     restoreOccluders(platformOccluders);
     console.log('  [DIAG] 已还原桌面干扰窗口：' + platformOccluders.join(' ; '));
   }
-
   /** 最终零残留确认 */
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
 

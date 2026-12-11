@@ -11,7 +11,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  DEFAULT_FX_SETTINGS, SHARPEN_VALUE, SCALE_KERNELS, COLOR_STYLE_PARAMS,
+  DEFAULT_FX_SETTINGS, FX_SCHEMA_VERSION, SHARPEN_VALUE, SCALE_KERNELS, COLOR_STYLE_PARAMS,
   type FxSettings,
 } from '../src/shared/types';
 import { fxToProps, normalizeFx, migrateFxFromDisk, patchFx, describeFps, FX_VERIFY_PROPS, smoothMotionTargetFps } from '../src/shared/fx-settings';
@@ -227,7 +227,7 @@ describe('画面增强：档位 → mpv 属性', () => {
     expect(DEFAULT_FX_SETTINGS.sharpen).toBe('off');
     expect(DEFAULT_FX_SETTINGS.deband).toBe(false);
     expect(DEFAULT_FX_SETTINGS.colorStyle).toBe('natural');
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(2);
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(FX_SCHEMA_VERSION);
   });
 });
 
@@ -242,7 +242,7 @@ describe('画面增强：配置规整与持久化', () => {
       smoothMotion: 'off', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'warm', hdrAuto: false,
     };
-    expect(normalizeFx(ok)).toEqual({ ...ok, schemaVersion: 2 });
+    expect(normalizeFx(ok)).toEqual({ ...ok, schemaVersion: FX_SCHEMA_VERSION });
   });
 
   it('⚠ 旧版重负载配置（无 schemaVersion）整份重置为轻载默认', () => {
@@ -259,15 +259,15 @@ describe('画面增强：配置规整与持久化', () => {
     expect(m.migrated).toBe(true);
     expect(m.settings.smoothMotion).toBe('off');
     expect(m.settings.scaleQuality).toBe('eco');
-    expect(m.settings.schemaVersion).toBe(2);
+    expect(m.settings.schemaVersion).toBe(FX_SCHEMA_VERSION);
   });
 
-  it('已是 v2 的配置不会被误迁移（用户自己选的影院档要保住）', () => {
-    const v2 = {
+  it('已是当前版本的配置不会被误迁移（用户自己选的影院档要保住）', () => {
+    const vCur = {
       smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'cinema',
-      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: 2,
+      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
     };
-    const m = migrateFxFromDisk(v2);
+    const m = migrateFxFromDisk(vCur);
     expect(m.migrated).toBe(false);
     expect(m.settings.smoothMotion).toBe('on');
     expect(m.settings.scaleQuality).toBe('cinema');
@@ -561,17 +561,23 @@ describe('IPC：fx 通道全链路', () => {
     }
   });
 
-  it('起播后自动应用已保存的增强配置', () => {
+  it('起播后自动应用已保存的补帧目标刷新率（v3.5.1 起不再全量重发）', () => {
     const at = ipc.indexOf("handle('mpv:load'");
-    const body = ipc.slice(at, at + 900);
-    expect(body).toContain('applyFx');
+    const body = ipc.slice(at, at + 1400);
+    /**
+     * 起播走 `startupProps` 带参数，运行期改配置走 `applyFxDiff`。
+     * 起播路径只补 `applySmoothMotionTarget()`（刷新率覆盖）。
+     */
+    expect(body).toContain('applySmoothMotionTarget');
+    expect(body).not.toContain('applyFx(settings)');
   });
 
   it('每项属性写入失败都如实记录（不让整批回滚）', () => {
-    const at = ipc.indexOf('const applyFx = ');
-    const body = ipc.slice(at, at + 1200);
+    /** v3.5.1 起统一走 applyFxDiff（只下发变更项），失败仍逐条记录 */
+    const at = ipc.indexOf('const applyFxDiff = ');
+    const body = ipc.slice(at, at + 2400);
     expect(body).toContain('r.failed.length');
-    expect(body).toContain('rlog(\'fx\'');
+    expect(body).toContain("rlog('fx'");
   });
 
   it('增强面板画在 HUD 上（mpv 会盖住主窗口 HTML）', () => {

@@ -1175,7 +1175,14 @@ export function App(): JSX.Element {
         updateReady={updateReady}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col" style={{ background: 'var(--bg)' }}>
+      {/*
+        ⚠ `min-h-0` + `overflow-hidden` 是**必须的**（v3.5.1 真机阻塞级缺陷）。
+        少了 `min-h-0`，flex 子项的 `min-height` 默认是 `auto`——
+        内容一高就拒绝收缩，把 `.app-shell` 的行撑破，发现页 `.app-scroll`
+        随之变成 scrollHeight === clientHeight，**完全滚不动**。
+        `overflow-hidden` 再兜一层：内容区永远不许把顶栏/侧栏挤出去。
+      */}
+      <main className="flex min-w-0 min-h-0 flex-1 flex-col overflow-hidden" style={{ background: 'var(--bg)' }}>
         {/* ---------------- 顶栏（64px，无边框，可拖动窗口）---------------- */}
         <header
           className="app-chrome app-drag top"
@@ -1212,7 +1219,12 @@ export function App(): JSX.Element {
 
         {/* ---------------- 内容区 ---------------- */}
         <div className="flex min-h-0 flex-1">
-          <section className="min-w-0 flex-1 overflow-hidden">
+          {/*
+            `h-full min-h-0`（v3.5.1）：让每个页面（发现/网盘/记录/设置）
+            的高度严格锁在内容区里，页面内部的 `.app-scroll` 才有确定的
+            可用高度、才出得来得体的滚动条。
+          */}
+          <section className="h-full min-h-0 min-w-0 flex-1 overflow-hidden">
             {nav === 'live' ? (
               <LivePage
                 stageRef={stageRef}

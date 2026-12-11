@@ -150,13 +150,14 @@ describe('④ 出厂默认：流畅优先', () => {
     expect(p['dscale']).toBe('bilinear');
   });
 
-  it('带 schemaVersion=2', () => {
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(2);
-    expect(FX_SCHEMA_VERSION).toBe(2);
+  it('带当前 schemaVersion', () => {
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(FX_SCHEMA_VERSION);
+    /** v3.5.1 起升到 3：让可能卡在 smoothMotion:'on' 的 v3.5.0 旧配置安全重置 */
+    expect(FX_SCHEMA_VERSION).toBeGreaterThanOrEqual(3);
   });
 });
 
-describe('⑤ schema v2 迁移：盘上的老重负载必须被清掉', () => {
+describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
   it('无版本号的旧配置 → 整份重置为轻载并标记 migrated', () => {
     const legacy = {
       smoothMotion: 'on', sharpen: 'off', scaleQuality: 'cinema',
@@ -173,12 +174,23 @@ describe('⑤ schema v2 迁移：盘上的老重负载必须被清掉', () => {
     expect(m.settings.smoothMotion).toBe('off');
   });
 
-  it('v2 → 不动（用户自己选的档位要保住）', () => {
+  it('上一版（v2）也迁移：那条 smoothMotion:on 正是打爆显卡的配置', () => {
     const v2 = {
       smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: 2,
     };
     const m = migrateFxFromDisk(v2);
+    expect(m.migrated).toBe(true);
+    expect(m.settings.smoothMotion).toBe('off');
+    expect(m.settings).toEqual(DEFAULT_FX_SETTINGS);
+  });
+
+  it('当前版本 → 不动（用户自己选的档位要保住）', () => {
+    const cur = {
+      smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'extreme',
+      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
+    };
+    const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
     expect(m.settings.smoothMotion).toBe('on');
     expect(m.settings.scaleQuality).toBe('extreme');
@@ -186,8 +198,8 @@ describe('⑤ schema v2 迁移：盘上的老重负载必须被清掉', () => {
     expect(m.settings.deband).toBe(true);
   });
 
-  it('非法字段在 v2 里仍被规整（不把脏值喂给 mpv）', () => {
-    const m = migrateFxFromDisk({ smoothMotion: 'maybe', scaleQuality: 42, schemaVersion: 2 });
+  it('非法字段在合法版本里仍被规整（不把脏值喂给 mpv）', () => {
+    const m = migrateFxFromDisk({ smoothMotion: 'maybe', scaleQuality: 42, schemaVersion: FX_SCHEMA_VERSION });
     expect(m.settings.smoothMotion).toBe(DEFAULT_FX_SETTINGS.smoothMotion);
     expect(m.settings.scaleQuality).toBe(DEFAULT_FX_SETTINGS.scaleQuality);
   });

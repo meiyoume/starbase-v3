@@ -617,8 +617,18 @@ export interface FxFpsInfo {
   readonly droppedFrames: number;
   /** 解码器丢帧 */
   readonly decoderDropped: number;
-  /** 补帧是否开启（取自当前配置，不是 mpv 回读值） */
+  /**
+   * **实际是否在插帧**（v3.5.1）。
+   *
+   * 与请求值不同：开关在「开」但片源 ≥48fps 时会被自动跳过，
+   * 此时这里为 `false`（界面不该说"补帧已开"）。
+   */
   readonly smoothMotion: boolean;
+  /**
+   * 开关在「开」但因高帧率片源而被跳过（v3.5.1）。
+   * 界面据此显示「已是高帧率，无需补帧」。
+   */
+  readonly smoothSkippedByHighFps?: boolean;
   /** 已经排好的白话文案，界面直接显示 */
   readonly text: string;
 }

@@ -329,6 +329,17 @@ export function Hud(): JSX.Element {
   }, []);
 
   /* ---------------- v3.3.0：画面增强配置 + 实时帧率 ---------------- */
+  /**
+   * **本地改动的"新鲜期"内，禁止 2 秒轮询回写 `fxState`**（v3.5.1）。
+   *
+   * 真机缺陷：用户点「关补帧」，`applyFx` 乐观翻转 → `fxSet` 在 mpv 那边
+   * 要等几百毫秒（4K 时更久）→ 这期间 2 秒轮询恰好回来一次，把刚翻过的
+   * 开关**弹回旧值**。用户看到的就是"点了没用 / 又自己开了"。
+   *
+   * 用一个时间戳做防覆盖锁：本地改动后 3 秒内，轮询**不写** `fxState`
+   * （只更新帧率文案），3 秒后恢复正常同步。
+   */
+  const fxLocalEditAt = useRef(0);
   useEffect(() => {
     let alive = true;
     const tick = async (): Promise<void> => {
@@ -338,7 +349,9 @@ export function Hud(): JSX.Element {
           window.hud.fxFps().catch(() => null),
         ]);
         if (!alive) return;
-        if (s) setFxState(s);
+        /** 本地刚改过就别拿远端旧值覆盖（3 秒新鲜期） */
+        const fresh = Date.now() - fxLocalEditAt.current < 3000;
+        if (s && !fresh) setFxState(s);
         if (f) setFxFps(f.text);
       } catch { /* */ }
     };
@@ -350,9 +363,15 @@ export function Hud(): JSX.Element {
 
   /** 增强项热应用：0ms 本地翻转（乐观）+ IPC 后台跑 */
   const applyFx = (patch: Partial<FxSettings>): void => {
+    /** 打上"刚改过"的时间戳，挡住轮询回写 */
+    fxLocalEditAt.current = Date.now();
     setFxState((old) => (old ? { ...old, ...patch } : old));
     void window.hud.fxSet(patch).then((r) => {
-      if (r && r.settings) setFxState(r.settings);
+      if (r && r.settings) {
+        /** 主进程回的是真值，可以撤回防覆盖锁 */
+        fxLocalEditAt.current = 0;
+        setFxState(r.settings);
+      }
     }).catch(() => { /* 主进程没就绪 */ });
   };
 
@@ -813,11 +832,18 @@ export function Hud(): JSX.Element {
                 >
                   {fxFps || '（起播后显示实时帧率）'}
                 </div>
+                {/*
+                  ⚠ 兜底值必须是 `'off'`（v3.5.1）。
+                  旧值 `'on'` 意味着"状态还没读到时默认显示开启"——
+                  用户一点就以为自己在"关"，实际是先开了一下再关，
+                  在 4K 60fps 片源上那一下就够把显卡打爆。
+                  配置真实默认值本身就是 `'off'`，兜底跟着它走。
+                */}
                 <HudFxRow
                   title="丝滑补帧"
                   hint="平滑 24 帧镜头抖动"
                   options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
-                  cur={fxState?.smoothMotion ?? 'on'}
+                  cur={fxState?.smoothMotion ?? 'off'}
                   onPick={(k) => applyFx({ smoothMotion: k as 'off' | 'on' })}
                 />
                 <HudFxRow

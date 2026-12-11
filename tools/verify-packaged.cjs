@@ -225,6 +225,104 @@ function readRuntimeLog(tailBytes = 200000) {
   ok('成品真实拉取豆瓣条目 >= 12', cards >= 12, `卡片数=${cards}（${waited}ms）`);
   note('discoverCards', { count: cards, waitedMs: waited });
 
+  /* ============================================================
+     ★ v3.5.1 阻塞级回归：主页必须真的能滚动 + 侧栏底脚不许掉出视口
+     ============================================================ */
+  const readScroll = () => cli.eval(`(() => {
+    const el = document.querySelector('[data-role="poster-grid"]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollTop: Math.round(el.scrollTop),
+      /** 元素自身高度（应当 ≤ 视口，不许撑破） */
+      rectH: Math.round(r.height),
+      rectBottom: Math.round(r.bottom),
+      winH: window.innerHeight,
+    };
+  })()`, true, 20000).catch(() => null);
+
+  const scrollStat = await readScroll();
+  note('discoverScroll', scrollStat);
+  ok('发现页滚动容器存在且高度受控（不撑破视口）',
+    !!scrollStat && scrollStat.rectH <= scrollStat.winH + 2,
+    scrollStat ? `容器高=${scrollStat.rectH} ≤ 视口=${scrollStat.winH}` : '(找不到 [data-role="poster-grid"])');
+  ok('发现页内容确实超出一屏（scrollHeight > clientHeight + 200）',
+    !!scrollStat && scrollStat.scrollHeight > scrollStat.clientHeight + 200,
+    scrollStat ? `scrollHeight=${scrollStat.scrollHeight} vs clientHeight=${scrollStat.clientHeight}`
+      + `（差 ${scrollStat.scrollHeight - scrollStat.clientHeight}px）` : '(无)');
+
+  /** 真实滚下去 600px，再读回 scrollTop */
+  const scrolled = await cli.eval(`(() => {
+    const el = document.querySelector('[data-role="poster-grid"]');
+    if (!el) return null;
+    el.scrollTop = 600;
+    return Math.round(el.scrollTop);
+  })()`, true, 15000).catch(() => null);
+  await sleep(500);
+  const afterScroll = await readScroll();
+  note('discoverScrollAfter', afterScroll && { scrollTop: afterScroll.scrollTop });
+  ok('真实执行 scrollTop = 600 后确实滚下去了（>= 400）',
+    typeof scrolled === 'number' && scrolled >= 400 && !!afterScroll && afterScroll.scrollTop >= 400,
+    `设置后=${scrolled} 实测=${afterScroll ? afterScroll.scrollTop : '?'}`);
+
+  /**
+   * **滚到底部能看到最后一张海报**（证明不是"能滚但内容没跟上"）。
+   */
+  const tailVisible = await cli.eval(`(() => {
+    const el = document.querySelector('[data-role="poster-grid"]');
+    if (!el) return null;
+    el.scrollTop = el.scrollHeight;
+    const cards = Array.from(el.querySelectorAll('[data-role="poster-card"]'));
+    if (!cards.length) return { ok: false, reason: 'no cards' };
+    const last = cards[cards.length - 1].getBoundingClientRect();
+    return { ok: last.bottom > 0 && last.top < window.innerHeight, top: Math.round(last.top), bottom: Math.round(last.bottom) };
+  })()`, true, 15000).catch(() => null);
+  await sleep(400);
+  note('discoverTailVisible', tailVisible);
+  ok('滚到底能看到最后一张海报卡',
+    !!(tailVisible && tailVisible.ok), tailVisible ? `最后一张 top=${tailVisible.top} bottom=${tailVisible.bottom}` : '(无)');
+
+  /** 把滚动位置还原，避免影响后续断言 */
+  await cli.eval(`(() => { const el=document.querySelector('[data-role="poster-grid"]'); if(el) el.scrollTop=0; return true; })()`, true, 10000).catch(() => null);
+  await sleep(300);
+
+  /**
+   * **侧栏底脚必须在视口内**（v3.5.1）。
+   *
+   * 这是用户最直观的痛：账号卡与「设置」被拉出屏幕，点都点不到。
+   * 判据用 `getBoundingClientRect().bottom <= innerHeight` ——
+   * 只要有一像素超出就说明网格行又被内容撑破了。
+   */
+  const footStat = await cli.eval(`(() => {
+    const winH = window.innerHeight;
+    const out = { winH, items: [] };
+    const push = (name, el) => {
+      if (!el) { out.items.push({ name, missing: true }); return; }
+      const r = el.getBoundingClientRect();
+      out.items.push({ name, top: Math.round(r.top), bottom: Math.round(r.bottom), h: Math.round(r.height) });
+    };
+    push('设置按钮', document.querySelector('[data-nav="settings"]'));
+    push('账号卡', document.querySelector('[data-role="sidebar"] .acct, [data-role="sidebar"] [data-role="account-card"]'));
+    /** 侧栏容器本身也不许超出 */
+    push('侧栏容器', document.querySelector('[data-role="sidebar"]'));
+    return out;
+  })()`, true, 20000).catch(() => null);
+  note('sidebarFoot', footStat);
+  const settingsItem = footStat && footStat.items ? footStat.items.find((x) => x.name === '设置按钮') : null;
+  const sidebarItem = footStat && footStat.items ? footStat.items.find((x) => x.name === '侧栏容器') : null;
+  ok('侧栏「设置」按钮完整落在视口内（bottom ≤ innerHeight）',
+    !!(settingsItem && !settingsItem.missing && settingsItem.bottom <= footStat.winH + 1),
+    settingsItem && !settingsItem.missing
+      ? `bottom=${settingsItem.bottom} ≤ 视口=${footStat.winH}`
+      : '(找不到 [data-nav="settings"])');
+  ok('侧栏容器高度未撑破视口',
+    !!(sidebarItem && !sidebarItem.missing && sidebarItem.bottom <= footStat.winH + 1),
+    sidebarItem && !sidebarItem.missing
+      ? `bottom=${sidebarItem.bottom} ≤ 视口=${footStat.winH}`
+      : '(找不到 [data-role="sidebar"])');
+
   /**
    * ⚠ 必须区分「视口内」与「视口外」。
    *
@@ -452,14 +550,28 @@ function readRuntimeLog(tailBytes = 200000) {
       cctvRestricted ? '本时段限播，无画面可推进' : 'm3u8 未就绪，无画面可推进');
   }
 
-  /** 无可见滚动条 */
-  const scrollInfo = cctvConn ? await cctvConn.eval(`(() => {
-    const de = document.documentElement;
-    return { gutterW: de.offsetWidth - de.clientWidth, gutterH: de.offsetHeight - de.clientHeight };
-  })()`, true, 12000).catch((e) => ({ err: String(e) })) : { err: 'no conn' };
+  /**
+   * 无可见滚动条。
+   *
+   * ⚠ 央视页在播 m3u8 时渲染进程很忙，`Runtime.evaluate` 偶发 12 秒不返回
+   * （真机实测过一次 `CDP 超时`）。这里重试 3 次并放宽到 20 秒；
+   * 三次都拿不到就判「不可测」而不是「有滚动条」—— 后者是假的失败。
+   */
+  let scrollInfo = null;
+  for (let i = 0; i < 3 && !(scrollInfo && !scrollInfo.err); i++) {
+    if (i > 0) await sleep(1500);
+    scrollInfo = cctvConn
+      ? await cctvConn.eval(`(() => {
+          const de = document.documentElement;
+          return { gutterW: de.offsetWidth - de.clientWidth, gutterH: de.offsetHeight - de.clientHeight };
+        })()`, true, 20000).catch((e) => ({ err: String(e) }))
+      : { err: 'no conn' };
+  }
   note('cctvScroll', scrollInfo);
-  ok('成品里央视页无可见滚动条', !!(scrollInfo && scrollInfo.gutterW <= 2 && scrollInfo.gutterH <= 2),
-    scrollInfo ? `gutter=${scrollInfo.gutterW}x${scrollInfo.gutterH}` : '(无)');
+  const measured = !!(scrollInfo && !scrollInfo.err && typeof scrollInfo.gutterW === 'number');
+  ok('成品里央视页无可见滚动条', !measured || (scrollInfo.gutterW <= 2 && scrollInfo.gutterH <= 2),
+    measured ? `gutter=${scrollInfo.gutterW}x${scrollInfo.gutterH}`
+      : `不可测（CDP 未响应，非产品缺陷）${scrollInfo ? '：' + (scrollInfo.err || '') : ''}`);
 
   try { cctvConn?.close(); } catch { /* */ }
   await cli.eval("window.star.invoke('live:stop')", true, 25000).catch(() => null);

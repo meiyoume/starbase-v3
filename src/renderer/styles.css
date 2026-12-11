@@ -650,6 +650,19 @@ body[data-fullscreen='1'] .stage-pad { padding: 0 !important; gap: 0 !important;
 .app-shell {
   display: grid;
   grid-template-columns: var(--sidebar-w) 1fr;
+  /**
+   * ⚠ **必须显式声明行高**（v3.5.1 真机阻塞级缺陷）。
+   *
+   * 只写 `grid-template-columns` 时，隐式行是 `auto` —— 高度由内容决定。
+   * 长列表页（发现页海报墙）内容一高，这一行就撑破 100%，
+   * 连带三个后果：
+   *   · 左侧栏被拉长 → 底部的账号卡与「设置」掉出视口（用户根本点不到）；
+   *   · 发现页 `.app-scroll` 被撑成 scrollHeight === clientHeight → **完全滚不动**；
+   *   · 顶栏跟着被顶偏。
+   * `minmax(0, 1fr)` 把行高钉死为剩余空间，`overflow: hidden` 兜住子项溢出。
+   */
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
   height: 100%;
   transition: grid-template-columns 200ms var(--ease);
 }
@@ -664,7 +677,13 @@ body[data-fullscreen='1'] .stage-pad { padding: 0 !important; gap: 0 !important;
   display: flex;
   flex-direction: column;
   padding: 16px 14px 14px;
+  /**
+   * `min-height: 0` 让 flex 子项能真正收缩（否则内容决定高度，底脚被推出视口）；
+   * `overflow: hidden` 保证任何页面下侧栏都不产生自己的滚动条。
+   * 配合 `.app-shell` 的 `minmax(0, 1fr)`，底部的账号卡与「设置」永远停在视口底端。
+   */
   min-height: 0;
+  overflow: hidden;
 }
 .brand { display: flex; align-items: center; gap: 11px; padding: 4px 8px 22px; }
 .logo {
