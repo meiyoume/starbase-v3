@@ -137,14 +137,20 @@ export interface ResumeHint {
 }
 
 /**
- * **续播失败的白话文案**（v3.3.1）。
+ * **续播失败的白话文案**（v3.3.1，v3.7.0 重写分类）。
  *
- * 旧实现直接把 `r.error.message` 弹出来，用户看到
- * 「这段文字里没找到夸克分享链接」这种解析器内部术语 ——
- * 既不知道是谁失效了，也不知道下一步该干什么。
+ * 旧实现把 `NETWORK` 一律糊成「网络有点问题」—— 真机账单里 HUANY 的
+ * 真实原因是 `code=21001 file not found`（转存后的 fid 在云盘里不存在），
+ * 用户看到"网络问题"只会反复重试同一条死 fid。
  *
- * 现在统一成：`「片名」打不开了：<原因>。可以点卡片右上角 × 删掉它。`
- * 登录态失效单独给一句（要点「立即扫码登录」按钮才能修）。
+ * 现在的分类顺序（越具体越先判）：
+ *  ① 登录失效 → 扫码登录
+ *  ② 分享失效（41012 / 41031 / …）→ 换一条
+ *  ③ 提取码 / 空 stoken → 码不对
+ *  ④ 限流（429 / 50003 / 频繁）→ 等一会再试
+ *  ⑤ 云盘文件不存在（21001 / file not found）→ 这条片被删了
+ *  ⑥ 无可用流 → 换清晰度/换源
+ *  ⑦ 真正的超时/断网 → 才是"网络问题"
  */
 export function explainResumeFailure(
   err: { readonly code?: string; readonly message?: string; readonly detail?: string },
@@ -153,14 +159,48 @@ export function explainResumeFailure(
   const name = String(title ?? '').trim();
   const who = name ? `「${name}」` : '这条记录';
   const code = String(err?.code ?? '');
-  if (code === 'AUTH') return `${who}需要重新登录夸克。请到「设置 → 夸克账号」扫码登录后再试。`;
   const raw = String(err?.message ?? '').trim();
-  /** 解析器/业务码层面的失效，统一翻译成"分享没了" */
-  if (/没有能播的视频|没找到夸克分享|分享.*(失效|不存在|已删除)|解析失败|BAD_INPUT/.test(`${raw} ${code}`)) {
+  const detail = String(err?.detail ?? '');
+  const all = `${code} ${raw} ${detail}`;
+
+  if (code === 'AUTH' || /登录|扫码|AUTH|未登录|token 失效/i.test(all)) {
+    return `${who}需要重新登录夸克。请到「设置 → 夸克账号」扫码登录后再试。`;
+  }
+  /**
+   * **提取码不对 / 空 stoken 先于"分享失效"判定**（v3.7.0）。
+   *
+   * 「提取码不对，或这条分享已经失效」这句同时含"失效"字样，
+   * 若先跑死链正则就会被吞成「分享链接已失效」—— 用户以为要换片源，
+   * 实际只是码错了。所以提取码必须优先判。
+   */
+  if (/提取码|passcode|stoken 为空/i.test(all)) {
+    return `${who}打不开：提取码不对，或分享已失效。可以换一条片源再试。`;
+  }
+  /** 分享本身没了（分享者取消 / 过期 / 被删） */
+  if (/41012|41031|41008|41010|41011|分享.*(失效|不存在|已删除|已过期|取消)/.test(all)) {
+    return `${who}的分享链接已经失效或被删除了。可以在搜索页换一条片源，或点卡片右上角 × 清掉这条记录。`;
+  }
+  /** 限流：给出可执行的等待动作，而不是"网络" */
+  if (code === 'RATE_LIMIT' || /429|50003|频繁|限流|too many|rate.?limit/i.test(all)) {
+    return `${who}暂时打不开：夸克请求太频繁，请等 15 秒再点一次。`;
+  }
+  /** 云盘里的文件没了（转存没落地 / 被清掉）—— HUANY 就是这条 */
+  if (/21001|file not found|文件已删除|文件不存在/i.test(all)) {
+    return `${who}在云盘里的文件已经不存在了（分享已转存过但文件被清理）。请重新在搜索页找这条片。`;
+  }
+  /** 接口通了但没有可播流 */
+  if (/没有返回可用的视频流|暂无.*(流|画质)|no (playable )?stream/i.test(all)) {
+    return `${who}这条线路暂时没有可播流，可以换个清晰度或换一条片源再试。`;
+  }
+  /** 解析器层面的失效 */
+  if (/没有能播的视频|没找到夸克分享|解析失败|BAD_INPUT/.test(all)) {
     return `${who}的分享链接已经失效或被删除了。可以点卡片右上角 × 清掉这条记录。`;
   }
-  if (/NETWORK|TIMEOUT|网络|超时|连不上/.test(`${raw} ${code}`)) {
-    return `${who}暂时打不开：网络有点问题，稍后再点一次试试。`;
+  /** **只有真正的连接问题才提网络** */
+  if (code === 'NETWORK' && /超时|timeout|ECONN|ENOTFOUND|断网|连不上|network|fetch failed|socket/i.test(all)) {
+    return `${who}暂时打不开：网络连接超时，稍后再点一次试试。`;
   }
-  return raw ? `${who}打不开了：${raw}` : `${who}打不开了，稍后再试。`;
+  /** 其它 NETWORK 但仍不该说"网络"（例如"两路都失败"带具体原因）→ 把原因如实给出 */
+  if (raw) return `${who}打不开了：${raw}${detail ? `（${detail.slice(0, 80)}）` : ''}`;
+  return `${who}打不开了，稍后再试。`;
 }

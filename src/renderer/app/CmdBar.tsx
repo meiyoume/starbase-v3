@@ -114,22 +114,57 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
   const [hl, setHl] = useState(0);
   const [recent, setRecent] = useState<string[]>(() => readRecent());
   const timer = useRef<number | null>(null);
+  /**
+   * **联想结果内存缓存**（v3.7.0）：同词重复输入不再打豆瓣。
+   *
+   * 豆瓣 `subject_suggest` 对高频打字很敏感（真机实测：连打几个字就被限流返回空）。
+   * 缓存 2 分钟足够覆盖"删除又输回来"这类来回操作。
+   */
+  const hitsCache = useRef(new Map<string, { at: number; data: readonly DiscoverItem[] }>());
+  /**
+   * **在飞请求的取消令牌**（v3.7.0）：过期请求的结果不许覆盖新结果。
+   */
+  const reqSeq = useRef(0);
 
   const q = props.value.trim();
   const isLink = /^https?:\/\//i.test(q);
   const quarkLink = QUARK_SHARE_RE.test(q);
 
-  /** 关键词 → 豆瓣联想（防抖 + 结果上限 5） */
+  /**
+   * 关键词 → 豆瓣联想。
+   *
+   * **防抖 550ms**（v3.7.0，原来 380ms）：380ms 内每敲一个字就打一次豆瓣，
+   * 打字快的人一次输入能打 4~6 次请求，很容易触发风控返回空列表 ——
+   * 用户看到的就是"搜索有时搜不出来"。550ms 让一次连续输入只打 1 次。
+   *
+   * 另外：
+   *  · 命中内存缓存 → 直接出结果，不打外网；
+   *  · 序号令牌保证过期响应不覆盖新结果（否则会出现"删了字结果还在"）。
+   */
   useEffect(() => {
     if (timer.current !== null) window.clearTimeout(timer.current);
     if (!q || isLink || q.length < 1) { setHits([]); setLoading(false); return undefined; }
+
+    const cached = hitsCache.current.get(q);
+    if (cached && Date.now() - cached.at < 120_000) {
+      setHits(cached.data);
+      setLoading(false);
+      return undefined;
+    }
+
     setLoading(true);
+    const mySeq = ++reqSeq.current;
     timer.current = window.setTimeout(() => {
       bridge().invoke('discover:search', q)
-        .then((r) => { setHits(r.ok ? r.data.slice(0, 5) : []); })
-        .catch(() => setHits([]))
-        .finally(() => setLoading(false));
-    }, 380);
+        .then((r) => {
+          if (mySeq !== reqSeq.current) return;
+          const data = r.ok ? r.data.slice(0, 5) : [];
+          hitsCache.current.set(q, { at: Date.now(), data });
+          setHits(data);
+        })
+        .catch(() => { if (mySeq === reqSeq.current) setHits([]); })
+        .finally(() => { if (mySeq === reqSeq.current) setLoading(false); });
+    }, 550);
     return () => { if (timer.current !== null) window.clearTimeout(timer.current); };
   }, [q, isLink]);
 

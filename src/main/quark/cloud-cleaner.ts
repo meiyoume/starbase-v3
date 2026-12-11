@@ -174,6 +174,30 @@ export class CloudCleaner {
     return { fid: hit.fid, name: hit.name };
   }
 
+  /**
+   * **作废一个已确认不存在的 fid**（v3.7.0 真机根因）。
+   *
+   * 真机账单：HUANY 分享转存后拿到 `f6219324…`，随后
+   * `file/download` 与 `file/v2/play` 双双回
+   * `status=404 code=21001 message=file not found`。
+   * 那个 fid **在云盘里根本不存在**（转存响应给了 id，但文件没落地），
+   * 而 60 秒复用缓存一直把它当"现成文件"反复复用 ——
+   * 用户连点两次，两次都撞同一条死 fid，最后被糊成「网络有点问题」。
+   *
+   * 作废后：这条从账本里彻底移除（留着也删不掉，只会污染复用判断），
+   * 下次起播会重新走一遍转存。
+   */
+  forgetBroken(fid: string): boolean {
+    const i = this.ledger.entries.findIndex((e) => e.fid === fid);
+    if (i < 0) { this.queueRemove(fid); return false; }
+    const [gone] = this.ledger.entries.splice(i, 1);
+    this.queueRemove(fid);
+    this.save();
+    this.log(`[cloud] 已作废失效 fid（云盘里找不到）：${(gone?.name ?? '').slice(0, 40)} `
+      + `(${String(fid).slice(0, 8)}…)`);
+    return true;
+  }
+
   /* ============================================================
      入队 / 防抖删除
      ============================================================ */

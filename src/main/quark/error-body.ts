@@ -46,13 +46,52 @@ export function maskSecrets(s: string): string {
  */
 export function looksLikeDeadShare(text: string): boolean {
   const s = String(text || '');
-  if (/41012|41031/.test(s)) return true;
+  if (/41012|41031|41008|41010|41011/.test(s)) return true;
   /**
    * 裸 404（响应体没带业务码）：路径是对的但分享没了，同样按失效处理。
    * 三种写法都要认：`status=404`（detail 摘要）、`HTTP 404`、
    * `返回 404`（只有 message、没有 detail 时）。
    */
   return /status=404|HTTP 404|返回 404/.test(s);
+}
+
+/**
+ * **「这个 fid 在云盘里不存在」**（v3.7.0 真机根因，纯函数）。
+ *
+ * 真机账单（HUANY 续播）：分享解析/转存都成功、拿到了 `f6219324…`，
+ * 但 `file/download` 与 `file/v2/play` 双双回
+ * `status=404 code=21001 message=file not found [文件已删除: f6219324…]`。
+ * 这不是网络问题，是**那个 fid 在云盘里根本不存在**（转存没落地）。
+ *
+ * 判据（必须同时具备"找不到"语义，避免把普通 404 误判）：
+ *   · 业务码 `21001`（夸克 file not found）；
+ *   · 或 message 里出现 `file not found` / `文件已删除` / `文件不存在`。
+ */
+export function isFileNotFound(err: {
+  readonly code?: string;
+  readonly message?: string;
+  readonly detail?: string;
+}): boolean {
+  const text = `${String(err?.detail ?? '')} ${String(err?.message ?? '')}`;
+  if (/\b21001\b/.test(text)) return true;
+  return /file not found|文件已删除|文件不存在|no such file/i.test(text);
+}
+
+/**
+ * **限流 / 过于频繁**（纯函数）。
+ *
+ * 夸克的频控有几种表现：HTTP 429、业务码 `50003`、message 里带
+ * 「频繁 / 太频繁 / too many / rate limit」。这类**必须给"等 X 秒再试"**，
+ * 而不是"网络有点问题" 或"分享失效"。
+ */
+export function isRateLimited(err: {
+  readonly code?: string;
+  readonly message?: string;
+  readonly detail?: string;
+}): boolean {
+  const text = `${String(err?.detail ?? '')} ${String(err?.message ?? '')}`;
+  if (/\b429\b|\b50003\b/.test(text)) return true;
+  return /频繁|限流|too many|rate.?limit|请求过快/i.test(text);
 }
 
 /**

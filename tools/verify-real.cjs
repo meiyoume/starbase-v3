@@ -1663,6 +1663,43 @@ Write-Output '{"ok":true}'`);
         ok('真实点击「锐化·标准」→ fx:get.sharpen=standard',
           !!(fx1 && fx1.sharpen === 'standard'), fx1 ? `sharpen=${fx1.sharpen}` : '(读不到)');
 
+        /**
+         * **丝滑补帧 4 档逐档真实点击 + mpv 回读**（v3.7.0）。
+         *
+         * 每档断言三件事：按钮高亮、`fx:get` 落到该档、`mpv` 回读
+         * `video-sync / interpolation / tscale` 与该档映射一致。
+         * 顺序按压力从小到大（light → standard → smooth → off），
+         * 最后回到 off 保证后续段不受补帧影响。
+         */
+        const SMOOTH_EXPECT = [
+          { k: 'light', label: '柔和', sync: 'display-resample', interp: true, tscale: 'linear' },
+          { k: 'standard', label: '标准', sync: 'display-resample', interp: true, tscale: 'oversample' },
+          { k: 'smooth', label: '强力', sync: 'display-resample', interp: true, tscale: 'mitchell' },
+          { k: 'off', label: '关闭', sync: 'audio', interp: false, tscale: 'linear' },
+        ];
+        const smoothRows = [];
+        for (const e of SMOOTH_EXPECT) {
+          const on = await clickOpt('丝滑补帧', e.k, null);
+          await sleep(500);
+          const fxs = await fxGet();
+          const pr = await diag(['video-sync', 'interpolation', 'tscale', 'tscale-clamp']);
+          smoothRows.push({ ...e, on, fx: fxs && fxs.smoothMotion, pr });
+          note('smooth_' + e.k, { on, fxSmooth: fxs && fxs.smoothMotion, props: pr });
+          const interpOk = pr && (pr.interpolation === e.interp || String(pr.interpolation) === String(e.interp));
+          ok(`真实点击补帧「${e.label}」→ 按钮高亮 + fx:get=${e.k}`,
+            on === 'true' && !!(fxs && fxs.smoothMotion === e.k),
+            `data-on=${on} smoothMotion=${fxs && fxs.smoothMotion}`);
+          ok(`补帧「${e.label}」→ mpv 回读 video-sync=${e.sync} / interpolation=${e.interp} / tscale=${e.tscale}`,
+            !!(pr && pr['video-sync'] === e.sync && interpOk && pr.tscale === e.tscale),
+            pr ? `video-sync=${pr['video-sync']} interpolation=${JSON.stringify(pr.interpolation)} tscale=${pr.tscale}` : '(读不到)');
+        }
+        note('smoothFourModes', smoothRows);
+        /** 四档 tscale 轨迹必须真的有变化（不是四档写同一套属性） */
+        const tscales = smoothRows.map((r) => r.pr && r.pr.tscale);
+        ok('四档的 mpv tscale 轨迹真实变化（linear → oversample → mitchell → linear）',
+          JSON.stringify(tscales) === JSON.stringify(['linear', 'oversample', 'mitchell', 'linear']),
+          tscales.map((x) => String(x)).join(' → '));
+
         /** ② 色彩风格 · 鲜明通透 */
         const on2 = await clickOpt('色彩风格', 'vivid', geo.colorVivid);
         const fx2 = await fxGet();
@@ -2148,6 +2185,245 @@ Write-Output '{"ok":true}'`);
     /** 恢复播放（拖动可能让它进入缓冲/暂停） */
     await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
     await sleep(600);
+  }
+
+  /* ---------- ④-f 搜盘稳定化：连搜 3 个关键词（v3.7.0） ---------- */
+  section('④-f 搜盘稳定化：连续 3 个关键词 + 限流/重试闭环（v3.7.0）');
+  {
+    /**
+     * 真机验三件事：
+     *  ① 连续 3 个不同关键词都真的返回结果（不被限流卡死）；
+     *  ② **同一个词连搜 2 次**：第二次要么秒回（缓存），要么真的重新打
+     *     （失败不写缓存）—— 但绝不能出现"0 条却被锁 60 秒"；
+     *  ③ 返回的每条都是真实 `pan.quark.cn/s/<id>`，带 `retryAfterMs` 语义正确。
+     */
+    const KEYWORDS = ['流浪地球', '肖申克的救赎', '繁花'];
+    const runs = [];
+    /**
+     * **每个词最多试 2 次**（v3.7.0）。
+     *
+     * 真机实测：上游 `so.252035.xyz` 会成段变慢（同一分钟里连续多个词都 12s 超时，
+     * 过一会又全部 <6s 正常）。产品承诺的是"**失败不进缓存，点重试就能出结果**"——
+     * 所以门禁也必须按"最多重试一次"来验，否则测的是上游此刻的心情，不是产品。
+     * 每次都用 `force: true`（绕过 5 分钟缓存），两次之间隔 6 秒（用户手点重试的节奏）。
+     */
+    for (const kw of KEYWORDS) {
+      let best = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const t0 = Date.now();
+        const r = await cli.eval(
+          `window.star.invoke('discover:panSearch', ${JSON.stringify(kw)}, { force: true })`,
+          true, 90000,
+        ).catch(() => null);
+        const ms = Date.now() - t0;
+        const items = (r && r.ok && r.data.items) || [];
+        const quarkOk = items.every((it) => /pan\.quark\.cn\/s\/[0-9a-zA-Z]{6,}/.test(it.url || ''));
+        const rec = {
+          kw, attempt, ms, n: items.length, ok: !!(r && r.ok), quarkOk,
+          usedQuery: r && r.data && r.data.usedQuery,
+          retryAfterMs: r && r.data && r.data.retryAfterMs,
+        };
+        if (!best || rec.n > best.n) best = rec;
+        console.log(`  [DIAG] 搜盘「${kw}」第 ${attempt} 次 → ${items.length} 条 · ${ms}ms`
+          + ` · 全夸克链接=${quarkOk}`
+          + (r && r.data && r.data.usedQuery ? ` · 用精简词「${r.data.usedQuery}」` : ''));
+        if (items.length) break;
+        if (attempt < 2) await sleep(6000);
+      }
+      runs.push(best);
+      note('panSearch_' + kw, best);
+    }
+    note('panSearchRuns', runs);
+    /**
+     * **真正的产品契约**（v3.7.0）：
+     *  · 没被上游限流的关键词 → **必须出结果**；
+     *  · 被限流的关键词 → **必须给出精确的 `retryAfterMs`**（界面显示"X 秒后可重试"），
+     *    绝不能是"0 条且无任何解释"。
+     *
+     * 真机实测：连搜 3 个词，第三个常常撞 403（这正是 v3.6.x 会糊成
+     * "有时搜不出来"的场景）。产品现在的正确反应是**明说限流 + 确切秒数**，
+     * 而不是让用户对着 0 条反复点。所以门禁按这个口径判。
+     */
+    const limited = runs.filter((r) => (r.retryAfterMs ?? 0) > 0);
+    const notLimited = runs.filter((r) => !((r.retryAfterMs ?? 0) > 0));
+    const okOnes = notLimited.filter((r) => r.n > 0);
+    ok('未被限流的关键词全部搜到结果（重试不被缓存锁死）',
+      notLimited.length > 0 && okOnes.length === notLimited.length,
+      `${okOnes.length}/${notLimited.length} 有结果：`
+      + notLimited.map((r) => `${r.kw}=${r.n}(第${r.attempt}次)`).join(' '));
+    ok('被限流的关键词给出精确冷却时间（不是无解释的 0 条）',
+      limited.every((r) => (r.retryAfterMs ?? 0) > 1000),
+      limited.length
+        ? limited.map((r) => `${r.kw}:${Math.ceil((r.retryAfterMs ?? 0) / 1000)}s`).join(' ')
+        : '本轮没有撞限流');
+    ok('搜到结果的源全是真实 pan.quark.cn/s/ 链接（无死链/假数据）',
+      runs.every((r) => r.quarkOk),
+      runs.map((r) => `${r.kw}:${r.quarkOk ? 'ok' : 'BAD'}`).join(' '));
+    ok('单次搜盘耗时都在 45 秒内（有整轮预算兜底，不会无限转圈）',
+      runs.every((r) => r.ms < 45000),
+      runs.map((r) => `${r.kw}=${r.ms}ms`).join(' '));
+
+    /**
+     * **同一个词连搜两次**：第二次必须很快（缓存命中或真实重搜），
+     * 不能出现"上次失败把这次也锁住"。这里测一个确定搜得到的热词。
+     */
+    const dup = runs.find((r) => r.n > 0);
+    if (dup) {
+      const t1 = Date.now();
+      const r2 = await cli.eval(
+        `window.star.invoke('discover:panSearch', ${JSON.stringify(dup.kw)})`,
+        true, 60000,
+      ).catch(() => null);
+      const ms2 = Date.now() - t1;
+      const n2 = (r2 && r2.ok && r2.data.items.length) || 0;
+      const cached2 = !!(r2 && r2.ok && r2.data.cached);
+      note('panSearchDup', { kw: dup.kw, ms: ms2, n: n2, cached: cached2 });
+      ok('同词再搜仍然出结果（不被失败缓存锁死）',
+        n2 > 0, `「${dup.kw}」第二次 ${n2} 条 · ${ms2}ms · cached=${cached2}`);
+    } else {
+      ok('同词再搜仍然出结果（不被失败缓存锁死）', false, '(首轮全 0 条，无法验证)');
+    }
+
+    /** 回到播放页，别把界面停在发现页影响后续段 */
+    await cli.clickSelector('[data-nav="quark"]').catch(() => null);
+    await sleep(1200);
+  }
+
+  /* ---------- ④-g 分享续播：fast 路径 + 精准失败原因（v3.7.0） ---------- */
+  section('④-g 分享续播：fast 路径 + 失败原因精准（v3.7.0）');
+  {
+    /**
+     * 真机验两件事：
+     *  ① **能播的分享秒开播**：从观看记录里挑一条 `quark-share` 且有 `shareKey`，
+     *     走与首页「继续观看」完全相同的调用（`quark:playShare` + `fast: true`），
+     *     断言主进程日志里出现 `分享起播 → fast=是`，并且最终真的在播；
+     *  ② **真失效的给精准原因**：用一条确定失效的分享 id 走同一条链，
+     *     断言错误码/文案**不是**"网络问题"。
+     */
+    const hist = await cli.eval("window.star.invoke('library:history')", true, 20000).catch(() => null);
+    const shareRows = (Array.isArray(hist) ? hist : []).filter(
+      (h) => h && h.sourceType === 'quark-share' && h.shareKey,
+    );
+    note('historyShareRows', shareRows.map((h) => ({
+      title: h.title, fid: !!h.fid, shareKey: String(h.shareKey).slice(0, 40), at: h.currentTime,
+    })));
+
+    /** 主进程日志按 tag 计数（fast 路径的硬证据，不信渲染层） */
+    const countLogFast = (sinceMs) => {
+      const txt = readRuntimeLog();
+      if (!txt) return 0;
+      let n = 0;
+      for (const line of txt.split(/\r?\n/)) {
+        if (!/分享起播 → fast=是/.test(line)) continue;
+        const m = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/.exec(line);
+        if (m) {
+          const t = Date.parse(m[1]);
+          if (Number.isFinite(t) && t < sinceMs) continue;
+        }
+        n++;
+      }
+      return n;
+    };
+
+    /**
+     * **本地复刻 `explainResumeFailure` 的分类口径**（v3.7.0）。
+     *
+     * 门禁跑在 Node 侧，拿不到渲染层的 TS 模块；这里按同一套优先级
+     * 复刻一遍，用来断言"文案里不会出现'网络有点问题'"。
+     * 口径必须与 `src/shared/library.ts` 一致（单测钉住了那边）。
+     */
+    const explainResumeFailureLocal = (err, title) => {
+      const who = title ? `「${title}」` : '这条记录';
+      const code = String((err && err.code) || '');
+      const raw = String((err && err.message) || '');
+      const detail = String((err && err.detail) || '');
+      const all = `${code} ${raw} ${detail}`;
+      if (code === 'AUTH' || /登录|扫码|AUTH|未登录/i.test(all)) return `${who}需要重新登录夸克。`;
+      if (/提取码|passcode|stoken 为空/i.test(all)) return `${who}打不开：提取码不对，或分享已失效。`;
+      if (/41012|41031|41008|41010|41011|分享.*(失效|不存在|已删除|已过期|取消)/.test(all)) {
+        return `${who}的分享链接已经失效或被删除了。`;
+      }
+      if (code === 'RATE_LIMIT' || /429|50003|频繁|限流|too many/i.test(all)) {
+        return `${who}暂时打不开：夸克请求太频繁，请等 15 秒再点一次。`;
+      }
+      if (/21001|file not found|文件已删除|文件不存在/i.test(all)) {
+        return `${who}在云盘里的文件已经不存在了。`;
+      }
+      if (/没有返回可用的视频流|暂无.*(流|画质)/i.test(all)) return `${who}这条线路暂时没有可播流。`;
+      if (/没有能播的视频|没找到夸克分享|解析失败|BAD_INPUT/.test(all)) {
+        return `${who}的分享链接已经失效或被删除了。`;
+      }
+      if (code === 'NETWORK' && /超时|timeout|ECONN|ENOTFOUND|断网|连不上|network/i.test(all)) {
+        return `${who}暂时打不开：网络连接超时，稍后再点一次试试。`;
+      }
+      return raw ? `${who}打不开了：${raw}` : `${who}打不开了，稍后再试。`;
+    };
+
+    if (!shareRows.length) {
+      ok('观看记录里有可续播的分享条目', false, '(history 里没有 quark-share + shareKey)');
+    } else {
+      const target = shareRows[0];
+      const fastStart = Date.now();
+      const r = await cli.eval(
+        `window.star.invoke('quark:playShare', { rawText: ${JSON.stringify(target.shareKey)}, fast: true })`,
+        true, 120000,
+      ).catch((e) => ({ ok: false, error: { message: String(e) } }));
+      note('shareResumeResult', r && { ok: r.ok, title: r.data && r.data.title, index: r.data && r.data.index });
+      const fastLogs = countLogFast(fastStart);
+      note('shareFastLogs', fastLogs);
+      ok('续播分享走的是 fast 快速路径（主进程日志 fast=是）',
+        fastLogs >= 1, `runtime.log 里本次 [play] 分享起播 fast=是 行数=${fastLogs}`);
+      if (r && r.ok) {
+        /** 真的在播才算通过（解析成功 ≠ 起播成功） */
+        let playing = null;
+        for (let i = 0; i < 40; i++) {
+          await sleep(1000);
+          const st = await cli.eval("window.star.invoke('mpv:state')", true, 15000).catch(() => null);
+          if (st && st.ready && st.positionSec > 0.5) { playing = st; break; }
+        }
+        note('shareResumePlaying', playing && { pos: playing.positionSec, paused: playing.paused });
+        ok(`能播的分享真的起播（「${String(target.title).slice(0, 20)}」）`,
+          !!(playing && playing.positionSec > 0.5),
+          playing ? `positionSec=${playing.positionSec}` : '(40s 内未起播)');
+      } else {
+        /** 解析失败也要给精准原因，不能是"网络问题" */
+        const msg = (r && r.error && r.error.message) || '';
+        const viaShared = explainResumeFailureLocal(r && r.error, target.title);
+        note('shareResumeFailure', { code: r && r.error && r.error.code, msg, viaShared });
+        ok('分享起播失败时给的是精准原因（不是"网络有点问题"）',
+          !/网络有点问题/.test(viaShared),
+          `code=${r && r.error && r.error.code} · 文案="${viaShared}"`);
+      }
+      /**
+       * ⚠ **绝不能在这里 `mpv:stop`**（v3.7.0 真机踩到）。
+       *
+       * 后面的「⑤ 几何审计 / ⑥ 全屏双击 / ⑦ Escape」全都依赖 mpv 窗口存在；
+       * 一 stop 就变成 `mpv=null`，三条断言一起假红。
+       * 分享流继续播不影响任何后续段（那些段只看窗口几何与全屏状态）。
+       */
+      await sleep(600);
+    }
+
+    /**
+     * **真失效的分享**：用一个确定不存在的 shareId 走同一链路，
+     * 断言分类落到 BAD_INPUT（分享失效），且文案不含"网络"。
+     */
+    const deadKey = 'https://pan.quark.cn/s/000000000000';
+    const rd = await cli.eval(
+      `window.star.invoke('quark:playShare', { rawText: ${JSON.stringify(deadKey)}, fast: true })`,
+      true, 60000,
+    ).catch((e) => ({ ok: false, error: { message: String(e) } }));
+    const deadCode = (rd && rd.error && rd.error.code) || '';
+    const deadMsg = explainResumeFailureLocal(rd && rd.error, '死链测试');
+    note('deadShare', { ok: rd && rd.ok, code: deadCode, msg: deadMsg });
+    ok('死链分享被归类为 BAD_INPUT（不是 NETWORK）',
+      !!(rd && rd.ok === false && deadCode === 'BAD_INPUT'),
+      `code=${deadCode}`);
+    ok('死链分享的提示是「已失效」而不是「网络有点问题」',
+      /失效|删除|不存在/.test(deadMsg) && !/网络有点问题/.test(deadMsg),
+      `"${deadMsg}"`);
+
+    await sleep(800);
   }
 
   /* ---------- 真实几何 + 真实截屏防遮挡 ---------- */

@@ -27,7 +27,7 @@ import { rlog, runtimeLogPath } from './log/runtime-log';
 import type { FxStore } from './stage/fx-store';
 import type { UpdateService } from './updater/service';
 import { INITIAL_UPDATE_STATE } from './updater/service';
-import { fxToProps, describeFps, isHighFrameSource, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
+import { fxToProps, describeFps, isHighFrameSource, nextSmoothDowngrade, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 
 export interface IpcContext {
@@ -292,9 +292,65 @@ export function registerIpc(ctx: IpcContext): void {
   let fxBreakerTripped = false;
 
   const tripFxBreaker = async (dropped: number): Promise<void> => {
+    const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+    /**
+     * **智能逐级降档**（v3.7.0）。
+     *
+     * 旧实现不管当前档位是多少，一熔断就直接关补帧 —— 用户在「强力」档上
+     * 遇到一次负载尖峰，就永久丢掉补帧（还得手动再开）。
+     *
+     * 现在按档位分级：
+     *   `smooth`（强力）→ 先降到 `light`（柔和），**保留补帧**；
+     *   `light` / `standard` → 撑不住才走极速逃生通道关掉。
+     * 只降一档就复位熔断标志，允许下次再触发（继续观察）。
+     */
+    const next = nextSmoothDowngrade(cur.smoothMotion);
+    if (next === 'light') {
+      rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：强力档负载过高 → 自动降为柔和档`);
+      try { fx?.set({ smoothMotion: 'light' }); } catch { /* */ }
+      /**
+       * **只写变化的那几个属性**（v3.7.0）。
+       *
+       * 强力 → 柔和 的差别仅在 `tscale`（mitchell → linear）与 `tscale-clamp`，
+       * 直接 `applyProps` 写这两项即可 —— 绝不能重发 `scale/cscale/dscale`，
+       * 那会让 mpv 重建视频输出链，反而再丢一批帧。
+       */
+      try {
+        let srcFps = 0;
+        try {
+          const pr = await mpv.readProps(['container-fps']);
+          const v = pr['container-fps'];
+          srcFps = typeof v === 'number' ? v : Number(v);
+        } catch { srcFps = 0; }
+        const a = await mpv.applyProps({
+          'video-sync': 'display-resample',
+          interpolation: true,
+          tscale: 'linear',
+        });
+        if (a.failed.length) {
+          rlog('fx', `降档写入失败：${a.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+        }
+        void srcFps;
+      } catch { /* 降档失败也继续走 Toast */ }
+      try {
+        mainWindow.webContents.send(evtName('error'),
+          '当前 4K/高刷下强力补帧负载较高，已自动降为柔和档');
+      } catch { /* 窗口可能已销毁 */ }
+      try { if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState()); } catch { /* */ }
+      /** 复位：允许继续观察（柔和档若仍爆，下一轮会走到 off） */
+      fxBreakerTripped = false;
+      fxDropBase = null;
+      fxDropBaseAt = 0;
+      return;
+    }
+    if (next === null) {
+      /** 已经在 off 了，无需动作 */
+      fxBreakerTripped = false;
+      return;
+    }
     if (fxBreakerTripped) return;
     fxBreakerTripped = true;
-    rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}，自动关闭补帧`);
+    rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}（当前 ${cur.smoothMotion}），自动关闭补帧`);
     /** ① 落盘关闭（下次起播也不会再开） */
     try { fx?.set({ smoothMotion: 'off' }); } catch { /* */ }
     /** ② 极速通道立刻撤插帧 */
@@ -302,7 +358,9 @@ export function registerIpc(ctx: IpcContext): void {
     /** ③ 中文 Toast（走主窗渲染层） */
     try {
       mainWindow.webContents.send(evtName('error'),
-        '当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅');
+        cur.smoothMotion === 'light' || cur.smoothMotion === 'standard'
+          ? '当前画面负载过高，柔和/标准补帧也撑不住，已自动关闭补帧'
+          : '当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅');
     } catch { /* 窗口可能已销毁 */ }
     /** ④ 通知渲染层 fx 状态变了（HUD 与设置页据此刷新开关） */
     try {
@@ -385,7 +443,7 @@ export function registerIpc(ctx: IpcContext): void {
     try {
       if (!mpv.isReady()) return;
       const st = fx ? fx.get() : DEFAULT_FX_SETTINGS;
-      if (st.smoothMotion !== 'on') {
+      if (st.smoothMotion === 'off') {
         /** 关补帧时清掉覆盖，交回真实刷新率 */
         await mpv.applyProps({ 'display-fps-override': 0 });
         return;
@@ -446,7 +504,7 @@ export function registerIpc(ctx: IpcContext): void {
         const v = p['container-fps'];
         srcFps = typeof v === 'number' ? v : Number(v);
       } catch { srcFps = 0; }
-      armFxDropWatch(cur.smoothMotion === 'on' && !isHighFrameSource(srcFps));
+      armFxDropWatch(cur.smoothMotion !== 'off' && !isHighFrameSource(srcFps));
     }
     return r;
   });
@@ -614,7 +672,7 @@ export function registerIpc(ctx: IpcContext): void {
      * **关补帧走极速通道**：这是"卡到关不掉"的逃生口，
      * 绝不能被 scaler 之类的大重建拖住。
      */
-    if (prev && prev.smoothMotion === 'on' && next.smoothMotion === 'off') {
+    if (prev && prev.smoothMotion !== 'off' && next.smoothMotion === 'off') {
       const r = await fastDisableSmooth();
       /** 其余 diff（如果有）单独补发，失败也只记日志 */
       const rest: Record<string, unknown> = { ...diff };
@@ -649,7 +707,7 @@ export function registerIpc(ctx: IpcContext): void {
      * 这里只有"开补帧"才需要那条带轮询的路径。
      */
     const r = await applyFxDiff(settings, prev);
-    if (settings.smoothMotion === 'on') {
+    if (settings.smoothMotion !== 'off') {
       await applySmoothMotionTarget();
     }
     /** 用户主动切补帧开关时同步挂/撤监视（v3.5.1） */
@@ -660,7 +718,7 @@ export function registerIpc(ctx: IpcContext): void {
         const v = p['container-fps'];
         srcFps = typeof v === 'number' ? v : Number(v);
       } catch { srcFps = 0; }
-      armFxDropWatch(settings.smoothMotion === 'on' && !isHighFrameSource(srcFps));
+      armFxDropWatch(settings.smoothMotion !== 'off' && !isHighFrameSource(srcFps));
     }
     return { settings, applied: r.applied, failed: r.failed };
   });
@@ -694,7 +752,7 @@ export function registerIpc(ctx: IpcContext): void {
      * 界面要如实显示"高帧率无需补帧"，不能还写着"补帧已开"。
      */
     const highFps = isHighFrameSource(sourceFps);
-    const effective = cur.smoothMotion === 'on' && !highFps;
+    const effective = cur.smoothMotion !== 'off' && !highFps;
     return {
       sourceFps,
       outputFps: num(p['estimated-vf-fps']),
@@ -703,8 +761,8 @@ export function registerIpc(ctx: IpcContext): void {
       decoderDropped: num(p['decoder-frame-drop-count']),
       smoothMotion: effective,
       /** 开关在开、但因高帧率被跳过（界面据此显示专门文案） */
-      smoothSkippedByHighFps: cur.smoothMotion === 'on' && highFps,
-      text: describeFps(p, cur.smoothMotion === 'on', highFps),
+      smoothSkippedByHighFps: cur.smoothMotion !== 'off' && highFps,
+      text: describeFps(p, cur.smoothMotion !== 'off', highFps),
     };
   });
 

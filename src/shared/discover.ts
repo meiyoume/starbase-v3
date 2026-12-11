@@ -109,6 +109,21 @@ export interface PanSearchResult {
   readonly sources: readonly PanSourceStat[];
   /** 是否命中 5 分钟缓存 */
   readonly cached: boolean;
+  /**
+   * **整轮限流冷却剩余毫秒数**（v3.7.0）。
+   *
+   * 只有所有源都被明确限流（403 / 429）时才 > 0；界面据此显示
+   * 「源站限流，X 秒后可重试」并禁用重试按钮。
+   * 超时 / 5xx / 网络波动**绝不算限流**（那些重试就能好，见 `pan-search.ts`）。
+   */
+  readonly retryAfterMs?: number;
+  /**
+   * **实际用于检索的关键词**（v3.7.0 自动降级补搜）。
+   *
+   * 首选词 0 条时会用精简词再搜一次；这里回传最终生效的那个词，
+   * 界面可提示「改成"流浪地球"搜到了」。
+   */
+  readonly usedQuery?: string;
 }
 
 export interface PanSourceStat {
@@ -119,6 +134,8 @@ export interface PanSourceStat {
   /** 失败原因（超时 / HTTP 502 / 解析失败…），成功时为空 */
   readonly error: string;
   readonly ms: number;
+  /** 该源被明确限流时的冷却剩余毫秒（v3.7.0；非限流失败为 0） */
+  readonly retryAfterMs?: number;
 }
 
 /** 可配置的搜盘源 */

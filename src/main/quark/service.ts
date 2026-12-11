@@ -32,6 +32,7 @@ import { QuarkApi, friendlyRateLimit, QUARK_PC_CLIENT_UA,
   type QuarkEndpoint, type QuarkDirectLink } from './api';
 import { QuarkAuth, QUARK_PARTITION, buildCookieHeader } from './auth';
 import { CloudCleaner } from './cloud-cleaner';
+import { isFileNotFound } from './error-body';
 import { resolveShare, pickFidsToSave } from './share-resolver';
 import { buildShareLink, normalizeShareKey, parseShareText } from './share-parser';
 import { StreamProxy } from './stream-proxy';
@@ -664,7 +665,16 @@ export class QuarkService {
   }
 
   /** 核心：给定已解析结果 + 集下标，走完"转存/复用 → 直链 → 流代理" */
-  private async playResolved(res: ShareResolution, index: number): Promise<Result<SharePlayResult>> {
+  private async playResolved(
+    res: ShareResolution,
+    index: number,
+    /**
+     * 内部重试标记（v3.7.0）。`true` 时**跳过 60 秒复用缓存**，强制重新转存：
+     * 真机账单里 HUANY 复用了一条**云盘里不存在**的 fid（`code=21001 file not found`），
+     * 必须作废并重新转存，否则用户连点多少次都是同一条死 fid。
+     */
+    opts: { skipReuse?: boolean } = {},
+  ): Promise<Result<SharePlayResult>> {
     if (res.kind === 'empty' || !res.episodes.length) {
       return fail(appError('BAD_INPUT', res.reason || '这个分享里没有能播的视频'));
     }
@@ -689,7 +699,7 @@ export class QuarkService {
     };
 
     // ---- ① 60 秒内复用：直接拿现成 fid，不转存 ----
-    const reused = this.cleaner.tryReuse(originKey);
+    const reused = opts.skipReuse ? null : this.cleaner.tryReuse(originKey);
     let cloudFid = reused?.fid ?? '';
 
     if (!cloudFid) {
@@ -775,7 +785,26 @@ export class QuarkService {
 
     // ---- ④ 直链（失败则无感降级到 file/v2/play）----
     const dl = await this.resolveStreamFor(cloudFid);
-    if (!dl.ok) return dl;
+    if (!dl.ok) {
+      /**
+       * **`file not found` = 这个 fid 在云盘里不存在，必须作废并重新转存**（v3.7.0）。
+       *
+       * 真机账单（HUANY）：转存接口回了 `f6219324…`，但随后
+       * `file/download` 与 `file/v2/play` 双双 `status=404 code=21001
+       * message=file not found`。这是**转存没落地**（或文件已被云盘侧清掉），
+       * 不是网络问题。旧实现把它归成 NETWORK、还留着这条 fid 让 60 秒复用
+       * 继续命中 —— 用户连点两次都撞同一条死 fid，界面只显示"网络有点问题"。
+       *
+       * 现在：作废账本条目 + **强制重新转存一次**（跳过复用缓存）。
+       * 重新转存仍失败就如实返回给用户（此时才是真正的"这条片打不开"）。
+       */
+      if (isFileNotFound(dl.error) && !opts.skipReuse) {
+        this.log('[quark] 直链报 file not found → 该 fid 在云盘不存在，作废并重新转存一次');
+        this.cleaner.forgetBroken(cloudFid);
+        return this.playResolved(res, i, { skipReuse: true });
+      }
+      return dl;
+    }
     this.directUrls.set(cloudFid, dl.data.link.url);   // 续签/重试时按 fid 命中
     if (stale()) return STALE();
 

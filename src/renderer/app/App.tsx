@@ -979,9 +979,31 @@ export function App(): JSX.Element {
         pushToast(`「${h.title}」缺少播放信息，无法续播。可以点卡片右上角 × 清掉这条记录。`, 'error');
         return;
       }
-      const r = useShare
-        ? await bridge().invoke('quark:playShare', { rawText: shareKey })
+      /**
+       * **分享续播统一走快速路径**（v3.7.0 真机根因）。
+       *
+       * 旧实现漏传 `fast: true`，与发现页一键起播（`fast: true`）走了两条路：
+       * 大合集分享会**展开全目录**再挑集 —— 慢、且更容易撞风控/超时，
+       * 真机表现就是首页点「继续观看」报"网络有点问题"。
+       * 这里与发现页完全对齐。
+       */
+      let r = useShare
+        ? await bridge().invoke('quark:playShare', { rawText: shareKey, fast: true })
         : await bridge().invoke('quark:playFile', h.fid);
+      /**
+       * **分享路失败 → 有 fid 就用云盘直连兜底**（v3.7.0）。
+       *
+       * 分享解析可能因临时限流/风控失败，但只要当初转存的文件还在自己网盘里，
+       * `playFile(fid)` 能直接秒播 —— 没必要让用户重找片源。
+       * 仅当分享失败**不是**"分享本身失效"（那种 fid 也没意义/或 fid 也死了）时兜底。
+       */
+      if (!r.ok && useShare && h.fid && !/41012|41031|41008|41010|41011/.test(`${r.error?.detail ?? ''} ${r.error?.message ?? ''}`)) {
+        const viaOwn = await bridge().invoke('quark:playFile', h.fid).catch(() => null);
+        if (viaOwn && viaOwn.ok) {
+          pushToast('分享解析没成功，已用云盘里的同一份文件起播', 'info');
+          r = viaOwn;
+        }
+      }
       if (!r.ok) {
         leaveStagePending();
         setNav(from === 'discover' ? 'discover' : from === 'quark' ? 'quark' : 'library');

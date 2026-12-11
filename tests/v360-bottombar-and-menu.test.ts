@@ -127,7 +127,7 @@ describe('② 控件分组与冗余清理', () => {
   it('增强按钮在补帧/锐化开启时带小蓝点', () => {
     const s = codeOnly(ps());
     expect(s).toContain('data-role="enhance-dot"');
-    expect(s).toContain("s.smoothMotion === 'on' || s.sharpen !== 'off'");
+    expect(s).toContain("s.smoothMotion !== 'off' || s.sharpen !== 'off'");
     expect(css()).toMatch(/\.pbtn-dot\s*\{/);
   });
 

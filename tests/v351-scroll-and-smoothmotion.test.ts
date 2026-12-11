@@ -105,26 +105,26 @@ describe('② 高帧率片源（≥48fps）自动跳过补帧', () => {
   });
 
   it('开关在开 + 60fps 片源 → 落到 audio 直出，不插帧', () => {
-    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' }, 60);
+    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' }, 60);
     expect(p['video-sync']).toBe('audio');
     expect(p['interpolation']).toBe(false);
   });
 
   it('开关在开 + 24fps 片源 → 正常补帧（display-resample + interpolation）', () => {
-    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' }, 24);
+    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' }, 24);
     expect(p['video-sync']).toBe('display-resample');
     expect(p['interpolation']).toBe(true);
     expect(p['tscale']).toBe('linear');
   });
 
   it('片源帧率未知（0）时按原开关走（不误跳过）', () => {
-    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' }, 0);
+    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' }, 0);
     expect(p['interpolation']).toBe(true);
   });
 
   it('50fps / 60fps / 120fps 全部跳过', () => {
     for (const fps of [50, 59.94, 60, 120]) {
-      const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' }, fps);
+      const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' }, fps);
       expect(p['interpolation'], `${fps}fps`).toBe(false);
     }
   });
@@ -170,7 +170,7 @@ describe('③ fx 热应用只下发变更项', () => {
 
   it('只改补帧 → diff 里只有补帧三项，不含 scaler / sharpen / tone-mapping', () => {
     const prev = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'off' }, 24);
-    const next = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' }, 24);
+    const next = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' }, 24);
     const d = diffProps(next, prev);
     expect(Object.keys(d).sort()).toEqual(['interpolation', 'video-sync']);
     expect(d).not.toHaveProperty('scale');
@@ -233,10 +233,10 @@ describe('④ 关闭补帧走极速逃生通道', () => {
   it('关补帧时走极速通道，不再 await applySmoothMotionTarget()', () => {
     const at = ipc.indexOf("handle('fx:set'");
     const body = ipc.slice(at, at + 1600);
-    /** 只有「开」才走带轮询的路径（关补帧由 fastDisableSmooth 负责） */
-    expect(body).toMatch(/if \(settings\.smoothMotion === 'on'\) \{\s*await applySmoothMotionTarget\(\);\s*\}/);
+    /** 只有「开档」才走带轮询的路径（关补帧由 fastDisableSmooth 负责） */
+    expect(body).toMatch(/if \(settings\.smoothMotion !== 'off'\) \{\s*await applySmoothMotionTarget\(\);\s*\}/);
     /** 该分支外不许再有无条件 await（那正是旧的慢路径） */
-    const outside = body.replace(/if \(settings\.smoothMotion === 'on'\) \{\s*await applySmoothMotionTarget\(\);\s*\}/, '');
+    const outside = body.replace(/if \(settings\.smoothMotion !== 'off'\) \{\s*await applySmoothMotionTarget\(\);\s*\}/, '');
     expect(outside).not.toMatch(/await applySmoothMotionTarget\(\)/);
   });
 });
@@ -260,23 +260,28 @@ describe('⑤ 高丢帧自动熔断', () => {
     expect(body).toMatch(/if \(!on\) \{ fxDropBase = null; return; \}/);
   });
 
-  it('熔断动作：落盘 off + 极速关补帧 + 中文 Toast', () => {
+  it('熔断动作：强力档先降柔和，其余档才落盘 off + 极速关补帧 + 中文 Toast', () => {
     const at = ipc.indexOf('const tripFxBreaker');
-    const body = ipc.slice(at, at + 1600);
+    const body = ipc.slice(at, at + 3200);
+    /** v3.7.0 智能逐级降档：smooth → light（保留补帧） */
+    expect(body).toContain('nextSmoothDowngrade(');
+    expect(body).toContain("fx?.set({ smoothMotion: 'light' })");
+    expect(body).toContain('已自动降为柔和档');
+    /** light/standard 撑不住才关 */
     expect(body).toContain("fx?.set({ smoothMotion: 'off' })");
     expect(body).toContain('fastDisableSmooth()');
-    expect(body).toContain('当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅');
+    expect(body).toContain('已自动关闭补帧');
   });
 
-  it('起播与用户开补帧两处都挂监视', () => {
-    expect(ipc).toMatch(/armFxDropWatch\(cur\.smoothMotion === 'on' && !isHighFrameSource\(srcFps\)\)/);
-    expect(ipc).toMatch(/armFxDropWatch\(settings\.smoothMotion === 'on' && !isHighFrameSource\(srcFps\)\)/);
+  it('起播与用户切换补帧两处都挂监视（任何非 off 档）', () => {
+    expect(ipc).toMatch(/armFxDropWatch\(cur\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
+    expect(ipc).toMatch(/armFxDropWatch\(settings\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
   });
 
   it('熔断后不会连锁触发（幂等）', () => {
     const at = ipc.indexOf('const tripFxBreaker');
-    const body = ipc.slice(at, at + 400);
-    expect(body).toContain('if (fxBreakerTripped) return;');
+    const body = ipc.slice(at, at + 3000);
+    expect(body).toMatch(/fxBreakerTripped\)\s*return;/);
     expect(body).toContain('fxBreakerTripped = true;');
   });
 });
@@ -294,7 +299,7 @@ describe('⑥ 旧配置安全重置', () => {
 
   it('读到 v2（可能卡在 smoothMotion:on）→ 整份重置为默认流畅态', () => {
     const old = {
-      smoothMotion: 'on',
+      smoothMotion: 'light',
       sharpen: 'strong',
       scaleQuality: 'extreme',
       deband: true,
@@ -312,10 +317,10 @@ describe('⑥ 旧配置安全重置', () => {
   });
 
   it('读到 v3 且合法 → 原样保留（不重复重置）', () => {
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' as const, schemaVersion: 3 };
+    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' as const, schemaVersion: 3 };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('on');
+    expect(m.settings.smoothMotion).toBe('light');
   });
 
   it('脏数据也能规整成合法配置（不抛）', () => {

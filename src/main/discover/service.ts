@@ -182,23 +182,40 @@ export class DiscoverService {
     const cached = this.mem.get(key);
     if (cacheFresh(cached, this.now())) return ok(cached!.value);
 
-    /** 先走 suggest（最快、字段最干净） */
-    const sug = await this.requestJson(`https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`);
-    if (sug.ok) {
-      const items = parseSuggest(sug.data);
-      if (items.length) {
-        this.mem.set(key, { at: this.now(), value: items });
-        return ok(items);
-      }
+    /**
+     * **带退避的轻量重试**（v3.7.0）。
+     *
+     * 真机实测：豆瓣 `subject_suggest` 偶发返回 `[]` 或 403（连打几次就被限流），
+     * 用户看到的就是"搜索有时搜不出来"。这里对**空结果/失败**补打一次，
+     * 退避 400ms —— 太短等于连着打，太长用户等不了。
+     */
+    const trySuggest = async (): Promise<readonly DiscoverItem[]> => {
+      const sug = await this.requestJson(`https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`);
+      return sug.ok ? parseSuggest(sug.data) : [];
+    };
+    let items = await trySuggest();
+    if (!items.length) {
+      await new Promise<void>((r) => setTimeout(r, 400));
+      items = await trySuggest();
+      if (!items.length) this.log(`[discover] suggest 重试仍为空（${q}）`);
     }
-    /** suggest 空 → 退回 search_subjects（按 tag 检索） */
-    const fb = await this.requestJson(
+    if (items.length) {
+      this.mem.set(key, { at: this.now(), value: items });
+      return ok(items);
+    }
+    /** suggest 空 → 退回 search_subjects（按 tag 检索），失败也补打一次 */
+    const tryFallback = async () => this.requestJson(
       `https://movie.douban.com/j/search_subjects?type=movie&tag=${encodeURIComponent(q)}&page_limit=${SEARCH_LIMIT}&page_start=0`,
     );
+    let fb = await tryFallback();
+    if (!fb.ok) {
+      await new Promise<void>((r) => setTimeout(r, 600));
+      fb = await tryFallback();
+    }
     if (!fb.ok) return fail(fb.error);
-    const items = mergeUnique(parseSearchSubjects(fb.data));
-    this.mem.set(key, { at: this.now(), value: items });
-    return ok(items);
+    const merged = mergeUnique(parseSearchSubjects(fb.data));
+    this.mem.set(key, { at: this.now(), value: merged });
+    return ok(merged);
   }
 
   /* ---------------- 详情 ---------------- */

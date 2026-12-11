@@ -730,15 +730,23 @@ $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
     !!(baseProps && isOff(baseProps['hdr-compute-peak'])),
     baseProps ? `hdr-compute-peak=${JSON.stringify(baseProps['hdr-compute-peak'])}` : '(无)');
 
+  /**
+   * v3.7.0：补帧从开关升级为 4 档（off/light/standard/smooth）。
+   * 这里故意写**旧盘的 `'on'`**，同时验证归一化落到 `light`（最轻一档，
+   * 语义等同 v3.3.1 的开关开）。4 档逐档回读另见 verify:real。
+   */
   const onRes = await invoke('fx:set', [{ smoothMotion: 'on' }]);
   note('fxOnSet', onRes);
   await sleep(900);
   const onProps = await readFx();
   note('fxOnProps', onProps);
-  ok('热开补帧：video-sync=display-resample + interpolation=true（回读确认）',
+  ok("旧盘 'on' 兼容：归一化为 light 档（不回退成 off）",
+    !!(onRes && onRes.settings && onRes.settings.smoothMotion === 'light'),
+    onRes ? `fx:set('on') → smoothMotion=${onRes.settings?.smoothMotion}` : '(无)');
+  ok('热开补帧（light 档）：video-sync=display-resample + interpolation=true（回读确认）',
     !!(onProps && onProps['video-sync'] === 'display-resample' && onProps.interpolation === true),
     onProps ? `video-sync=${onProps['video-sync']} interpolation=${JSON.stringify(onProps.interpolation)} tscale=${onProps.tscale} · applied=${onRes ? onRes.applied?.length : '?'}` : '(无)');
-  ok('补帧开仍是 tscale=linear（4K 上最轻的时域缩放）',
+  ok('light 档仍是 tscale=linear（4K 上最轻的时域缩放）',
     !!(onProps && onProps.tscale === 'linear'),
     onProps ? `tscale=${onProps.tscale}` : '(无)');
   const stillPlaying = await mpvState();

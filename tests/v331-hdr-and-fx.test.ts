@@ -43,7 +43,7 @@ describe('① 4K DV 屏纯黑：HDR 交换链必须关死', () => {
   });
 
   it('任意增强档位组合都下发 no（fxToProps 全覆盖）', () => {
-    const modes = ['on', 'off'] as const;
+    const modes = ['off', 'light', 'standard', 'smooth'] as const;
     const hdrs = [true, false];
     const scales = ['eco', 'cinema', 'extreme'] as const;
     for (const smoothMotion of modes) {
@@ -160,7 +160,7 @@ describe('④ 出厂默认：流畅优先', () => {
 describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
   it('无版本号的旧配置 → 整份重置为轻载并标记 migrated', () => {
     const legacy = {
-      smoothMotion: 'on', sharpen: 'off', scaleQuality: 'cinema',
+      smoothMotion: 'light', sharpen: 'off', scaleQuality: 'cinema',
       deband: false, colorStyle: 'natural', hdrAuto: true,
     };
     const m = migrateFxFromDisk(legacy);
@@ -176,7 +176,7 @@ describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
 
   it('上一版（v2）也迁移：那条 smoothMotion:on 正是打爆显卡的配置', () => {
     const v2 = {
-      smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'extreme',
+      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: 2,
     };
     const m = migrateFxFromDisk(v2);
@@ -187,12 +187,12 @@ describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
 
   it('当前版本 → 不动（用户自己选的档位要保住）', () => {
     const cur = {
-      smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'extreme',
+      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
     };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('on');
+    expect(m.settings.smoothMotion).toBe('light');
     expect(m.settings.scaleQuality).toBe('extreme');
     expect(m.settings.sharpen).toBe('strong');
     expect(m.settings.deband).toBe(true);
@@ -212,7 +212,7 @@ describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
   });
 
   it('normalizeFx 总是带上当前版本号（新写入的文件不会被再次迁移）', () => {
-    expect(normalizeFx({ smoothMotion: 'on' }).schemaVersion).toBe(FX_SCHEMA_VERSION);
+    expect(normalizeFx({ smoothMotion: 'light' }).schemaVersion).toBe(FX_SCHEMA_VERSION);
   });
 });
 

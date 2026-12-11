@@ -165,11 +165,48 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
     const srcLine = result && result.sources.length
       ? result.sources.map((s) => `${s.name}${s.ok ? '' : `（${s.error || '失败'}）`}`).join(' · ')
       : '';
+    /**
+     * **限流 / 失败各自给可执行动作**（v3.7.0）。
+     *
+     * 旧界面 0 条时只有一句"换个片名试试"，限流、超时、真没资源全都长一样 ——
+     * 用户不知道该等还是该换词。现在：
+     *  · 源站限流 → 明确「X 秒后可重试」+ 禁用重试按钮；
+     *  · 有源失败 → 「重试」立即可点（失败不进缓存，点了就真的重新打）；
+     *  · 源全部成功但 0 条 → 换词建议。
+     */
+    const retryMs = result?.retryAfterMs ?? 0;
+    const limited = retryMs > 0;
+    const anyFail = !!result && result.sources.some((s) => !s.ok);
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8">
-        <div className="text-[13px]" style={{ color: 'var(--ink)' }}>没搜到可用的夸克资源</div>
-        <div className="text-[12px]" style={{ color: 'var(--ink-mute)' }}>换个片名试试，或者只留「片名」两个字</div>
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8" data-role="pan-empty">
+        <div className="text-[13px]" style={{ color: 'var(--ink)' }}>
+          {limited ? '搜盘源正在限流' : anyFail ? '这次没搜到（有源没响应）' : '没搜到可用的夸克资源'}
+        </div>
+        <div className="text-[12px]" style={{ color: 'var(--ink-mute)' }}>
+          {limited
+            ? `源站限流，${Math.ceil(retryMs / 1000)} 秒后可重试`
+            : anyFail
+              ? '超时/故障的结果不会被缓存，现在点重试就会真的重新搜一次'
+              : '换个片名试试，或者只留「片名」两个字'}
+        </div>
+        {result?.usedQuery ? (
+          <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
+            已自动用精简词「{result.usedQuery}」补搜过
+          </div>
+        ) : null}
         {srcLine ? <div className="text-[11px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>源状态：{srcLine}</div> : null}
+        {props.onRetry ? (
+          <button
+            data-role="pan-retry"
+            className="mt-1 rounded-lg px-3 py-1.5 text-[12px]"
+            style={{
+              background: 'var(--surface-2)', color: 'var(--ink)',
+              opacity: limited ? 0.55 : 1,
+            }}
+            disabled={limited}
+            onClick={props.onRetry}
+          >{limited ? `限流中（${Math.ceil(retryMs / 1000)}s）` : '重试'}</button>
+        ) : null}
       </div>
     );
   }

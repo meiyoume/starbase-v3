@@ -186,7 +186,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
       try {
         const s = await bridge().invoke('fx:get');
         if (!alive) return;
-        setFxDot(!!(s && (s.smoothMotion === 'on' || s.sharpen !== 'off')));
+        setFxDot(!!(s && (s.smoothMotion !== 'off' || s.sharpen !== 'off')));
       } catch { /* 没就绪 */ }
     };
     void tick();

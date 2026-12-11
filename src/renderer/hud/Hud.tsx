@@ -3,7 +3,8 @@ import type { FullscreenState, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuali
 import type { FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import {
-  COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS, describeFps,
+  COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS,
+  SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS, describeFps,
 } from '../../shared/fx-settings';
 import { HUD_HIT_LAYER_BG, DOUBLE_CLICK_WINDOW_MS, DOUBLE_CLICK_COOLDOWN_MS } from '../../shared/constants';
 import { menuLeftFor, MENU_FALLBACK_RIGHT } from '../../shared/hud-menu-anchor';
@@ -876,7 +877,7 @@ export function Hud(): JSX.Element {
             onClick={() => openMenu('enhance')}
             title="画面增强（补帧 / 锐化 / 超分 / 去色带 / 色彩）"
           >
-            增强{fxState?.smoothMotion === 'on' ? '·补帧' : ''}
+            增强{fxState && fxState.smoothMotion !== 'off' ? '·补帧' : ''}
           </button>
           <button className="hud-btn" data-on={menu === 'audio'} onClick={() => openMenu('audio')} title="音轨">
             音轨
@@ -947,12 +948,16 @@ export function Hud(): JSX.Element {
                   在 4K 60fps 片源上那一下就够把显卡打爆。
                   配置真实默认值本身就是 `'off'`，兜底跟着它走。
                 */}
+                {/*
+                  **4 档补帧**（v3.7.0）：关闭 / 柔和 / 标准 / 强力。
+                  副文案随档位变化 —— 用户选档唯一关心的就是"换来什么、付出什么"。
+                */}
                 <HudFxRow
                   title="丝滑补帧"
-                  hint="平滑 24 帧镜头抖动"
-                  options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
+                  hint={SMOOTH_MOTION_HINTS[fxState?.smoothMotion ?? 'off']}
+                  options={(['off', 'light', 'standard', 'smooth'] as const).map((k) => ({ k, label: SMOOTH_MOTION_LABELS[k] }))}
                   cur={fxState?.smoothMotion ?? 'off'}
-                  onPick={(k) => applyFx({ smoothMotion: k as 'off' | 'on' })}
+                  onPick={(k) => applyFx({ smoothMotion: k as never })}
                 />
                 <HudFxRow
                   title="清晰度锐化"

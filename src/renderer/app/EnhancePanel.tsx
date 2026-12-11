@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type JSX } from 'react';
-import type { FxSettings, ColorStyle, ScaleQuality, SharpenLevel } from '../../shared/types';
+import type { FxSettings, ColorStyle, ScaleQuality, SharpenLevel, SmoothMotionMode } from '../../shared/types';
 import { bridge } from './bridge';
 import {
-  COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS, describeFps,
+  COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS,
+  SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS, describeFps,
 } from '../../shared/fx-settings';
 
 /**
@@ -26,6 +27,8 @@ export interface EnhancePanelProps {
 const SHARPEN_ORDER: readonly SharpenLevel[] = ['off', 'light', 'standard', 'strong'];
 const SCALE_ORDER: readonly ScaleQuality[] = ['eco', 'cinema', 'extreme'];
 const COLOR_ORDER: readonly ColorStyle[] = ['natural', 'vivid', 'warm'];
+/** 补帧 4 档（v3.7.0）：顺序即界面顺序，与 HUD 面板完全一致 */
+const SMOOTH_ORDER: readonly SmoothMotionMode[] = ['off', 'light', 'standard', 'smooth'];
 
 export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   const [fx, setFx] = useState<FxSettings | null>(null);
@@ -134,15 +137,15 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
         {fpsText || '（未在播放，起播后显示实时帧率）'}
       </div>
 
-      <Row title="Windows 丝滑补帧" hint="平滑 24 帧电影与动画的镜头抖动">
-        <Pill
-          on={fx.smoothMotion === 'off'}
-          onClick={() => void apply({ smoothMotion: 'off' }, '关闭补帧')}
-        >关</Pill>
-        <Pill
-          on={fx.smoothMotion === 'on'}
-          onClick={() => void apply({ smoothMotion: 'on' }, '开启补帧')}
-        >开</Pill>
+      <Row title="Windows 丝滑补帧" hint={SMOOTH_MOTION_HINTS[fx.smoothMotion]}>
+        {SMOOTH_ORDER.map((lv) => (
+          <Pill
+            key={lv}
+            on={fx.smoothMotion === lv}
+            title={SMOOTH_MOTION_HINTS[lv]}
+            onClick={() => void apply({ smoothMotion: lv }, `补帧·${SMOOTH_MOTION_LABELS[lv]}`)}
+          >{SMOOTH_MOTION_LABELS[lv]}</Pill>
+        ))}
       </Row>
 
       <Row title="清晰度锐化" hint="对 1080P/720P 流畅档去糊最明显，几乎不吃 GPU">

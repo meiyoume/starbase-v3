@@ -62,15 +62,22 @@ export type EngineKind = 'mpv' | 'embed';
    ============================================================ */
 
 /**
- * **Windows 丝滑补帧开关**（mpv 原生 display-resample 补帧）。
+ * **丝滑补帧档位**（v3.7.0：`on` → 4 档）。
  *
- * 开：`video-sync=display-resample` + `interpolation=yes` + `tscale=oversample`
- *     —— 把 24fps 电影/番剧的抖动抹平（60Hz 屏上尤其明显）。
- * 关：`video-sync=audio` + `interpolation=no` —— 原生帧率直出，更省电。
+ * ```
+ * off       关闭：video-sync=audio + interpolation=false              原生直出，最省电
+ * light     柔和：display-resample + tscale=linear                    最轻，消除 3:2 抖动（4K 推荐）
+ * standard  标准：display-resample + tscale=oversample                mpv 官方影院推荐，清晰无振铃
+ * smooth    强力：display-resample + tscale=mitchell + clamp=0        过渡最顺滑（1080P 动画/剧集）
+ * ```
  *
  * 全部走 `set_property` 热切换，**不重启 mpv 进程、不中断播放**。
+ *
+ * **兼容旧配置**：v3.7.0 之前盘上只有 `'on' | 'off'`；读到 `'on'` 一律映射成
+ * `'light'`（当年 `'on'` 用的正是 `tscale=linear`，语义完全一致），
+ * 不重置用户配置、不破坏观看偏好。
  */
-export type SmoothMotionMode = 'off' | 'on';
+export type SmoothMotionMode = 'off' | 'light' | 'standard' | 'smooth';
 
 /** 清晰度锐化档（对应 mpv `sharpen` 属性） */
 export type SharpenLevel = 'off' | 'light' | 'standard' | 'strong';

@@ -377,11 +377,15 @@ describe('PanSearchService 聚合', () => {
     const r = await svc.search('任意');
     const cost = Date.now() - t0;
     /**
-     * 慢源 60s 必须被 `PAN_SOURCE_TIMEOUT_MS`（12s，v3.2.0 从 6s 放宽）切断，
-     * 整体不能等它。最坏路径 = 两次 12s 超时 + 1.5s 退避 ≈ 25.5s，上限给 30s。
+     * 慢源 60s 必须被 `PAN_SOURCE_TIMEOUT_MS`（12s）切断，整体不能等它。
+     *
+     * **v3.7.0 起不再补打**：正常源已经拿到结果，就不为一个慢源再白等一轮
+     * 12s + 1.5s 退避（真机就是 25 秒"搜不动"的来源）。
+     * 所以最坏路径退化成单次 12s 超时 —— 上限 18s，并且**必须**远小于
+     * 旧的 25.5s（这条断言就是在钉"有结果就放弃补打"）。
      */
-    expect(cost).toBeLessThan(30000);
-    expect(cost).toBeGreaterThan(20000);
+    expect(cost).toBeLessThan(18000);
+    expect(cost).toBeLessThan(25000);
     expect(r.items).toHaveLength(1);
     const byName = new Map(r.sources.map((s) => [s.name, s]));
     expect(byName.get('正常')!.ok).toBe(true);

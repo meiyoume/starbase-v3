@@ -250,3 +250,43 @@ export function normalizeKeyword(raw: string): string {
   s = s.replace(/\s{2,}/g, ' ').trim();
   return s;
 }
+
+/**
+ * **自动降级补搜用的"精简核心词"**（v3.7.0）。
+ *
+ * 归一化过的关键词仍可能带回一整串规格（`流浪地球2 2160p HDR DDP5.1 国语中字`），
+ * 盘搜源对这种长串常常 0 条，而只留片名就能命中。
+ *
+ * 规则（按优先级逐条尝试，取第一个非空且与原词不同的结果）：
+ *  ① 去掉所有 `1080p/2160p/4K/HDR/WEB-DL/BluRay/DDP/x265/中字/国语` 之类规格词；
+ *  ② 中英混排时，若中文部分长度 ≥ 2，只留中文段（外文片名整串常搜不到）；
+ *  ③ 去掉所有标点与多余空白；
+ *  ④ 都没变化就取前 2~4 个"词"（空格/连字符切分）拼回去。
+ *
+ * @returns 精简后的词；无法再精简时返回空串（调用方据此跳过补搜）
+ */
+export function simplifyKeyword(raw: string): string {
+  const base = normalizeKeyword(raw);
+  if (!base) return '';
+
+  const SPEC_RE = /(?:^|\s)(?:\d{3,4}[pi]|[248]k|uhd|hdr(?:10)?|dv|dovi|sdr|web[- ]?dl|webrip|blu[- ]?ray|bdrip|remux|h\.?26[45]|hevc|avc|x26[45]|aac|ac3|ddp?\d?(?:\.\d)?|atmos|dts(?:-hd)?(?:\.?ma)?|truehd|10bit|8bit|hq|60fps|50fps|中字|中文字幕|国语|粤语|双语|简繁|内嵌|外挂|全集|高清|超清)(?=\s|$)/gi;
+
+  const strip = (s: string): string => s
+    .replace(SPEC_RE, ' ')
+    .replace(/[·•\-–—_/\\|,，。.、!！?？"'“”‘’()[\]{}【】<>《》]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const noSpec = strip(base);
+  if (noSpec && noSpec !== base) return noSpec;
+
+  /** ② 中英混排：只留中文段（去掉开头的英文片名） */
+  const cjk = base.replace(/[^\u3400-\u9FFF\u3000-\u303F]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (cjk && cjk !== base && cjk.replace(/\s/g, '').length >= 2) return cjk;
+
+  /** ④ 退化：取前 3 个词 */
+  const words = base.split(/\s+/).filter(Boolean);
+  if (words.length > 3) return words.slice(0, 3).join(' ');
+
+  return '';
+}

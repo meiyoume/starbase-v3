@@ -134,7 +134,7 @@ describe('4 路并发预读：常量与实现', () => {
 
 describe('画面增强：档位 → mpv 属性', () => {
   it('补帧开：display-resample + interpolation(true) + tscale=linear', () => {
-    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'on' });
+    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' });
     expect(p['video-sync']).toBe('display-resample');
     /**
      * ⚠ 必须是 **boolean**，不能是字符串 `'yes'`（v3.3.0 真机实测）：
@@ -202,7 +202,7 @@ describe('画面增强：档位 → mpv 属性', () => {
      * **用户肉眼看到的也是黑屏**。任何档位都不许再开。
      */
     for (const hdrAuto of [true, false]) {
-      for (const smoothMotion of ['on', 'off'] as const) {
+      for (const smoothMotion of ['off', 'light', 'standard', 'smooth'] as const) {
         const p = fxToProps({ ...DEFAULT_FX_SETTINGS, hdrAuto, smoothMotion });
         expect(p['target-colorspace-hint']).toBe('no');
         expect(p['hdr-compute-peak']).toBe('no');
@@ -252,7 +252,7 @@ describe('画面增强：配置规整与持久化', () => {
      * `DEFAULT_FX_SETTINGS`，老用户读到的仍是那套重配置 —— 等于没修。
      */
     const legacy = {
-      smoothMotion: 'on', sharpen: 'off', scaleQuality: 'cinema',
+      smoothMotion: 'light', sharpen: 'off', scaleQuality: 'cinema',
       deband: false, colorStyle: 'natural', hdrAuto: true,
     };
     const m = migrateFxFromDisk(legacy);
@@ -264,12 +264,12 @@ describe('画面增强：配置规整与持久化', () => {
 
   it('已是当前版本的配置不会被误迁移（用户自己选的影院档要保住）', () => {
     const vCur = {
-      smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'cinema',
+      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'cinema',
       deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
     };
     const m = migrateFxFromDisk(vCur);
     expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('on');
+    expect(m.settings.smoothMotion).toBe('light');
     expect(m.settings.scaleQuality).toBe('cinema');
     expect(m.settings.sharpen).toBe('strong');
   });

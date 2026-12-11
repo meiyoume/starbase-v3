@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto';
 import type { QuarkAccountStatus, QuarkEntry, QuarkListing } from '../../shared/ipc-contract';
 import { QUARK_CLOUD_WRITE_GAP_MS, QUARK_CACHE_DIR_NAME, RATE_LIMIT_STATUSES } from '../../shared/constants';
-import { looksLikeDeadShare, summarizeErrorBody } from './error-body';
+import { isRateLimited, looksLikeDeadShare, summarizeErrorBody } from './error-body';
 import { RateLimitedHttpClient } from '../net/http-client';
 import type { Result } from '../../shared/types';
 import { appError, fail, ok } from '../../shared/types';
@@ -737,14 +737,37 @@ export class QuarkApi {
     if (!r.ok) {
       const clue = `${String(r.error.detail ?? '')} ${r.error.message}`;
       if (looksLikeDeadShare(clue)) {
-        return fail(appError('BAD_INPUT', '这条夸克分享已失效（分享者取消了），换一条再试',
+        return fail(appError('BAD_INPUT', '这条夸克分享已失效（分享者取消或已过期），换一条再试',
           r.error.detail));
+      }
+      /**
+       * **限流不能说成"网络"**（v3.7.0）：夸克频控回 429 / 50003，
+       * 用户等十几秒就能好，文案必须给出「等 X 秒再试」的可执行动作。
+       */
+      if (isRateLimited(r.error)) {
+        return fail(appError('RATE_LIMIT', '夸克请求太频繁，请等 15 秒再试', r.error.detail));
       }
       return r;
     }
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const st = String(d?.['stoken'] ?? '');
-    if (!st) return fail(appError('NETWORK', '分享链接打不开（提取码可能不对，或分享已失效）'));
+    /**
+     * **`stoken` 为空 → 明确的 BAD_INPUT，不是 NETWORK**（v3.7.0）。
+     *
+     * 真机口径：`sharepage/token` 回 200 但 `data.stoken` 是空串，
+     * 只有两种可能 —— 提取码不对，或分享已被删除/过期。
+     * 旧实现归 `NETWORK`，被 `explainResumeFailure` 糊成「网络有点问题」，
+     * 用户对着一条死链反复重试。
+     */
+    if (!st) {
+      return fail(
+        appError('BAD_INPUT',
+          passcode
+            ? '提取码不对，或这条分享已经失效'
+            : '这条分享已经失效（分享者取消或已过期）',
+          'sharepage/token 返回 200 但 stoken 为空'),
+      );
+    }
     return ok(st);
   }
 

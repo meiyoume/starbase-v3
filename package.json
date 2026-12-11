@@ -1,8 +1,8 @@
 {
   "name": "starbase-v3",
-  "version": "3.6.1",
+  "version": "3.7.0",
   "private": true,
-  "description": "鏄熷箷褰遍櫌 V3 鈥斺€?骞插噣鏋舵瀯閲嶅缓",
+  "description": "星幕影院 V3 —— 干净架构重建",
   "main": "dist/main/main.js",
   "type": "commonjs",
   "scripts": {

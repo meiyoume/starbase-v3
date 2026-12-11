@@ -92,36 +92,25 @@ export function fxToProps(fx: FxSettings, sourceFps = 0): Record<string, unknown
    * 60fps 本来就不抖，补帧在这一档没有任何收益。所以：
    * `container-fps >= SMOOTH_MOTION_MAX_SOURCE_FPS` 时**一律走关闭分支**。
    */
-  const wantSmooth = fx.smoothMotion === 'on' && !isHighFrameSource(sourceFps);
-  if (wantSmooth) {
-    /**
-     * `display-resample` + `interpolation` + `tscale=linear`：
-     * 按显示器刷新率重采样，消除 3:2 抖动。
-     *
-     * ⚠ `interpolation` **必须传 boolean**（v3.3.0 真机踩到）：
-     * 传字符串 `'yes'` 时 mpv 的 `set_property` 被接受但回读恒为 `false`；
-     * 真机表现就是"开关点了没反应"。
-     *
-     * ⚠ **`tscale` 用 `linear` 而不是 `oversample`**（v3.3.1）：
-     * `oversample` 在 4K 上每帧都要做一次全屏采样，165Hz 屏上等于
-     * 每秒 165 次 4K 重采样 —— 这就是"3 秒丢 15 帧"的一部分。
-     * `linear` 是 mpv 里最轻的时域缩放（一次双线性混合），
-     * 视觉上同样消除抖动，GPU 开销低一个量级。
-     *
-     * ⚠ **目标刷新率不再在这里硬锁**：`display-fps-override` 由
-     * `smoothMotionTargetFps()` 按「真实刷新率 + 片源帧率」算，
-     * 只在能整除时才覆盖，否则跟随真实刷新率（见该函数注释）。
-     */
-    out['video-sync'] = 'display-resample';
-    out['interpolation'] = true;
-    out['tscale'] = 'linear';
-  } else {
-    /** 关闭：回到音频主时钟，原生帧率直出（最省电） */
-    out['video-sync'] = 'audio';
-    out['interpolation'] = false;
-    /** `tscale` 在补帧关时不参与渲染，但**始终下发**，真机回读清单才能逐项校验 */
-    out['tscale'] = 'linear';
-  }
+  const wantSmooth = isSmoothOn(fx.smoothMotion) && !isHighFrameSource(sourceFps);
+  /**
+   * 4 档映射统一从 `SMOOTH_MOTION_PROPS` 取（单一真相源）。
+   * 高帧率片源强制走 off 分支 —— 但**请求的档位保留**，界面照实显示
+   * 「已是高帧率，无需补帧」，不会把用户的档位选择抹掉。
+   */
+  const mode = wantSmooth ? fx.smoothMotion : 'off';
+  const sm = SMOOTH_MOTION_PROPS[mode];
+  out['video-sync'] = sm.sync;
+  out['interpolation'] = sm.interpolation;
+  out['tscale'] = sm.tscale;
+  /**
+   * `tscale-clamp` 只有 `smooth` 档显式下发。
+   *
+   * mpv 默认 `tscale-clamp=0`（不钳制）—— 对 mitchell 来说钳制会让振铃更少、
+   * 过渡更稳，正是"强力档"要的效果。其它档**不下发**，免得把用户/其它工具
+   * 设过的值无意义地重置（Diff Apply 只看差异）。
+   */
+  if (sm.clamp !== undefined) out['tscale-clamp'] = sm.clamp;
 
   /* ---- ② 清晰度锐化 ---- */
   out['sharpen'] = SHARPEN_VALUE[fx.sharpen];
@@ -179,6 +168,76 @@ export const FX_VERIFY_PROPS: readonly string[] = [
 export const FX_FPS_PROPS: readonly string[] = [
   'estimated-vf-fps', 'container-fps', 'display-fps', 'frame-drop-count', 'decoder-frame-drop-count',
 ];
+
+/**
+ * **补帧 4 档的 mpv 属性映射**（v3.7.0）。
+ *
+ * | 档位 | video-sync | interpolation | tscale | 额外 | 定位 |
+ * |---|---|---|---|---|---|
+ * | `off` | `audio` | `false` | `linear` | — | 原生直出，最省电 |
+ * | `light` | `display-resample` | `true` | `linear` | — | 最轻，消除 3:2 抖动（4K 推荐） |
+ * | `standard` | `display-resample` | `true` | `oversample` | — | mpv 官方影院推荐，清晰无振铃 |
+ * | `smooth` | `display-resample` | `true` | `mitchell` | `tscale-clamp=0.0` | 过渡最顺滑（1080P 动画/剧集） |
+ *
+ * ⚠ `interpolation` **必须传 boolean**（v3.3.0 真机踩到）：传字符串 `'yes'`
+ * 时 mpv 接受写入但回读恒为 `false`，表现就是"开关点了没反应"。
+ *
+ * ⚠ `tscale` 在补帧关时也**始终下发**：真机验收要逐项回读清单，缺项会误判。
+ */
+export const SMOOTH_MOTION_PROPS: Readonly<Record<SmoothMotionMode, {
+  readonly sync: string;
+  readonly interpolation: boolean;
+  readonly tscale: string;
+  readonly clamp?: number;
+}>> = {
+  off: { sync: 'audio', interpolation: false, tscale: 'linear' },
+  light: { sync: 'display-resample', interpolation: true, tscale: 'linear' },
+  standard: { sync: 'display-resample', interpolation: true, tscale: 'oversample' },
+  smooth: { sync: 'display-resample', interpolation: true, tscale: 'mitchell', clamp: 0 },
+};
+
+/** 4 档的中文名（界面 + 日志 + 断言共用一份） */
+export const SMOOTH_MOTION_LABELS: Readonly<Record<SmoothMotionMode, string>> = {
+  off: '关闭',
+  light: '柔和',
+  standard: '标准',
+  smooth: '强力',
+};
+
+/**
+ * 4 档的效果/负载说明（HUD 副文案直接用）。
+ *
+ * 每一句都要说清"换来什么 / 付出什么" —— 用户选择档位时唯一关心的就是这两件事。
+ */
+export const SMOOTH_MOTION_HINTS: Readonly<Record<SmoothMotionMode, string>> = {
+  off: '原生帧率直出，最省电',
+  light: '最轻负载，抹平 3:2 抖动（4K 推荐）',
+  standard: 'mpv 官方影院档，清晰无振铃',
+  smooth: '过渡最顺滑，适合 1080P 动画/剧集',
+};
+
+/** 补帧是否属于"开着"（任何非 off 档） */
+export function isSmoothOn(mode: SmoothMotionMode): boolean {
+  return mode !== 'off';
+}
+
+/**
+ * **丢帧熔断时的降档目标**（v3.7.0 智能逐级降档）。
+ *
+ * ```
+ * smooth   → light     强力太贵，先退到最轻（真机 4K/高刷下这是唯一稳的档）
+ * standard → off       标准也撑不住 → 直接关（中间没有更轻的"开"档了）
+ * light    → off       最轻都不行 → 关
+ * off      → null      已经关了，不再降
+ * ```
+ *
+ * 中间不降 `standard`（smooth → standard 仍然可能打爆，等于多烧一轮 GPU）。
+ */
+export function nextSmoothDowngrade(mode: SmoothMotionMode): SmoothMotionMode | null {
+  if (mode === 'smooth') return 'light';
+  if (mode === 'standard' || mode === 'light') return 'off';
+  return null;
+}
 
 /**
  * **补帧的目标刷新率**（写进 `display-fps-override`）。
@@ -248,13 +307,27 @@ export function smoothMotionTargetFps(sourceFps: number, smoothOn = true, displa
  * 每一个字段都过白名单：配置被手动改坏 / 未来版本删了某个档位时，
  * 回落到默认值而不是让 mpv 收到一个不认识的属性值（那会直接报错）。
  */
+/**
+ * **补帧档位规整 + 旧 `'on'` 兼容**（v3.7.0）。
+ *
+ * v3.7.0 之前盘上只有 `'on' | 'off'`；`'on'` 当年用的正是
+ * `display-resample + interpolation + tscale=linear` —— 与新的 `'light'` 一模一样。
+ * 所以映射到 `'light'` 语义完全等价，**不需要重置用户配置**。
+ */
+export function asSmoothMode(v: unknown): SmoothMotionMode {
+  const s = typeof v === 'string' ? v : '';
+  if (s === 'on') return 'light';
+  if (s === 'light' || s === 'standard' || s === 'smooth' || s === 'off') return s;
+  return DEFAULT_FX_SETTINGS.smoothMotion;
+}
+
 export function normalizeFx(raw: unknown): FxSettings {
   const o = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
   const pick = <T extends string>(v: unknown, allowed: readonly T[], dflt: T): T =>
     (typeof v === 'string' && (allowed as readonly string[]).includes(v) ? v as T : dflt);
 
   return {
-    smoothMotion: pick(o['smoothMotion'], ['off', 'on'] as const, DEFAULT_FX_SETTINGS.smoothMotion) as SmoothMotionMode,
+    smoothMotion: asSmoothMode(o['smoothMotion']),
     sharpen: pick(o['sharpen'], ['off', 'light', 'standard', 'strong'] as const, DEFAULT_FX_SETTINGS.sharpen),
     scaleQuality: pick(o['scaleQuality'], ['eco', 'cinema', 'extreme'] as const, DEFAULT_FX_SETTINGS.scaleQuality),
     deband: typeof o['deband'] === 'boolean' ? o['deband'] : DEFAULT_FX_SETTINGS.deband,
