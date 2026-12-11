@@ -815,6 +815,17 @@ export function registerIpc(ctx: IpcContext): void {
   handle('hud:menuChanged', (open: boolean) => {
     if (!open) openMenuKind = null;
     stage.setMenuOpen(!!open);
+    /**
+     * **HUD 自己关掉的菜单 → 主窗口的高亮态也要落下**（v3.6.1 真机）。
+     *
+     * 用户是在 HUD 上选档位 / 点空白 / 按 Esc 把菜单关掉的，这条路径只经过
+     * `hud:menuChanged(false)`，原来只通知主进程、不通知主窗口 ——
+     * 底栏那颗按钮的 `data-on` 于是永远亮着，再点一次还得点两下才弹菜单。
+     * 这里补发 `evt:closeMenu`，与 `ui:closeMenus` 保持同一语义。
+     */
+    if (!open) {
+      try { ctx.mainWindow.webContents.send(evtName('closeMenu'), null); } catch { /* 窗口关了 */ }
+    }
   });
 
   /* ---------------- 夸克网盘（阶段 2） ---------------- */

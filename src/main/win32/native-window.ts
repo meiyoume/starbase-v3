@@ -643,6 +643,30 @@ export function showWindow(hwnd: bigint, cmd: number): boolean {
   try { return !!need().fns.ShowWindow(hwnd, cmd); } catch { return false; }
 }
 
+/**
+ * **把 `hwnd` 抬到 `aboveIs` 之上，但不让任何一方变成 topmost**（v3.6.1）。
+ *
+ * 场景：HUD 与 mpv 都 owner 到主窗时是兄弟窗，z 序按"谁后建"排。
+ * mpv 起播才建窗，于是压住 HUD —— `WindowFromPoint` 在 HUD 的按钮上命中 mpv，
+ * 用户点菜单毫无反应（真机实测）。
+ *
+ * ⚠ **`SetWindowPos` 的 `hWndInsertAfter` 语义是"排在这个窗口**前面**"**：
+ * `SetWindowPos(hud, mpvHwnd)` 会把 HUD 压到 mpv **下面**（v3.6.1 真机踩到：
+ * 真机复测 16/16 个按钮中心全命中 `mpv.exe`）。正确方向是把 `aboveIs`
+ * 摆到 `hwnd` 后面 —— `SetWindowPos(aboveIs, hwnd, ...)`，等价于"hwnd 紧贴
+ * aboveIs 之上"。两者都留在非 topmost 的普通 z 序里，不会压住别的软件。
+ *
+ * @returns 是否成功（单测替身/原生层不可用时返回 false，调用方按现状继续）
+ */
+export function raiseWindowAbove(hwnd: bigint, aboveIs: bigint): boolean {
+  try {
+    return !!need().fns.SetWindowPos(
+      aboveIs, hwnd, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+  } catch { return false; }
+}
+
 export function setWindowVisible(hwnd: bigint, visible: boolean): boolean {
   return showWindow(hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
 }

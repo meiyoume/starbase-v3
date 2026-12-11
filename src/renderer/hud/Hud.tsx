@@ -300,6 +300,8 @@ export function Hud(): JSX.Element {
   const [fxState, setFxState] = useState<FxSettings | null>(null);
   /** v3.3.0：实时帧率白话文案（"片源 24 → 显示 60（补帧已开）· 丢帧 0"） */
   const [fxFps, setFxFps] = useState('');
+  /** v3.6.1：增强设置的失败提示（不再静默吞异常） */
+  const [fxError, setFxError] = useState('');
   /**
    * **中央瞬态「播放/暂停」图标**（v3.3.0）。
    *
@@ -377,8 +379,30 @@ export function Hud(): JSX.Element {
         /** 主进程回的是真值，可以撤回防覆盖锁 */
         fxLocalEditAt.current = 0;
         setFxState(r.settings);
+        /**
+         * **逐条报失败**（v3.6.1）。
+         *
+         * 旧实现把 `applied` / `failed` 全丢了：mpv 拒写某个属性时
+         * 界面照样显示"已生效"，用户以为设置了但画面没变。
+         * 现在把失败项写进面板提示，不再静默。
+         */
+        const bad = r.failed ?? [];
+        if (bad.length) {
+          setFxError(`有 ${bad.length} 项没生效：${bad.map((f) => f.name).join(' / ')}`);
+        } else {
+          setFxError('');
+        }
       }
-    }).catch(() => { /* 主进程没就绪 */ });
+    }).catch((e) => {
+      /**
+       * ⚠ **不许再用 `.catch(() => {})`**（v3.6.1）。
+       * HUD preload 未就绪 / IPC 通道被拒时，静默 catch 会让按钮"点了没反应"
+       * 而控制台一片安静 —— 这正是用户报的"点了半天点不动"里最难查的一类。
+       */
+      const msg = e instanceof Error ? e.message : String(e);
+      setFxError(`设置没送出去：${msg}`);
+      console.warn('[hud] fxSet 失败：', msg);
+    });
   };
 
   /* ---------------- 事件 ---------------- */
@@ -887,7 +911,25 @@ export function Hud(): JSX.Element {
         >
           {menu === 'enhance'
             ? (
-              <div data-role="hud-enhance-panel" style={{ padding: '6px 8px', width: 360 }}>
+              <div
+                data-role="hud-enhance-panel"
+                /**
+                 * **宽度必须自适应 + `border-box`**（v3.6.1 真机）。
+                 *
+                 * 旧值 `width: 360` 是内容宽度，加上 `padding: 6px 8px` 后
+                 * 实际占 376 —— 超过 `.hud-menu` 给它的 360 可用宽度，
+                 * 右侧「增强」按钮被裁掉一截、贴着菜单边缘，点不中也点不准。
+                 *
+                 * 现在：`width` 由容器决定（100%），`box-sizing: border-box`
+                 * 让 padding 算在内部；`maxWidth: 100%` 防止窄舞台时溢出。
+                 */
+                style={{
+                  padding: '6px 8px',
+                  width: '100%',
+                  maxWidth: '100%',
+                  boxSizing: 'border-box',
+                }}
+              >
                 <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>画面增强</div>
                 <div
                   data-role="fx-fps"
@@ -923,7 +965,7 @@ export function Hud(): JSX.Element {
                   title="画质超分"
                   hint={fxState ? SCALE_HINTS[fxState.scaleQuality] : ''}
                   options={(['eco', 'cinema', 'extreme'] as const).map((k) => ({ k, label: SCALE_LABELS[k] }))}
-                  cur={fxState?.scaleQuality ?? 'cinema'}
+                  cur={fxState?.scaleQuality ?? 'eco'}
                   onPick={(k) => applyFx({ scaleQuality: k as never })}
                 />
                 <HudFxRow
@@ -946,12 +988,40 @@ export function Hud(): JSX.Element {
                   cur={fxState?.hdrAuto ? 'on' : 'off'}
                   onPick={(k) => applyFx({ hdrAuto: k === 'on' })}
                 />
+                {/*
+                  **失败提示**（v3.6.1）：`applyFx` 不再静默吞异常，
+                  mpv 拒写某个属性或 IPC 没通时在这里如实显示。
+                */}
+                {fxError ? (
+                  <div
+                    data-role="fx-error"
+                    style={{ fontSize: 11, color: '#ffb4a2', marginTop: 4, lineHeight: 1.4 }}
+                  >⚠ {fxError}</div>
+                ) : null}
                 <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
                   <button
                     className="hud-btn"
                     data-role="fx-reset"
                     onClick={() => {
-                      void window.hud.fxReset().then((r) => { if (r && r.settings) setFxState(r.settings); });
+                      /**
+                       * ⚠ **恢复默认也要打防覆盖锁**（v3.6.1）。
+                       *
+                       * 只 `setFxState(r.settings)` 的话，紧接着那一次 2 秒轮询
+                       * 可能带回"恢复之前"的旧值，把刚归零的开关又弹回去 ——
+                       * 用户看到的是一次"恢复了但没完全恢复"。
+                       */
+                      fxLocalEditAt.current = Date.now();
+                      void window.hud.fxReset().then((r) => {
+                        if (r && r.settings) {
+                          fxLocalEditAt.current = 0;
+                          setFxState(r.settings);
+                          setFxError('');
+                        }
+                      }).catch((e) => {
+                        const msg = e instanceof Error ? e.message : String(e);
+                        setFxError(`恢复默认失败：${msg}`);
+                        console.warn('[hud] fxReset 失败：', msg);
+                      });
                     }}
                   >恢复默认</button>
                 </div>
@@ -973,45 +1043,12 @@ export function Hud(): JSX.Element {
               ? quarkQualityList.length
                 ? [
                   /**
-                   * **「切流畅档」置顶项**（v3.6.0）。
+                   * **只有真实档位列表，没有「推荐」置顶项**（v3.6.1）。
                    *
-                   * v3.3.0 把「切流畅档」做成了底栏一个独立大蓝框按钮：
-                   * 4K 原盘时它挤在倍速/画质/音轨中间，既占位置又割裂视觉。
-                   * 现在收进画质菜单第一项 —— 语义上本来也属于"选画质"。
-                   *
-                   * 只在有转码档（>1 档）且当前是原画时出现；已在转码档则
-                   * 变成「切回原画」。
+                   * v3.6.0 曾在顶部加过一条「切到 超清 流畅档 · 推荐」。用户真机
+                   * 手测指出：下面已经把原画/4K/超清/高清/流畅列全了，多出来那条
+                   * 既重复又抢注意力。整段逻辑已删除，只留真实档位 + 缓存说明。
                    */
-                  ...(quarkQualityList.length > 1
-                    ? (() => {
-                      const others = quarkQualityList.filter((q) => q.id !== 'original');
-                      if (!others.length) return [];
-                      const find = (re: RegExp): { id: string; label: string } | undefined =>
-                        others.find((q) => re.test(q.label));
-                      const target = find(/1080|超清/) ?? find(/720|高清/) ?? others[others.length - 1];
-                      if (!target) return [];
-                      const onTranscode = (snap?.quark?.selectedQuality ?? 'original') !== 'original';
-                      const pick = onTranscode ? { id: 'original', label: '原画' } : target;
-                      return [
-                        <button
-                          key="__smooth"
-                          className="hud-menu__item"
-                          data-role="quality-suggest"
-                          style={{ color: '#8fc0ff' }}
-                          onClick={() => {
-                            setMenu(null);
-                            void window.hud.setQuality(pick.id).then((r) => {
-                              if (r && r.ok === false) setQualityError(r.error?.message ?? '这一档暂时切不了');
-                              else setQualityError('');
-                            });
-                          }}
-                        >
-                          <span>{onTranscode ? '切回原画（最高画质）' : `切到 ${pick.label} 流畅档`}</span>
-                          <span style={{ opacity: .7, fontSize: 11 }}>推荐</span>
-                        </button>,
-                      ];
-                    })()
-                    : []),
                   ...quarkQualityList.map((q) => (
                     <button
                       key={q.id}

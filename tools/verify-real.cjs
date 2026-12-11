@@ -189,6 +189,28 @@ public class W {
     mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
   }
 
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+
+  public static string HitRoot(int x, int y) {
+    POINT p; p.X = x; p.Y = y;
+    IntPtr h = WindowFromPoint(p);
+    IntPtr root = GetAncestor(h, 2);
+    if (root == IntPtr.Zero) root = h;
+    uint pid; GetWindowThreadProcessId(root, out pid);
+    var cb = new System.Text.StringBuilder(128); GetClassName(root, cb, 128);
+    return h.ToInt64() + "|" + root.ToInt64() + "|" + pid + "|" + cb.ToString();
+  }
+
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(60);
+    mouse_event(LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(30);
+    mouse_event(LEFTUP, 0, 0, 0, UIntPtr.Zero);
+  }
+
   /**
    * 探测：这个会话能不能合成真实的系统级鼠标（SetCursorPos 是否真的生效）。
    *
@@ -595,8 +617,21 @@ Write-Output '{"ok":true}'`);
   watchdogTimer = setInterval(() => sweepOccluders('看门狗'), 2500);
   if (watchdogTimer.unref) watchdogTimer.unref();
 
-  const snap = async () => cli.eval("window.star.invoke('stage:win32Snapshot')", true, 15000);
-  const fsState = async () => cli.eval("window.star.invoke('ui:fullscreenState')", true, 15000);
+  /**
+   * 读快照 / 全屏态：**带重试且失败返回 null**（v3.6.1）。
+   *
+   * 真机偶发：进/退全屏那一瞬间渲染线程正忙（compositor 切链），
+   * `Runtime.evaluate` 15s 超时把整轮门禁 abort 掉。这里重试 2 次并降级为
+   * `null` —— 真出问题就让断言变成一条 FAIL（可信、可定位），而不是整轮崩溃。
+   */
+  const snap = async () => {
+    try { return await tryEval(cli, "window.star.invoke('stage:win32Snapshot')", { tries: 2, timeoutMs: 20000 }); }
+    catch { return null; }
+  };
+  const fsState = async () => {
+    try { return await tryEval(cli, "window.star.invoke('ui:fullscreenState')", { tries: 2, timeoutMs: 20000 }); }
+    catch { return null; }
+  };
 
   /**
    * **本会话能不能合成真实鼠标**（全局探测一次）。
@@ -628,6 +663,13 @@ Write-Output '{"ok":true}'`);
     }
   };
 
+  /** 读央视 WebContentsView 诊断：带重试 + 失败降级 null（v3.6.1，防 evaluate 超时 abort） */
+  const liveDiag = async () => {
+    try {
+      return await tryEval(cli, "window.star.invoke('live:embedDiag')", { tries: 2, timeoutMs: 15000 });
+    } catch { return null; }
+  };
+
   /* ============================================================
      ② 直播：自动起播 CCTV-1
      ============================================================ */
@@ -652,11 +694,38 @@ Write-Output '{"ok":true}'`);
   });
 
   let cctvTarget = null;
-  for (let i = 0; i < 60; i++) {
+  /**
+   * ⚠ **等央视视图 target 要够长、允许整段重来一次**（v3.6.1）。
+   *
+   * 真机偶发：45s 里 `tv.cctv.com` 的 target 都没出现在 `/json/list`
+   * （启动首帧 + WebContentsView 创建 + 官网首包同时慢），整轮门禁直接中止。
+   * 这里先 45s（中途补点一次导航），失败就把 live 页**重挂一次**再等 45s；
+   * 仍然没有才判失败 —— 断言口径不变（"真实 tv.cctv.com 视图存在"）。
+   */
+  const findCctvTarget = async () => {
     const list = await listTargets();
-    cctvTarget = list.find((t) => /tv\.cctv\.com|live\/cctv/i.test(t.url || ''));
-    if (cctvTarget) break;
-    await sleep(400);
+    return list.find((t) => /tv\.cctv\.com|live\/cctv/i.test(t.url || '')) || null;
+  };
+  for (let round = 0; round < 2 && !cctvTarget; round++) {
+    for (let i = 0; i < 90; i++) {
+      cctvTarget = await findCctvTarget();
+      if (cctvTarget) break;
+      if (i === 24) {
+        await cli.clickSelector('[data-nav="live"]').catch(() => null);
+        console.log(`  [DIAG] 第 ${round + 1} 轮 45s 窗口内补点一次「直播」导航`);
+      }
+      await sleep(500);
+    }
+    if (!cctvTarget) {
+      const d = await liveDiag().catch(() => null);
+      note('cctvEmbedDiag_' + (round + 1), d);
+      console.log('  [DIAG] 本轮无央视 target；embedDiag=' + JSON.stringify(d));
+      /** 重挂 live 页：回网盘再进直播，让 React 重新挂 WebContentsView */
+      await cli.clickSelector('[data-nav="quark"]').catch(() => null);
+      await sleep(1500);
+      await cli.clickSelector('[data-nav="live"]').catch(() => null);
+      console.log('  [DIAG] 已回网盘再进直播，重等 45s');
+    }
   }
   ok('央视视图已创建（真实 tv.cctv.com）', !!cctvTarget, cctvTarget ? cctvTarget.url.slice(0, 90) : '(没有)');
   note('cctvUrl', cctvTarget ? cctvTarget.url : '');
@@ -839,7 +908,7 @@ Write-Output '{"ok":true}'`);
   note('cctvTimePos', { start: tStart, end: v2 ? v2.currentTime : null, advanced, readyState: v2 && v2.readyState });
 
   /** 隔离效果：无导航 / 无二维码 / 无滚动条 */
-  const iso = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+  const iso = await liveDiag();
   ok('隔离脚本已生效（有 video 且隐藏了兄弟/浮层）',
     !!(iso && iso.isolatorLoaded && iso.hasVideo),
     iso ? `siblings=${iso.hiddenSiblings} overlays=${iso.hiddenOverlays}` : '(无)');
@@ -987,23 +1056,33 @@ Write-Output '{"ok":true}'`);
       c ? `${cx},${cy}（客户区 ${c.x},${c.y} ${c.width}x${c.height}）` : '(客户区无效，主窗仍是最小化)');
 
     const before = await fsState();
-    await focusMain();
-    /** 真实双击前重新收起别人的大窗口（GameViewer 会自己回来，同 ⑥） */
-    const late3 = minimizeOccluders([proc.pid]);
-    if (late3.length) {
-      platformOccluders.push(...late3);
-      console.log('  [DIAG] 央视双击前又收起了干扰窗口：' + late3.join(' ; '));
+    /**
+     * ⚠ **真实双击要重试**（v3.6.1）：桌面上有会自己抢回前台的常驻窗口
+     * （本轮实测 `FLUTTER_RUNNER_WIN32_WINDOW` 1511×878，被最小化后 400ms 内
+     * 又浮起来），一次双击落上去就白测。每轮都重新收起干扰窗 + 提前台再点，
+     * 最多 3 轮 —— 断言仍然只认"真实双击进了全屏"。
+     */
+    let afterIn = null;
+    let sIn = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await focusMain();
+      const late3 = minimizeOccluders([proc.pid]);
+      if (late3.length) {
+        platformOccluders.push(...late3);
+        console.log(`  [DIAG] 央视双击前又收起了干扰窗口（第 ${attempt} 轮）：` + late3.join(' ; '));
+      }
+      await dblclickAt(cx, cy);
+      await sleep(1500);
+      afterIn = await fsState();
+      sIn = await snap();
+      if (afterIn && afterIn.fullscreen && sIn && sIn.fullscreen) break;
+      console.log(`  [DIAG] 第 ${attempt} 轮真实双击未进全屏（点击被别的窗口抢了），重试`);
     }
-    await sleep(400);
-    await dblclickAt(cx, cy);
-    await sleep(1200);
-    const afterIn = await fsState();
-    const sIn = await snap();
     ok('央视：真实双击 → 进入全屏', !!(afterIn && afterIn.fullscreen) && !!(sIn && sIn.fullscreen),
       `fullscreen=${afterIn && afterIn.fullscreen}`);
     note('cctvDblEnter', { before: before && before.fullscreen, after: afterIn && afterIn.fullscreen });
     /** **进全屏后重新量**：`iso` 是进全屏之前取的，拿它断言 bounds 一定失败 */
-    const isoIn = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+    const isoIn = await liveDiag();
     note('cctvIsolateInFs', isoIn);
     ok('央视全屏：WebContentsView 铺满（bounds 从 0,0 起）',
       !!(isoIn && isoIn.viewBounds ? (isoIn.viewBounds.x === 0 && isoIn.viewBounds.y === 0) : false),
@@ -1017,22 +1096,27 @@ Write-Output '{"ok":true}'`);
      * 进全屏后主窗变成整屏（客户区从 2040x1290 变成 1707x960），
      * 客户区原点也变了。沿用进全屏之前的 `cx,cy` 会点到窗口外 ——
      * 双击落空，`fullscreen` 一直是 true（本轮实测踩到）。
-     * 这里现量一次客户区中心。
+     * 每轮现量一次客户区中心，并重试（同上，防干扰窗抢点击）。
      */
-    {
+    let afterOut = null;
+    let sOut = null;
+    let isoOut = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
       const sNow = await snap();
-      if (sNow && sNow.client && sNow.client.width > 400) {
-        c = sNow.client;
-      }
+      if (sNow && sNow.client && sNow.client.width > 400) c = sNow.client;
+      const cxFs = c ? Math.round(c.x + c.width / 2) : 0;
+      const cyFs = c ? Math.round(c.y + c.height / 2) : 0;
+      note('退全屏双击坐标', { x: cxFs, y: cyFs, client: c, attempt });
+      await focusMain();
+      minimizeOccluders([proc.pid]);
+      await dblclickAt(cxFs, cyFs);
+      await sleep(1500);
+      afterOut = await fsState();
+      sOut = await snap();
+      isoOut = await liveDiag();
+      if (!(afterOut && afterOut.fullscreen) && !(sOut && sOut.fullscreen)) break;
+      console.log(`  [DIAG] 第 ${attempt} 轮退全屏双击未生效，重试`);
     }
-    const cxFs = c ? Math.round(c.x + c.width / 2) : 0;
-    const cyFs = c ? Math.round(c.y + c.height / 2) : 0;
-    note('退全屏双击坐标', { x: cxFs, y: cyFs, client: c });
-    await dblclickAt(cxFs, cyFs);
-    await sleep(1200);
-    const afterOut = await fsState();
-    const sOut = await snap();
-    const isoOut = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
     ok('央视：再次真实双击 → 退出全屏', !(afterOut && afterOut.fullscreen) && !(sOut && sOut.fullscreen),
       `fullscreen=${afterOut && afterOut.fullscreen}`);
     note('cctvDblExit', { fullscreen: afterOut && afterOut.fullscreen });
@@ -1063,7 +1147,7 @@ Write-Output '{"ok":true}'`);
   const afterNavSnap = await snap();
   ok('切页后 HUD 真实不可见', !!afterNavSnap && afterNavSnap.hudVisible === false,
     `hudVisible=${afterNavSnap && afterNavSnap.hudVisible}`);
-  const embedGone = await cli.eval("window.star.invoke('live:embedDiag')", true, 15000);
+  const embedGone = await liveDiag();
   ok('切页后央视视图已销毁', !embedGone || embedGone.mounted === false,
     embedGone ? `mounted=${embedGone.mounted}` : '(null)');
   note('afterNav', { hudVisible: afterNavSnap && afterNavSnap.hudVisible, embed: embedGone });
@@ -1309,6 +1393,486 @@ Write-Output '{"ok":true}'`);
   });
   for (const c of gate.checks) ok(c.name, c.cond, c.detail);
   note('pixelGate', gate.data);
+
+  /**
+   * ⚠ **这一段必须跑在 ④-d 拖动之前**（v3.6.1）。
+   * ④-d 的拖动是用 CDP 合成 pointer 事件驱动的；合成序列结束后，这台机器的
+   * 真实鼠标下行（mousedown/pointerdown）会被吞掉、只剩 mouseup —— 后续真实
+   * 点击的断言就会全红，而产品本身在干净输入状态下 5 个事件齐全。
+   * 所以先测真实点击，再去做那个会污染输入状态的拖动实验。
+   */
+  /* ---------- ④-c2 HUD 增强面板：真实点击必须生效（v3.6.1 · 跑在拖动段之前） ---------- */
+  section('④-c2 HUD 增强面板：WindowFromPoint 命中 HUD + 真实点击生效（v3.6.1）');
+  {
+    /**
+     * v3.6.1 真机根因：HUD 与 mpv 都是 mainHwnd 的 owned window → 兄弟关系，
+     * mpv 起播才建窗，于是压在 HUD 上；`WindowFromPoint` 在增强按钮中心命中
+     * `mpv`，HUD 一条 DOM 事件都收不到，「画面增强」按钮点半天点不动。
+     *
+     * 本段是**回归门禁**：把每个 fx-opt 按钮中心真的丢给 `WindowFromPoint`，
+     * 必须 100% 命中本进程（Electron）而不是 mpv；然后用系统级真实鼠标
+     * 逐个点下去，断言 DOM `data-on` + `fx:get` + `mpv` 回读三线一致。
+     */
+    if (mainHwnd) await focusMain();
+    await sleep(500);
+
+    const hudConnect = async () => {
+      const list = await listTargets();
+      const t = list.find((x) => /hud\/index\.html/i.test(x.url || ''));
+      if (!t) return null;
+      const c = await Cdp.connect(t.webSocketDebuggerUrl);
+      await c.send('Runtime.enable');
+      return c;
+    };
+
+    const enhClick = await cli.eval(`(() => {
+      const b = document.querySelector('[data-role="enhance-btn"]');
+      if (!b) return false;
+      b.click();
+      return true;
+    })()`, true, 15000).catch(() => false);
+    await sleep(1000);
+    /** ⚠ 单独一次 eval 读高亮态：与 click 同一条 eval 里读会拿到渲染前的旧值 */
+    const enhOn = await cli.eval(`(() => {
+      const b = document.querySelector('[data-role="enhance-btn"]');
+      return b ? b.getAttribute('data-on') : null;
+    })()`, true, 10000).catch(() => null);
+    ok('点底栏「增强」→ 按钮进入高亮态', !!enhClick && enhOn === 'true',
+      enhClick ? `data-on=${enhOn}` : '(找不到 enhance-btn)');
+
+    const hcx = await hudConnect();
+    if (!hcx) {
+      ok('HUD 渲染进程目标可连（增强菜单读几何）', false, '(没有 hud/index.html 目标)');
+    } else {
+      /** 面板几何 + 三个目标按钮 + 全部 fx-opt 中心坐标 */
+      const geo = await hcx.eval(`(() => {
+        const menu = document.querySelector('[data-role="hud-menu"]');
+        const panel = document.querySelector('[data-role="hud-enhance-panel"]');
+        if (!menu || !panel) return null;
+        const mr = menu.getBoundingClientRect();
+        const pr = panel.getBoundingClientRect();
+        const rows = Array.from(panel.children);
+        const grab = (title, k) => {
+          const row = rows.find((d) => (d.textContent || '').trim().startsWith(title));
+          if (!row) return null;
+          const b = Array.from(row.querySelectorAll('[data-role="fx-opt"]'))
+            .find((x) => x.getAttribute('data-k') === k);
+          if (!b) return null;
+          const r = b.getBoundingClientRect();
+          return {
+            k: k, on: b.getAttribute('data-on'),
+            left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right),
+            w: Math.round(r.width), h: Math.round(r.height),
+            cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2),
+          };
+        };
+        const all = Array.from(panel.querySelectorAll('[data-role="fx-opt"]')).map((b) => {
+          const r = b.getBoundingClientRect();
+          return {
+            k: b.getAttribute('data-k'), role: (b.textContent || '').trim().slice(0, 8),
+            right: Math.round(r.right),
+            cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2),
+          };
+        });
+        const rb = document.querySelector('[data-role="fx-reset"]');
+        const rr = rb ? rb.getBoundingClientRect() : null;
+        return {
+          winW: window.innerWidth, winH: window.innerHeight,
+          menu: { left: Math.round(mr.left), right: Math.round(mr.right), w: Math.round(mr.width), h: Math.round(mr.height) },
+          panel: { w: Math.round(pr.width), right: Math.round(pr.right), scrollW: panel.scrollWidth },
+          sharpenStandard: grab('清晰度锐化', 'standard'),
+          colorVivid: grab('色彩风格', 'vivid'),
+          debandOn: grab('暗部去色带', 'on'),
+          reset: rr ? { cx: Math.round(rr.left + rr.width / 2), cy: Math.round(rr.top + rr.height / 2) } : null,
+          all: all,
+        };
+      })()`, true, 12000).catch(() => null);
+      note('enhanceGeo', geo);
+
+      ok('增强面板读到几何（菜单 + 面板 + fx-opt）',
+        !!(geo && geo.all && geo.all.length >= 10 && geo.sharpenStandard && geo.colorVivid && geo.debandOn && geo.reset),
+        geo ? `fx-opt=${geo.all.length} 面板 ${geo.panel.w}×? 菜单 ${geo.menu.w}×${geo.menu.h}` : '(没拿到)');
+
+      /** **面板宽度不溢出**：实测 376 时旧 CSS 会裁掉右侧按钮 */
+      if (geo) {
+        const widest = geo.all.reduce((m, a) => Math.max(m, a.right), 0);
+        ok('增强面板不溢出菜单（右侧按钮不被裁切）',
+          geo.panel.right <= geo.menu.right + 1 && widest <= geo.menu.right + 1
+            && geo.panel.scrollW <= geo.panel.w + 1,
+          `面板右=${geo.panel.right} 菜单右=${geo.menu.right} 最右按钮=${widest} scrollW=${geo.panel.scrollW}/${geo.panel.w}`);
+      }
+
+      /**
+       * **坐标换算**：HUD 的 DOM 原点是视频区左上角（DIP），
+       * `stage:layoutSnapshot.videoDip` 给的是相对主窗内容区的 DIP 偏移；
+       * `stage:win32Snapshot.client` 给的是屏幕物理坐标。三者缺一不可。
+       */
+      const layerSnap = await cli.eval("window.star.invoke('stage:layoutSnapshot')", true, 15000).catch(() => null);
+      const winSnap = await snap();
+      const vd = layerSnap && layerSnap.videoDip;
+      const cl = winSnap && winSnap.client;
+      const sc = (winSnap && winSnap.scaleFactor) || 1;
+      const canMap = !!(geo && vd && cl);
+      ok('拿得到客户区与视频区偏移（HUD 坐标→屏幕坐标）', canMap,
+        canMap ? `client=${cl.x},${cl.y} ${cl.width}x${cl.height} videoDip=${vd.left},${vd.top} ×${sc}` : '(缺几何)');
+
+      let hits = [];
+      let selfPid = String(proc.pid || '');
+      if (canMap && geo) {
+        const toX = (x) => Math.round(cl.x + (vd.left + x) * sc);
+        const toY = (y) => Math.round(cl.y + (vd.top + y) * sc);
+        const pts = geo.all.map((a) => [toX(a.cx), toY(a.cy)]);
+        /** 一次 PowerShell 里跑完所有点（Add-Type 只付一次） */
+        const raw = ps(
+          '$pts = @(' + pts.map((p) => `@(${p[0]},${p[1]})`).join(', ') + ')\n'
+          + '$i = 0\n'
+          + 'foreach ($p in $pts) {\n'
+          + '  Write-Output ($i.ToString() + \'|\' + [W]::HitRoot([int]$p[0], [int]$p[1]))\n'
+          + '  $i = $i + 1\n'
+          + '}', 60000);
+        hits = raw.split(/\r?\n/).filter(Boolean).map((line) => {
+          const parts = line.split('|');
+          const a = geo.all[Number(parts[0])] || {};
+          return {
+            idx: parts[0], k: a.k, role: a.role,
+            hitHwnd: parts[1], rootHwnd: parts[2], pid: parts[3], cls: parts[4],
+          };
+        });
+        note('hudHitProbes', hits);
+        const onHud = hits.filter((h) => h.pid === selfPid);
+        ok(`增强面板 ${hits.length} 个按钮中心 WindowFromPoint 100% 命中 HUD`,
+          hits.length > 0 && onHud.length === hits.length,
+          `命中本进程=${onHud.length}/${hits.length}（appPid=${selfPid}）`
+          + (onHud.length !== hits.length
+            ? ' · 漏掉：' + hits.filter((h) => h.pid !== selfPid).slice(0, 4)
+              .map((h) => `${h.k || h.role}→pid=${h.pid}`).join(', ')
+            : ' · 无 mpv 抢占 ✓'));
+      }
+      void selfPid;
+
+      /** ---------- 真实鼠标点 3 项 + 恢复默认 ---------- */
+      /**
+       * **在 HUD 里注入事件记录器**（v3.6.1 回归门禁用）。
+       *
+       * 真实点击不生效时，必须能分清三种情况：
+       *  ① Win32 层被 mpv 截走（`WindowFromPoint` 不是 HUD）；
+       *  ② 事件到了 HUD 但落在别的元素上（坐标换算错）；
+       *  ③ 事件根本没进 Chromium。
+       * 所以每次点击后都把 `pointerdown/mousedown/click` 的 target 与坐标读回来。
+       */
+      const injectHudProbe = () => hcx.eval(`(() => {
+        window.__evts = [];
+        const rec = (type) => (e) => {
+          const t = e.target;
+          const role = t && t.closest ? (t.closest('[data-role]') || {}).getAttribute?.('data-role') : '';
+          window.__evts.push({ type: type, tag: t && t.tagName, role: role || '', x: e.clientX, y: e.clientY });
+          if (window.__evts.length > 80) window.__evts.shift();
+        };
+        ['pointerdown','mousedown','pointerup','mouseup','click'].forEach((ty) => {
+          document.addEventListener(ty, rec(ty), true);
+        });
+        return true;
+      })()`, true, 10000).catch(() => null);
+      const hudEvents = () => hcx.eval(
+        '(() => JSON.stringify(window.__evts || []))()', true, 8000,
+      ).then((s) => { try { return JSON.parse(s); } catch { return []; } }).catch(() => []);
+      await injectHudProbe();
+      const fxGet = () => cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
+      const diag = (names) => cli.eval(
+        `window.star.invoke('mpv:diagProps', ${JSON.stringify(names)})`, true, 25000).catch(() => null);
+      const optOn = (title, k) => hcx.eval(`(() => {
+        const panel = document.querySelector('[data-role="hud-enhance-panel"]');
+        if (!panel) return null;
+        const row = Array.from(panel.children)
+          .find((d) => (d.textContent || '').trim().startsWith(${JSON.stringify(title)}));
+        if (!row) return null;
+        const b = Array.from(row.querySelectorAll('[data-role="fx-opt"]'))
+          .find((x) => x.getAttribute('data-k') === ${JSON.stringify(k)});
+        return b ? b.getAttribute('data-on') : null;
+      })()`, true, 10000).catch(() => null);
+      const clickScreen = (x, y) => {
+        try {
+          ps(`Write-Output ([W]::ClickAt(${Math.round(x)}, ${Math.round(y)}))`);
+          return true;
+        } catch { return false; }
+      };
+
+      const mapFn = canMap && geo
+        ? { x: (x) => Math.round(cl.x + (vd.left + x) * sc), y: (y) => Math.round(cl.y + (vd.top + y) * sc) }
+        : null;
+
+      /**
+       * **点之前现量按钮矩形**（v3.6.1）：mpv 重建链后菜单可能因重新测量
+       * 而微移，沿用开菜单时的坐标会点进行间空隙 —— 事件到了 HUD 却没落在按钮上。
+       */
+      const freshRect = (title, k) => hcx.eval(`(() => {
+        const panel = document.querySelector('[data-role="hud-enhance-panel"]');
+        if (!panel) return null;
+        const row = Array.from(panel.children)
+          .find((d) => (d.textContent || '').trim().startsWith(${JSON.stringify(title)}));
+        if (!row) return null;
+        const b = Array.from(row.querySelectorAll('[data-role="fx-opt"]'))
+          .find((x) => x.getAttribute('data-k') === ${JSON.stringify(k)});
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+      })()`, true, 8000).catch(() => null);
+      const freshResetRect = () => hcx.eval(`(() => {
+        const b = document.querySelector('[data-role="fx-reset"]');
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+      })()`, true, 8000).catch(() => null);
+
+      if (mapFn && geo && geo.sharpenStandard && geo.colorVivid && geo.debandOn && geo.reset) {
+        /**
+         * **先把增强配置归零**（v3.6.1）：配置是落盘的，上一轮若在「恢复默认」
+         * 之前失败，会把 `sharpen=standard` 留下来。不归零的话"点完还是
+         * standard"会假通过 —— 门禁就白设了。
+         */
+        await cli.eval("window.star.invoke('fx:reset')", true, 20000).catch(() => null);
+        await sleep(700);
+        const fxBase = await fxGet();
+        ok('增强配置已归零（点击断言不依赖上一轮残留）',
+          !!(fxBase && fxBase.sharpen === 'off' && fxBase.colorStyle === 'natural' && fxBase.deband === false),
+          fxBase ? `sharpen=${fxBase.sharpen} colorStyle=${fxBase.colorStyle} deband=${fxBase.deband}` : '(读不到)');
+
+        /** 统一"真实点击一个 fx-opt 并抓失败现场" */
+        const clickOpt = async (title, k, fallback) => {
+          const r = (await freshRect(title, k)) || fallback;
+          clickScreen(mapFn.x(r.cx), mapFn.y(r.cy));
+          await sleep(900);
+          const on = await optOn(title, k);
+          if (on !== 'true') {
+            /** 失败现场：此刻命中谁 + HUD 收到的 DOM 事件 */
+            let hitNow = '';
+            try { hitNow = ps(`Write-Output ([W]::HitRoot(${mapFn.x(r.cx)}, ${mapFn.y(r.cy)}))`); } catch { /* */ }
+            const evts = await hudEvents();
+            console.log(`  [DIAG] 点「${title}·${k}」未生效：命中=${hitNow}`);
+            console.log(`  [DIAG] HUD 事件 ${evts.length} 条：`
+              + evts.slice(0, 10).map((e) => `${e.type}/${e.tag}/${e.role}@(${e.x},${e.y})`).join(' '));
+            note('clickFail_' + k, { title, rect: r, hitNow, events: evts });
+          }
+          return on;
+        };
+
+        /** ① 清晰度锐化 · 标准 */
+        const on1 = await clickOpt('清晰度锐化', 'standard', geo.sharpenStandard);
+        const fx1 = await fxGet();
+        ok('真实点击「锐化·标准」→ 按钮 data-on=true', on1 === 'true', `data-on=${on1}`);
+        ok('真实点击「锐化·标准」→ fx:get.sharpen=standard',
+          !!(fx1 && fx1.sharpen === 'standard'), fx1 ? `sharpen=${fx1.sharpen}` : '(读不到)');
+
+        /** ② 色彩风格 · 鲜明通透 */
+        const on2 = await clickOpt('色彩风格', 'vivid', geo.colorVivid);
+        const fx2 = await fxGet();
+        ok('真实点击「色彩·鲜明通透」→ 按钮 data-on=true', on2 === 'true', `data-on=${on2}`);
+        ok('真实点击「色彩·鲜明通透」→ fx:get.colorStyle=vivid',
+          !!(fx2 && fx2.colorStyle === 'vivid'), fx2 ? `colorStyle=${fx2.colorStyle}` : '(读不到)');
+
+        /** ③ 暗部去色带 · 开 */
+        const on3 = await clickOpt('暗部去色带', 'on', geo.debandOn);
+        const fx3 = await fxGet();
+        ok('真实点击「暗部去色带·开」→ 按钮 data-on=true', on3 === 'true', `data-on=${on3}`);
+        ok('真实点击「暗部去色带·开」→ fx:get.deband=true',
+          !!(fx3 && fx3.deband === true), fx3 ? `deband=${fx3.deband}` : '(读不到)');
+
+        /**
+         * **mpv 回读**（最硬的证据）：`sharpen=0.7` / `contrast=4` /
+         * `saturation=10` / `deband=yes` 与档位映射一致。
+         */
+        await sleep(700);
+        const propOn = await diag(['sharpen', 'contrast', 'saturation', 'deband']);
+        note('fxPropsAfterClicks', propOn);
+        const num = (v) => (typeof v === 'number' ? v : Number(v));
+        ok('mpv 回读：sharpen ≈ 0.7（锐化·标准 已真实生效）',
+          !!(propOn && Math.abs(num(propOn['sharpen']) - 0.7) < 1e-6),
+          propOn ? `sharpen=${JSON.stringify(propOn['sharpen'])}` : '(读不到)');
+        ok('mpv 回读：contrast=4 / saturation=10（鲜明通透 已真实生效）',
+          !!(propOn && Math.abs(num(propOn['contrast']) - 4) < 1e-6
+            && Math.abs(num(propOn['saturation']) - 10) < 1e-6),
+          propOn ? `contrast=${JSON.stringify(propOn['contrast'])} saturation=${JSON.stringify(propOn['saturation'])}` : '(读不到)');
+        ok('mpv 回读：deband 已开（去色带真实生效）',
+          !!(propOn && (String(propOn['deband']) === 'yes' || propOn['deband'] === true)),
+          propOn ? `deband=${JSON.stringify(propOn['deband'])}` : '(读不到)');
+
+        /** ④ 恢复默认 */
+        const resetRect = (await freshResetRect()) || geo.reset;
+        clickScreen(mapFn.x(resetRect.cx), mapFn.y(resetRect.cy));
+        await sleep(1400);
+        const fx4 = await fxGet();
+        const propOff = await diag(['sharpen', 'contrast', 'saturation', 'deband']);
+        note('fxPropsAfterReset', propOff);
+        ok('真实点击「恢复默认」→ fx:get 回到默认（关/原色/关）',
+          !!(fx4 && fx4.sharpen === 'off' && fx4.colorStyle === 'natural' && fx4.deband === false),
+          fx4 ? `sharpen=${fx4.sharpen} colorStyle=${fx4.colorStyle} deband=${fx4.deband}` : '(读不到)');
+        ok('真实点击「恢复默认」→ mpv 回读全部归零',
+          !!(propOff && Math.abs(num(propOff['sharpen'])) < 1e-6
+            && Math.abs(num(propOff['contrast'])) < 1e-6
+            && Math.abs(num(propOff['saturation'])) < 1e-6
+            && (String(propOff['deband']) === 'no' || propOff['deband'] === false)),
+          propOff
+            ? `sharpen=${JSON.stringify(propOff['sharpen'])} contrast=${JSON.stringify(propOff['contrast'])}`
+              + ` saturation=${JSON.stringify(propOff['saturation'])} deband=${JSON.stringify(propOff['deband'])}`
+            : '(读不到)');
+      } else {
+        ok('增强面板三个目标按钮 + 恢复默认都定位成功', false, '(几何缺失，无法真实点击)');
+      }
+
+      /** ---------- 画质菜单：无「推荐」+ 真实点击档位能切换 ---------- */
+      /** 先关掉增强菜单（HUD 底栏那颗「增强」是同键 Toggle） */
+      await hcx.eval(`(() => {
+        const b = document.querySelector('[data-role="hud-enhance-btn"]');
+        if (b) b.click();
+        return true;
+      })()`, true, 10000).catch(() => null);
+      await sleep(600);
+
+      const qOpen = await cli.eval(`(() => {
+        const b = document.querySelector('[data-role="quality-btn"]');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`, true, 15000).catch(() => false);
+      await sleep(1000);
+
+      const qMenu = qOpen ? await hcx.eval(`(() => {
+        const menu = document.querySelector('[data-role="hud-menu"]');
+        if (!menu) return null;
+        const items = Array.from(menu.querySelectorAll('.hud-menu__item')).map((b) => {
+          const r = b.getBoundingClientRect();
+          return {
+            text: (b.textContent || '').trim(), checked: b.getAttribute('data-checked'),
+            cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2),
+          };
+        });
+        return {
+          text: menu.textContent || '',
+          hasSuggest: !!menu.querySelector('[data-role="quality-suggest"]'),
+          items: items,
+        };
+      })()`, true, 12000).catch(() => null) : null;
+      note('qualityMenuV361', qMenu);
+
+      ok('画质菜单弹出来了（HUD 上读得到条目）',
+        !!(qMenu && qMenu.items && qMenu.items.length >= 1),
+        qMenu ? `${qMenu.items.length} 项：${qMenu.items.map((i) => i.text.replace(/\s+/g, '')).join(' / ')}` : '(没拿到)');
+      ok('画质菜单里没有「推荐」置顶项（v3.6.1 已删）',
+        !!(qMenu && qMenu.hasSuggest === false && !/推荐/.test(qMenu.text)),
+        qMenu ? `quality-suggest=${qMenu.hasSuggest} 含「推荐」=${/推荐/.test(qMenu.text)}` : '(没拿到)');
+
+      if (mapFn && qMenu && qMenu.items && qMenu.items.length) {
+        const before = await cli.eval("window.star.invoke('quark:playMeta')", true, 15000).catch(() => null);
+        const beforeId = before && before.selectedQuality;
+        /** 挑一个「不是当前」的真实档位：优先超清，其次第一个非原画 */
+        const pick = qMenu.items.find((i) => /超清/.test(i.text) && i.checked !== 'true')
+          || qMenu.items.find((i) => i.checked !== 'true' && !/原画/.test(i.text));
+        if (!pick) {
+          ok('画质菜单里有可切换的真实档位', false, '(全是当前档)');
+        } else {
+          clickScreen(mapFn.x(pick.cx), mapFn.y(pick.cy));
+          let afterId = beforeId;
+          for (let i = 0; i < 40; i++) {
+            await sleep(1000);
+            const m = await cli.eval("window.star.invoke('quark:playMeta')", true, 15000).catch(() => null);
+            if (m && m.selectedQuality && m.selectedQuality !== beforeId) { afterId = m.selectedQuality; break; }
+          }
+          note('qualitySwitch', { beforeId, afterId, picked: pick.text });
+          ok(`真实点击画质「${pick.text.replace(/\s+/g, '')}」→ 档位真的切换了`,
+            !!afterId && afterId !== beforeId,
+            `selectedQuality ${beforeId} → ${afterId}`);
+
+          /**
+           * 切回原画，保证后续几何/像素段跑在原片源上。
+           *
+           * HUD 那边选完档位会自己关菜单（主窗口 `evt:closeMenu` 已把高亮落下），
+           * 所以这里**先确保状态是"关"，再点一次打开** —— 不管进来时亮没亮，
+           * 结尾都必须把菜单打开（上一版写反了：wasOn=false 时一次都没点）。
+           */
+          const backOpen = await cli.eval(`(() => {
+            const b = document.querySelector('[data-role="quality-btn"]');
+            if (!b) return { ok: false };
+            const wasOn = b.getAttribute('data-on') === 'true';
+            if (wasOn) b.click();
+            return { ok: true, wasOn };
+          })()`, true, 15000).catch(() => null);
+          if (backOpen && backOpen.wasOn) await sleep(500);
+          await cli.eval(`(() => {
+            const b = document.querySelector('[data-role="quality-btn"]');
+            if (b) b.click();
+            return true;
+          })()`, true, 15000).catch(() => null);
+          await sleep(900);
+          const backMenu = await hcx.eval(`(() => {
+            const menu = document.querySelector('[data-role="hud-menu"]');
+            if (!menu) return null;
+            const items = Array.from(menu.querySelectorAll('.hud-menu__item')).map((b) => {
+              const r = b.getBoundingClientRect();
+              return { text: (b.textContent || '').trim(), cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+            });
+            return items;
+          })()`, true, 12000).catch(() => null);
+          const orig = backMenu && backMenu.find((i) => /原画/.test(i.text));
+          const readSel = async () => {
+            const m = await cli.eval("window.star.invoke('quark:playMeta')", true, 15000).catch(() => null);
+            return m && m.selectedQuality;
+          };
+          let restored = false;
+          let viaIpc = false;
+          if (orig) {
+            clickScreen(mapFn.x(orig.cx), mapFn.y(orig.cy));
+            /** 4K 原盘要重新探测 CDN，给足 90s（转码档切回原画比反向慢得多） */
+            for (let i = 0; i < 90; i++) {
+              await sleep(1000);
+              if (await readSel() === 'original') { restored = true; break; }
+            }
+          }
+          /**
+           * **超时用 IPC 兜底**：这一段属于"收尾卫生"（后面几何/像素段要跑在
+           * 原片源上），真实点击的**功能**断言已经在上面「超清」那一条里过了。
+           * 兜底也成功就照实记录走了哪条路。
+           */
+          if (!restored) {
+            viaIpc = true;
+            await cli.eval("window.star.invoke('quark:setQuality', 'original')", true, 30000).catch(() => null);
+            for (let i = 0; i < 40; i++) {
+              await sleep(1000);
+              if (await readSel() === 'original') { restored = true; break; }
+            }
+          }
+          note('qualityRestore', { viaIpc, restored });
+          ok('档位最终回到原画（真实点击优先，超时用 IPC 兜底）', restored,
+            restored
+              ? (viaIpc ? 'IPC 兜底成功（真实点击 90s 未完成）' : '真实点击成功')
+              : '90s+40s 仍未回到 original');
+        }
+      }
+
+      /**
+       * **收尾：关干净菜单、等 HUD 真正隐藏**（v3.6.1）。
+       *
+       * 本段会真的点开菜单；如果收尾时 HUD 还浮着，后面的
+       * 「⑤ 窗口态 HUD 不可见」和「⑥ 真实双击进全屏」都会踩在 HUD 上失败。
+       */
+      await cli.eval("window.star.invoke('ui:closeMenus')", true, 10000).catch(() => null);
+      await hcx.eval(`(() => {
+        const b = document.querySelector('[data-role="hud-enhance-btn"]');
+        if (b && b.getAttribute('data-on') === 'true') b.click();
+        return true;
+      })()`, true, 8000).catch(() => null);
+      let stEnd = null;
+      for (let i = 0; i < 20; i++) {
+        await sleep(300);
+        stEnd = await snap();
+        if (stEnd && stEnd.hudVisible === false) break;
+      }
+      ok('关闭菜单后 HUD 真实隐藏（不给后续全屏段留覆盖层）',
+        !!(stEnd && stEnd.hudVisible === false),
+        stEnd ? `hudVisible=${stEnd.hudVisible}` : '(读不到)');
+
+      try { hcx.close(); } catch { /* */ }
+    }
+  }
 
   /* ---------- v3.5.1：首页滚动 + 侧栏底脚（真机阻塞级回归） ---------- */
   /* ---------- v3.6.0：底栏交互（菜单 Toggle / 对齐 / 拖动单次 seek / 让开 72px） ---------- */

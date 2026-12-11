@@ -405,23 +405,24 @@ describe('画质 UI：底栏显示档位名 + 切流畅档真执行', () => {
     expect(ps).toContain("'·单档'");
   });
 
-  it('「切流畅档」已收进画质菜单置顶项（v3.6.0：底栏不再塞大蓝框）', () => {
+  it('「切流畅档」既不在底栏也不在画质菜单（v3.6.1：推荐项已删）', () => {
     /**
-     * v3.3.0 把「切流畅档」做成底栏独立按钮；v3.6.0 用户明确要求
-     * "不再在底栏另塞突兀的大蓝框，将其收进画质菜单置顶项"。
-     * 所以断言改成：底栏**没有** quality-suggest，HUD 画质菜单里**有**。
+     * v3.3.0 底栏独立大蓝框 → v3.6.0 收进画质菜单置顶 → v3.6.1 用户真机
+     * 手测指出"下面已经把档位列全了，多出来的『推荐』重复又抢注意力"，
+     * 要求彻底删掉。所以两处都断言**不存在**。
      */
     expect(ps).not.toContain('data-role="quality-suggest"');
-    const hud = read('src/renderer/hud/Hud.tsx');
-    const at = hud.indexOf('data-role="quality-suggest"');
-    expect(at).toBeGreaterThan(-1);
-    const block = hud.slice(at, at + 1200);
-    expect(block).toContain('window.hud.setQuality(');
+    const hud = codeOnly(read('src/renderer/hud/Hud.tsx'));
+    expect(hud).not.toContain('data-role="quality-suggest"');
+    /** 真实档位仍可点：档位按钮依然直连 setQuality */
+    expect(hud).toContain('window.hud.setQuality(');
   });
 
-  it('切换中文案变成「切回原画」（已在流畅档）', () => {
-    const hud = read('src/renderer/hud/Hud.tsx');
-    expect(hud).toContain("onTranscode ? '切回原画（最高画质）' : `切到 ${pick.label} 流畅档`");
+  it('画质菜单里没有「推荐」字样（v3.6.1 去置顶项）', () => {
+    const hud = codeOnly(read('src/renderer/hud/Hud.tsx'));
+    expect(hud).not.toContain('推荐');
+    expect(hud).not.toContain('__smooth');
+    expect(hud).not.toContain("切到 ${pick.label} 流畅档");
   });
 
   it('无转码档时画质菜单仍明确说明「只有原画」', () => {

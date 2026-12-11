@@ -24,7 +24,7 @@ import { MpvEngine } from './mpv-engine';
 import {
   configureVideoWindow,
   findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getOwner, getRoot,
-  getExStyle, getStyle, isWindowVisible, placeWindow, setOwner, setWindowVisible,
+  getExStyle, getStyle, isWindowVisible, placeWindow, raiseWindowAbove, setOwner, setWindowVisible,
   stripResizableFrame, getVisibleBounds, WS_EX_TOPMOST, WS_THICKFRAME, WS_CAPTION, WS_MAXIMIZEBOX,
 } from '../win32/native-window';
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
@@ -167,6 +167,19 @@ export class StageCoordinator {
 
   private fullscreen = false;
   private menuOpen = false;
+
+  /**
+   * **菜单开着期间的 z 序守卫**（v3.6.1 真机第二轮根因）。
+   *
+   * 只"弹菜单前抬一次"不够：用户在增强面板里点第一项 → `fx:set` 写
+   * `sharpen/scale` 等属性 → mpv **重建视频输出链**，它自己会把窗口顶回
+   * 前台/重新激活，HUD 又被压到下面。真机实测：第 1 个按钮点了生效，
+   * 第 2、3 个就点不动了（`WindowFromPoint` 再次命中 mpv）。
+   *
+   * 所以菜单开着时每 250ms 复查一次 z 序（一次 `SetWindowPos`，不带
+   * SWP_NOZORDER，非 topmost）。菜单一关就停，不常驻。
+   */
+  private menuZTimer: NodeJS.Timeout | null = null;
 
   /** HUD 自动隐藏计时 */
   private hudTimer: NodeJS.Timeout | null = null;
@@ -1217,6 +1230,25 @@ export class StageCoordinator {
     }
 
     /**
+     * **HUD 必须绑在 mpv 之下（owner = mpvHwnd）**（v3.6.1 真机根因）。
+     *
+     * HUD 与 mpv 都是 mainHwnd 的 owned window 时，两者是**兄弟关系**：
+     * owned window 只保证"浮在自己的 owner 之上"，兄弟之间按 z 序决定。
+     * mpv 晚于 HUD 建窗（起播才建），于是它压在 HUD 上 ——
+     * 真机 `WindowFromPoint` 在每个 fx-opt 按钮中心都命中 `mpv`，
+     * HUD 的 DOM 事件数为 0，用户点「画面增强」里的按钮毫无反应。
+     *
+     * 把 HUD 的 owner 改成 mpvHwnd 之后，HUD 就**必然**浮在 mpv 之上
+     * （owned window 的硬保证），且随 mpv 一起沉底，不需要 topmost。
+     *
+     * ⚠ 与样式配置同理，只在**新句柄**上绑一次：这个方法被 resize/move
+     * （16ms 防抖）反复调用，每次都对 HUD 跑 SetWindowLongPtr 会打乱 z 序。
+     */
+    if (fresh && this.mpvHwnd) {
+      try { this.hud.setOwnerTo(this.mpvHwnd); } catch { /* 单测替身 */ }
+      this.log('[stage] HUD 属主链已绑到 mpv ' + String(this.mpvHwnd));
+    }
+    /**
      * ⚠ **摆放必须用"裁剪后"的目标矩形**，不能直接用 `videoPhysical()`。
      *
      * 真机事故（v3.4.0 首轮）：全屏 → 窗口态切换的那一帧，
@@ -1934,18 +1966,61 @@ export class StageCoordinator {
     if (this.menuOpen) {
       // 菜单开着 → 取消隐藏计时，并且无论窗口态/全屏态都要可见
       this.clearIdleTimer();
+      /**
+       * **弹菜单前必须确保 HUD 真的在 mpv 之上**（v3.6.1 真机根因）。
+       *
+       * ① 属主链再绑一次：`claimMpvWindowIfNeeded` 只在"新句柄"时绑，
+       *    但用户可能在 mpv 早已认领之后才第一次点菜单 —— 那些路径
+       *    （`applyLayerOrder` 的 HUD owner 段只在解析层活跃时跑）覆盖不到。
+       * ② 显式 `SetWindowPos(mpv, hud, ..., SWP_NOACTIVATE|SWP_NOMOVE|
+       *    SWP_NOSIZE)`：把 mpv 摆到 HUD 后面（`hWndInsertAfter` 是"排在谁
+       *    前面"，反过来写会把 HUD 压到 mpv 下面 —— 真机踩过）。
+       *
+       * 两者都用 **非 topmost**：HUD 随主窗一起沉底，不会压住别的软件。
+       */
+      const hudHwnd = this.hud.getHwnd();
+      if (hudHwnd && this.mpvHwnd && this.active?.kind === 'mpv') {
+        try { this.hud.setOwnerTo(this.mpvHwnd); } catch { /* */ }
+        try { raiseWindowAbove(hudHwnd, this.mpvHwnd); } catch { /* */ }
+      }
       this.layoutHud();                 // 贴合当前视频区（窗口态=视频区，全屏=整块屏）
       this.hud.showNoActivate();
       if (!this.hud.isVisible()) {
         this.hud.setVisible(true);
       }
+      /** 显示之后再抬一次：SW_SHOWNOACTIVATE 会重排 z 序 */
+      if (hudHwnd && this.mpvHwnd && this.active?.kind === 'mpv') {
+        try { raiseWindowAbove(hudHwnd, this.mpvHwnd); } catch { /* */ }
+      }
+      /** 菜单开着期间持续守卫：mpv 重建视频链时会自己把窗口顶回去 */
+      this.armMenuZGuard();
       this.onHudVisible?.(true);
-    } else if (this.fullscreen) {
-      this.armIdleTimer();
     } else {
-      // 窗口态：菜单关掉就收 HUD（避免常驻一条压在视频上的栏）
-      this.setHudVisible(false);
+      this.disarmMenuZGuard();
+      if (this.fullscreen) {
+        this.armIdleTimer();
+      } else {
+        // 窗口态：菜单关掉就收 HUD（避免常驻一条压在视频上的栏）
+        this.setHudVisible(false);
+      }
     }
+  }
+
+  /** 菜单开着时每 250ms 复查一次 z 序（幂等、非 topmost） */
+  private armMenuZGuard(): void {
+    if (this.menuZTimer || this.disposed) return;
+    this.menuZTimer = setInterval(() => {
+      if (!this.menuOpen) { this.disarmMenuZGuard(); return; }
+      const hudHwnd = this.hud.getHwnd();
+      if (hudHwnd && this.mpvHwnd && this.active?.kind === 'mpv' && this.hud.isVisible()) {
+        try { raiseWindowAbove(hudHwnd, this.mpvHwnd); } catch { /* */ }
+      }
+    }, 250);
+    this.menuZTimer.unref?.();
+  }
+
+  private disarmMenuZGuard(): void {
+    if (this.menuZTimer) { clearInterval(this.menuZTimer); this.menuZTimer = null; }
   }
 
   private armIdleTimer(): void {
@@ -2174,6 +2249,7 @@ export class StageCoordinator {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.disarmMenuZGuard();
     this.stopAutoHide();
     if (this.active) {
       try { await this.active.dispose(); } catch { /* */ }

@@ -114,13 +114,15 @@ body {
   position: absolute;
   bottom: var(--hud-menu-bottom, 84px);
   min-width: 168px;
-  max-width: min(360px, calc(100vw - 24px));
+  /* 增强面板实测 376（含 padding）—— 上限给 400，窄舞台时再让一步 */
+  max-width: min(400px, calc(100vw - 24px));
   padding: 6px;
   border-radius: 12px;
   background: rgba(20, 24, 31, .92);
   border: 1px solid rgba(255, 255, 255, .1);
   backdrop-filter: blur(16px);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+  box-sizing: border-box;
 }
 
 .hud-menu__item {

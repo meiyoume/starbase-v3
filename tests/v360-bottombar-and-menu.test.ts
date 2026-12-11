@@ -105,11 +105,13 @@ describe('② 控件分组与冗余清理', () => {
     expect(topBlock).toContain('episodes.length > 1 ?');
   });
 
-  it('底栏不再有「切流畅档」大蓝框（已收进画质菜单置顶）', () => {
+  it('底栏与画质菜单都没有「切流畅档 / 推荐」项（v3.6.1 全删）', () => {
     const s = codeOnly(ps());
     expect(s).not.toContain('data-role="quality-suggest"');
-    const hud = read('src/renderer/hud/Hud.tsx');
-    expect(hud).toContain('data-role="quality-suggest"');
+    expect(s).not.toContain('推荐');
+    const hud = codeOnly(read('src/renderer/hud/Hud.tsx'));
+    expect(hud).not.toContain('data-role="quality-suggest"');
+    expect(hud).not.toContain('推荐');
   });
 
   it('胶囊菜单键都带 data-menu-btn 与 data-on 高亮态', () => {
