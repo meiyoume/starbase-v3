@@ -964,8 +964,21 @@ export interface QuarkCacheConfig {
 
 export interface HudMenuRequest {
   readonly kind: HudMenuKind;
-  /** 触发按钮在 HUD 内的 DIP 坐标（HUD 据此定位菜单，不让菜单跑出屏幕） */
+  /**
+   * 触发按钮在 HUD 内的 DIP 坐标。
+   *
+   * v3.6.0：主窗口点底栏按钮时传该按钮的 `getBoundingClientRect()`，
+   * HUD 据此把菜单**对齐到被点按钮的正上方**（并限制在舞台左右安全边界内）。
+   * 全零表示"没有锚点"，HUD 退回默认的右侧贴边。
+   */
   readonly anchorDip: DipRect;
+  /**
+   * 该按钮是否已经处于打开态（v3.6.0）。
+   *
+   * `true` = 再次点同一个按钮 → HUD 应**关闭**菜单（同键 Toggle）。
+   * 主进程也拿它决定是否直接 `ui:closeMenus` 而不再推快照。
+   */
+  readonly toggleOff?: boolean;
 }
 
 /* ============================================================

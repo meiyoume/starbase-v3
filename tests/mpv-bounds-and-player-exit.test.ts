@@ -84,7 +84,8 @@ describe('mpv 窗口态几何护栏（绝不越界盖住左侧 72px 导航）', 
     expect(CHROME_DIP.sidebarWCollapsed).toBe(76);
     expect(CHROME_DIP.topbarH).toBe(64);
     expect(CHROME_DIP.railW).toBe(340);
-    expect(CHROME_DIP.bottomBarH).toBe(56);
+    /** v3.6.0：底栏 56 → 72（进度条独占一行后要更多呼吸） */
+    expect(CHROME_DIP.bottomBarH).toBe(72);
   });
 
   it('渲染层用 getBoundingClientRect（不是 offsetLeft），且不是固定 0 起点', () => {
@@ -111,25 +112,29 @@ describe('播放器退出闭环：× 关闭 / ← 返回 / Esc', () => {
     const at = player.indexOf('props.onClose');
     expect(at).toBeGreaterThan(-1);
     /**
-     * `×` 图标画在 `onClick` **之后**（JSX 结构：className → 悬停样式 → title
-     * → onClick → > 然后是 svg）。所以从 onClose 往前找按钮壳、往后找图标。
+     * v3.6.0：按钮壳从内联样式改成 `.pt-btn--danger` 类（深色影院材质）。
+     * 悬停微红由 CSS 负责，这里断言类名与图标仍然存在。
      */
-    const before = player.slice(Math.max(0, at - 1200), at);
-    const btnAt = before.lastIndexOf('flex h-8 shrink-0 items-center gap-1.5 rounded-lg border');
-    expect(btnAt).toBeGreaterThan(-1);
-    // 悬停微红（在按钮壳与 onClick 之间）
-    expect(before.slice(btnAt)).toMatch(/color-mix\(in srgb, var\(--live\)/);
+    const before = player.slice(Math.max(0, at - 900), at);
+    expect(before).toContain('pt-btn--danger');
+    expect(before).toContain('data-role="stage-close"');
     // × 图标在 onClick 之后
     expect(player.slice(at, at + 400)).toMatch(/M6 6l12 12M18 6L6 18/);
+    /** 红调仍在（搬到 styles.css 的 `.pt-btn--danger:hover`） */
+    const css = read('src/renderer/styles.css');
+    expect(css).toMatch(/\.pt-btn--danger:hover\s*\{[^}]*rgba\(255, 92, 92/);
   });
 
   it('「← 返回…」有边框与悬停底色（不是淡灰文字）', () => {
     /** v3.1.1：文案由 backLabel 决定（返回网盘 / 返回发现 / 返回记录 / 返回） */
     const at = player.indexOf('{backLabel}');
     expect(at).toBeGreaterThan(-1);
-    const block = player.slice(Math.max(0, at - 1200), at);
-    expect(block).toMatch(/borderColor: 'var\(--line\)'/);
-    expect(block).toMatch(/var\(--surface-hover\)/);
+    /** v3.6.0：边框与悬停底色统一在 `.pt-btn`（styles.css） */
+    const block = player.slice(Math.max(0, at - 900), at);
+    expect(block).toContain('pt-btn');
+    const css = read('src/renderer/styles.css');
+    expect(css).toMatch(/\.pbar-top \.pt-btn\s*\{[^}]*border: 1px solid rgba\(255, 255, 255, \.1\)/);
+    expect(css).toMatch(/\.pbar-top \.pt-btn:hover\s*\{[^}]*background: rgba\(255, 255, 255, \.1\)/);
   });
 
   it('顶部按钮文案随来源切换（v3.1.1：网盘/发现/记录/本地各不相同）', () => {

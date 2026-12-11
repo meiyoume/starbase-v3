@@ -174,12 +174,12 @@ describe('④ 几何护栏：240 侧栏 / 76 折叠 / 64 顶栏 / 340 频道栏'
   const css = read('src/renderer/styles.css');
   const geo = read('src/main/cctv/embed-geometry.ts');
 
-  it('CHROME_DIP 是 240 / 76 / 64 / 340 / 56', () => {
+  it('CHROME_DIP 是 240 / 76 / 64 / 340 / 72（v3.6.0 底栏 56→72）', () => {
     expect(geo).toMatch(/sidebarW:\s*240/);
     expect(geo).toMatch(/sidebarWCollapsed:\s*76/);
     expect(geo).toMatch(/topbarH:\s*64/);
     expect(geo).toMatch(/railW:\s*340/);
-    expect(geo).toMatch(/bottomBarH:\s*56/);
+    expect(geo).toMatch(/bottomBarH:\s*72/);
   });
 
   it('CSS 布局变量与 CHROME_DIP 逐项对齐（含折叠态）', () => {
@@ -187,7 +187,7 @@ describe('④ 几何护栏：240 侧栏 / 76 折叠 / 64 顶栏 / 340 频道栏'
     expect(css).toMatch(/--sidebar-w-collapsed:\s*76px/);
     expect(css).toMatch(/--topbar-h:\s*64px/);
     expect(css).toMatch(/--rail-w:\s*340px/);
-    expect(css).toMatch(/--bottombar-h:\s*56px/);
+    expect(css).toMatch(/--bottombar-h:\s*72px/);
   });
 
   it('折叠断点是 980px，与 SIDEBAR_COLLAPSE_BREAKPOINT 一致', () => {

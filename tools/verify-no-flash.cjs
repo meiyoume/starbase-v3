@@ -82,7 +82,38 @@ public class W5 {
   [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  /**
+   * **强制把窗口提到前台**（AttachThreadInput 绕过 Windows 前台锁）。
+   *
+   * 裸 SetForegroundWindow 在"当前前台不是本进程、且用户最近没有输入"时
+   * 会被系统**静默拒绝**（返回 false 或直接无效）—— 自动化门禁每跑一次都会
+   * 撞上这条，于是 mainHoldsFocus=false 假红（真机手点完全正常）。
+   *
+   * 标准绕过：把自己的线程输入队列挂到当前前台窗口的线程上，
+   * 借它的"有前台权"身份调 SetForegroundWindow，再解绑。
+   */
+  public static bool ForceForeground(IntPtr h) {
+    IntPtr fg = GetForegroundWindow();
+    uint pidFg = 0;
+    uint tidFg = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out pidFg) : 0;
+    uint tidSelf = GetCurrentThreadId();
+    bool attached = false;
+    try {
+      if (tidFg != 0 && tidFg != tidSelf) attached = AttachThreadInput(tidSelf, tidFg, true);
+      BringWindowToTop(h);
+      SetActiveWindow(h);
+      bool r = SetForegroundWindow(h);
+      return r;
+    } catch { return false; } finally {
+      if (attached) { try { AttachThreadInput(tidSelf, tidFg, false); } catch {} }
+    }
+  }
+
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int idx);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
@@ -635,7 +666,7 @@ if ($mpv.Count -eq 0 -or !$main) { @{ skip = $true } | ConvertTo-Json -Compress 
   $h = [W5]::FindTopByPid([uint32]$mpv[0].Id)
   $mh = [IntPtr]$main.MainWindowHandle
   $before = ([W5]::GetForegroundWindow() -eq $h)
-  [W5]::SetForegroundWindow($mh) | Out-Null
+  [W5]::ForceForeground($mh) | Out-Null
   Start-Sleep -Milliseconds 700
   $fg = [W5]::GetForegroundWindow()
   $mpvStole = ($fg -eq $h)

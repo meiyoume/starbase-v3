@@ -89,8 +89,8 @@ const bridge = {
     return () => ipcRenderer.removeListener('evt:hudVisible', h as never);
   },
   /** 主窗口控制条点了菜单按钮 → HUD 在这里弹菜单 */
-  onOpenMenu: (cb: (r: { kind: 'speed' | 'quality' | 'audio' | 'subtitle' }) => void) => {
-    const h = (_e: unknown, r: { kind: 'speed' | 'quality' | 'audio' | 'subtitle' }): void => cb(r);
+  onOpenMenu: (cb: (r: import('../shared/ipc-contract').HudMenuRequest) => void) => {
+    const h = (_e: unknown, r: import('../shared/ipc-contract').HudMenuRequest): void => cb(r);
     ipcRenderer.on('evt:openMenu', h as never);
     return () => ipcRenderer.removeListener('evt:openMenu', h as never);
   },

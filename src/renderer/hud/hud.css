@@ -106,11 +106,15 @@ body {
   accent-color: #3b82f6;
 }
 
-/* 菜单：贴在按钮上方浮出，绝不铺满整屏 */
+/* 菜单：贴在按钮上方浮出，绝不铺满整屏。
+ * ⚠ 横向位置由 Hud.tsx 的 `menuStyle` 按 `anchorDip` 内联给（v3.6.0）；
+ * 这里只留默认的 `right` 兜底（无锚点时）。
+ * `bottom` 用底栏高度算出来（72 + 12 = 84），保证永远在控制条上方。 */
 .hud-menu {
   position: absolute;
-  bottom: 84px;
+  bottom: var(--hud-menu-bottom, 84px);
   min-width: 168px;
+  max-width: min(360px, calc(100vw - 24px));
   padding: 6px;
   border-radius: 12px;
   background: rgba(20, 24, 31, .92);

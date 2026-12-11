@@ -1,34 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { bridge } from './bridge';
 import { fmtClock } from './use-optimistic';
 
 /**
- * **可拖拽进度条**（v3.2.0 彻底重做）。
+ * **可拖拽进度条**（v3.6.0 重做：网络片源拖动不再打爆 seek 队列）。
  *
- * 真机反馈：「只有 3px 细线根本瞄不准」。
+ * v3.2.0 的实现在拖动中每 80ms 发一次 `onSeekPreview → mpv:seek`。
+ * 夸克/分享流是 4 路并发代理，每次 seek 都会让 mpv 丢弃读缓冲、
+ * 代理侧 4 路连接跟着全部重建 —— 一秒十几次，真机手感就是"发涩、卡住"。
  *
- * 三条硬要求（都在这里落实）：
- *  ① **热区 20px 高**（`h-5`）。轨道只画 4px，但点击/拖动判定用的是整个
- *     20px 容器 —— 手抖几个像素也能点中。DOM 上是真实高度，
- *     `getBoundingClientRect().height >= 16` 可被真机断言验证；
- *  ② **Pointer Capture 实时拖动**：`setPointerCapture` 之后鼠标移出进度条
- *     也继续跟随（这是"丝滑拖动"的关键，否则一出界就断）；
- *  ③ **拖动中 0ms 跟随**：拖动时不发 IPC，只更新本地 `dragRatio`；
- *     松手才发一次 `mpv:seek`（外加 80ms 节流期间的预览提交，
- *     让用户拖到远处时画面能提前跟上）。
+ * v3.6.0 的硬规则：
+ *  ① **拖动过程零 IPC**：滑块与时间读数只在本地 state 里跟手（0ms）；
+ *  ② **松手只提交 1 次**精准 `onSeek`；
+ *  ③ 点击（不拖）也只提交 1 次。
  *
- * 悬停时在光标上方浮出深色时间气泡（`01:12:35`）。
+ * 视觉（仍是 v3.2.0 的规格）：20px 透明热区 / 4px 轨道 / 悬停与拖动时
+ * 加粗到 6px + 12px 白色圆点；带缓冲条轨道。
+ *
+ * ⚠ **悬停时间不再画气泡**：气泡会向上伸出底栏、钻进 mpv 原生窗口区域，
+ * 被视频画面整块盖住（用户看不到）。改成通过 `onPreviewSec` 抛给底栏，
+ * 由底栏左下角的时间读数原地显示 —— 永远在底栏内部。
  */
 export interface ProgressBarProps {
   readonly positionSec: number;
   readonly durationSec: number;
-  /** 松手提交（外部负责调 `mpv:seek`） */
+  /** 松手（或单击）提交，外部负责调 `mpv:seek` —— **每次拖动只会调一次** */
   readonly onSeek: (sec: number) => void;
-  /** 拖动过程（80ms 节流）预览提交，可为空 */
-  readonly onSeekPreview?: (sec: number) => void;
-  /** 拖动开始/结束（外部可据此暂停状态泵覆盖） */
-  readonly onDragStateChange?: (dragging: boolean) => void;
-  /** 紧凑模式（HUD 底部用） */
+  /**
+   * 悬停/拖动时的目标秒数（`null` = 离开进度条）。
+   * 父级用它把左下角时间读数换成预览时间，不越出底栏。
+   */
+  readonly onPreviewSec?: (sec: number | null) => void;
+  /** 已缓冲到的秒数（0 = 不画缓冲条） */
+  readonly bufferedSec?: number;
   readonly compact?: boolean;
 }
 
@@ -37,28 +40,25 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
   /** 拖动/悬停时的比例（null = 不在交互，显示真实进度） */
-  const [dragRatio, setDragRatio] = useState<number | null>(null);
+  const [localRatio, setLocalRatio] = useState<number | null>(null);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
-  const lastPreviewAt = useRef(0);
-  /** 拖动中累积的最新目标秒数（松手时用它提交，避免拿到过期的 dragRatio 闭包） */
+  /** 拖动中累积的最新目标秒数（松手时用它提交） */
   const pendingSec = useRef(0);
   /**
-   * **同步的拖动标记**（v3.2.0 真机空击根因）。
-   *
-   * `onPointerDown` 里调了 `e.preventDefault()` ——
-   * 它会**抑制后续的兼容鼠标事件**（mousedown/mouseup/click），
-   * 于是"松手提交"只剩 `finishDrag` 一条路。
-   *
-   * 而 `finishDrag` 原来读的是 React state `dragging`：
-   * 同一帧内 press→release（快速单击、触摸板轻点、自动化派发）时
-   * state 还没渲染，`dragging` 仍是 `false` → 函数第一行就 return，
-   * **seek 永远发不出去**（真机表现：点进度条没反应，画面继续自然播放）。
-   * 用 ref 同步标记才能覆盖这种极短按压。
+   * **同步的拖动标记**：`onPointerDown` 里 `preventDefault()` 会抑制兼容鼠标
+   * 事件，同一帧内 press→release（快速单击/自动化派发）时 React state 还没
+   * 渲染，用 state 判断会吞掉这次 seek。必须用 ref。
    */
   const draggingRef = useRef(false);
+  /** 松手后短暂锁定显示位置，防"跳回旧进度" */
+  const [holdRatio, setHoldRatio] = useState<number | null>(null);
+  const holdTimer = useRef(0);
 
   const realRatio = dur > 0 ? Math.min(1, Math.max(0, props.positionSec / dur)) : 0;
-  const ratio = dragRatio !== null ? dragRatio : realRatio;
+  const ratio = localRatio !== null ? localRatio : (holdRatio !== null ? holdRatio : realRatio);
+  const buffRatio = props.bufferedSec && dur > 0
+    ? Math.min(1, Math.max(0, props.bufferedSec / dur))
+    : 0;
 
   const ratioFromEvent = useCallback((clientX: number): number => {
     const el = trackRef.current;
@@ -68,56 +68,64 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     return Math.min(1, Math.max(0, (clientX - r.left) / r.width));
   }, []);
 
+  const reportPreview = useCallback((sec: number | null): void => {
+    try { props.onPreviewSec?.(sec); } catch { /* 父级不在意 */ }
+  }, [props]);
+
+  useEffect(() => () => { if (holdTimer.current) window.clearTimeout(holdTimer.current); }, []);
+
   const onPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
     if (dur <= 0) return;
     e.preventDefault();
-    /** 关键：抓住指针，移出元素也继续收事件 */
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 老浏览器 */ }
+    if (holdTimer.current) { window.clearTimeout(holdTimer.current); holdTimer.current = 0; }
+    setHoldRatio(null);
     const r = ratioFromEvent(e.clientX);
     draggingRef.current = true;
     setDragging(true);
-    setDragRatio(r);
+    setLocalRatio(r);
     pendingSec.current = r * dur;
-    props.onDragStateChange?.(true);
-  }, [dur, props, ratioFromEvent]);
+    /** **不发 IPC**：拖动过程只有本地状态 */
+    reportPreview(pendingSec.current);
+  }, [dur, ratioFromEvent, reportPreview]);
 
   const onPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
     const r = ratioFromEvent(e.clientX);
     setHoverRatio(r);
-    if (!draggingRef.current) return;
-    setDragRatio(r);
+    if (!draggingRef.current) {
+      /** 仅悬停：只更新预览时间，不动画面 */
+      if (dur > 0) reportPreview(r * dur);
+      return;
+    }
+    setLocalRatio(r);
     pendingSec.current = r * dur;
     /**
-     * **80ms 节流预览提交**：拖到远处时让画面提前跟上来，
-     * 但不能每一帧都发 IPC（会打爆 mpv 的 seek 队列）。
+     * ⚠ **这里绝不调 `mpv:seek`**（v3.6.0 核心修复）。
+     * 旧实现每 80ms 提交一次预览，4 路并发代理每秒被中断重连十几次。
      */
-    const now = Date.now();
-    if (props.onSeekPreview && now - lastPreviewAt.current >= 80) {
-      lastPreviewAt.current = now;
-      props.onSeekPreview(r * dur);
-    }
-  }, [dur, props, ratioFromEvent]);
+    reportPreview(pendingSec.current);
+  }, [dur, ratioFromEvent, reportPreview]);
 
   const finishDrag = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
-    /**
-     * ⚠ **读 ref 而不是 state**（见 `draggingRef` 的注释）：
-     * 同一帧内的 press→release 里 state 还是 false，用 state 判断会吞掉这次点击。
-     */
     if (!draggingRef.current) return;
     draggingRef.current = false;
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* */ }
     setDragging(false);
-    props.onDragStateChange?.(false);
-    if (dur > 0) props.onSeek(pendingSec.current);
+    const target = pendingSec.current;
+    /** **唯一的一次提交** */
+    if (dur > 0) props.onSeek(target);
     /**
-     * ⚠ **不要立刻清 `dragRatio`**：清掉会回弹到服务端旧进度（真机症状
-     * 「松手瞬间跳回旧进度」）。留 400ms 让主进程的 time-pos 追上来，
-     * 期间 `dragRatio` 继续显示用户松手的位置。
+     * 松手后 400ms 内继续显示松手位置：主进程的 `time-pos` 要几百毫秒
+     * 才追上来，立刻回落到旧值会让用户看到「松手瞬间跳回」。
      */
-    window.setTimeout(() => setDragRatio(null), 400);
-  }, [dur, props]);
+    setHoldRatio(dur > 0 ? Math.min(1, Math.max(0, target / dur)) : null);
+    if (holdTimer.current) window.clearTimeout(holdTimer.current);
+    holdTimer.current = window.setTimeout(() => { setHoldRatio(null); holdTimer.current = 0; }, 400);
+    setLocalRatio(null);
+    reportPreview(null);
+  }, [dur, props, reportPreview]);
 
-  /** 点击（不拖）：直接定位。`draggingRef` 已在 finishDrag 里清掉，不会重复提交 */
+  /** 点击（不拖）：直接定位，同样只提交 1 次 */
   const onClick = useCallback((e: React.MouseEvent<HTMLDivElement>): void => {
     if (dur <= 0) return;
     if (draggingRef.current) return;
@@ -125,14 +133,13 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     props.onSeek(r * dur);
   }, [dur, props, ratioFromEvent]);
 
-  /** 键盘可达：左右箭头 ±5s（热区本身可聚焦） */
   const onKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>): void => {
     if (dur <= 0) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); props.onSeek(Math.max(0, props.positionSec - 5)); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); props.onSeek(Math.min(dur, props.positionSec + 5)); }
   }, [dur, props]);
 
-  const hoverSec = hoverRatio !== null ? hoverRatio * dur : null;
+  const thick = dragging || hoverRatio !== null;
   const trackH = props.compact ? 4 : 4;
 
   return (
@@ -142,13 +149,16 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
        * 真机断言直接量这个元素的 `getBoundingClientRect().height`。
        */
       data-role="progress-hit"
-      className="group relative flex h-5 w-full cursor-pointer items-center select-none"
+      className="group relative flex h-5 w-full cursor-pointer select-none items-center"
       style={{ touchAction: 'none' }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
-      onPointerLeave={() => { if (!dragging) setHoverRatio(null); }}
+      onPointerLeave={() => {
+        setHoverRatio(null);
+        if (!draggingRef.current) reportPreview(null);
+      }}
       onClick={onClick}
       onKeyDown={onKeyDown}
       role="slider"
@@ -158,67 +168,64 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
       aria-valuemax={Math.round(dur)}
       aria-valuenow={Math.round(ratio * dur)}
     >
-      {/* 轨道容器：相对定位，气泡以它为锚 */}
+      {/* 轨道容器：相对定位，白点与缓冲条以它为锚 */}
       <div ref={trackRef} className="relative w-full" style={{ height: trackH }}>
         {/* 底轨 */}
         <div
           className="absolute inset-0 rounded-full transition-[height] duration-150"
           style={{
-            background: 'var(--line-strong)',
-            height: dragging || hoverRatio !== null ? 6 : trackH,
-            top: dragging || hoverRatio !== null ? (trackH - 6) / 2 : 0,
+            background: 'rgba(255,255,255,.14)',
+            height: thick ? 6 : trackH,
+            top: thick ? (trackH - 6) / 2 : 0,
           }}
         />
+        {/* 缓冲条（网络片源的已缓存区间） */}
+        {buffRatio > 0 ? (
+          <div
+            className="absolute left-0 rounded-full transition-[height] duration-150"
+            data-role="progress-buffered"
+            style={{
+              width: `${Math.max(buffRatio, ratio) * 100}%`,
+              background: 'rgba(255,255,255,.24)',
+              height: thick ? 6 : trackH,
+              top: thick ? (trackH - 6) / 2 : 0,
+            }}
+          />
+        ) : null}
         {/* 已播放 */}
         <div
           className="absolute left-0 rounded-full transition-[height] duration-150"
           style={{
             width: `${ratio * 100}%`,
-            background: 'var(--accent)',
-            boxShadow: '0 0 8px var(--glow)',
-            height: dragging || hoverRatio !== null ? 6 : trackH,
-            top: dragging || hoverRatio !== null ? (trackH - 6) / 2 : 0,
+            background: '#5b9cff',
+            boxShadow: '0 0 8px rgba(91,156,255,.55)',
+            height: thick ? 6 : trackH,
+            top: thick ? (trackH - 6) / 2 : 0,
           }}
         />
-        {/* 圆形拖块（悬停/拖动时显现，12px） */}
+        {/* 圆形拖块（悬停/拖动时显现，12px 白色圆点） */}
         <div
           className="absolute rounded-full transition-opacity duration-150"
+          data-role="progress-knob"
           style={{
             width: 12, height: 12,
             left: `calc(${ratio * 100}% - 6px)`,
             top: (trackH - 12) / 2,
             background: '#fff',
-            boxShadow: '0 0 0 2px var(--accent), 0 1px 6px rgba(0,0,0,.45)',
-            opacity: dragging || hoverRatio !== null ? 1 : 0,
+            boxShadow: '0 1px 6px rgba(0,0,0,.55)',
+            opacity: thick || holdRatio !== null ? 1 : 0,
             pointerEvents: 'none',
           }}
         />
-        {/* 悬停/拖动时间气泡 */}
-        {hoverSec !== null ? (
-          <div
-            data-role="progress-bubble"
-            className="pointer-events-none absolute whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] tabular-nums"
-            style={{
-              left: `calc(${(hoverRatio ?? 0) * 100}% - 22px)`,
-              bottom: 16,
-              background: 'rgba(12,14,18,.92)',
-              color: '#fff',
-              border: '1px solid rgba(255,255,255,.14)',
-              boxShadow: '0 4px 14px rgba(0,0,0,.5)',
-            }}
-          >{fmtClock(hoverSec)}</div>
-        ) : null}
       </div>
     </div>
   );
 }
 
 /**
- * **音量滑块**（30ms 节流 + 本地即时）。
+ * **音量滑块**（v3.6.0：84px 宽 + 支持滚轮微调）。
  *
- * 原来是 `<input type=range>` 直接 `onChange → IPC`：
- * 每个像素移动都发一次 IPC，滑块和声音都跟手但主进程被打爆；
- * 现在本地状态立即跟随，30ms 节流发 `mpv:setVolume`。
+ * 本地状态即时跟随，30ms 节流发 `mpv:setVolume`；滚轮每次 ±5。
  */
 export function VolumeSlider(props: {
   readonly value: number;
@@ -246,7 +253,15 @@ export function VolumeSlider(props: {
     <input
       type="range" min={0} max={100} step={1}
       value={local}
-      className="w-20 accent-[var(--accent)]"
+      /**
+       * ⚠ **必须 `preventDefault`**：不拦的话滚轮会冒泡到外层，
+       * 顺手把页面/舞台滚动带一下（真机上表现为"调音量时画面抖一下"）。
+       */
+      onWheel={(e) => {
+        e.preventDefault();
+        apply(local + (e.deltaY < 0 ? 5 : -5));
+      }}
+      className="pbar-vol"
       aria-label="音量"
       data-role="volume-slider"
       onPointerDown={() => setDragging(true)}

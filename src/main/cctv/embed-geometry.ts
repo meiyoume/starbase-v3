@@ -34,7 +34,17 @@ export const CHROME_DIP = {
   topbarH: 64,
   /** 设计稿的频道面板 340px（v3.4.0 从 280 加宽） */
   railW: 340,
-  bottomBarH: 56,
+  /**
+   * 底部控制栏高度（DIP）。
+   *
+   * v3.6.0 从 56 提到 **72**：56px 里塞一行进度条 + 一行控件，
+   * 上下只剩 4px 呼吸，视觉上被"压扁"。72 给进度条独占一行（20px 热区）
+   * 之后仍有余量，图标也不再贴着上下沿。
+   *
+   * ⚠ 改这里必须同步：`styles.css` 的 `--bottombar-h`、
+   * `PlayerStage` 的底栏容器、以及 `tests/embed-geometry.test.ts` 的护栏。
+   */
+  bottomBarH: 72,
 } as const;
 
 /**

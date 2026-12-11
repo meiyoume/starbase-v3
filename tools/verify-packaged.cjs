@@ -20,9 +20,23 @@ const path = require('node:path');
 const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
 const { Cdp, waitTargets, sleep } = require('./_cdp.cjs');
-const { runPixelGate, mainHwndOf } = require('./_pixel-gate.cjs');
+const { runPixelGate, mainHwndOf, minimizeOccluders, restoreOccluders, restoreMain } = require('./_pixel-gate.cjs');
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'tmp', 'verify-packaged');
+
+/**
+ * 底部控制栏高度（DIP）—— 从源码现读，不写死（v3.6.0：56 → 72）。
+ * 写死旧值会让"mpv 压住底栏"这种真回归被误判为通过。
+ */
+const BOTTOMBAR_DIP = (() => {
+  try {
+    const src = fs.readFileSync(path.join(ROOT, 'src', 'main', 'cctv', 'embed-geometry.ts'), 'utf8');
+    const m = /bottomBarH:\s*(\d+)/.exec(src);
+    return m ? Number(m[1]) : 72;
+  } catch {
+    return 72;
+  }
+})();
 const EXE = path.join(ROOT, 'release', 'win-unpacked', 'Starbase.exe');
 const RES = path.join(ROOT, 'release', 'win-unpacked', 'resources');
 const USER_DATA = path.join(process.env.APPDATA || '', 'starbase-v3');
@@ -34,6 +48,8 @@ let pass = 0;
 let fail = 0;
 const failures = [];
 const data = {};
+/** 被临时收起的桌面干扰窗口（收尾统一还原，绝不永久改变用户桌面） */
+const platformOccluders = [];
 
 function ok(name, cond, detail) {
   if (cond) { pass += 1; console.log(`  [PASS] ${name}${detail ? '  | ' + detail : ''}`); }
@@ -722,6 +738,36 @@ function readRuntimeLog(tailBytes = 200000) {
   }
   note('pkgMainHwnd', pkgHwnd);
   ok('成品主窗 HWND 已定位', !!pkgHwnd && pkgHwnd !== '0', `hwnd=${pkgHwnd}`);
+  /**
+   * **采样前收掉别人的大窗口**（v3.6.0 真机）。
+   *
+   * 这台机器上浏览器 / 编辑器（`Antigravity` = Chrome 壳）会自己弹到前台，
+   * `WindowFromPoint` 于是命中它而不是 mpv，判"视频中心不是 mpv"——
+   * 纯桌面干扰，不是产品缺陷（v3.5.1 时同类问题是被 `pure_live.exe` 踩的）。
+   * `minimizeOccluders` 会把"不是本进程、且足够大"的可见窗口临时最小化，收尾再还原。
+   */
+  {
+    const occ = minimizeOccluders([proc.pid ? String(proc.pid) : '']);
+    if (occ.length) console.log('  [DIAG] 像素门禁前已收起干扰窗口：' + occ.join(' ; '));
+    platformOccluders.push(...occ);
+    await sleep(600);
+    /**
+     * **再把成品主窗强制提到前台**（v3.6.0 真机）。
+     *
+     * `minimizeOccluders` 只能收"别人的大窗口"，收不住"自己会弹回来的"
+     * （这台机器上的 `Antigravity`——Chrome 壳，长期占前台，最小化后又被
+     * 自己恢复）。它一旦压住视频中心，`WindowFromPoint` 命中的就是它，
+     * 判"视频中心不是 mpv"——纯桌面 z 序干扰。
+     *
+     * `restoreMain` 走 `ForceForeground`（AttachThreadInput 绕过前台锁），
+     * 把主窗真正拉到最前，之后 mpv 作为它的 owned 窗口自然跟着被看见。
+     */
+    if (pkgHwnd && pkgHwnd !== '0') {
+      const r = await restoreMain(pkgHwnd, { tries: 6 });
+      console.log('  [DIAG] 主窗提前台：' + JSON.stringify(r));
+      await sleep(700);
+    }
+  }
   const gate = await runPixelGate({
     cli,
     outDir: OUT,
@@ -773,8 +819,8 @@ function readRuntimeLog(tailBytes = 200000) {
     ok('成品里 mpv 不压左侧导航栏', m.x >= c.x + sidebarPx - 2,
       `mpv.left=${m.x} >= ${c.x + sidebarPx}（侧栏 ${sidebarDip} DIP）`);
     ok('成品里 mpv 不压底部控制栏',
-      m.y + m.height <= c.y + c.height - Math.floor(56 * sc) + 2,
-      `mpv.bottom=${m.y + m.height} <= ${c.y + c.height - Math.floor(56 * sc)}`);
+      m.y + m.height <= c.y + c.height - Math.floor(BOTTOMBAR_DIP * sc) + 2,
+      `mpv.bottom=${m.y + m.height} <= ${c.y + c.height - Math.floor(BOTTOMBAR_DIP * sc)}（底栏 ${BOTTOMBAR_DIP} DIP）`);
     /**
      * **舞台全宽回归门禁**（v3.2.0 的 420px 黑边 → v3.4.0 按真实侧栏算）。
      * 单集本地播放没有选集栏 → mpv 必须占满 `客户区 - 侧栏`。
@@ -787,6 +833,77 @@ function readRuntimeLog(tailBytes = 200000) {
     ok('成品里拿得到主窗客户区与 mpv 矩形', false, geo ? `client=${!!geo.client} mpv=${!!geo.mpv}` : '(无)');
   }
   ok('成品窗口态 HUD 不可见', !!(geo && geo.hudVisible === false), `hudVisible=${geo && geo.hudVisible}`);
+
+  /* ---------- v3.6.0：成品里的 72px 底栏与菜单 Toggle ---------- */
+  section('④-c 成品底栏：72px 深色条 + 单喇叭 + 单集无选集 + 菜单 Toggle');
+  {
+    const barGeo = await cli.eval(`(() => {
+      const bar = document.querySelector('[data-role="player-bottombar"]');
+      if (!bar) return null;
+      const r = bar.getBoundingClientRect();
+      const bg = getComputedStyle(bar).backgroundColor;
+      const one = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        return { w: Math.round(b.width), h: Math.round(b.height) };
+      };
+      return {
+        h: Math.round(r.height),
+        bottom: Math.round(r.bottom),
+        winH: window.innerHeight,
+        bg,
+        muteCount: document.querySelectorAll('[data-role="mute-btn"]').length,
+        volW: one('[data-role="volume-slider"]'),
+        play: one('[data-role="play-pause-btn"]'),
+        fsBtn: one('[data-role="fullscreen-btn"]'),
+        episodes: one('[data-role="episodes-btn"]'),
+      };
+    })()`, true, 20000).catch(() => null);
+    note('packagedBarGeo', barGeo);
+
+    ok(`成品底栏高度 == ${BOTTOMBAR_DIP}px`, !!(barGeo && Math.abs(barGeo.h - BOTTOMBAR_DIP) <= 1),
+      barGeo ? `实测=${barGeo.h}px vs 期望=${BOTTOMBAR_DIP}px` : '(找不到底栏)');
+    ok('成品底栏是深色影院材质（rgb(17,19,24)）',
+      !!(barGeo && /17,\s*19,\s*24/.test(String(barGeo.bg))),
+      barGeo ? `backgroundColor=${barGeo.bg}` : '(无)');
+    ok('成品音量区只有 1 个静音按钮', !!(barGeo && barGeo.muteCount === 1),
+      barGeo ? `mute-btn=${barGeo.muteCount}` : '(无)');
+    ok('成品音量滑块 84px', !!(barGeo && barGeo.volW && Math.abs(barGeo.volW.w - 84) <= 3),
+      barGeo && barGeo.volW ? `${barGeo.volW.w}px` : '(无)');
+    ok('成品单集播放不渲染选集按钮', !!(barGeo && barGeo.episodes === null),
+      barGeo && barGeo.episodes ? '仍存在' : '未渲染 ✓');
+    ok('成品主播放 38×34 / 全屏 36×34',
+      !!(barGeo && barGeo.play && barGeo.fsBtn
+        && barGeo.play.w === 38 && barGeo.play.h === 34
+        && barGeo.fsBtn.w === 36 && barGeo.fsBtn.h === 34),
+      barGeo && barGeo.play && barGeo.fsBtn
+        ? `播放=${barGeo.play.w}×${barGeo.play.h} 全屏=${barGeo.fsBtn.w}×${barGeo.fsBtn.h}` : '(无)');
+
+    /** 同键 Toggle：点开 → 再点关 */
+    const toggle = await cli.eval(`(async () => {
+      const b = document.querySelector('[data-role="quality-btn"]');
+      if (!b) return { err: 'no quality-btn' };
+      const read = () => b.getAttribute('data-on');
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      b.click();
+      await wait(900);
+      const on1 = read();
+      b.click();
+      await wait(800);
+      const on2 = read();
+      return { on1, on2 };
+    })()`, true, 25000).catch((e) => ({ err: String(e) }));
+    note('packagedMenuToggle', toggle);
+    ok('成品里点「原画」→ 按钮高亮（data-on=true）',
+      !!(toggle && toggle.on1 === 'true'), toggle ? `on1=${toggle.on1}` : '(无)');
+    ok('成品里再点一次 → 高亮复原（菜单已关）',
+      !!(toggle && toggle.on2 !== 'true'), toggle ? `on2=${toggle.on2}` : '(无)');
+
+    /** 恢复播放 */
+    await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
+    await sleep(500);
+  }
 
   /* ---------- 关播：mpv 进程清零 ---------- */
   await cli.eval("window.star.invoke('mpv:stop')", true, 25000).catch(() => null);
@@ -809,8 +926,34 @@ function readRuntimeLog(tailBytes = 200000) {
   kill('mpv.exe');
   kill('Starbase.exe');
   await sleep(800);
-  ok('退出后零残留 Starbase.exe', countProc('Starbase.exe') === 0, `进程数=${countProc('Starbase.exe')}`);
-  ok('退出后零残留 mpv.exe', countProc('mpv.exe') === 0, `进程数=${countProc('mpv.exe')}`);
+  /**
+   * ⚠ **必须先把进程数取到一个变量里再断言**（v3.6.0 真机踩到）。
+   *
+   * 旧写法 `ok(..., countProc('Starbase.exe') === 0, \`进程数=${countProc(...)}\`)`
+   * 会**各数一次**：第一次数到 1（进程刚开始退）、第二次已经数到 0 ——
+   * 于是出现"FAIL 但 detail 写着 进程数=0"的自相矛盾输出。
+   * 而且 `taskkill` 之后进程退出是异步的，这里改成"轮询等到 0"再判。
+   */
+  let starLeft = -1;
+  for (let i = 0; i < 20; i++) {
+    starLeft = countProc('Starbase.exe');
+    if (starLeft === 0) break;
+    await sleep(250);
+  }
+  ok('退出后零残留 Starbase.exe', starLeft === 0, `进程数=${starLeft}`);
+  let mpvLeft = -1;
+  for (let i = 0; i < 20; i++) {
+    mpvLeft = countProc('mpv.exe');
+    if (mpvLeft === 0) break;
+    await sleep(250);
+  }
+  ok('退出后零残留 mpv.exe', mpvLeft === 0, `进程数=${mpvLeft}`);
+
+  /** **还原被临时收起的桌面窗口**（绝不留下"用户窗口全被最小化"的状态） */
+  if (platformOccluders.length) {
+    try { restoreOccluders(platformOccluders); } catch { /* 还原失败不致命 */ }
+    console.log(`  [DIAG] 已还原 ${platformOccluders.length} 个桌面干扰窗口`);
+  }
 
   /** 收尾日志审计（异常/路径错） */
   const finalLog = readRuntimeLog();

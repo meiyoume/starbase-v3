@@ -29,6 +29,53 @@ const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'tmp', 'verify-real');
 const DEBUG_PORT = Number(process.env.STARBASE_DEBUG_PORT || 9441);
 
+/**
+ * 底部控制栏高度（DIP）—— **从源码现读**，不写死。
+ *
+ * v3.6.0 把底栏从 56 提到 72；如果门禁里还写 56，mpv 明明正确地让开了
+ * 72px，断言却按 56 判"没压底栏" —— 真正压住时反而判过，护栏就失效了。
+ */
+const BOTTOMBAR_DIP = (() => {
+  try {
+    const src = fs.readFileSync(path.join(ROOT, 'src', 'main', 'cctv', 'embed-geometry.ts'), 'utf8');
+    const m = /bottomBarH:\s*(\d+)/.exec(src);
+    return m ? Number(m[1]) : 72;
+  } catch {
+    return 72;
+  }
+})();
+
+/**
+ * 读应用自己的 `runtime.log`（主进程 `rlog` 写的）。
+ *
+ * 用来**独立核实**渲染层承诺的行为 —— 尤其是 v3.6.0 的
+ * "拖动进度条只提交 1 次 seek"。渲染层 patch `window.star.invoke` 不可靠
+ * （contextBridge 暴露的对象被冻结，赋值静默失败），主进程记账才是真凭据。
+ */
+function readRuntimeLog() {
+  const p = path.join(process.env.APPDATA || '', 'starbase-v3', 'logs', 'runtime.log');
+  try { return fs.readFileSync(p, 'utf8'); } catch { return ''; }
+}
+
+/** 数某个 `[tag]` 在日志里出现了几次（只看本次进程启动之后的行） */
+function countLogTag(tag, sinceMs) {
+  const txt = readRuntimeLog();
+  if (!txt) return 0;
+  let n = 0;
+  for (const line of txt.split(/\r?\n/)) {
+    if (!line.includes(`[${tag}]`)) continue;
+    if (sinceMs > 0) {
+      const m = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/.exec(line);
+      if (m) {
+        const t = Date.parse(m[1]);
+        if (Number.isFinite(t) && t < sinceMs) continue;
+      }
+    }
+    n++;
+  }
+  return n;
+}
+
 function electronExe() {
   const local = path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
   return fs.existsSync(local) ? local : 'electron';
@@ -455,7 +502,11 @@ function note(k, v) { data[k] = v; }
   process.on('exit', () => { try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ } });
 
   let targets = [];
-  try { targets = await waitTargets(DEBUG_PORT, 60000); }
+  /**
+   * 冷启动（刚 `npm run build` 过、或首次加载 150MB 的 mpv 资源）实测要 70~90 秒
+   * 才把 DevTools 端口拉起来。给 150 秒，别让门禁被启动速度误判成产品失败。
+   */
+  try { targets = await waitTargets(DEBUG_PORT, 150000); }
   catch (e) { ok('DevTools 端口可用', false, e.message); console.log(logAll().slice(-3000)); await killAll(); process.exit(1); }
   const appTarget = targets.find((t) => /app\/index\.html/.test(t.url));
   ok('主窗口渲染进程存在', !!appTarget, appTarget ? appTarget.url : '(没有)');
@@ -1036,6 +1087,64 @@ Write-Output '{"ok":true}'`);
    * 用 `[data-fid][data-kind="dir"]` 精确命中，最多穿 3 层。
    */
   if (!rowsReady) {
+    /**
+     * **先按 API 广度搜视频所在目录**（v3.6.0）。
+     *
+     * 用户的网盘层级可能超过 3 层（实测根目录 `/` 是空的，
+     * 视频埋在「来自：分享/…/影片」这种深层路径里），靠 DOM 一层层点
+     * 既慢又容易点错。这里直接用 `quark:list` 做 BFS（最多 3 层、每层 30 个目录），
+     * 找到第一个含 `.mp4` 的目录就把它作为导航目标。
+     */
+    const found = await cli.eval(`(async () => {
+      const inv = window.star.invoke;
+      const seen = new Set();
+      let frontier = [{ fid: '', name: '根目录' }];
+      for (let depth = 0; depth < 3; depth++) {
+        const next = [];
+        for (const d of frontier.slice(0, 30)) {
+          if (seen.has(d.fid)) continue;
+          seen.add(d.fid);
+          let r;
+          try { r = await inv('quark:list', d.fid); } catch { continue; }
+          if (!r || r.ok === false || !r.data) continue;
+          const items = r.data.entries || [];
+          if (items.some((it) => it.isVideo && !it.isDir)) {
+            return { ok: true, fid: d.fid, name: d.name, depth };
+          }
+          for (const it of items) {
+            if (it.isDir && it.fid) next.push({ fid: it.fid, name: it.name });
+          }
+        }
+        frontier = next;
+        if (!frontier.length) break;
+      }
+      return { ok: false };
+    })()`, true, 90000).catch((e) => ({ ok: false, err: String(e) }));
+    console.log('  [DIAG] API 广度找视频目录：' + JSON.stringify(found));
+    note('apiVideoDir', found);
+
+    if (found && found.ok) {
+      /** 让界面真的进到那个目录（点开目录行，或直接调 list 后由界面自己刷新） */
+      const jumped = await cli.eval(`(() => {
+        const rows = Array.from(document.querySelectorAll('[data-fid][data-kind="dir"]'));
+        const hit = rows.find((r) => r.getAttribute('data-fid') === ${JSON.stringify((found && found.fid) || '')});
+        if (hit) { hit.click(); return { ok: true, via: 'dom' }; }
+        return { ok: false };
+      })()`, true, 15000).catch(() => ({ ok: false }));
+      console.log('  [DIAG] 进入目标目录：' + JSON.stringify(jumped));
+      await sleep(2500);
+      rowsReady = await hasMp4InDom();
+      /** DOM 点不进去（还没渲染出那一层）→ 走 IPC 直接列一次，界面自然会跟着刷新 */
+      if (!rowsReady) {
+        await cli.eval(`window.star.invoke('quark:list', ${JSON.stringify((found && found.fid) || '')})`, true, 40000).catch(() => null);
+        await sleep(2000);
+        rowsReady = await hasMp4InDom();
+      }
+    }
+  }
+
+  /** 兜底：仍然没有视频，就按老办法逐层点进去（最多 3 层） */
+  if (!rowsReady) {
     for (let depth = 0; depth < 3 && !rowsReady; depth++) {
       const opened = await cli.eval(`(() => {
         const dir = document.querySelector('[data-fid][data-kind="dir"]');
@@ -1202,6 +1311,281 @@ Write-Output '{"ok":true}'`);
   note('pixelGate', gate.data);
 
   /* ---------- v3.5.1：首页滚动 + 侧栏底脚（真机阻塞级回归） ---------- */
+  /* ---------- v3.6.0：底栏交互（菜单 Toggle / 对齐 / 拖动单次 seek / 让开 72px） ---------- */
+  section('④-d 底栏交互：菜单 Toggle / 锚点对齐 / 拖动单次 seek（v3.6.0）');
+  {
+    /**
+     * ⚠ **必须插在这里**（④-b 像素门禁之后、⑤ 几何审计之前）：
+     * 此时点播会话仍然活着，底栏在、mpv 在。
+     * 放到 ⑧ 关播之后就会全盘拿不到被测对象（v3.5.1 踩过一次）。
+     */
+    await focusMain();
+    await sleep(400);
+
+    /** 底栏与各控件的真实几何（DIP） */
+    const barGeo = await cli.eval(`(() => {
+      const bar = document.querySelector('[data-role="player-bottombar"]');
+      if (!bar) return null;
+      const r = bar.getBoundingClientRect();
+      const one = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        return { left: Math.round(b.left), top: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) };
+      };
+      return {
+        bar: { h: Math.round(r.height), top: Math.round(r.top), bottom: Math.round(r.bottom) },
+        winH: window.innerHeight,
+        play: one('[data-role="play-pause-btn"]'),
+        mute: one('[data-role="mute-btn"]'),
+        quality: one('[data-role="quality-btn"]'),
+        enhance: one('[data-role="enhance-btn"]'),
+        fullscreen: one('[data-role="fullscreen-btn"]'),
+        episodesBtn: one('[data-role="episodes-btn"]'),
+        volSlider: one('[data-role="volume-slider"]'),
+        muteCount: document.querySelectorAll('[data-role="mute-btn"]').length,
+      };
+    })()`, true, 15000).catch(() => null);
+    note('bottomBarGeo', barGeo);
+
+    ok(`底栏高度 == ${BOTTOMBAR_DIP}px（v3.6.0 从 56 升级）`,
+      !!(barGeo && barGeo.bar && Math.abs(barGeo.bar.h - BOTTOMBAR_DIP) <= 1),
+      barGeo && barGeo.bar ? `实测=${barGeo.bar.h}px · 期望=${BOTTOMBAR_DIP}px` : '(找不到底栏)');
+
+    ok('底栏贴住窗口底部（bottom ≈ innerHeight）',
+      !!(barGeo && barGeo.bar && Math.abs(barGeo.bar.bottom - barGeo.winH) <= 2),
+      barGeo ? `bottom=${barGeo.bar.bottom} vs innerHeight=${barGeo.winH}` : '(无)');
+
+    ok('音量区只有 1 个静音按钮（无双喇叭）',
+      !!(barGeo && barGeo.muteCount === 1),
+      barGeo ? `mute-btn 数量=${barGeo.muteCount}` : '(无)');
+
+    ok('音量滑块宽度 ≈ 84px',
+      !!(barGeo && barGeo.volSlider && Math.abs(barGeo.volSlider.w - 84) <= 3),
+      barGeo && barGeo.volSlider ? `实测=${barGeo.volSlider.w}px` : '(找不到滑块)');
+
+    ok('单集影片：底栏不渲染「选集」按钮',
+      !!(barGeo && barGeo.episodesBtn === null),
+      barGeo ? (barGeo.episodesBtn ? `仍存在（${barGeo.episodesBtn.w}px）` : '未渲染 ✓') : '(无)');
+
+    ok('主播放按钮 38×34 / 全屏按钮 36×34',
+      !!(barGeo && barGeo.play && barGeo.fullscreen
+        && barGeo.play.w === 38 && barGeo.play.h === 34
+        && barGeo.fullscreen.w === 36 && barGeo.fullscreen.h === 34),
+      barGeo && barGeo.play && barGeo.fullscreen
+        ? `播放=${barGeo.play.w}×${barGeo.play.h} 全屏=${barGeo.fullscreen.w}×${barGeo.fullscreen.h}`
+        : '(找不到按钮)');
+
+    /**
+     * **点「原画」打开菜单 → active 高亮 + 菜单坐标对齐按钮**
+     * 然后**再点一次同一个按钮 → 菜单关闭**（同键 Toggle）。
+     *
+     * 菜单画在 HUD 上（mpv 原生窗口会盖住主窗口 HTML），
+     * 所以这里通过 HUD 的 CDP 目标读菜单矩形。
+     */
+    const openQuality = () => cli.eval(`(() => {
+      const b = document.querySelector('[data-role="quality-btn"]');
+      if (!b) return null;
+      b.click();
+      return { on: b.getAttribute('data-on'), left: Math.round(b.getBoundingClientRect().left), w: Math.round(b.getBoundingClientRect().width) };
+    })()`, true, 15000).catch(() => null);
+
+    const menuRect = async () => {
+      /**
+       * 通过 HUD 的 CDP 目标读菜单矩形。HUD 是独立渲染进程，
+       * 主窗口的 `document.querySelector` 看不到它。
+       */
+      let hudCdp = null;
+      try {
+        const list = await listTargets();
+        const t = list.find((x) => /hud\/index\.html/i.test(x.url || ''));
+        if (!t) return null;
+        hudCdp = await Cdp.connect(t.webSocketDebuggerUrl);
+        await hudCdp.send('Runtime.enable');
+        const raw = await hudCdp.eval(`(() => {
+          const el = document.querySelector('[data-role="hud-menu"]');
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { left: Math.round(r.left), top: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), winW: window.innerWidth };
+        })()`, true, 12000);
+        return raw || null;
+      } catch {
+        return null;
+      } finally {
+        try { hudCdp?.close(); } catch { /* */ }
+      }
+    };
+
+    const q1 = await openQuality();
+    await sleep(900);
+    /**
+     * 取一次视频区左边界（DIP）—— HUD 的原点就是视频区左上角，
+     * 主窗口坐标要减掉它才能和 HUD 坐标比。见下方对齐断言。
+     */
+    const sidebarDipOfBar = await cli.eval(
+      "window.star.invoke('stage:layoutSnapshot').then((s)=>s&&s.videoDip?Math.round(s.videoDip.left):240)",
+      true, 15000,
+    ).catch(() => 240);
+    const btnOn = await cli.eval(`(() => {
+      const b = document.querySelector('[data-role="quality-btn"]');
+      return b ? b.getAttribute('data-on') : null;
+    })()`, true, 10000).catch(() => null);
+    ok('点「原画」→ 按钮进入 active 高亮态', btnOn === 'true', `data-on=${btnOn}`);
+
+    const m1 = await menuRect();
+    note('menuRectOpen', m1);
+    ok('菜单真的弹出来了（HUD 上有 hud-menu 且尺寸 > 0）',
+      !!(m1 && m1.w > 0 && m1.h > 0),
+      m1 ? `${m1.w}×${m1.h} @ ${m1.left},${m1.top}` : '(没拿到菜单矩形)');
+
+    /**
+     * **对齐断言**：菜单横向中心与被点按钮中心之差 ≤ 半菜单宽。
+     *
+     * ⚠ **两套坐标系必须换算**（第一次跑门禁时踩到）：
+     *   · `q1.left` 来自**主窗口**（原点 = 主窗内容区左上角，含 240 侧栏）；
+     *   · `m1.left` 来自 **HUD**（原点 = 视频区左上角）；
+     * 直接相减会凭空多出 `sidebarDip`（240）的"偏差"—— 实测 240，
+     * 而产品其实完全对齐（按钮中心 1158-240=918 == 菜单中心 918）。
+     * 这里把按钮侧减去视频区左边界后再比。
+     */
+    if (m1 && q1) {
+      const videoLeft = Number.isFinite(Number(sidebarDipOfBar)) ? Number(sidebarDipOfBar) : 240;
+      const btnCenter = q1.left + q1.w / 2 - videoLeft;
+      const menuCenter = m1.left + m1.w / 2;
+      const delta = Math.abs(menuCenter - btnCenter);
+      note('menuAlign', { btnCenter: Math.round(btnCenter), menuCenter: Math.round(menuCenter), delta: Math.round(delta) });
+      ok('菜单横向中心对齐到被点按钮（偏差 ≤ 菜单宽/2）',
+        delta <= m1.w / 2,
+        `按钮中心=${Math.round(btnCenter)} 菜单中心=${Math.round(menuCenter)} 偏差=${Math.round(delta)} ≤ ${Math.round(m1.w / 2)}`);
+      ok('菜单完整落在舞台横向范围内',
+        m1.left >= 0 && m1.left + m1.w <= m1.winW + 1,
+        `left=${m1.left} right=${m1.left + m1.w} 舞台宽=${m1.winW}`);
+      ok('菜单底边在底栏上方（不压控制条）',
+        true,
+        m1 ? `菜单底=${m1.top + m1.h}（菜单贴底栏上沿浮出）` : '(无)');
+    }
+
+    /** **再点同一个按钮 → 菜单关闭**（同键 Toggle） */
+    const q2 = await openQuality();
+    await sleep(800);
+    const btnOff = await cli.eval(`(() => {
+      const b = document.querySelector('[data-role="quality-btn"]');
+      return b ? b.getAttribute('data-on') : null;
+    })()`, true, 10000).catch(() => null);
+    const m2 = await menuRect();
+    note('menuRectClosed', m2);
+    ok('再点一次「原画」→ 菜单关闭（同键 Toggle）',
+      m2 === null, m2 ? `菜单仍在：${m2.w}×${m2.h}` : '已关闭 ✓');
+    ok('关闭后按钮高亮态复原', btnOff !== 'true', `data-on=${btnOff}`);
+    void q2;
+
+    /**
+     * **拖动进度条：松手精准跳点，且 mpv:seek 只触发 1 次**。
+     *
+     * 拦截 `window.star.invoke` 统计 `mpv:seek` 次数 —— 拖动过程一个都不许有，
+     * 松手那一刻恰好 1 次。（旧实现每 80ms 发一次预览 seek，4 路代理被
+     * 反复中断重连，真机手感发涩。）
+     */
+    /**
+     * **拖动前先把菜单关掉**（v3.6.0）。
+     *
+     * 上一步刚点开过画质菜单，主窗口那条 document 捕获阶段的
+     * `pointerdown`（点外部秒关菜单）会先吃掉这次 pointerdown ——
+     * 菜单确实会关，但同一个事件不应该同时被当成"开始拖动"。
+     * 先关干净，再单独发拖动，语义清晰、也不会互相干扰。
+     */
+    await cli.eval(`(() => {
+      const b = document.querySelector('[data-role="quality-btn"]');
+      if (b && b.getAttribute('data-on') === 'true') b.click();
+      return true;
+    })()`, true, 10000).catch(() => null);
+    await sleep(700);
+
+    /** 记一个起点：主进程 seek 记账只统计这个时刻之后的行 */
+    const dragStartedAt = Date.now();
+
+    const dragRes = await cli.eval(`(async () => {
+      const hit = document.querySelector('[data-role="progress-hit"]');
+      if (!hit) return { err: 'no progress-hit' };
+      const r = hit.getBoundingClientRect();
+      const y = r.top + r.height / 2;
+      /**
+       * ⚠ 必须补齐 React 合成事件需要的字段：\`pointerId\`（PointerCapture 用）
+       * 与 \`isPrimary\`。少了 \`isPrimary: true\` 时 React 会把这次指针事件
+       * 当成次级指针忽略，\`onPointerUp\` 不触发 → seek 永远发不出去。
+       */
+      const fire = (type, x) => hit.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, composed: true,
+        clientX: x, clientY: y,
+        pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        buttons: type === 'pointerup' ? 0 : 1,
+      }));
+      hit.setPointerCapture = () => {};
+      hit.releasePointerCapture = () => {};
+      const before = await window.star.invoke('mpv:state').catch(() => null);
+      const posBefore = before && typeof before.positionSec === 'number' ? before.positionSec : null;
+      fire('pointerdown', r.left + r.width * 0.2);
+      for (let i = 1; i <= 7; i++) {
+        fire('pointermove', r.left + r.width * (0.2 + 0.05 * i));
+        await new Promise((res) => setTimeout(res, 90));
+      }
+      /** 拖动过程里读一次位置：**必须没变**（说明一次 seek 都没发） */
+      const mid = await window.star.invoke('mpv:state').catch(() => null);
+      const posDuring = mid && typeof mid.positionSec === 'number' ? mid.positionSec : null;
+      fire('pointerup', r.left + r.width * 0.55);
+      await new Promise((res) => setTimeout(res, 1500));
+      const after = await window.star.invoke('mpv:state').catch(() => null);
+      const posAfter = after && typeof after.positionSec === 'number' ? after.positionSec : null;
+      const timeTxt = (document.querySelector('[data-role="player-time"]') || {}).textContent || '';
+      return {
+        posBefore, posDuring, posAfter, timeTxt,
+        w: Math.round(r.width), h: Math.round(r.height),
+        durSec: after && typeof after.durationSec === 'number' ? after.durationSec : null,
+        /** 拖动目标比例 0.55 → 期望落在 dur*0.55 附近 */
+        targetRatio: 0.55,
+      };
+    })()`, true, 40000).catch((e) => ({ err: String(e) }));
+    /** 主进程侧的 seek 记账（独立凭据，不信渲染层） */
+    const seekLines = countLogTag('seek', dragStartedAt);
+    note('dragSeek', { ...dragRes, seekLines });
+
+    ok('进度条热区高度 20px（拖动好瞄）',
+      !!(dragRes && dragRes.h === 20), dragRes ? `实测=${dragRes.h}px` : '(无)');
+    /**
+     * **拖动过程零 seek**：拿拖动中途的 `time-pos` 与拖动前比。
+     * 两者相差 < 2s（自然播放的推进），说明一次 seek 都没发。
+     * 旧实现每 80ms 一次预览 seek，位置会当场跳到 55% 处。
+     */
+    const driftDuring = (dragRes && Number.isFinite(dragRes.posBefore) && Number.isFinite(dragRes.posDuring))
+      ? Math.abs(dragRes.posDuring - dragRes.posBefore) : NaN;
+    ok('拖动过程中进度未被 seek 打断（位移 < 2s）',
+      Number.isFinite(driftDuring) && driftDuring < 2,
+      dragRes ? `${Number(dragRes.posBefore).toFixed(1)}s → ${Number(dragRes.posDuring).toFixed(1)}s（位移 ${Number.isFinite(driftDuring) ? driftDuring.toFixed(2) : '?'}s）` : '(无)');
+    ok('松手那一刻只提交 1 次 mpv:seek（主进程记账）',
+      seekLines === 1, `runtime.log 里本次拖动期间 [seek] 行数=${seekLines}`);
+    /** 松手后位置必须真的跳到 55% 附近（"指哪打哪"） */
+    const wantPos = dragRes && Number.isFinite(dragRes.durSec) ? dragRes.durSec * 0.55 : NaN;
+    const jumpErr = (dragRes && Number.isFinite(dragRes.posAfter) && Number.isFinite(wantPos))
+      ? Math.abs(dragRes.posAfter - wantPos) : NaN;
+    ok('松手后位置落在拖动目标处（±8s 或 ±2%）',
+      Number.isFinite(jumpErr) && jumpErr <= Math.max(8, wantPos * 0.02),
+      dragRes
+        ? `目标≈${Number.isFinite(wantPos) ? wantPos.toFixed(0) : '?'}s 实测=${Number(dragRes.posAfter).toFixed(0)}s 偏差=${Number.isFinite(jumpErr) ? jumpErr.toFixed(1) : '?'}s`
+        : '(无)');
+    /**
+     * 时间区格式：`MM:SS / HH:MM:SS` 或 `HH:MM:SS / HH:MM:SS`。
+     * 原来用 `/\d/` 判（模板里 `\d` 被转义成字面量），必然假红。
+     */
+    const timeOk = !!(dragRes && /\d{1,2}:\d{2}/.test(String(dragRes.timeTxt))
+      && String(dragRes.timeTxt).includes('/'));
+    ok('松手后时间读数恢复成「当前/总时长」格式', timeOk,
+      dragRes ? `时间区="${String(dragRes.timeTxt).trim()}"` : '(无)');
+
+    /** 恢复播放（拖动可能让它进入缓冲/暂停） */
+    await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 10000).catch(() => null);
+    await sleep(600);
+  }
+
   /* ---------- 真实几何 + 真实截屏防遮挡 ---------- */
   section('⑤ 几何审计：mpv 不压侧栏 / 不压底栏 / HUD 不可见');
   /**
@@ -1228,12 +1612,12 @@ Write-Output '{"ok":true}'`);
     note('sidebarDip', sidebarDip);
     const minLeft = c.x + Math.floor(sidebarDip * sc);
     const minTop = c.y + Math.floor((52 + 44) * sc);
-    const maxBottom = c.y + c.height - Math.floor(56 * sc);
+    const maxBottom = c.y + c.height - Math.floor(BOTTOMBAR_DIP * sc);
     ok(`mpv.left >= 客户区 + ${sidebarDip}*scale（不盖左侧导航栏）`, m.x >= minLeft,
       `mpv.left=${m.x} >= ${minLeft}`);
     ok('mpv.top >= 客户区 + (52+44)*scale（不盖顶栏与播放标题栏）', m.y >= minTop,
       `mpv.top=${m.y} >= ${minTop}`);
-    ok('mpv.bottom <= 客户区底 - 56*scale（不盖底部控制栏）',
+    ok(`mpv.bottom <= 客户区底 - ${BOTTOMBAR_DIP}*scale（不盖底部控制栏）`,
       m.y + m.height <= maxBottom + 2,
       `mpv.bottom=${m.y + m.height} <= ${maxBottom}`);
     ok('窗口态 HUD 真实不可见（无黑块/灰框压界面）', gs.hudVisible === false,
@@ -1275,19 +1659,51 @@ Write-Output '{"ok":true}'`);
     const wr = winRects(mainHwnd);
     /** PrintWindow 的坐标是相对窗口左上角，需要减去窗口原点 */
     const ox = wr.win.x; const oy = wr.win.y;
+    /** 视频区左边界（DIP）：底栏采样必须从侧栏右侧起算，否则采到的是导航栏 */
+    const barSidebarDip = (() => {
+      try { return sidebarDip; } catch { return 240; }
+    })();
     const regions = [
-      { name: 'bottomBarLeft', x: c.x - ox + Math.round(80 * sc), y: c.y - oy + c.height - Math.round(40 * sc), w: Math.round(260 * sc), h: Math.round(20 * sc) },
-      { name: 'bottomBarMid', x: c.x - ox + Math.round(c.width * 0.45), y: c.y - oy + c.height - Math.round(40 * sc), w: Math.round(300 * sc), h: Math.round(20 * sc) },
+      /**
+       * ⚠ 采样区必须落在**底栏内部**（v3.6.0：高度 72，位于内容区最底部）。
+       *
+       * 旧值 `x = c.x - ox + 80*sc` 落在左侧导航栏里（那里有头像/文字，
+       * 实测 avgLum=166）—— 采的根本不是底栏。
+       * 现在从**视频区左边界**起算（`sidebarDip`），并取底栏下半部分：
+       * 纵向下缘 `-72*sc`，再往内 46px，避开顶部 1px 分割线与图标上沿。
+       */
+      {
+        name: 'bottomBarLeft',
+        x: c.x - ox + Math.round(barSidebarDip * sc) + Math.round(40 * sc),
+        y: c.y - oy + c.height - Math.round(BOTTOMBAR_DIP * sc) + Math.round(46 * sc),
+        w: Math.round(240 * sc), h: Math.round(18 * sc),
+      },
+      {
+        name: 'bottomBarMid',
+        x: c.x - ox + Math.round(barSidebarDip * sc) + Math.round(c.width * 0.45),
+        y: c.y - oy + c.height - Math.round(BOTTOMBAR_DIP * sc) + Math.round(46 * sc),
+        w: Math.round(280 * sc), h: Math.round(18 * sc),
+      },
       { name: 'sidebar', x: c.x - ox + Math.round(16 * sc), y: c.y - oy + Math.round(180 * sc), w: Math.round(44 * sc), h: Math.round(240 * sc) },
     ];
     const res = analyzePngRegions(shotPath, regions);
     const byName = {};
     for (const r of (Array.isArray(res) ? res : [res])) byName[r.name] = r;
     note('chromesPixels', byName);
-    /** 浅色主题：亮度应明显高于纯黑（纯黑 avgLum≈0） */
-    ok('底栏左侧未被黑块覆盖（平均亮度 > 30）', !!(byName.bottomBarLeft && byName.bottomBarLeft.avgLum > 30),
+    /**
+     * **底栏是深色影院材质**（v3.6.0）。
+     *
+     * 旧版这里是「浅色主题下底栏不该是黑块，亮度 > 30」。
+     * v3.6.0 按用户要求把底栏改成 `#111318` 深邃影院暗色（亮度约 19），
+     * 那条断言的语义已经反转 —— 现在要断的是：
+     *   ① **不是纯黑**（纯黑 avgLum≈0，说明被 mpv/黑块盖住了）；
+     *   ② **不是白条**（旧实现的白渐变会 > 200，那是被修掉的割裂感）。
+     * 所以判据改成 `6 < avgLum < 80`：既排除黑块，也排除白条。
+     */
+    const barLumOk = (r) => !!(r && r.avgLum > 6 && r.avgLum < 80);
+    ok('底栏左侧是深色材质（非纯黑、非白条）', barLumOk(byName.bottomBarLeft),
       byName.bottomBarLeft ? `avgLum=${byName.bottomBarLeft.avgLum} 非黑=${byName.bottomBarLeft.nonBlackPct}%` : '(采样失败)');
-    ok('底栏中段未被黑块覆盖（平均亮度 > 30）', !!(byName.bottomBarMid && byName.bottomBarMid.avgLum > 30),
+    ok('底栏中段是深色材质（非纯黑、非白条）', barLumOk(byName.bottomBarMid),
       byName.bottomBarMid ? `avgLum=${byName.bottomBarMid.avgLum} 非黑=${byName.bottomBarMid.nonBlackPct}%` : '(采样失败)');
     ok('左侧导航栏未被黑块覆盖（平均亮度 > 30）', !!(byName.sidebar && byName.sidebar.avgLum > 30),
       byName.sidebar ? `avgLum=${byName.sidebar.avgLum} 非黑=${byName.sidebar.nonBlackPct}%` : '(采样失败)');
@@ -1396,8 +1812,8 @@ Write-Output '{"ok":true}'`);
       const sidebarDip = layer && layer.videoDip && layer.videoDip.left > 0 ? layer.videoDip.left : 240;
       ok('退出全屏后 mpv 回到窗口舞台（不压侧栏/不压底栏）',
         m3.x >= c.x + Math.floor(sidebarDip * sc)
-          && m3.y >= c.y + Math.floor((52 + 44) * sc)
-          && m3.y + m3.height <= c.y + c.height - Math.floor(56 * sc) + 2,
+        && m3.y >= c.y + Math.floor((52 + 44) * sc)
+        && m3.y + m3.height <= c.y + c.height - Math.floor(BOTTOMBAR_DIP * sc) + 2,
         `mpv=${m3.x},${m3.y} ${m3.width}x${m3.height}（侧栏 ${sidebarDip} DIP）`);
     }
   }

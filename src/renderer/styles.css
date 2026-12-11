@@ -96,7 +96,12 @@
   --sidebar-w-collapsed: 76px;
   --topbar-h: 64px;
   --rail-w: 340px;
-  --bottombar-h: 56px;
+  /**
+   * 底部控制栏高度（v3.6.0：56 → 72）。
+   * **必须与 `CHROME_DIP.bottomBarH` 一致**，内嵌视图的底边护栏用的就是它。
+   * 72 让进度条独占一行后仍有上下呼吸，不再是"被压扁的一条"。
+   */
+  --bottombar-h: 72px;
   --top-h: 64px;
   /** 系统标题栏按钮区高度（titleBarOverlay.height） */
   --titlebar-h: 44px;
@@ -1423,4 +1428,144 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   .live { grid-template-columns: 1fr; }
   .page { padding: 6px 20px 48px; }
   .top { padding-left: 20px; }
+}
+
+/* ============================================================
+   播放页底部控制栏（v3.6.0 重做）
+   ------------------------------------------------------------
+   目标：与纯黑画面 + 深色弹窗**浑然一体**的克制影院材质，
+   不再出现「白条夹画面再浮黑菜单」的割裂感。
+
+   结构（两行，总高 var(--bottombar-h)=72px）：
+     ① 进度条独占上层一行（20px 热区 / 4px 轨道 / 悬停 6px + 白点）
+     ② 左组主控 + 右组功能区
+   ============================================================ */
+
+/* 底栏容器：深邃影院暗色（靠 1px 细线分界，不用渐变白条） */
+.pbar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  height: var(--bottombar-h);
+  padding: 0 14px 4px;
+  background: #111318;
+  border-top: 1px solid rgba(255, 255, 255, .07);
+  color: #e8ecf3;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 播放页顶部操作栏：同一套暗色材质 */
+.pbar-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 12px;
+  background: #111318;
+  border-bottom: 1px solid rgba(255, 255, 255, .07);
+  color: #e8ecf3;
+}
+
+.pbar-top .pt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  flex: none;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .04);
+  color: #dbe2ec;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.pbar-top .pt-btn:hover {
+  background: rgba(255, 255, 255, .1);
+  border-color: rgba(255, 255, 255, .16);
+  color: #fff;
+}
+.pbar-top .pt-btn--danger:hover {
+  background: rgba(255, 92, 92, .14);
+  border-color: rgba(255, 92, 92, .34);
+  color: #ff8b8b;
+}
+
+/* 底栏图标/胶囊键：无边框，悬停浮一层柔白 */
+.pbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #c9d2df;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
+}
+.pbtn:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+.pbtn:active { transform: scale(.96); }
+/* 打开菜单时的高亮胶囊底（与 HUD 的 data-on 同一语义） */
+.pbtn[data-on='true'] {
+  background: rgba(255, 255, 255, .14);
+  color: #fff;
+}
+
+/* 主控「播放/暂停」：大号圆角，比其它键更醒目 */
+.pbtn--main {
+  width: 38px;
+  height: 34px;
+  min-width: 38px;
+  background: rgba(255, 255, 255, .1);
+  color: #fff;
+}
+.pbtn--main:hover { background: rgba(255, 255, 255, .18); }
+
+/* 时间读数：等宽，悬停进度条时原地变成预览时间（宽度锁定不跳动） */
+.pbar-time {
+  margin-left: 6px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: #9aa5b4;
+  white-space: nowrap;
+  min-width: 92px;
+}
+.pbar-time[data-preview='true'] { color: #dfe6f0; }
+
+/* 竖分割线 */
+.pbar-sep {
+  width: 1px;
+  height: 16px;
+  flex: none;
+  margin: 0 4px;
+  background: rgba(255, 255, 255, .1);
+}
+
+/* 音量滑块：84px 细轨，滚轮可微调 */
+.pbar-vol {
+  width: 84px;
+  flex: none;
+  accent-color: #5b9cff;
+  cursor: pointer;
+}
+
+/* 增强按钮上的小蓝点（补帧 / 锐化开着时提示） */
+.pbtn-dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: #5b9cff;
+  box-shadow: 0 0 6px rgba(91, 156, 255, .8);
 }

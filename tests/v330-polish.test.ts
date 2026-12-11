@@ -405,20 +405,30 @@ describe('画质 UI：底栏显示档位名 + 切流畅档真执行', () => {
     expect(ps).toContain("'·单档'");
   });
 
-  it('「切流畅档」调用 quark:setQuality（不是只打开菜单）', () => {
-    const at = ps.indexOf('data-role="quality-suggest"');
+  it('「切流畅档」已收进画质菜单置顶项（v3.6.0：底栏不再塞大蓝框）', () => {
+    /**
+     * v3.3.0 把「切流畅档」做成底栏独立按钮；v3.6.0 用户明确要求
+     * "不再在底栏另塞突兀的大蓝框，将其收进画质菜单置顶项"。
+     * 所以断言改成：底栏**没有** quality-suggest，HUD 画质菜单里**有**。
+     */
+    expect(ps).not.toContain('data-role="quality-suggest"');
+    const hud = read('src/renderer/hud/Hud.tsx');
+    const at = hud.indexOf('data-role="quality-suggest"');
     expect(at).toBeGreaterThan(-1);
-    const block = ps.slice(at, at + 1400);
-    expect(block).toContain('switchQuality(');
-    expect(block).not.toContain("openMenu('quality')");
+    const block = hud.slice(at, at + 1200);
+    expect(block).toContain('window.hud.setQuality(');
   });
 
   it('切换中文案变成「切回原画」（已在流畅档）', () => {
-    expect(ps).toContain("onTranscode ? '切回原画' : '切流畅档'");
+    const hud = read('src/renderer/hud/Hud.tsx');
+    expect(hud).toContain("onTranscode ? '切回原画（最高画质）' : `切到 ${pick.label} 流畅档`");
   });
 
-  it('无转码档时明确提示"仅支持原画"', () => {
-    expect(ps).toContain('该影片暂无夸克转码流畅档，仅支持原画');
+  it('无转码档时画质菜单仍明确说明「只有原画」', () => {
+    const hud = read('src/renderer/hud/Hud.tsx');
+    expect(hud).toContain('这条线路只有一档清晰度');
+    /** 只有 1 档时底栏按钮带「·单档」标记（不留悬念） */
+    expect(ps).toContain("'·单档'");
   });
 
   it('切换有明确 Toast（正在切换 → 已切换并续播）', () => {
@@ -522,13 +532,13 @@ describe('单击画面暂停：0ms + 双击还原', () => {
     expect(ps).toContain('data-role="stage-pause-flash"');
   });
 
-  it('底栏播放/暂停按钮热区 ≥ 36×32', () => {
-    const ps = read('src/renderer/app/PlayerStage.tsx');
+  it('底栏播放/暂停按钮热区 ≥ 38×34（v3.6.0 大号圆角主按钮）', () => {
+    const ps = codeOnly(read('src/renderer/app/PlayerStage.tsx'));
     const at = ps.indexOf('data-role="play-pause-btn"');
     expect(at).toBeGreaterThan(-1);
     const block = ps.slice(at, at + 320);
-    expect(block).toContain('width: 36');
-    expect(block).toContain('minHeight: 32');
+    expect(block).toContain('width: 38');
+    expect(block).toContain('minHeight: 34');
   });
 });
 

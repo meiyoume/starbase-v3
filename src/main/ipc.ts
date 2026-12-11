@@ -8,9 +8,9 @@
 import { BrowserWindow, dialog, ipcMain, app, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
-import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult } from '../shared/ipc-contract';
+import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult, type HudMenuKind } from '../shared/ipc-contract';
 import type { DipRect, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
-import { appError, fail, ok, volume as mkVolume } from '../shared/types';
+import { appError, fail, ok, dipRect as dipRectOf, volume as mkVolume } from '../shared/types';
 import { MpvEngine } from './stage/mpv-engine';
 import { StageCoordinator } from './stage/stage-coordinator';
 import type { HudWindow } from './stage/hud-window';
@@ -496,7 +496,18 @@ export function registerIpc(ctx: IpcContext): void {
   });
   handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); });
   handle('mpv:togglePause', () => mpv.togglePause());
-  handle('mpv:seek', async (s: number) => { await mpv.seek(s); });
+  /**
+   * ⚠ **每次 seek 都记一行**（v3.6.0）。
+   *
+   * 拖动进度条"只提交 1 次"是本版的核心承诺，必须有可被真机门禁
+   * **独立核实**的证据 —— 渲染层 patch `window.star.invoke` 不可靠
+   * （`contextBridge` 暴露的对象被冻结，赋值静默失败），
+   * 所以由主进程自己记账，门禁读 runtime.log 数 `[seek]` 行数。
+   */
+  handle('mpv:seek', async (s: number) => {
+    rlog('seek', `mpv:seek → ${Number(s).toFixed(2)}s`);
+    await mpv.seek(s);
+  });
   handle('mpv:seekBy', async (d: number) => { await mpv.seekBy(Number(d) || 0); });
   handle('mpv:setVolume', (v: Volume) => mpv.setVolume(mkVolume(Number(v))));
   handle('mpv:setMuted', (m: boolean) => mpv.setMuted(!!m));
@@ -712,21 +723,86 @@ export function registerIpc(ctx: IpcContext): void {
     return { canceled: false, path: p, name: basename(p) };
   });
 
+  /**
+   * 当前打开着的菜单类型（v3.6.0）。
+   *
+   * 主窗口与 HUD 双向同步都用它：
+   *  · 主窗口点按钮 → 传 `kind`；与这里相同且 `toggleOff` → 关掉；
+   *  · HUD 里自己切菜单 → `hud:menuChanged` 只报开/关，不再报类型，
+   *    所以这里记的是"主窗口最后要求的那一个"。
+   *
+   * 为什么需要它：`HudMenuRequest` 里带上 `toggleOff` 只能解决"主窗口
+   * 再点一次同一个按钮"，但**主窗口并不知道 HUD 里是不是已经关了**
+   * （用户可能在 HUD 里点了别处）。所以主进程持一份，作为唯一真源。
+   */
+  let openMenuKind: HudMenuKind | null = null;
+
   handle('ui:openHudMenu', (req) => {
+    /**
+     * **同键 Toggle**（v3.6.0）：再点同一个按钮 = 立刻关闭。
+     * 判定用两种来源，任一成立即可：
+     *  ① 渲染层明确标了 `toggleOff`（它维护着自己的 activeMenu）；
+     *  ② 主进程记录的 `openMenuKind` 与本次相同 —— 覆盖渲染层状态漂移。
+     */
+    const same = openMenuKind === req.kind;
+    if (req.toggleOff || same) {
+      openMenuKind = null;
+      stage.setMenuOpen(false);
+      ctx.hud.send(evtName('closeMenu'), null);
+      return;
+    }
     /**
      * 菜单**永远画在 HUD 上**，不能画在主窗口里：
      * mpv 是原生窗口，按 Airspace 规则永远盖在 HTML 之上，
      * 主窗口里弹的 HTML 菜单会被视频画面整块盖住、点都点不到。
      * 所以这里先把 HUD 浮出来（窗口态贴合视频区 / 全屏态整块屏），再把菜单请求转给它。
      */
+    openMenuKind = req.kind;
     stage.setMenuOpen(true);
-    ctx.hud.send(evtName('openMenu'), req);
-    // 状态要同步过去（HUD 才刚显示，可能还没有最新进度）
-    ctx.hud.send(evtName('state'), mpv.getState());
-    void snapshotHud().then((snap) => ctx.hud.send(evtName('snapshot'), snap)).catch(() => { /* */ });
+    /**
+     * **坐标系换算**（v3.6.0 真机抓到的缺陷）。
+     *
+     * 主窗口传上来的 `anchorDip` 用的是**主窗内容区**坐标（按钮 `getBoundingClientRect()`
+     * 的原点 = 内容区左上角）。但 HUD 是一个**只覆盖视频区**的小窗口 ——
+     * 它的 `(0,0)` 在视频区左上角（窗口态 = 侧栏 240 + 顶栏 64 之后）。
+     *
+     * 不换算的话：按钮在主窗里明明在最右边（中心 1158），HUD 里却按 1158 去摆，
+     * 而 HUD 只有 1120 宽 —— 菜单被夹到左边界，实测偏了 154px。
+     *
+     * 全屏态 HUD 铺满整屏，偏移为 0，原样通过。
+     */
+    const g = stage.getGeometry();
+    const offX = g.fullscreen ? 0 : Math.round(g.videoDip.left);
+    const offY = g.fullscreen ? 0 : Math.round(g.videoDip.top);
+    const hudReq = {
+      ...req,
+      anchorDip: dipRectOf(
+        req.anchorDip.left - offX,
+        req.anchorDip.top - offY,
+        req.anchorDip.width,
+        req.anchorDip.height,
+      ),
+    };
+    /**
+     * ⚠ **先推快照，再发 openMenu**（v3.6.0 零闪烁）。
+     *
+     * 反过来的话 HUD 收到 `openMenu` 就立刻画菜单，而 `snap` 还是上一轮的
+     * 旧数据（甚至 `tracks` 为空）—— 用户点开音轨/字幕会先闪一下"暂无"，
+     * 几十毫秒后列表才跳出来。
+     */
+    const paint = (snap: HudSnapshot): void => {
+      ctx.hud.send(evtName('snapshot'), snap);
+      ctx.hud.send(evtName('state'), mpv.getState());
+      ctx.hud.send(evtName('openMenu'), hudReq);
+    };
+    void snapshotHud().then(paint).catch(() => {
+      /** 快照拿不到也要把菜单弹出来（不能因为轨道读失败就什么都不显示） */
+      ctx.hud.send(evtName('openMenu'), hudReq);
+    });
   });
 
   handle('ui:closeMenus', () => {
+    openMenuKind = null;
     stage.setMenuOpen(false);
     ctx.hud.send(evtName('closeMenu'), null);
   });
@@ -736,7 +812,10 @@ export function registerIpc(ctx: IpcContext): void {
   /* ---------------- HUD ---------------- */
   handle('hud:attach', () => snapshot());
   handle('hud:state', () => snapshot());
-  handle('hud:menuChanged', (open: boolean) => { stage.setMenuOpen(!!open); });
+  handle('hud:menuChanged', (open: boolean) => {
+    if (!open) openMenuKind = null;
+    stage.setMenuOpen(!!open);
+  });
 
   /* ---------------- 夸克网盘（阶段 2） ---------------- */
   /**

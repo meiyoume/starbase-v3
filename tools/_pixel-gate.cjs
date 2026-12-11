@@ -47,6 +47,28 @@ public class RW {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  /**
+   * 强制提前台（AttachThreadInput 绕过 Windows 前台锁）。
+   * 裸 SetForegroundWindow 在"前台不是本进程且用户无近期输入"时会被静默拒绝，
+   * 自动化门禁天天撞这条 —— 表现就是 WindowFromPoint 命中的仍是上一个前台窗口。
+   */
+  public static bool ForceForeground(IntPtr h) {
+    IntPtr fg = GetForegroundWindow(); uint pidFg = 0;
+    uint tidFg = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out pidFg) : 0;
+    uint tidSelf = GetCurrentThreadId(); bool att = false;
+    try {
+      if (tidFg != 0 && tidFg != tidSelf) att = AttachThreadInput(tidSelf, tidFg, true);
+      BringWindowToTop(h); SetActiveWindow(h);
+      return SetForegroundWindow(h);
+    } catch { return false; } finally {
+      if (att) { try { AttachThreadInput(tidSelf, tidFg, false); } catch {} }
+    }
+  }
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
@@ -180,7 +202,7 @@ async function restoreMain(hwnd, { tries = 8 } = {}) {
     const out = psRaw(`${PS_RESTORE}
 $h = [IntPtr][int64]${hwnd}
 if ([RW]::IsIconic($h)) { [RW]::ShowWindow($h, 9) | Out-Null }
-[RW]::SetForegroundWindow($h) | Out-Null
+[RW]::ForceForeground($h) | Out-Null
 Start-Sleep -Milliseconds 120
 [RW]::State($h)`);
     /** 返回 "iconic,visible,foreground,cw,ch" */

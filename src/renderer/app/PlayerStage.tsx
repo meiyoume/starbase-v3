@@ -1,6 +1,7 @@
 import type { JSX } from 'react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PlaybackState } from '../../shared/types';
+import { dipRect } from '../../shared/types';
 import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
@@ -175,6 +176,24 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
   const [switching, setSwitching] = useState('');
   /**
+   * **增强按钮的小蓝点**（v3.6.0）：补帧或锐化开着时提示。
+   * 2.5s 轮询一次 `fx:get`，与画质档同一个节奏（不额外加 IPC 频率）。
+   */
+  const [fxDot, setFxDot] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      try {
+        const s = await bridge().invoke('fx:get');
+        if (!alive) return;
+        setFxDot(!!(s && (s.smoothMotion === 'on' || s.sharpen !== 'off')));
+      } catch { /* 没就绪 */ }
+    };
+    void tick();
+    const t = window.setInterval(() => { void tick(); }, 2500);
+    return () => { alive = false; window.clearInterval(t); };
+  }, []);
+  /**
    * **中央瞬态「播放/暂停」图标**（v3.3.0）。
    *
    * 状态真正翻转就浮一次（320ms 后开始淡出、520ms 移除），
@@ -206,28 +225,76 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
     }
   };
 
+  /* ============================================================
+     v3.6.0：底栏菜单（同键 Toggle + 按按钮真实位置对齐）
+     ============================================================ */
+
+  /** 当前打开着的菜单；`null` = 没有菜单 */
+  const [activeMenu, setActiveMenu] = useState<HudMenuKind | null>(null);
+  /** 进度条悬停/拖动时的预览秒数（显示在左下时间区，不越出底栏） */
+  const [previewSec, setPreviewSec] = useState<number | null>(null);
+  /** 音量按钮徽标用的乐观值 */
+  const volumeUI = state?.volume ?? 100;
+  const mutedNow = mutedUI.value || volumeUI === 0;
+  /** 补帧或锐化开着 → 增强按钮带小蓝点 */
+  const fxActive = fxDot;
+
+  /**
+   * **打开/关闭菜单**（同键 Toggle）。
+   *
+   * `anchorDip` 传**被点按钮的真实矩形**（相对底栏/HUD 的左上角），
+   * HUD 据此把菜单对齐到按钮正上方，而不是一律堆在最右边。
+   *
+   * ⚠ HUD 是**整块舞台大小的浮层**，主窗口的按钮坐标与 HUD 的坐标原点
+   * 都取"内容区左上角"，所以这里直接用 `getBoundingClientRect()` 的值，
+   * 不需要再换算 DIP（Electron 的 `getBoundingClientRect` 已经是 CSS 像素 = DIP）。
+   */
+  const toggleMenu = useCallback((kind: HudMenuKind, el: HTMLElement | null): void => {
+    const isOpen = activeMenu === kind;
+    setActiveMenu(isOpen ? null : kind);
+    if (isOpen) {
+      void bridge().invoke('ui:closeMenus');
+      return;
+    }
+    const r = el?.getBoundingClientRect();
+    const anchor = r
+      ? dipRect(r.left, r.top, r.width, r.height)
+      : dipRect(0, 0, 0, 0);
+    void bridge().invoke('ui:openHudMenu', { kind, anchorDip: anchor, toggleOff: false });
+  }, [activeMenu]);
+
+  /**
+   * **点底栏空白 / 顶栏 / 侧栏 → 秒关菜单**。
+   *
+   * 用一个 document 级 pointerdown 捕获阶段监听：菜单开着时，
+   * 任何不是"菜单按钮本身"的点击都立刻关。HUD 那层的透明背景由
+   * `hud:menuChanged(false)` + `ui:closeMenus` 那一路负责（见 Hud.tsx）。
+   */
+  useEffect(() => {
+    if (!activeMenu) return;
+    const onDown = (e: PointerEvent): void => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest('[data-menu-btn]')) return;
+      setActiveMenu(null);
+      void bridge().invoke('ui:closeMenus');
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [activeMenu]);
+
+  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白）→ 主窗口的高亮态也要落下 */
+  useEffect(() => {
+    const off = bridge().on('evt:closeMenu', () => setActiveMenu(null));
+    return () => { try { off(); } catch { /* */ } };
+  }, []);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* ================= 顶部操作栏（44px，紧贴顶栏下方、与舞台同宽） ================= */}
-      <div
-        className="app-chrome flex shrink-0 items-center gap-3 px-3"
-        style={{
-          height: 44,
-          background: 'var(--surface)',
-          borderBottom: '1px solid var(--line)',
-        }}
-      >
+      {/* ================= 顶部操作栏（44px：与底栏同一套深邃影院暗色材质） ================= */}
+      <div className="pbar-top shrink-0" data-role="stage-topbar">
         {/* 左：清晰的「← 返回网盘 / 返回发现 / 返回记录」按钮 + 加粗片名 */}
         <button
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors"
-          style={{
-            background: 'var(--bg)',
-            borderColor: 'var(--line)',
-            color: 'var(--ink)',
-          }}
-          onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
-          onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--bg)'; }}
+          className="pt-btn"
           title={backTitle}
           onClick={() => props.onBack?.()}
         >
@@ -240,7 +307,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
         <div
           className="min-w-0 flex-1 truncate text-[13px] font-semibold"
-          style={{ color: 'var(--ink)' }}
+          style={{ color: '#eef2f8' }}
           title={props.title}
         >
           {shortTitle(props.title) || '未命名影片'}
@@ -251,32 +318,32 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           {!ready ? (
             <span
               className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] sm:inline-flex"
-              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+              style={{ background: 'rgba(255,255,255,.07)', color: '#a9b4c4' }}
             >
-              <span className="stage-spinner stage-spinner--sm" style={{ borderTopColor: 'var(--accent)' }} />
+              <span className="stage-spinner stage-spinner--sm" style={{ borderTopColor: '#5b9cff' }} />
               缓冲中
             </span>
           ) : (
             <span
               className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums sm:inline-flex"
-              style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
+              style={{ background: 'rgba(255,255,255,.07)', color: '#a9b4c4' }}
             >
-              <span style={{ color: 'var(--accent)' }}>{localQualityLabel(state)}</span>
+              <span style={{ color: '#7fb2ff' }}>{localQualityLabel(state)}</span>
               {(state?.width ?? 0) > 0 ? (
                 <span>{state!.width}×{state!.height}</span>
               ) : null}
               {episodes.length > 1 ? (
-                <span style={{ color: 'var(--ink-mute)' }}>
+                <span style={{ color: '#77808f' }}>
                   第 {(props.epIndex ?? 0) + 1}/{episodes.length} 集
                 </span>
               ) : null}
             </span>
           )}
 
-          {/* 选集抽屉切换（只有多集才显示） */}
+          {/* 选集抽屉切换（**只有多集才显示**，单集电影不放空按钮） */}
           {episodes.length > 1 ? (
             <button
-              className="btn btn-ghost h-8 w-8 shrink-0 px-0"
+              className="pt-btn"
               data-active={props.rightOpen}
               title={props.rightOpen ? '收起选集' : '展开选集'}
               onClick={props.onToggleRight}
@@ -292,22 +359,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           {/* **关闭播放**：显眼、悬停微红，点击立刻停播 + 清缓存 + 回网盘 */}
           <button
             data-role="stage-close"
-            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors"
-            style={{
-              background: 'var(--bg)',
-              borderColor: 'var(--line)',
-              color: 'var(--ink-soft)',
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = 'color-mix(in srgb, var(--live) 12%, transparent)';
-              e.currentTarget.style.borderColor = 'color-mix(in srgb, var(--live) 34%, transparent)';
-              e.currentTarget.style.color = 'var(--live)';
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = 'var(--bg)';
-              e.currentTarget.style.borderColor = 'var(--line)';
-              e.currentTarget.style.color = 'var(--ink-soft)';
-            }}
+            className="pt-btn pt-btn--danger"
             title="关闭播放（Esc）"
             onClick={() => props.onClose?.()}
           >
@@ -428,159 +480,193 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
         ) : null}
       </div>
 
-      {/* ================= 底部控制栏（56px，无边框渐变，紧贴舞台） ================= */}
-      <div
-        className="app-chrome flex shrink-0 flex-col justify-center gap-1 px-3"
-        style={{
-          height: 'var(--bottombar-h)',
-          background: 'linear-gradient(180deg, var(--surface) 0%, var(--bg) 100%)',
-        }}
-      >
-        {/* 进度条（v3.2.0：20px 热区 + PointerCapture 拖动 + 悬停时间气泡） */}
+      {/*
+        ================= 底部控制栏（72px，深邃影院暗色一体） =================
+        两行布局：
+          ① 进度条独占一行（20px 热区 / 4px 轨道 / 悬停 6px + 白点 / 缓冲条）
+          ② 左组主控 + 右组功能区
+        悬停预览时间显示在左下时间区（不向上伸出底栏，避免被 mpv 盖住）。
+      */}
+      <div className="pbar shrink-0" data-role="player-bottombar">
+        {/* ① 进度条：拖动过程零 IPC，松手只提交 1 次 */}
         <ProgressBar
           positionSec={pos}
           durationSec={dur}
           onSeek={(sec) => void bridge().invoke('mpv:seek', sec)}
-          onSeekPreview={(sec) => void bridge().invoke('mpv:seek', sec)}
+          onPreviewSec={setPreviewSec}
         />
 
-        <div className="flex items-center gap-1">
+        {/* ② 控件行 */}
+        <div className="flex items-center gap-0.5">
+          {/* ---- 左组：播放/暂停 + ±10s + 时间 ---- */}
           <button
-            className="btn btn-ghost h-8 px-0"
+            className="pbtn pbtn--main"
             title="播放/暂停 (空格)"
             data-role="play-pause-btn"
-            style={{ width: 36, minWidth: 36, minHeight: 32 }}
+            style={{ width: 38, minWidth: 38, minHeight: 34 }}
             onClick={() => {
               /** 0ms 翻转图标，IPC 在后台跑（不 await） */
               pausedUI.toggle();
               void bridge().invoke('mpv:togglePause');
             }}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
               {pausedUI.value ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
             </svg>
           </button>
           {/*
-            **一次 IPC 完成相对跳转**（v3.2.0）：原来 `seekBy` 先 `await mpv:state`
-            再发 `mpv:seek`，两次往返 ≈ 300ms，连点还会互相覆盖。
-            现在走 `mpv:seekBy`，由 mpv 原生 `seek <delta> relative` 算落点。
+            **一次 IPC 完成相对跳转**：走 `mpv:seekBy`，由 mpv 原生
+            `seek <delta> relative` 算落点（原来是 state + seek 两次往返）。
           */}
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]"
-            onClick={() => void bridge().invoke('mpv:seekBy', -5)}>−5s</button>
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]"
-            onClick={() => void bridge().invoke('mpv:seekBy', 5)}>+5s</button>
+          <button className="pbtn" title="后退 10 秒 (←)" data-role="seek-back"
+            onClick={() => void bridge().invoke('mpv:seekBy', -10)}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M11 12a7 7 0 1 0 2.1-5" />
+              <path d="M11 4.5V9h-4.5" />
+            </svg>
+            <span style={{ fontSize: 10 }}>10</span>
+          </button>
+          <button className="pbtn" title="前进 10 秒 (→)" data-role="seek-fwd"
+            onClick={() => void bridge().invoke('mpv:seekBy', 10)}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M13 12a7 7 0 1 1-2.1-5" />
+              <path d="M13 4.5V9h4.5" />
+            </svg>
+            <span style={{ fontSize: 10 }}>10</span>
+          </button>
 
-          <span className="ml-1 text-[11px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
-            {fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}
+          {/*
+            时间读数：等宽不跳动。悬停/拖动进度条时**原地**显示目标预览时间，
+            不向上浮气泡（气泡会被 mpv 原生窗口盖住）。
+          */}
+          <span
+            className="pbar-time"
+            data-role="player-time"
+            data-preview={previewSec !== null}
+            title={previewSec !== null ? '松开后跳到这个位置' : '当前位置 / 总时长'}
+          >
+            {previewSec !== null
+              ? `${fmt(previewSec)} / ${dur > 0 ? fmt(dur) : '--:--'}`
+              : `${fmt(pos)} / ${dur > 0 ? fmt(dur) : '--:--'}`}
           </span>
 
           <span className="mx-1 min-w-0 flex-1" />
 
-          {/* 音量 */}
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-            stroke="var(--ink-mute)" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
-            <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
-          </svg>
-          <VolumeSlider
-            value={state?.volume ?? 100}
-            onChange={(v) => void bridge().invoke('mpv:setVolume', v as never)}
-          />
-          <button className="btn btn-ghost h-8 w-8 px-0" title="静音"
+          {/* ---- 右组：音量（唯一喇叭） + 胶囊菜单 + 全屏 ---- */}
+          {/*
+            **音量**：只有左侧这一个「静音」图标按钮 + 右侧 84px 细滑块。
+            旧实现左边还有一个纯装饰喇叭（点不动），用户明确要求删掉。
+          */}
+          <button
+            className="pbtn"
+            data-role="mute-btn"
+            data-muted={mutedNow}
+            title={mutedNow ? '取消静音 (M)' : '静音 (M)'}
             onClick={() => {
               /** 0ms 翻转图标 */
-              const next = !mutedUI.value;
+              const next = !mutedNow;
               mutedUI.set(next);
               void bridge().invoke('mpv:setMuted', next);
             }}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
-              {mutedUI.value ? (
+              {mutedNow ? (
                 <path d="M16 9.5l5 5M21 9.5l-5 5" />
               ) : (
-                <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+                <>
+                  <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
+                  <path d="M18.4 6.4a8.5 8.5 0 0 1 0 11.2" />
+                </>
               )}
             </svg>
           </button>
+          <VolumeSlider
+            value={volumeUI}
+            onChange={(v) => void bridge().invoke('mpv:setVolume', v as never)}
+          />
 
-          {/* HUD 菜单入口（走 HUD：mpv 是原生窗口，会盖住主窗口 HTML） */}
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="倍速"
-            onClick={() => void openMenu('speed')}>{fmtSpeed(state?.speed ?? 1)}</button>
+          <div className="pbar-sep" />
+
+          {/* 倍速 */}
+          <button
+            className="pbtn"
+            data-menu-btn="speed"
+            data-role="speed-btn"
+            data-on={activeMenu === 'speed'}
+            title="倍速"
+            onClick={(e) => toggleMenu('speed', e.currentTarget)}
+          >{fmtSpeed(state?.speed ?? 1)}</button>
+
           {/*
-            **画质按钮**：直接显示当前档位名（v3.3.0）。
-            原来写死「画质」—— 用户根本不知道自己现在看的是哪一档。
-            只有 1 档时标「·单档」，点开菜单会明确说明"该影片暂无转码档"。
+            **画质**：直接显示当前档位名（原画 / 超清 …），点开是菜单。
+            「切流畅档」不再作为独立大蓝框挤在底栏，而是**收进画质菜单置顶项**。
           */}
           <button
-            className="btn btn-ghost h-8 px-2 text-[11.5px]"
+            className="pbtn"
+            data-menu-btn="quality"
             data-role="quality-btn"
             data-selected={qc.selected}
+            data-on={activeMenu === 'quality'}
             title={qc.qualities.length > 1
               ? `当前 ${curQualityLabel}（共 ${qc.qualities.length} 档）`
               : '画质（该影片只有原画一档）'}
-            onClick={() => void openMenu('quality')}
+            onClick={(e) => toggleMenu('quality', e.currentTarget)}
           >
             {curQualityLabel}{qc.qualities.length <= 1 ? '·单档' : ''}
           </button>
-          {/*
-            **「切流畅档」= 真的切一跳，不是打开菜单**（v3.3.0 核心修复）。
-            真机反馈："点不点都没区别"—— 旧实现只是 `openMenu('quality')`，
-            而菜单里只有「原画」一项，用户点了自然什么都没发生。
-            现在：直接调 `quark:setQuality` 切到 1080P/720P 转码档并续播。
-            没有转码档时按钮灰置，点击给出明确中文提示（绝不静默）。
-          */}
-          {bigBitrate ? (
-            <button
-              data-role="quality-suggest"
-              className="btn h-8 rounded-lg px-2 text-[11px] font-medium"
-              style={{
-                background: 'var(--accent-soft)',
-                color: 'var(--accent)',
-                border: '1px solid var(--accent-line)',
-                opacity: switching ? 0.6 : 1,
-              }}
-              title={onTranscode
-                ? '切回原画（最高画质）'
-                : smoothTarget
-                  ? `切到 ${smoothTarget.label} 流畅档并续播`
-                  : '该影片暂无夸克转码流畅档'}
-              onClick={() => {
-                if (switching) return;
-                if (onTranscode) { void switchQuality('original', '原画'); return; }
-                if (!smoothTarget) {
-                  props.onToast('该影片暂无夸克转码流畅档，仅支持原画', 'error');
-                  return;
-                }
-                void switchQuality(smoothTarget.id, smoothTarget.label);
-              }}
-            >{switching ? '切换中…' : onTranscode ? '切回原画' : '切流畅档'}</button>
-          ) : null}
-          {/*
-            **「增强」入口**（v3.3.0）：补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR。
-            弹窗画在 HUD 上（mpv 原生窗口会盖住这一层）。
-          */}
-          <button
-            className="btn btn-ghost h-8 px-2 text-[11.5px]"
-            data-role="enhance-btn"
-            title="画面增强（Windows 丝滑补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR）"
-            onClick={() => void openMenu('enhance')}
-          >增强</button>
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="音轨"
-            onClick={() => void openMenu('audio')}>音轨</button>
-          <button className="btn btn-ghost h-8 px-2 text-[11.5px]" title="字幕"
-            onClick={() => void openMenu('subtitle')}>字幕</button>
 
-          <button className="btn btn-ghost h-8 w-8 px-0"
-            title={props.rightOpen ? '收起选集' : '展开选集'}
-            onClick={props.onToggleRight}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-              <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
-              <path d="M15 4.5v15" />
-            </svg>
+          {/* 增强（补帧 / 锐化开着 → 小蓝点） */}
+          <button
+            className="pbtn"
+            data-menu-btn="enhance"
+            data-role="enhance-btn"
+            data-on={activeMenu === 'enhance'}
+            title="画面增强（Windows 丝滑补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR）"
+            onClick={(e) => toggleMenu('enhance', e.currentTarget)}
+          >
+            增强
+            {fxActive ? <span className="pbtn-dot" data-role="enhance-dot" /> : null}
           </button>
-          {/* 全屏：克制的图标按钮（用户明确不喜欢实心蓝块） */}
-          <button className="btn btn-ghost h-8 w-8 px-0" title="全屏"
+
+          <button
+            className="pbtn"
+            data-menu-btn="audio"
+            data-role="audio-btn"
+            data-on={activeMenu === 'audio'}
+            title="音轨"
+            onClick={(e) => toggleMenu('audio', e.currentTarget)}
+          >音轨</button>
+
+          <button
+            className="pbtn"
+            data-menu-btn="subtitle"
+            data-role="subtitle-btn"
+            data-on={activeMenu === 'subtitle'}
+            title="字幕"
+            onClick={(e) => toggleMenu('subtitle', e.currentTarget)}
+          >字幕</button>
+
+          {/* 选集：**只有多集才显示**（单集电影严格隐藏） */}
+          {episodes.length > 1 ? (
+            <button className="pbtn" data-role="episodes-btn"
+              title={props.rightOpen ? '收起选集' : '展开选集'}
+              onClick={props.onToggleRight}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+                <path d="M15 4.5v15" />
+              </svg>
+            </button>
+          ) : null}
+
+          {/* 全屏：36×34 图标键 */}
+          <button
+            className="pbtn"
+            data-role="fullscreen-btn"
+            title="全屏 (F)"
+            style={{ width: 36, minWidth: 36, minHeight: 34 }}
             onClick={() => void bridge().invoke('stage:setFullscreen', true)}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

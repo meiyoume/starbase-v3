@@ -118,9 +118,13 @@ describe('IPC 契约', () => {
 
   it('主窗口控制条有倍速/画质/音轨/字幕四个入口，且都走 ui:openHudMenu', () => {
     const src = readFileSync(join(ROOT, 'src', 'renderer', 'app', 'PlayerStage.tsx'), 'utf8');
+    /**
+     * v3.6.0：入口统一走 `toggleMenu('xxx', e.currentTarget)`（同键 Toggle），
+     * 不再用 `openMenu(...)` —— 后者无法带按钮锚点。
+     */
     for (const kind of ['speed', 'quality', 'audio', 'subtitle']) {
-      // 入口按钮必须存在（openMenu('xxx') 或历史写法 bridgeOpenMenu('xxx')）
-      expect(new RegExp(`(?:openMenu|bridgeOpenMenu)\\('${kind}'\\)`).test(src)).toBe(true);
+      expect(new RegExp(`toggleMenu\\('${kind}'`).test(src)).toBe(true);
+      expect(new RegExp(`data-menu-btn="${kind}"`).test(src)).toBe(true);
     }
     expect(src).toMatch(/invoke\('ui:openHudMenu'/);
   });
@@ -130,8 +134,12 @@ describe('IPC 契约', () => {
     // isFullscreen 门禁必须包住 hud-top 与 hud-bottom
     expect(src).toMatch(/\{isFullscreen \? \(\s*<div className="hud-top"/);
     expect(src).toMatch(/\{isFullscreen \? \(\s*<div className="hud-bottom"/);
-    // 菜单本身不受 fullscreen 门禁（窗口态也要能弹）
-    expect(src).toMatch(/\{menu \? \(\s*<div className="hud-menu"/);
+    /**
+     * 菜单本身不受 fullscreen 门禁（窗口态也要能弹）。
+     * v3.6.0 起多了 `ref` / `data-role` / `data-menu-keep` / `style={menuStyle}`
+     * 四个属性，匹配放宽到「className="hud-menu" 之后出现 menuStyle」。
+     */
+    expect(src).toMatch(/\{menu \? \(\s*<div\s+ref=\{menuEl\}\s+className="hud-menu"[\s\S]{0,240}?menuStyle/);
   });
 
   /* ============================================================

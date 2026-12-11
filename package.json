@@ -1,8 +1,8 @@
 {
   "name": "starbase-v3",
-  "version": "3.5.1",
+  "version": "3.6.0",
   "private": true,
-  "description": "星幕影院 V3 —— 干净架构重建",
+  "description": "鏄熷箷褰遍櫌 V3 鈥斺€?骞插噣鏋舵瀯閲嶅缓",
   "main": "dist/main/main.js",
   "type": "commonjs",
   "scripts": {
@@ -109,7 +109,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "星幕影院 V3",
+      "shortcutName": "鏄熷箷褰遍櫌 V3",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "installerHeaderIcon": "build/icon.ico",
@@ -118,3 +118,4 @@
     }
   }
 }
+

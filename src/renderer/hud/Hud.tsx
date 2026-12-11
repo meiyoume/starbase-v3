@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
 import type { FullscreenState, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
 import type { FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
@@ -6,6 +6,7 @@ import {
   COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS, describeFps,
 } from '../../shared/fx-settings';
 import { HUD_HIT_LAYER_BG, DOUBLE_CLICK_WINDOW_MS, DOUBLE_CLICK_COOLDOWN_MS } from '../../shared/constants';
+import { menuLeftFor, MENU_FALLBACK_RIGHT } from '../../shared/hud-menu-anchor';
 
 /**
  * **HUD 全屏进度条**（v3.2.0）。
@@ -203,7 +204,7 @@ function HudFxRow(props: {
   onState(cb: (s: PlaybackState) => void): () => void;
   onFullscreen(cb: (f: FullscreenState) => void): () => void;
   onHudVisible(cb: (v: boolean) => void): () => void;
-  onOpenMenu(cb: (r: { kind: MenuKind }) => void): () => void;
+  onOpenMenu(cb: (r: { kind: MenuKind; anchorDip?: { left: number; top: number; width: number; height: number } }) => void): () => void;
   onCloseMenu(cb: () => void): () => void;
   onSnapshot(cb: (s: HudSnapshot) => void): () => void;
   /** 转码档异步补拉完成（画质菜单当场多出 4K/1080P/720P 档） */
@@ -311,6 +312,11 @@ export function Hud(): JSX.Element {
   /** 直播态（全屏控制条用；点播时为 null） */
   const [live, setLive] = useState<LivePlayMeta | null>(null);
   const menuAnchor = useRef<HTMLDivElement | null>(null);
+  /**
+   * **菜单锚点**（v3.6.0）：主窗口点底栏按钮时随请求一起传进来。
+   * 全零 = 没有锚点（HUD 内部自己点开的菜单），退回默认右侧贴边。
+   */
+  const [anchor, setAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
   /* ---------------- 初始化 ---------------- */
   useEffect(() => {
@@ -384,8 +390,11 @@ export function Hud(): JSX.Element {
     });
     const offVis = window.hud.onHudVisible((v) => setVisible(v));
     // 主窗口控制条点了菜单按钮 → 这里弹菜单
-    const offOpen = window.hud.onOpenMenu((r) => setMenu(r.kind));
-    const offClose = window.hud.onCloseMenu(() => setMenu(null));
+    const offOpen = window.hud.onOpenMenu((r) => {
+      setAnchor(r.anchorDip && r.anchorDip.width > 0 ? r.anchorDip : null);
+      setMenu(r.kind);
+    });
+    const offClose = window.hud.onCloseMenu(() => { setMenu(null); setAnchor(null); });
     // 补一份完整快照（轨道列表只在快照里）
     const offSnap = window.hud.onSnapshot((s) => {
       setSnap(s);
@@ -574,8 +583,40 @@ export function Hud(): JSX.Element {
   })();
 
   const openMenu = (kind: MenuKind): void => {
+    /**
+     * HUD 里自己点开（全屏控制条）时没有主窗口传来的锚点，
+     * 就用**该按钮自身的矩形**当锚点 —— 同样能对齐到按钮上方。
+     */
+    const btn = document.activeElement as HTMLElement | null;
+    const r = btn && btn !== document.body ? btn.getBoundingClientRect() : null;
+    setAnchor(r && r.width > 0
+      ? { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+      : null);
     setMenu((cur) => (cur === kind ? null : kind));
   };
+
+  /**
+   * **菜单定位**（v3.6.0）：按锚点横向居中于被点按钮，
+   * 并夹在舞台左右安全边界内（算法在 `shared/hud-menu-anchor.ts`，可单测）。
+   *
+   * ⚠ **必须用菜单实测宽度**（`menuEl.offsetWidth`）：画质菜单带缓存说明行时
+   * 实际 232px，按 220 估算会把菜单整体往左推，真机量到偏 154px。
+   * 首帧还没量到宽度时先用估算值，等 `useLayoutEffect` 量完再校正一次。
+   */
+  const menuEl = useRef<HTMLDivElement | null>(null);
+  const [menuW, setMenuW] = useState(0);
+  useLayoutEffect(() => {
+    if (!menu || !menuEl.current) return;
+    const w = menuEl.current.offsetWidth;
+    if (w > 0 && w !== menuW) setMenuW(w);
+  }, [menu, menuW, anchor]);
+
+  const menuStyle: React.CSSProperties = (() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const box = menuLeftFor(anchor, vw, menuW);
+    if (box.left === null) return { right: MENU_FALLBACK_RIGHT };
+    return { left: box.left, right: 'auto' };
+  })();
 
   /** 直播的当前档（`qualityId` 优先，退化为 selected 那一档） */
   const liveQuality = live
@@ -660,9 +701,9 @@ export function Hud(): JSX.Element {
           </div>
         </div>
 
-        {/* 画质菜单（直播版：带锁标记 + 登录解锁入口） */}
+        {/* 画质菜单（直播版：带锁标记 + 登录解锁入口；位置同样走 anchorDip） */}
         {menu === 'quality' ? (
-          <div className="hud-menu" data-fs={isFullscreen} style={{ right: 18 }}>
+          <div className="hud-menu" data-fs={isFullscreen} data-role="hud-menu" data-menu-keep="1" style={menuStyle}>
             {live.qualities.length === 0 ? (
               <button className="hud-menu__item" disabled>播放器还没给出清晰度列表</button>
             ) : (
@@ -703,6 +744,20 @@ export function Hud(): JSX.Element {
     <div
       style={{ position: 'absolute', inset: 0, background: HIT_BG }}
       data-role="hud-hit-layer"
+      /**
+       * **菜单开着时，点透明背景 0ms 秒关**（v3.6.0）。
+       *
+       * 用一个独立的捕获阶段 pointerdown：比 click 更早，用户感觉是"按下就没了"。
+       * 菜单本体与底栏控制条都带 `data-menu-keep`，点在它们上面不关。
+       */
+      onPointerDownCapture={(e) => {
+        if (!menu) return;
+        const t = e.target as HTMLElement | null;
+        if (t && t.closest('[data-menu-keep]')) return;
+        setMenu(null);
+        setAnchor(null);
+        void window.hud.closeMenus();
+      }}
       onClick={hitClicks.onClick}
       onDoubleClick={hitClicks.onDoubleClick}
     >
@@ -760,7 +815,7 @@ export function Hud(): JSX.Element {
           onSeek={(sec) => void window.hud.seek(sec)}
         />
 
-        <div className="hud-bar" ref={menuAnchor}>
+        <div className="hud-bar" ref={menuAnchor} data-menu-keep="1">
           <button className="hud-btn" onClick={() => void window.hud.togglePause()} title="播放/暂停 (Space)">
             {state?.paused ? '▶' : '❚❚'}
           </button>
@@ -816,9 +871,20 @@ export function Hud(): JSX.Element {
       {/* ---------- 菜单 ----------
        * 全屏态贴着底栏浮起；窗口态 HUD 只承载这一个菜单浮层。
        * 两种情况下视频都在它背后继续播（HUD 是透明层，不遮画面）。
+       *
+       * v3.6.0：位置由 `anchorDip` 决定 —— 对齐到被点的那个底栏按钮
+       * 正上方（横向居中于按钮），并夹在舞台左右安全边界内。
+       * 之前所有菜单都写死 `right: 18`，点左边「倍速」菜单却跑到最右边。
        */}
       {menu ? (
-        <div className="hud-menu" data-fs={isFullscreen} style={{ right: 18 }}>
+        <div
+          ref={menuEl}
+          className="hud-menu"
+          data-fs={isFullscreen}
+          data-role="hud-menu"
+          data-menu-keep="1"
+          style={menuStyle}
+        >
           {menu === 'enhance'
             ? (
               <div data-role="hud-enhance-panel" style={{ padding: '6px 8px', width: 360 }}>
@@ -906,6 +972,46 @@ export function Hud(): JSX.Element {
             : menu === 'quality'
               ? quarkQualityList.length
                 ? [
+                  /**
+                   * **「切流畅档」置顶项**（v3.6.0）。
+                   *
+                   * v3.3.0 把「切流畅档」做成了底栏一个独立大蓝框按钮：
+                   * 4K 原盘时它挤在倍速/画质/音轨中间，既占位置又割裂视觉。
+                   * 现在收进画质菜单第一项 —— 语义上本来也属于"选画质"。
+                   *
+                   * 只在有转码档（>1 档）且当前是原画时出现；已在转码档则
+                   * 变成「切回原画」。
+                   */
+                  ...(quarkQualityList.length > 1
+                    ? (() => {
+                      const others = quarkQualityList.filter((q) => q.id !== 'original');
+                      if (!others.length) return [];
+                      const find = (re: RegExp): { id: string; label: string } | undefined =>
+                        others.find((q) => re.test(q.label));
+                      const target = find(/1080|超清/) ?? find(/720|高清/) ?? others[others.length - 1];
+                      if (!target) return [];
+                      const onTranscode = (snap?.quark?.selectedQuality ?? 'original') !== 'original';
+                      const pick = onTranscode ? { id: 'original', label: '原画' } : target;
+                      return [
+                        <button
+                          key="__smooth"
+                          className="hud-menu__item"
+                          data-role="quality-suggest"
+                          style={{ color: '#8fc0ff' }}
+                          onClick={() => {
+                            setMenu(null);
+                            void window.hud.setQuality(pick.id).then((r) => {
+                              if (r && r.ok === false) setQualityError(r.error?.message ?? '这一档暂时切不了');
+                              else setQualityError('');
+                            });
+                          }}
+                        >
+                          <span>{onTranscode ? '切回原画（最高画质）' : `切到 ${pick.label} 流畅档`}</span>
+                          <span style={{ opacity: .7, fontSize: 11 }}>推荐</span>
+                        </button>,
+                      ];
+                    })()
+                    : []),
                   ...quarkQualityList.map((q) => (
                     <button
                       key={q.id}

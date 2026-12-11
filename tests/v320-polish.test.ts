@@ -83,15 +83,30 @@ describe('进度条：20px 热区 + PointerCapture', () => {
   });
 
   it('拖动中只更新本地、松手才 onSeek；且有 400ms 防回弹', () => {
-    expect(bar).toContain('window.setTimeout(() => setDragRatio(null), 400)');
+    /**
+     * v3.6.0：防回弹状态从 `dragRatio` 拆成 `holdRatio`（松手后单独锁定
+     * 400ms），语义不变 —— 松手后不能立刻回落到服务端旧进度。
+     */
+    expect(bar).toMatch(/holdTimer\.current = window\.setTimeout\(\(\) => \{ setHoldRatio\(null\)/);
+    expect(bar).toContain('}, 400);');
     const at = bar.indexOf('const finishDrag');
     const body = bar.slice(at, at + 900);
-    expect(body).toContain('props.onSeek(pendingSec.current)');
+    expect(body).toContain('props.onSeek(target)');
+    /** 拖动过程绝不发 IPC（v3.6.0 核心）—— 去掉注释后断言，注释里写着"不许发" */
+    const move = codeOnly(bar.slice(bar.indexOf('const onPointerMove'), bar.indexOf('const finishDrag')));
+    expect(move).not.toContain('onSeekPreview');
+    expect(move).not.toContain('mpv:seek');
+    expect(move).not.toContain("invoke('mpv:");
   });
 
-  it('悬停浮出时间气泡（progress-bubble）', () => {
-    expect(bar).toContain('data-role="progress-bubble"');
-    expect(bar).toContain('fmtClock(hoverSec)');
+  it('悬停时间改到底栏时间区显示（不再浮气泡，气泡会被 mpv 盖住）', () => {
+    /** v3.6.0：气泡会向上越出底栏、钻进 mpv 原生窗口区域，用户看不到 */
+    expect(bar).not.toContain('data-role="progress-bubble"');
+    expect(bar).toContain('onPreviewSec');
+    const ps = codeOnly(read('src/renderer/app/PlayerStage.tsx'));
+    expect(ps).toContain('onPreviewSec={setPreviewSec}');
+    expect(ps).toContain('data-role="player-time"');
+    expect(ps).toContain('data-preview={previewSec !== null}');
   });
 
   it('PlayerStage 真的用了新组件（旧 3px 实现已删除）', () => {
@@ -133,9 +148,10 @@ describe('乐观更新：0ms 本地状态 + 防回弹锁', () => {
     expect(after).not.toContain('await');
   });
 
-  it('±5s 走单个相对命令，不再先读 state 再算', () => {
-    expect(ps).toContain("invoke('mpv:seekBy', -5)");
-    expect(ps).toContain("invoke('mpv:seekBy', 5)");
+  it('±10s 走单个相对命令，不再先读 state 再算', () => {
+    /** v3.6.0：底栏改为精致的 −10s / +10s 图标键（用户要求大跳步） */
+    expect(ps).toContain("invoke('mpv:seekBy', -10)");
+    expect(ps).toContain("invoke('mpv:seekBy', 10)");
     /** 旧的两次往返实现必须消失 */
     expect(ps).not.toContain('const st = await b.invoke(\'mpv:state\')');
   });
