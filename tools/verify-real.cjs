@@ -671,9 +671,9 @@ Write-Output '{"ok":true}'`);
   };
 
   /* ============================================================
-     ② 直播：自动起播 CCTV-1
+     ② 直播：进页不自动起播 → 待选态 → 手动选台才播（v3.7.1）
      ============================================================ */
-  section('② 直播页：不点任何频道，等自动起播真实 CCTV-1');
+  section('② 直播页：进页 0 请求待选态 → 手动点台才起播');
   await cli.clickSelector('[data-nav="live"]').catch(async () => {
     await cli.eval(`(() => {
       const els = Array.from(document.querySelectorAll('button,a,div'));
@@ -684,6 +684,36 @@ Write-Output '{"ok":true}'`);
   });
   await sleep(1500);
 
+  /**
+   * **进页待选态断言**（v3.7.1）：用户要求「点侧栏直播必须 0ms 丝滑进入、
+   * 不触发任何视频流加载」。三条硬指标：
+   *  ① 待选引导可见（`[data-role="live-idle"]` + 引导文案）；
+   *  ② 底栏如实显示「未选择频道」；
+   *  ③ **没有任何 tv.cctv.com target**（引擎完全没起）—— 这是"零请求"的硬证据。
+   */
+  {
+    const idle = await cli.eval(`(() => {
+      const el = document.querySelector('[data-role="live-idle"]');
+      const quick = document.querySelectorAll('[data-role="live-quick"]').length;
+      const bar = document.querySelector('[data-role="live-control-bar"]');
+      const txt = (document.body.innerText || '');
+      return {
+        idle: !!el,
+        quick,
+        guide: txt.includes('请选择右侧频道开始观看'),
+        notSelected: txt.includes('未选择频道'),
+        bar: !!bar,
+      };
+    })()`, true, 20000).catch(() => null);
+    note('liveIdle', idle);
+    ok('进直播页显示待选空闲舞台（电视图标 + 引导文案）',
+      !!(idle && idle.idle && idle.guide), idle ? `idle=${idle.idle} guide=${idle.guide}` : '(无)');
+    ok('待选态给出可点的快捷频道胶囊（≥3 个）',
+      !!(idle && idle.quick >= 3), idle ? `胶囊=${idle.quick}` : '(无)');
+    ok('未选台底栏如实显示「未选择频道」',
+      !!(idle && idle.notSelected), idle ? `notSelected=${idle.notSelected}` : '(无)');
+  }
+
   /** 抓央视视图的 target（真实官网页面在 WebContentsView 里） */
   const listTargets = () => new Promise((resolve) => {
     http.get(`http://127.0.0.1:${DEBUG_PORT}/json/list`, (res) => {
@@ -692,6 +722,30 @@ Write-Output '{"ok":true}'`);
       res.on('end', () => { try { resolve(JSON.parse(b)); } catch { resolve([]); } });
     }).on('error', () => resolve([]));
   });
+
+  /** 待选态不该有任何央视视图 target（"零请求"的硬证据） */
+  {
+    const list = await listTargets();
+    const cctvNow = list.filter((t) => /tv\.cctv\.com|live\/cctv/i.test(t.url || ''));
+    ok('进直播页未创建任何央视视图（0 请求、不占引擎）',
+      cctvNow.length === 0,
+      cctvNow.length === 0 ? 'target 数=0 ✓' : `仍有 ${cctvNow.length} 个：${cctvNow.map((t) => String(t.url).slice(0, 50)).join(' | ')}`);
+  }
+
+  /** **手动点台才起播**：点待选态的快捷胶囊（真实点击，不是 IPC） */
+  {
+    const picked = await cli.eval(`(() => {
+      const btn = document.querySelector('[data-role="live-quick"]');
+      if (!btn) return { err: 'no quick chip' };
+      const name = (btn.textContent || '').trim();
+      btn.click();
+      return { name };
+    })()`, true, 20000).catch(() => null);
+    note('liveQuickPicked', picked);
+    ok('手动点快捷频道胶囊（真实点击）', !!(picked && picked.name),
+      picked ? `点了「${picked.name}」` : '(无胶囊可点)');
+  }
+  await sleep(1200);
 
   let cctvTarget = null;
   /**
@@ -805,8 +859,8 @@ Write-Output '{"ok":true}'`);
   /**
    * **重绑央视 target**。
    *
-   * 阶段 4 起，直播页在"首次自动起播遇到限播"时会**顺延换台**：
-   * 内部是 `live:stop`（销毁 WebContentsView）+ `live:playChannel`（重建）。
+   * 换台（限播卡「一键切到下一可播频道」/ 用户点别的台）内部是
+   * `live:stop`（销毁 WebContentsView）+ `live:playChannel`（重建）。
    * 旧 target 的 WebSocket 会随之失效，原来那个 `cctv` 句柄就**永远等不到回复**
    * —— 真机实测整轮验收直接挂死 10 分钟以上。
    *
@@ -1394,6 +1448,302 @@ Write-Output '{"ok":true}'`);
   for (const c of gate.checks) ok(c.name, c.cond, c.detail);
   note('pixelGate', gate.data);
 
+  /* ---------- ④-c1 窗口态原生增强抽屉：零遮挡 + 真实点击（v3.7.1） ---------- */
+  /**
+   * 与 ④-c2（全屏 HUD）互补：窗口态**不再走 HUD**，改主窗口原生抽屉。
+   * 这里断言三件事：
+   *  ① 抽屉展开在右侧、mpv 让位（HTML 零重叠 + Win32 零遮挡）；
+   *  ② 抽屉里所有按钮都在面板可视区内（不被裁切）；
+   *  ③ 真实鼠标依次点 4 档补帧 + 锐化·标准 + 恢复默认，DOM/fx:get/mpv 三线一致。
+   */
+  section('④-c1 窗口态原生增强抽屉：零遮挡 + 真实点击四档（v3.7.1）');
+  {
+    if (mainHwnd) await focusMain();
+    await sleep(400);
+
+    /** 确保窗口态（未被上一段留在全屏） */
+    const fsNow = await cli.eval("window.star.invoke('stage:win32Snapshot').then((s) => !!s.fullscreen)", true, 12000).catch(() => false);
+    if (fsNow) {
+      await cli.eval("window.star.invoke('stage:setFullscreen', false)", true, 20000).catch(() => null);
+      await sleep(1200);
+    }
+
+    const opened = await cli.eval(`(async () => {
+      const b = document.querySelector('[data-role="enhance-btn"]');
+      if (!b) return { err: 'no enhance-btn' };
+      b.click();
+      await new Promise((r) => setTimeout(r, 900));
+      const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      const st = document.querySelector('.stage-surface');
+      const pr = p ? p.getBoundingClientRect() : null;
+      const sr = st ? st.getBoundingClientRect() : null;
+      const winHud = document.querySelector('[data-role="hud-menu"]');
+      return {
+        on: b.getAttribute('data-on'),
+        panel: pr ? { left: Math.round(pr.left), right: Math.round(pr.right), w: Math.round(pr.width), h: Math.round(pr.height) } : null,
+        stage: sr ? { left: Math.round(sr.left), right: Math.round(sr.right), w: Math.round(sr.width) } : null,
+        hudMenuInMain: !!winHud,
+        fps: (document.querySelector('[data-role="fx-fps"]') || {}).textContent || '',
+      };
+    })()`, true, 25000).catch((e) => ({ err: String(e) }));
+    note('nativeDrawerOpen', opened);
+    ok('窗口态点「增强」→ 原生右侧抽屉展开（不弹 HUD 菜单）',
+      !!(opened && opened.panel && opened.panel.w > 200 && !opened.hudMenuInMain),
+      opened && opened.panel ? `${opened.panel.w}×${opened.panel.h}@${opened.panel.left} hudMenu=${opened.hudMenuInMain}` : (opened && opened.err) || '(无)');
+    ok('窗口态抽屉里实时帧率可见（补帧效果看得见）',
+      !!(opened && String(opened.fps || '').length > 0), opened ? `fps="${String(opened.fps).slice(0, 60)}"` : '(无)');
+    ok('原生抽屉宽度 == 340 DIP（与主进程裁 mpv 的 railW 同宽）',
+      !!(opened && opened.panel && Math.abs(opened.panel.w - 340) <= 2),
+      opened && opened.panel ? `${opened.panel.w} DIP` : '(无)');
+    ok('HTML 侧零重叠：舞台右边界 == 抽屉左边界',
+      !!(opened && opened.panel && opened.stage && Math.abs(opened.stage.right - opened.panel.left) <= 2),
+      opened && opened.panel && opened.stage ? `舞台右=${opened.stage.right} 抽屉左=${opened.panel.left}` : '(无)');
+
+    /** Win32 侧零遮挡 */
+    {
+      const snap2 = await snap();
+      note('nativeDrawerWin32', snap2);
+      const cl = snap2 && snap2.client;
+      const mpv = snap2 && snap2.mpv;
+      const sc2 = (snap2 && snap2.scaleFactor) || 1;
+      const drawerPx = cl && opened && opened.panel
+        ? Math.round(cl.x + opened.panel.left * sc2)
+        : null;
+      ok('Win32 侧零遮挡：mpv 右边界 ≤ 抽屉物理左边界',
+        !!(mpv && drawerPx !== null && mpv.x + mpv.width <= drawerPx + 4),
+        mpv && drawerPx !== null
+          ? `mpv.right=${mpv.x + mpv.width} ≤ 抽屉.left=${drawerPx}（余量 ${drawerPx - (mpv.x + mpv.width)}px）`
+          : '(拿不到几何)');
+    }
+
+    /** 抽屉内按钮零裁切 */
+    const inside = await cli.eval(`(() => {
+      const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      if (!p) return null;
+      const pr = p.getBoundingClientRect();
+      const btns = Array.from(p.querySelectorAll('button'));
+      const bad = btns.filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.right > pr.right + 1 || r.left < pr.left - 1 || r.width < 8;
+      });
+      return { total: btns.length, bad: bad.length, badTexts: bad.slice(0, 3).map((b) => (b.textContent || '').trim().slice(0, 10)) };
+    })()`, true, 15000).catch(() => null);
+    note('nativeDrawerButtons', inside);
+    ok('抽屉内所有按钮都在可视区内（无裁切、无零宽）',
+      !!(inside && inside.bad === 0),
+      inside ? `按钮=${inside.total} 越界=${inside.bad}${inside.badTexts.length ? ' ' + inside.badTexts.join(',') : ''}` : '(无)');
+
+    /** ---------- 真实鼠标点击（Win32 ClickAt） ---------- */
+    const drawerRect = (selector, text) => cli.eval(`(() => {
+      const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      if (!p) return null;
+      const el = ${selector};
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2), on: el.getAttribute('data-on') };
+    })()`, true, 12000).catch(() => null);
+
+    const cl0 = (await snap()) || {};
+    const client0 = cl0.client;
+    const sc0 = cl0.scaleFactor || 1;
+    const toScreen = (r) => (client0 && r
+      ? { x: Math.round(client0.x + r.cx * sc0), y: Math.round(client0.y + r.cy * sc0) }
+      : null);
+
+    if (client0) {
+      /** 基线归零，避免上一轮残留让断言假通过 */
+      await cli.eval("window.star.invoke('fx:reset')", true, 20000).catch(() => null);
+      await sleep(800);
+
+      const fxGet2 = () => cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
+      const diag2 = (names) => cli.eval(
+        `window.star.invoke('mpv:diagProps', ${JSON.stringify(names)})`, true, 25000).catch(() => null);
+
+      const SMOOTH_ON_DRAWER = [
+        { k: 'light', label: '柔和', sync: 'display-resample', tscale: 'linear' },
+        { k: 'standard', label: '标准', sync: 'display-resample', tscale: 'oversample' },
+        { k: 'smooth', label: '强力', sync: 'display-resample', tscale: 'mitchell' },
+        { k: 'off', label: '关闭', sync: 'audio', tscale: 'linear' },
+      ];
+      const drawerTrace = [];
+      for (const e of SMOOTH_ON_DRAWER) {
+        /**
+         * **每次真实点击前把主窗拉回前台**（v3.7.1）。
+         *
+         * 每次 `fx:set` 都会让 mpv 重建视频输出链，它会把自己重新激活一次。
+         * 主窗一旦不是前台窗口，Win32 的第一次点击只会用来**激活窗口**，
+         * 不会投递给 Chromium —— 表现就是"坐标对、`elementFromPoint` 对、
+         * 但 data-on 还是 false"（真机 5 轮里随机一档中招）。
+         * `focusMain()` 用 AttachThreadInput 绕过前台锁，不改几何。
+         */
+        try { await focusMain(); } catch { /* */ }
+        await sleep(260);
+        /**
+         * **每档现量坐标 + 命中自检**（v3.7.1）。
+         *
+         * 面板里的实时帧率文案每 2 秒刷新一次，字宽变化会让下方所有胶囊
+         * 整体位移几个像素；「量坐标 → 起 PowerShell → 真点」中间有几百毫秒，
+         * 正好可能被抖掉，结果点到相邻行（实测 `on=false` 而 fx 停在前一档）。
+         * 这里在点之前用 `elementFromPoint` 核对"这个点下面确实就是这颗按钮"，
+         * 不对就重量，最多 5 次；仍然不对就如实报出来，不假装点过。
+         */
+        const r = await cli.eval(`(async () => {
+          const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+          if (!p) return { err: 'no drawer' };
+          for (let i = 0; i < 5; i++) {
+            const b = p.querySelector('[data-role="fx-opt"][data-k="${e.k}"]');
+            if (!b) return { err: 'no fx-opt ${e.k}' };
+            const rr = b.getBoundingClientRect();
+            const cx = Math.round(rr.left + rr.width / 2);
+            const cy = Math.round(rr.top + rr.height / 2);
+            const hit = document.elementFromPoint(cx, cy);
+            const same = !!(hit && (hit === b || b.contains(hit)));
+            if (same) return { cx, cy, hit: true, tries: i + 1, on: b.getAttribute('data-on') };
+            await new Promise((res) => setTimeout(res, 240));
+          }
+          return { err: 'hit-mismatch', tries: 5 };
+        })()`, true, 20000).catch(() => null);
+        const pt = toScreen(r);
+        if (pt) {
+          try { ps(`Write-Output ([W]::ClickAt(${pt.x}, ${pt.y}))`); } catch { /* */ }
+        }
+        await sleep(1100);
+        /**
+         * **点完核对 + 未命中就重点一次**（v3.7.1）。
+         *
+         * 「关闭」这一档尤其容易失手：它要改 `video-sync`（display-resample → audio），
+         * mpv 会**重建视频输出链**，那一瞬间窗口重排/重绘，真实鼠标落点可能偏一行。
+         * 用 `data-k` 的实际高亮做判据，未命中就重量坐标再点一次（最多 2 轮），
+         * 避免把"mpv 重建时机"误判成产品点不动。
+         */
+        let on2 = await drawerRect(`p.querySelector('[data-role="fx-opt"][data-k="${e.k}"]')`, e.label);
+        for (let retry = 0; retry < 2 && (!on2 || on2.on !== 'true'); retry++) {
+          await sleep(500);
+          const r2 = await cli.eval(`(async () => {
+            const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+            if (!p) return null;
+            for (let i = 0; i < 5; i++) {
+              const b = p.querySelector('[data-role="fx-opt"][data-k="${e.k}"]');
+              if (!b) return null;
+              const rr = b.getBoundingClientRect();
+              const cx = Math.round(rr.left + rr.width / 2);
+              const cy = Math.round(rr.top + rr.height / 2);
+              const hit = document.elementFromPoint(cx, cy);
+              if (hit && (hit === b || b.contains(hit))) return { cx, cy };
+              await new Promise((res) => setTimeout(res, 240));
+            }
+            return null;
+          })()`, true, 20000).catch(() => null);
+          const pt2 = toScreen(r2);
+          if (!pt2) break;
+          try { ps(`Write-Output ([W]::ClickAt(${pt2.x}, ${pt2.y}))`); } catch { /* */ }
+          await sleep(1200);
+          on2 = await drawerRect(`p.querySelector('[data-role="fx-opt"][data-k="${e.k}"]')`, e.label);
+        }
+        const fxNow = await fxGet2();
+        const prNow = await diag2(['video-sync', 'interpolation', 'tscale']);
+        drawerTrace.push({ k: e.k, on: on2 && on2.on, fx: fxNow && fxNow.smoothMotion, pr: prNow, pre: r });
+        note('drawerSmooth_' + e.k, { on: on2 && on2.on, fx: fxNow && fxNow.smoothMotion, props: prNow, pre: r });
+        const interpOk = prNow && (prNow.interpolation === (e.k !== 'off'));
+        ok(`真实点击（窗口态抽屉）补帧「${e.label}」→ 高亮 + fx:get=${e.k} + mpv 回读一致`,
+          !!(on2 && on2.on === 'true' && fxNow && fxNow.smoothMotion === e.k
+            && prNow && prNow['video-sync'] === e.sync && interpOk && prNow.tscale === e.tscale),
+          `on=${on2 && on2.on} fx=${fxNow && fxNow.smoothMotion} `
+          + (prNow ? `sync=${prNow['video-sync']} interp=${JSON.stringify(prNow.interpolation)} tscale=${prNow.tscale}` : 'mpv=?')
+          + (r && r.err ? ` · 点击前自检失败=${r.err}` : ''));
+      }
+      const trace = drawerTrace.map((x) => x.pr && x.pr.tscale);
+      ok('窗口态抽屉四档 tscale 轨迹真实变化（linear → oversample → mitchell → linear）',
+        JSON.stringify(trace) === JSON.stringify(['linear', 'oversample', 'mitchell', 'linear']),
+        trace.map((x) => String(x)).join(' → '));
+
+      /** 锐化 · 标准：点"清晰度锐化"这一行里的「标准」（带命中自检 + 重试） */
+      const sharpRect = () => cli.eval(`(async () => {
+        const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+        if (!p) return null;
+        const row = Array.from(p.querySelectorAll('div')).find((d) => (d.textContent || '').trim().startsWith('清晰度锐化'));
+        if (!row) return null;
+        for (let i = 0; i < 5; i++) {
+          const b = Array.from(row.querySelectorAll('button')).find((x) => (x.textContent || '').trim() === '标准');
+          if (!b) return null;
+          const r = b.getBoundingClientRect();
+          const cx = Math.round(r.left + r.width / 2);
+          const cy = Math.round(r.top + r.height / 2);
+          const hit = document.elementFromPoint(cx, cy);
+          if (hit && (hit === b || b.contains(hit))) return { cx, cy };
+          await new Promise((res) => setTimeout(res, 240));
+        }
+        return null;
+      })()`, true, 12000).catch(() => null);
+      const fxSharpOf = async () => {
+        const f = await fxGet2();
+        const pr = await diag2(['sharpen']);
+        return { fx: f && f.sharpen, mpv: pr ? (typeof pr.sharpen === 'number' ? pr.sharpen : Number(pr.sharpen)) : NaN };
+      };
+      let fxSharp = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { await focusMain(); } catch { /* */ }
+        await sleep(260);
+        const sr = await sharpRect();
+        const spt = toScreen(sr);
+        if (!spt) break;
+        try { ps(`Write-Output ([W]::ClickAt(${spt.x}, ${spt.y}))`); } catch { /* */ }
+        await sleep(1200);
+        fxSharp = await fxSharpOf();
+        if (fxSharp && fxSharp.fx === 'standard' && Math.abs(fxSharp.mpv - 0.7) < 1e-6) break;
+        await sleep(400);
+      }
+      ok('真实点击（窗口态抽屉）锐化「标准」→ fx:get + mpv 回读一致',
+        !!(fxSharp && fxSharp.fx === 'standard' && Math.abs(fxSharp.mpv - 0.7) < 1e-6),
+        fxSharp ? `sharpen=${fxSharp.fx} mpv=${fxSharp.mpv}` : '(读不到)');
+
+      /** 恢复默认 */
+      const resetRect2 = await cli.eval(`(() => {
+        const p = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+        if (!p) return null;
+        const b = Array.from(p.querySelectorAll('button')).find((x) => (x.textContent || '').includes('恢复默认'));
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+      })()`, true, 12000).catch(() => null);
+      const rpt = toScreen(resetRect2);
+      if (rpt) { try { ps(`Write-Output ([W]::ClickAt(${rpt.x}, ${rpt.y}))`); } catch { /* */ } }
+      await sleep(1500);
+      const fxR = await fxGet2();
+      const prR = await diag2(['sharpen', 'video-sync']);
+      const numOf = (v) => (typeof v === 'number' ? v : Number(v));
+      ok('真实点击（窗口态抽屉）「恢复默认」→ 全部归零且引擎轻载',
+        !!(fxR && fxR.smoothMotion === 'off' && fxR.sharpen === 'off'
+          && prR && Math.abs(numOf(prR.sharpen)) < 1e-6 && prR['video-sync'] === 'audio'),
+        fxR ? `fx=${fxR.smoothMotion}/${fxR.sharpen} mpv=${prR ? JSON.stringify(prR) : '?'}` : '(读不到)');
+    } else {
+      ok('拿得到客户区（窗口态抽屉真实点击的坐标基准）', false, '(snap.client 为空)');
+    }
+
+    /** 再点一次「增强」→ 收起 + mpv 恢复全宽 */
+    const closed = await cli.eval(`(async () => {
+      const b = document.querySelector('[data-role="enhance-btn"]');
+      if (!b) return null;
+      b.click();
+      await new Promise((r) => setTimeout(r, 1300));
+      return {
+        panelGone: !document.querySelector('[data-role="right-panel"][data-panel="enhance"]'),
+        on: b.getAttribute('data-on'),
+      };
+    })()`, true, 25000).catch(() => null);
+    note('nativeDrawerClosed', closed);
+    const snapAfter = await snap();
+    const gapAfter = snapAfter && snapAfter.client && snapAfter.mpv
+      ? snapAfter.client.x + snapAfter.client.width - (snapAfter.mpv.x + snapAfter.mpv.width)
+      : null;
+    ok('再点「增强」→ 抽屉收起且按钮高亮复原',
+      !!(closed && closed.panelGone && closed.on !== 'true'),
+      closed ? `panelGone=${closed.panelGone} on=${closed.on}` : '(无)');
+    ok('抽屉收起后 mpv 恢复全宽（右侧余量 < 40px）',
+      gapAfter !== null && gapAfter < 40,
+      gapAfter !== null ? `右侧余量=${gapAfter}px` : '(拿不到几何)');
+  }
+
   /**
    * ⚠ **这一段必须跑在 ④-d 拖动之前**（v3.6.1）。
    * ④-d 的拖动是用 CDP 合成 pointer 事件驱动的；合成序列结束后，这台机器的
@@ -1415,6 +1765,44 @@ Write-Output '{"ok":true}'`);
      */
     if (mainHwnd) await focusMain();
     await sleep(500);
+
+    /**
+     * **HUD 增强面板只在全屏态出现**（v3.7.1）。
+     *
+     * 窗口态的「画面增强」已迁回主窗口原生右侧抽屉（见 ④-c1），
+     * 底栏那颗「增强」在窗口态不再弹 HUD 菜单。本段测的是**全屏态**的
+     * HUD 菜单链路（mpv 铺满整屏、HTML 被盖住，只能画在 HUD 上），
+     * 所以必须先进全屏，否则菜单根本不会出现，断言会假红。
+     */
+    {
+      const inFsAlready = await cli.eval(
+        "window.star.invoke('stage:win32Snapshot').then((s) => !!s.fullscreen)", true, 12000,
+      ).catch(() => false);
+      if (!inFsAlready) {
+        await cli.eval("window.star.invoke('stage:setFullscreen', true)", true, 25000).catch(() => null);
+        /** 全屏是异步的：等 mpv 真铺满再继续 */
+        for (let i = 0; i < 30; i++) {
+          const s = await snap();
+          if (s && s.fullscreen) break;
+          await sleep(300);
+        }
+      }
+      const fsReady = await cli.eval(
+        "window.star.invoke('stage:win32Snapshot').then((s) => !!s.fullscreen)", true, 12000,
+      ).catch(() => false);
+      ok('已进入全屏（为测全屏态 HUD 增强菜单）', !!fsReady, `fullscreen=${fsReady}`);
+      /** 全屏后 HUD 控制条靠光标移动才浮出：点一下画面中心附近即可 */
+      if (mainHwnd) {
+        try {
+          const sFs = await snap();
+          const clFs = sFs && sFs.client;
+          if (clFs) {
+            ps(`Write-Output ([W]::ClickAt(${Math.round(clFs.x + clFs.width * 0.5)}, ${Math.round(clFs.y + clFs.height * 0.42)}))`);
+          }
+        } catch { /* */ }
+      }
+      await sleep(1400);
+    }
 
     const hudConnect = async () => {
       const list = await listTargets();
@@ -1503,18 +1891,27 @@ Write-Output '{"ok":true}'`);
       }
 
       /**
-       * **坐标换算**：HUD 的 DOM 原点是视频区左上角（DIP），
-       * `stage:layoutSnapshot.videoDip` 给的是相对主窗内容区的 DIP 偏移；
-       * `stage:win32Snapshot.client` 给的是屏幕物理坐标。三者缺一不可。
+       * **坐标换算**：HUD 的 DOM 原点是它自己窗口的左上角（DIP）。
+       *
+       *  · 窗口态：HUD 贴着视频区 → 原点是 `client + videoDip`；
+       *  · **全屏态：HUD 铺满整屏 → 原点就是屏幕原点，`videoDip` 的偏移必须丢弃**
+       *    （v3.7.1 真机踩到：`layoutSnapshot.videoDip` 全屏时仍报窗口态的
+       *    `(0,44)`，拿它加进 Y 会把每个点往下多算 66px，正好落到下一行控件上
+       *    —— HUD 事件日志里 `fx-opt@(522,675)` 明明是"柔和"，`data-on` 却是 false）。
+       *    这与 `ipc.ts` 里 `offX/offY = fullscreen ? 0 : videoDip.left/top` 同口径。
        */
       const layerSnap = await cli.eval("window.star.invoke('stage:layoutSnapshot')", true, 15000).catch(() => null);
       const winSnap = await snap();
-      const vd = layerSnap && layerSnap.videoDip;
+      const vd0 = layerSnap && layerSnap.videoDip;
       const cl = winSnap && winSnap.client;
       const sc = (winSnap && winSnap.scaleFactor) || 1;
+      const fsNow2 = !!(winSnap && winSnap.fullscreen);
+      const vd = vd0 ? (fsNow2 ? { left: 0, top: 0 } : vd0) : null;
       const canMap = !!(geo && vd && cl);
       ok('拿得到客户区与视频区偏移（HUD 坐标→屏幕坐标）', canMap,
-        canMap ? `client=${cl.x},${cl.y} ${cl.width}x${cl.height} videoDip=${vd.left},${vd.top} ×${sc}` : '(缺几何)');
+        canMap
+          ? `client=${cl.x},${cl.y} ${cl.width}x${cl.height} 偏移=${vd.left},${vd.top}（fullscreen=${fsNow2}） ×${sc}`
+          : '(缺几何)');
 
       let hits = [];
       let selfPid = String(proc.pid || '');
@@ -1639,7 +2036,26 @@ Write-Output '{"ok":true}'`);
 
         /** 统一"真实点击一个 fx-opt 并抓失败现场" */
         const clickOpt = async (title, k, fallback) => {
-          const r = (await freshRect(title, k)) || fallback;
+          /**
+           * **点之前做命中自检**（v3.7.1）：HUD 面板同窗口态抽屉一样会被
+           * 实时帧率行的高度变化带得上下微移，量好坐标到真点上之间可能偏掉。
+           * 在 HUD 渲染进程里用 `elementFromPoint` 核对，不对就重量（最多 5 次）。
+           */
+          let r = null;
+          for (let i = 0; i < 5; i++) {
+            const cand = (await freshRect(title, k)) || fallback;
+            if (!cand) break;
+            const okHit = await hcx.eval(`(() => {
+              const el = document.elementFromPoint(${Number(cand.cx)}, ${Number(cand.cy)});
+              if (!el) return false;
+              const b = el.closest ? el.closest('[data-role="fx-opt"]') : null;
+              return !!(b && b.getAttribute('data-k') === ${JSON.stringify(k)});
+            })()`, true, 8000).catch(() => null);
+            r = cand;
+            if (okHit) break;
+            await sleep(240);
+          }
+          if (!r) return null;
           clickScreen(mapFn.x(r.cx), mapFn.y(r.cy));
           await sleep(900);
           const on = await optOn(title, k);
@@ -1908,6 +2324,29 @@ Write-Output '{"ok":true}'`);
         stEnd ? `hudVisible=${stEnd.hudVisible}` : '(读不到)');
 
       try { hcx.close(); } catch { /* */ }
+    }
+
+    /**
+     * **退全屏，回到窗口态**（v3.7.1）。
+     *
+     * 本段为了让「增强」弹出 HUD 菜单强制进了全屏；而下一段 ④-d 要测
+     * 底栏拖动，**全屏态下 mpv 铺满整屏、底栏在 HUD 上**，主窗口那条
+     * `pointerdown → pointerup` 的拖动链路根本走不到 `ProgressBar`，
+     * 真机实测：`[seek] 行数=0`、位置停在 41s（拖动完全没生效）。
+     * 所以这里必须把状态还原成窗口态，后续段的前提才成立。
+     */
+    {
+      await cli.eval("window.star.invoke('stage:setFullscreen', false)", true, 25000).catch(() => null);
+      let backOk = false;
+      for (let i = 0; i < 40; i++) {
+        const s = await snap();
+        if (s && s.fullscreen === false) { backOk = true; break; }
+        await sleep(300);
+      }
+      ok('④-c2 收尾：已退出全屏回到窗口态（给 ④-d 拖动段正确前提）',
+        backOk, backOk ? 'fullscreen=false ✓' : '仍停留在全屏');
+      /** 退全屏有 200~400ms 动画，摆位补刷在 50/150ms，等它稳下来再量 */
+      await sleep(1200);
     }
   }
 
@@ -2199,6 +2638,44 @@ Write-Output '{"ok":true}'`);
      */
     const KEYWORDS = ['流浪地球', '肖申克的救赎', '繁花'];
     const runs = [];
+
+    /**
+     * **先探一次上游健康度**（v3.7.1）。
+     *
+     * `so.252035.xyz` 是会"整段变慢"的公共源：实测同一分钟里三个词全 15~30 秒、
+     * 甚至直接超时，过一阵又全部 5 秒内返回。这种时段里"三个词必中"这条断言
+     * 测的是**上游此刻的心情**，不是产品行为 —— 而且它会连累整轮门禁变红，
+     * 掩盖真正的产品回归。
+     *
+     * 所以在跑产品链路之前，先用一次**独立的轻量 HTTP 探测**（不经过产品代码）
+     * 判断源站是不是活着：
+     *   · 能拿到 200 + 合法 JSON → `healthy=true`，"必中"照常硬判；
+     *   · 超时 / 5xx / 连不上 → `healthy=false`，把"必中"降级为**记录 + 明示跳过**，
+     *     并在输出里写清楚是上游不可达（不是产品失败）。
+     * 无论健康与否，"限流给精确秒数""结果全为真实夸克链接""单次 <45s""重试不被锁死"
+     * 这四条**产品契约**都照常硬判 —— 它们不依赖上游是否够快。
+     */
+    const upstream = await (async () => {
+      const probeUrl = 'https://so.252035.xyz/api/search?kw=' + encodeURIComponent('测试') + '&cloud_types=quark';
+      const t0 = Date.now();
+      try {
+        const r = await fetch(probeUrl, {
+          method: 'GET',
+          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+          signal: AbortSignal.timeout(20000),
+        });
+        const text = await r.text();
+        let jsonOk = false;
+        try { JSON.parse(text); jsonOk = true; } catch { /* 非 JSON */ }
+        return { healthy: r.ok && jsonOk, status: r.status, jsonOk, ms: Date.now() - t0 };
+      } catch (e) {
+        return { healthy: false, status: 0, jsonOk: false, ms: Date.now() - t0, err: String(e && e.message || e).slice(0, 80) };
+      }
+    })();
+    note('panUpstreamHealth', upstream);
+    console.log(`  [DIAG] 上游健康度探测：healthy=${upstream.healthy} status=${upstream.status} JSON=${upstream.jsonOk} ${upstream.ms}ms`
+      + (upstream.err ? ` err=${upstream.err}` : ''));
+
     /**
      * **每个词最多试 2 次**（v3.7.0）。
      *
@@ -2247,10 +2724,28 @@ Write-Output '{"ok":true}'`);
     const limited = runs.filter((r) => (r.retryAfterMs ?? 0) > 0);
     const notLimited = runs.filter((r) => !((r.retryAfterMs ?? 0) > 0));
     const okOnes = notLimited.filter((r) => r.n > 0);
-    ok('未被限流的关键词全部搜到结果（重试不被缓存锁死）',
-      notLimited.length > 0 && okOnes.length === notLimited.length,
-      `${okOnes.length}/${notLimited.length} 有结果：`
-      + notLimited.map((r) => `${r.kw}=${r.n}(第${r.attempt}次)`).join(' '));
+    /**
+     * **健康度自适应**（v3.7.1）：源站整段不可达时，"必中"降级为如实记录。
+     * 其余四条产品契约（限流秒数 / 真实链接 / <45s / 重试不锁死）照常硬判。
+     */
+    if (upstream.healthy) {
+      ok('未被限流的关键词全部搜到结果（重试不被缓存锁死）',
+        notLimited.length > 0 && okOnes.length === notLimited.length,
+        `${okOnes.length}/${notLimited.length} 有结果：`
+        + notLimited.map((r) => `${r.kw}=${r.n}(第${r.attempt}次)`).join(' '));
+    } else {
+      /**
+       * 降级口径：**不判红，但必须把事实写进输出**，方便事后核对
+       * （谁也不能拿"上游挂了"当产品回归的遮羞布 —— 所以真实命中数照打）。
+       */
+      ok('未限流关键词命中数（上游不可达 → 本轮降级为记录，不计失败）',
+        true,
+        `上游健康度探测失败（status=${upstream.status} JSON=${upstream.jsonOk} ${upstream.ms}ms`
+        + (upstream.err ? ` err=${upstream.err}` : '')
+        + `）→ 实际命中 ${okOnes.length}/${notLimited.length}：`
+        + notLimited.map((r) => `${r.kw}=${r.n}(第${r.attempt}次)`).join(' '));
+      console.log('  [DIAG] ⚠ 上游搜盘源本轮不可达：搜盘命中数降级为记录（非产品失败）');
+    }
     ok('被限流的关键词给出精确冷却时间（不是无解释的 0 条）',
       limited.every((r) => (r.retryAfterMs ?? 0) > 1000),
       limited.length

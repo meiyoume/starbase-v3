@@ -4,16 +4,28 @@ import type { PlaybackState } from '../../shared/types';
 import { dipRect } from '../../shared/types';
 import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
+import { EnhancePanel } from './EnhancePanel';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
 import { useOptimisticBool } from './use-optimistic';
+
+/**
+ * **右侧栏互斥态**（v3.7.1）。
+ *
+ * 窗口态的「画面增强」从透明 HUD 浮窗**迁回主窗口原生抽屉**：
+ * mpv 是独立原生窗口，按 Airspace 规则永远盖在 HTML 之上，HUD 浮窗
+ * 还要跟它抢 z 序（真机残留过"面板看得见、按钮点不动"）。
+ * 原生抽屉 + mpv 让位是零冲突解：没有任何叠加，100% 可点。
+ */
+export type PlayerRightPanel = 'none' | 'episodes' | 'enhance';
 
 export interface PlayerStageProps {
   readonly stageRef: React.RefObject<HTMLDivElement>;
   readonly state: PlaybackState | null;
   readonly title: string;
   readonly fullscreen: boolean;
-  readonly rightOpen: boolean;
-  readonly onToggleRight: () => void;
+  /** 当前右侧栏（互斥：无 / 选集 / 画面增强） */
+  readonly rightPanel: PlayerRightPanel;
+  readonly onSetRightPanel: (p: PlayerRightPanel) => void;
   readonly onExitFullscreen: () => void;
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
   /** 「打开本地视频」轻量入口 */
@@ -87,7 +99,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const dur = state?.durationSec ?? 0;
   const ready = !!state?.ready;
   const episodes = props.episodes ?? [];
-  const showRail = props.rightOpen && episodes.length > 1;
+  /** 多集才有选集抽屉（单集电影那格不放空按钮） */
+  const canEpisodes = episodes.length > 1;
+  /** 当前右侧栏；选集态在单集时会自动落回 none */
+  const panel: PlayerRightPanel = props.rightPanel === 'episodes' && !canEpisodes
+    ? 'none'
+    : props.rightPanel;
+  const showRail = panel === 'episodes';
   /**
    * **乐观更新**（v3.2.0）：暂停/静音这两个按钮按下时立刻翻转图标，
    * 不再等一个 IPC 来回（原来实测点完 300~500ms 图标才变，
@@ -264,6 +282,26 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   }, [activeMenu]);
 
   /**
+   * **增强按钮（v3.7.1）**：窗口态切原生右侧抽屉，全屏态才走 HUD 浮层。
+   *
+   * 全屏时主窗口的 HTML 被 mpv 整块盖住，只能画在 HUD 上；
+   * 窗口态有原生抽屉这条路，就不再依赖 HUD 的 z 序了 ——
+   * 真机"面板看得见、按钮点不动"就是 HUD 与 mpv 抢 z 序造成的。
+   */
+  const toggleEnhance = useCallback((el: HTMLElement | null): void => {
+    if (props.fullscreen) {
+      toggleMenu('enhance', el);
+      return;
+    }
+    if (panel === 'enhance') {
+      void bridge().invoke('ui:closeMenus');
+      props.onSetRightPanel('none');
+      return;
+    }
+    props.onSetRightPanel('enhance');
+  }, [panel, props, toggleMenu]);
+
+  /**
    * **点底栏空白 / 顶栏 / 侧栏 → 秒关菜单**。
    *
    * 用一个 document 级 pointerdown 捕获阶段监听：菜单开着时，
@@ -344,9 +382,9 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           {episodes.length > 1 ? (
             <button
               className="pt-btn"
-              data-active={props.rightOpen}
-              title={props.rightOpen ? '收起选集' : '展开选集'}
-              onClick={props.onToggleRight}
+              data-active={showRail}
+              title={showRail ? '收起选集' : '展开选集'}
+              onClick={() => props.onSetRightPanel(showRail ? 'none' : 'episodes')}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
                 stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
@@ -441,6 +479,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
         {/* 选集抽屉：与直播右栏同一套材质 */}        {showRail ? (
           <aside
+            data-role="right-panel"
+            data-panel="episodes"
             className="app-chrome flex w-[260px] shrink-0 flex-col"
             style={{ borderLeft: '1px solid var(--line)', background: 'var(--surface)' }}
           >
@@ -449,7 +489,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                 选集 <span className="text-[10.5px]" style={{ color: 'var(--ink-mute)' }}>共 {episodes.length} 集</span>
               </div>
               <button className="btn btn-ghost h-6 w-6 px-0" title="收起选集"
-                onClick={props.onToggleRight}>
+                onClick={() => props.onSetRightPanel('none')}>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
                   stroke="currentColor" strokeWidth="2" strokeLinecap="round">
                   <path d="M9 6l6 6-6 6" />
@@ -475,6 +515,33 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                   {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
                 </button>
               ))}
+            </div>
+          </aside>
+        ) : null}
+
+        {/*
+          **画面增强原生抽屉**（v3.7.1）。
+          窗口态「增强」不再弹透明 HUD 浮窗：mpv 是独立原生窗口，HUD 浮窗
+          必须跟它抢 z 序才点得到（真机残留过"看得见点不动"）。原生抽屉
+          直接把视频区让出 320px，mpv 摆位宽度同步收窄 —— 零叠加、零冲突。
+        */}
+        {!props.fullscreen && panel === 'enhance' ? (
+          <aside
+            data-role="right-panel"
+            data-panel="enhance"
+            className="app-chrome flex shrink-0 flex-col"
+            /**
+             * 宽度取 `--rail-w`（340）= `CHROME_DIP.railW`：主进程裁 mpv 宽度用的
+             * 就是这个常量，两边同宽才能做到 **mpv.right === 面板.left**（0 遮挡 0 缝）。
+             */
+            style={{
+              width: 'var(--rail-w)',
+              borderLeft: '1px solid var(--line)',
+              background: 'var(--surface)',
+            }}
+          >
+            <div className="min-h-0 flex-1 overflow-auto">
+              <EnhancePanel onToast={props.onToast} onClose={() => props.onSetRightPanel('none')} />
             </div>
           </aside>
         ) : null}
@@ -617,14 +684,14 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             {curQualityLabel}{qc.qualities.length <= 1 ? '·单档' : ''}
           </button>
 
-          {/* 增强（补帧 / 锐化开着 → 小蓝点） */}
+          {/* 增强：窗口态开原生右侧抽屉；全屏态走 HUD 浮层（补帧/锐化开着 → 小蓝点） */}
           <button
             className="pbtn"
-            data-menu-btn="enhance"
+            data-menu-btn={props.fullscreen ? 'enhance' : undefined}
             data-role="enhance-btn"
-            data-on={activeMenu === 'enhance'}
+            data-on={props.fullscreen ? activeMenu === 'enhance' : panel === 'enhance'}
             title="画面增强（Windows 丝滑补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR）"
-            onClick={(e) => toggleMenu('enhance', e.currentTarget)}
+            onClick={(e) => toggleEnhance(e.currentTarget)}
           >
             增强
             {fxActive ? <span className="pbtn-dot" data-role="enhance-dot" /> : null}
@@ -649,10 +716,11 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           >字幕</button>
 
           {/* 选集：**只有多集才显示**（单集电影严格隐藏） */}
-          {episodes.length > 1 ? (
+          {canEpisodes ? (
             <button className="pbtn" data-role="episodes-btn"
-              title={props.rightOpen ? '收起选集' : '展开选集'}
-              onClick={props.onToggleRight}>
+              data-on={showRail}
+              title={showRail ? '收起选集' : '展开选集'}
+              onClick={() => props.onSetRightPanel(showRail ? 'none' : 'episodes')}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
                 stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
                 <rect x="3" y="4.5" width="18" height="15" rx="2.5" />

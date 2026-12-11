@@ -37,12 +37,15 @@ describe('单集播放：右侧栏占位状态必须同步给主进程', () => {
      * 真机事故：单集电影右侧空出 420px 黑边。
      * `StageCoordinator.railOpen` 默认 true，而只有 LivePage 上报，
      * PlayerStage 从不上报 → clampForMpv 一直扣掉 280 DIP。
+     *
+     * v3.7.1：右侧栏从"开关"改成互斥态 `rightPanel`（none/episodes/enhance），
+     * `enhance` 抽屉同样占位 —— 它就是要在右侧切开 340px 让 mpv 收窄。
      */
     const at = app.indexOf('const railOccupies');
     expect(at).toBeGreaterThan(-1);
-    const line = app.slice(at, at + 200);
+    const line = app.slice(at, at + 260);
     expect(line).toContain('episodes.length > 1');
-    expect(line).toContain('rightRailOpen');
+    expect(line).toContain("rightPanel === 'enhance'");
   });
 
   it('起播 effect 里先 setRailOpen 再量矩形（顺序不能反）', () => {

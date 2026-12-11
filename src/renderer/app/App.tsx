@@ -5,7 +5,7 @@ import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { Sidebar, type NavKey } from './Sidebar';
 import { CmdBar } from './CmdBar';
-import { PlayerStage } from './PlayerStage';
+import { PlayerStage, type PlayerRightPanel } from './PlayerStage';
 import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
 import { QuarkPage } from './QuarkPage';
@@ -101,7 +101,14 @@ export function App(): JSX.Element {
   const [title, setTitle] = useState('');
   const [toasts, setToastState] = useState<ToastState>(EMPTY_TOAST_STATE);
   const [fullscreen, setFullscreen] = useState(false);
-  const [rightRailOpen, setRightRailOpen] = useState(true);
+  /**
+   * **右侧栏互斥态**（v3.7.1）：`none` / `episodes`（选集）/ `enhance`（画面增强）。
+   *
+   * 增强面板从 HUD 浮窗迁到主窗口原生抽屉后，两者不能再各占一份状态 ——
+   * 一个 `rightPanel` 同时决定"渲染哪个抽屉"和"mpv 要让出多少宽度"，
+   * 面板与画面之间不可能重叠。
+   */
+  const [rightPanel, setRightPanel] = useState<PlayerRightPanel>('episodes');
   const [mpvState, setMpvState] = useState<PlaybackState | null>(null);
   /** 当前播放的夸克剧集列表（本地视频时为空） */
   const [episodes, setEpisodes] = useState<readonly ShareEpisode[]>([]);
@@ -329,7 +336,7 @@ export function App(): JSX.Element {
 
   const showingStage = nav === 'live' || (nav === 'quark' && playing);
   /**
-   * **右侧栏是否真的占位**（v3.2.0 根治 280px 黑边）。
+   * **右侧栏是否真的占位**（v3.2.0 根治 280px 黑边；v3.7.1 纳入增强抽屉）。
    *
    * 真机事故：单集电影播放时右侧空出 `280 × 1.5 = 420px` 黑边。
    * 根因：`StageCoordinator.railOpen` 默认 `true`，而**只有 `LivePage` 上报**
@@ -337,10 +344,16 @@ export function App(): JSX.Element {
    * → `showRail === false`，右侧栏根本不渲染）时，主进程仍按"换了 280px
    * 频道栏"去裁 mpv 宽度。实测 `舞台全宽 1932，mpv 宽 1512，缺口 420px`。
    *
-   * 口径必须与 `PlayerStage` 的 `showRail = rightOpen && episodes.length > 1`
-   * **完全一致**，否则还会出现"栏没显示但宽度被扣"或反向"栏显示了但被 mpv 盖住"。
+   * 口径必须与 `PlayerStage` 的 `panel === 'episodes'` **完全一致**，
+   * v3.7.1 起 `enhance` 抽屉同样占位（它就是要在右侧切开 320px，
+   * mpv 收窄到左边 —— 面板与画面零重叠）。主进程按 `rail-w` 裁宽度，
+   * 而增强抽屉 320 < 340，天然落在"让出量"之内，不会反向压到面板。
    */
-  const railOccupies = nav === 'live' ? false : episodes.length > 1 && rightRailOpen;
+  const railOccupies = nav === 'live'
+    ? false
+    : rightPanel === 'episodes'
+      ? episodes.length > 1
+      : rightPanel === 'enhance';
 
   useEffect(() => {
     if (!showingStage) return;
@@ -377,7 +390,7 @@ export function App(): JSX.Element {
       window.removeEventListener('resize', onResize);
       ro.disconnect();
     };
-  }, [reportVideoRect, nav, playing, fullscreen, rightRailOpen, showingStage, railOccupies]);
+  }, [reportVideoRect, nav, playing, fullscreen, rightPanel, showingStage, railOccupies]);
 
   /* ---------------- 热键（主窗口焦点下） ---------------- */
   useEffect(() => {
@@ -1264,8 +1277,8 @@ export function App(): JSX.Element {
                   state={mpvState}
                   title={title}
                   fullscreen={fullscreen}
-                  rightOpen={rightRailOpen}
-                  onToggleRight={() => setRightRailOpen((v) => !v)}
+                  rightPanel={rightPanel}
+                  onSetRightPanel={setRightPanel}
                   onExitFullscreen={() => void exitFullscreen()}
                   onToast={pushToast}
                   onOpenLocal={() => void openLocalVideo()}

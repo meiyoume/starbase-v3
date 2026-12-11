@@ -92,17 +92,19 @@ describe('② 控件分组与冗余清理', () => {
     expect(c).toMatch(/\.pbar-vol\s*\{[^}]*width:\s*84px/);
   });
 
-  it('单集电影严格隐藏选集按钮（只有 episodes.length > 1 才渲染）', () => {
+  it('单集电影严格隐藏选集按钮（只有多集才渲染）', () => {
     const s = codeOnly(ps());
-    /** 底栏的选集按钮 */
+    /** 底栏的选集按钮：v3.7.1 起门禁是 `canEpisodes`（= episodes.length > 1） */
     const at = s.indexOf('data-role="episodes-btn"');
     expect(at).toBeGreaterThan(-1);
-    const before = s.slice(Math.max(0, at - 200), at);
-    expect(before).toContain('episodes.length > 1 ?');
+    const before = s.slice(Math.max(0, at - 220), at);
+    expect(before).toContain('canEpisodes ?');
     /** 顶栏的选集按钮同样带门禁 */
     const topAt = s.indexOf('data-role="stage-topbar"');
     const topBlock = s.slice(topAt, topAt + 4200);
     expect(topBlock).toContain('episodes.length > 1 ?');
+    /** 门禁来源：单集时 `canEpisodes === false` */
+    expect(s).toMatch(/const canEpisodes = episodes\.length > 1/);
   });
 
   it('底栏与画质菜单都没有「切流畅档 / 推荐」项（v3.6.1 全删）', () => {
@@ -116,12 +118,18 @@ describe('② 控件分组与冗余清理', () => {
 
   it('胶囊菜单键都带 data-menu-btn 与 data-on 高亮态', () => {
     const s = codeOnly(ps());
-    for (const k of ['speed', 'quality', 'enhance', 'audio', 'subtitle']) {
+    for (const k of ['speed', 'quality', 'audio', 'subtitle']) {
       expect(s).toContain(`data-menu-btn="${k}"`);
     }
     expect(s).toContain("data-on={activeMenu === 'speed'}");
     expect(s).toContain("data-on={activeMenu === 'quality'}");
-    expect(s).toContain("data-on={activeMenu === 'enhance'}");
+    /**
+     * 增强键（v3.7.1）：窗口态它是**原生右侧抽屉**的开关，不弹 HUD 菜单，
+     * 所以 `data-menu-btn` 只在全屏态挂上 —— 窗口态高亮读 `panel === 'enhance'`。
+     */
+    expect(s).toContain("data-menu-btn={props.fullscreen ? 'enhance' : undefined}");
+    expect(s).toContain("props.fullscreen ? activeMenu === 'enhance' : panel === 'enhance'");
+    expect(s).toContain('data-role="enhance-btn"');
   });
 
   it('增强按钮在补帧/锐化开启时带小蓝点', () => {

@@ -430,10 +430,36 @@ function readRuntimeLog(tailBytes = 200000) {
   }
 
   /* ============================================================
-     ③ 直播：cctv-preload + 隔离脚本 + 真实出画
+     ③ 直播：进页不自动起播 → 待选态 → 手动选台（v3.7.1）
      ============================================================ */
-  section('③ 直播：cctv-preload.js + 隔离脚本（成品内）');
+  section('③ 直播：先验待选态（0 请求），再手动选台起播（v3.7.1）');
   ok('成品里能切到直播页', await goto('live'));
+
+  /**
+   * **进页待选态**（v3.7.1）：用户要求「点侧栏直播 0ms 丝滑进入、
+   * 不触发任何视频流加载」。这里必须**先**验"没有央视视图"，
+   * 再手动点一个频道 —— 否则下面等 target 的循环会白等 35 秒然后全红
+   * （旧口径是按"自动起播"写的）。
+   */
+  {
+    const idle = await cli.eval(`(() => {
+      const el = document.querySelector('[data-role="live-idle"]');
+      const quick = document.querySelectorAll('[data-role="live-quick"]').length;
+      const txt = document.body.innerText || '';
+      return {
+        idle: !!el, quick,
+        guide: txt.includes('请选择右侧频道开始观看'),
+        notSelected: txt.includes('未选择频道'),
+      };
+    })()`, true, 20000).catch(() => null);
+    note('pkgLiveIdle', idle);
+    ok('成品进直播页显示待选空闲舞台（引导文案可见）',
+      !!(idle && idle.idle && idle.guide), idle ? `idle=${idle.idle} guide=${idle.guide}` : '(无)');
+    ok('成品待选态给出快捷频道胶囊（≥3 个，真实可点）',
+      !!(idle && idle.quick >= 3), idle ? `胶囊=${idle.quick}` : '(无)');
+    ok('成品未选台底栏显示「未选择频道」',
+      !!(idle && idle.notSelected), idle ? `notSelected=${idle.notSelected}` : '(无)');
+  }
 
   const listTargets = () => new Promise((resolve) => {
     http.get(`http://127.0.0.1:${DEBUG_PORT}/json/list`, (res) => {
@@ -442,6 +468,29 @@ function readRuntimeLog(tailBytes = 200000) {
       res.on('end', () => { try { resolve(JSON.parse(b)); } catch { resolve([]); } });
     }).on('error', () => resolve([]));
   });
+
+  /** 待选态不许有央视视图（"0 请求"的硬证据） */
+  {
+    const list = await listTargets();
+    const now = list.filter((t) => /tv\.cctv\.com|live\/cctv/i.test(t.url || ''));
+    ok('成品进直播页未创建央视视图（0 请求、不占引擎）', now.length === 0,
+      now.length === 0 ? 'target 数=0 ✓' : `仍有 ${now.length} 个`);
+  }
+
+  /** **手动点一个频道才起播**（真实 DOM 点击快捷胶囊） */
+  {
+    const picked = await cli.eval(`(() => {
+      const btn = document.querySelector('[data-role="live-quick"]');
+      if (!btn) return { err: 'no quick chip' };
+      const name = (btn.textContent || '').trim();
+      btn.click();
+      return { name };
+    })()`, true, 20000).catch(() => null);
+    note('pkgLivePicked', picked);
+    ok('成品手动点快捷频道胶囊 → 开始起播', !!(picked && picked.name),
+      picked ? `点了「${picked.name}」` : '(无胶囊)');
+  }
+  await sleep(1200);
 
   let cctvTarget = null;
   for (let i = 0; i < 70; i++) {
@@ -834,7 +883,230 @@ function readRuntimeLog(tailBytes = 200000) {
   }
   ok('成品窗口态 HUD 不可见', !!(geo && geo.hudVisible === false), `hudVisible=${geo && geo.hudVisible}`);
 
-  /* ---------- v3.6.0：成品里的 72px 底栏与菜单 Toggle ---------- */
+  /* ============================================================
+     ★ v3.7.1 阻塞级回归：窗口态「画面增强」= 原生右侧抽屉（0 遮挡、真实可点）
+     ============================================================ */
+  section('④-c0 成品窗口态增强抽屉：零遮挡 + 真实点击四档/锐化/恢复默认');
+
+  /**
+   * **先把播放重新拉起来**（v3.7.1）。
+   *
+   * 冒烟用的是 60 秒的 `shots/testvideo-big.mp4`，而本段排在直播段之后 ——
+   * 等轮到这里片子早已播完、播放实例 teardown（mpv 进程可能还留着 `--keep-open`
+   * 的窗口，但 `mpv:diagProps` 对任何属性都返回 `undefined`）。
+   * 增强档位的验收必须包含"mpv 回读"，所以这里**重新 load 一遍**，
+   * 并等 `container-fps` 可读再开始点。
+   */
+  {
+    const fileUrl2 = 'file:///' + LOCAL_VIDEO.replace(/\\/g, '/');
+    await cli.eval(
+      `window.star.invoke('mpv:load', ${JSON.stringify({ url: fileUrl2 })})
+         .then((r) => JSON.stringify(r)).catch((e) => JSON.stringify({ ok: false, error: String(e) }))`,
+      true, 60000,
+    ).catch(() => null);
+    let ready = false;
+    for (let i = 0; i < 40; i++) {
+      const p = await diag(['container-fps']);
+      if (p && Number(p['container-fps']) > 0) { ready = true; break; }
+      await sleep(400);
+    }
+    ok('增强段开场：已重新起播并等到 mpv 可读属性（回读前提）', ready,
+      ready ? 'container-fps 可读 ✓' : '(mpv 迟迟不可读)');
+  }
+
+  /** 打开抽屉（点底栏「增强」），返回 DOM 高亮与抽屉几何 */
+  const openEnhance = () => cli.eval(`(async () => {
+    const b = document.querySelector('[data-role="enhance-btn"]');
+    if (!b) return { err: 'no enhance-btn' };
+    b.click();
+    await new Promise((r) => setTimeout(r, 900));
+    const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+    const stageEl = document.querySelector('.stage-surface');
+    const on = b.getAttribute('data-on');
+    const r = panel ? panel.getBoundingClientRect() : null;
+    const sr = stageEl ? stageEl.getBoundingClientRect() : null;
+    return {
+      on,
+      panel: r ? { left: Math.round(r.left), top: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } : null,
+      stage: sr ? { left: Math.round(sr.left), top: Math.round(sr.top), w: Math.round(sr.width), h: Math.round(sr.height) } : null,
+      fps: (document.querySelector('[data-role="fx-fps"]') || {}).textContent || '',
+    };
+  })()`, true, 30000).catch((e) => ({ err: String(e) }));
+
+  const enh = await openEnhance();
+  note('enhanceDrawer', enh);
+  ok('成品里点「增强」→ 原生右侧抽屉展开（不是 HUD 浮窗）',
+    !!(enh && enh.panel && enh.panel.w > 200), enh && enh.panel ? `${enh.panel.w}×${enh.panel.h}@${enh.panel.left}` : (enh && enh.err) || '(无)');
+  ok('成品里抽屉打开时「增强」按钮高亮', !!(enh && enh.on === 'true'), enh ? `data-on=${enh.on}` : '(无)');
+  ok('成品里抽屉紧贴屏幕右侧、宽度 == --rail-w(340 DIP)',
+    !!(enh && enh.panel && Math.abs(enh.panel.w - 340) <= 2),
+    enh && enh.panel ? `实测 ${enh.panel.w} DIP` : '(无)');
+
+  /** 舞台右边界 == 抽屉左边界（HTML 侧零重叠） */
+  ok('成品里舞台右边界 == 抽屉左边界（HTML 侧 0 重叠）',
+    !!(enh && enh.stage && enh.panel && Math.abs((enh.stage.left + enh.stage.w) - enh.panel.left) <= 2),
+    enh && enh.stage && enh.panel
+      ? `舞台右=${Math.round(enh.stage.left + enh.stage.w)} 抽屉左=${enh.panel.left}`
+      : '(无)');
+
+  /** Win32 侧：mpv 右边界 ≤ 抽屉物理左边界（真原生窗口也不许压过来） */
+  {
+    const snap = await cli.eval("window.star.invoke('stage:win32Snapshot')", true, 20000).catch(() => null);
+    note('enhanceWin32', snap);
+    const sc = (snap && snap.scaleFactor) || 1;
+    const client = snap && snap.client;
+    const mpv = snap && snap.mpv;
+    const drawerPxLeft = client && enh && enh.panel
+      ? Math.round(client.x + enh.panel.left * sc)
+      : null;
+    ok('成品里 mpv 右边界 ≤ 增强抽屉左边界（Win32 侧零遮挡）',
+      !!(mpv && drawerPxLeft !== null && mpv.x + mpv.width <= drawerPxLeft + 3),
+      mpv && drawerPxLeft !== null
+        ? `mpv.right=${mpv.x + mpv.width} ≤ 抽屉.left=${drawerPxLeft}（差 ${drawerPxLeft - (mpv.x + mpv.width)}px）`
+        : '(拿不到几何)');
+    /** 抽屉开着时 mpv 必须收窄（让出的量 ≈ 340 DIP） */
+    const gapPx = mpv && client ? client.x + client.width - (mpv.x + mpv.width) : null;
+    ok('成品里抽屉打开后 mpv 收窄（右侧让出 ≈340 DIP 给面板）',
+      gapPx !== null && gapPx >= Math.round(300 * sc),
+      gapPx !== null ? `右侧让出 ${gapPx}px（≈${Math.round(gapPx / sc)} DIP，期望 ≈340）` : '(无)');
+
+    /** 抽屉里的每一颗胶囊都要在面板可视区内（不许被裁掉） */
+    const inside = await cli.eval(`(() => {
+      const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      if (!panel) return { err: 'no panel' };
+      const pr = panel.getBoundingClientRect();
+      const opts = Array.from(panel.querySelectorAll('button'));
+      const bad = opts.filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.right > pr.right + 1 || r.left < pr.left - 1;
+      }).length;
+      return { total: opts.length, bad };
+    })()`, true, 20000).catch(() => null);
+    note('enhanceButtonsInside', inside);
+    ok('成品里抽屉内所有按钮都在面板可视区内（无裁切）',
+      !!(inside && inside.bad === 0), inside ? `按钮=${inside.total} 越界=${inside.bad}` : '(无)');
+  }
+
+  /** 真实点击四档补帧：DOM 高亮 + fx:get + mpv 回读 三线一致 */
+  const clickFx = async (k) => cli.eval(`(async () => {
+    const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+    if (!panel) return { err: 'no panel' };
+    const b = panel.querySelector('[data-role="fx-opt"][data-k="${k}"]');
+    if (!b) return { err: 'no fx-opt ${k}' };
+    b.click();
+    await new Promise((r) => setTimeout(r, 1100));
+    const now = panel.querySelector('[data-role="fx-opt"][data-k="${k}"]');
+    const fx = await window.star.invoke('fx:get');
+    const props = await window.star.invoke('mpv:diagProps', ['video-sync', 'interpolation', 'tscale', 'tscale-clamp']);
+    return { on: now ? now.getAttribute('data-on') : null, smoothMotion: fx.smoothMotion,
+      sync: props['video-sync'], interp: props.interpolation, tscale: props.tscale, clamp: props['tscale-clamp'] };
+  })()`, true, 30000).catch((e) => ({ err: String(e) }));
+
+  const SMOOTH_EXPECT = {
+    light: { sync: 'display-resample', interp: true, tscale: 'linear' },
+    standard: { sync: 'display-resample', interp: true, tscale: 'oversample' },
+    smooth: { sync: 'display-resample', interp: true, tscale: 'mitchell' },
+    off: { sync: 'audio', interp: false, tscale: 'linear' },
+  };
+  /**
+   * **mpv 此刻是否可读**（v3.7.1）—— 判据是"能读到播放属性"。
+   *
+   * 本段开场已经重新 `mpv:load` 并等到 `container-fps` 可读，所以正常情况这里是 true。
+   * 留这个探针是为了兜住"60 秒测试片又播完了"的极端情况：
+   * 真在播就判三线一致；读不到就判**双线**（DOM 高亮 + `fx:get`）并如实标注，
+   * 免得把"片子播完了"误报成"产品回读不上"。
+   * 真机 `verify:real` 播的是 2 小时长片，三线齐全。
+   */
+  const mpvProbe = await diag(['container-fps', 'video-sync']);
+  const mpvAlive = !!(mpvProbe && Number(mpvProbe['container-fps']) > 0);
+  note('pkgMpvAliveAtEnhance', { alive: mpvAlive, probe: mpvProbe, procs: countProc('mpv.exe') });
+  console.log(`  [DIAG] 逐档点击时 mpv 可读属性=${mpvAlive ? '是（回读三线）' : '否（又播完了 → 只判 DOM + fx:get 双线）'}`
+    + ` · 进程数=${countProc('mpv.exe')}`);
+
+  for (const k of ['light', 'standard', 'smooth', 'off']) {
+    const r = await clickFx(k);
+    note('fxClick_' + k, r);
+    const e = SMOOTH_EXPECT[k];
+    const domOk = !!(r && r.on === 'true' && r.smoothMotion === k);
+    const mpvOk = !!(r && r.sync === e.sync && r.interp === e.interp && r.tscale === e.tscale);
+    ok(`成品里真实点击补帧「${k}」→ ${mpvAlive ? 'DOM 高亮 + fx:get + mpv 回读三线一致' : 'DOM 高亮 + fx:get 一致（mpv 已退出，回读跳过）'}`,
+      mpvAlive ? (domOk && mpvOk) : domOk,
+      r ? `on=${r.on} fx=${r.smoothMotion} sync=${r.sync} interp=${JSON.stringify(r.interp)} tscale=${r.tscale}`
+        + (mpvAlive ? '' : '（mpv 已退出）')
+        : '(无)');
+  }
+
+  /** 真实点击锐化·标准 */
+  {
+    const r = await cli.eval(`(async () => {
+      const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      if (!panel) return { err: 'no panel' };
+      // 必须按行定位（v3.7.1）：补帧那一行也有「标准」胶囊，
+      // 用"第一个文本等于标准的按钮"会点到 补帧·标准 上
+      // （真机实测 fx:get.sharpen 一直是 off、mpv sharpen=0）。
+      const row = Array.from(panel.querySelectorAll('div'))
+        .find((d) => (d.textContent || '').trim().startsWith('清晰度锐化'));
+      if (!row) return { err: 'no sharpen row' };
+      const b = Array.from(row.querySelectorAll('button'))
+        .find((x) => (x.textContent || '').trim() === '标准');
+      if (!b) return { err: 'no sharpen standard' };
+      b.click();
+      await new Promise((r) => setTimeout(r, 1100));
+      const fx = await window.star.invoke('fx:get');
+      const props = await window.star.invoke('mpv:diagProps', ['sharpen']);
+      return { sharp: fx.sharpen, mpvSharpen: Number(props.sharpen) };
+    })()`, true, 30000).catch((e) => ({ err: String(e) }));
+    note('enhanceSharpenClick', r);
+    ok(`成品里真实点击锐化「标准」→ fx:get.sharpen=standard${mpvAlive ? ' 且 mpv sharpen≈0.7' : '（mpv 已退出，回读跳过）'}`,
+      mpvAlive
+        ? !!(r && r.sharp === 'standard' && r.mpvSharpen > 0.5)
+        : !!(r && r.sharp === 'standard'),
+      r ? `sharpen=${r.sharp} mpv=${r.mpvSharpen}` : '(无)');
+  }
+
+  /** 真实点击「恢复默认」 */
+  {
+    const r = await cli.eval(`(async () => {
+      const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      if (!panel) return { err: 'no panel' };
+      const b = Array.from(panel.querySelectorAll('button')).find((x) => (x.textContent || '').includes('恢复默认'));
+      if (!b) return { err: 'no reset' };
+      b.click();
+      await new Promise((r) => setTimeout(r, 1200));
+      const fx = await window.star.invoke('fx:get');
+      const props = await window.star.invoke('mpv:diagProps', ['sharpen', 'scale', 'deband', 'video-sync']);
+      return { fx: { smoothMotion: fx.smoothMotion, sharpen: fx.sharpen, scale: fx.scaleQuality, deband: fx.deband },
+        mpv: { sharpen: Number(props.sharpen), scale: props.scale, sync: props['video-sync'] } };
+    })()`, true, 30000).catch((e) => ({ err: String(e) }));
+    note('enhanceResetClick', r);
+    const fxResetOk = !!(r && r.fx && r.fx.smoothMotion === 'off' && r.fx.sharpen === 'off' && r.fx.scale === 'eco');
+    ok(`成品里真实点击「恢复默认」→ 补帧关 + 锐化 0 + 超分省电${mpvAlive ? ' + 引擎轻载' : '（mpv 已退出，回读跳过）'}`,
+      mpvAlive
+        ? (fxResetOk && !!(r.mpv && r.mpv.sharpen === 0 && r.mpv.sync === 'audio'))
+        : fxResetOk,
+      r && r.fx ? `fx=${JSON.stringify(r.fx)} mpv=${JSON.stringify(r.mpv)}` : '(无)');
+  }
+
+  /** 再点一次「增强」→ 抽屉收起、mpv 恢复全宽 */
+  {
+    const r = await cli.eval(`(async () => {
+      const b = document.querySelector('[data-role="enhance-btn"]');
+      if (!b) return { err: 'no enhance-btn' };
+      b.click();
+      await new Promise((r) => setTimeout(r, 1200));
+      const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
+      const snap = await window.star.invoke('stage:win32Snapshot');
+      return { panelGone: !panel, on: b.getAttribute('data-on'), mpv: snap.mpv, client: snap.client };
+    })()`, true, 30000).catch((e) => ({ err: String(e) }));
+    note('enhanceClose', r);
+    ok('成品里再点「增强」→ 抽屉收起且按钮高亮复原',
+      !!(r && r.panelGone && r.on !== 'true'), r ? `panelGone=${r.panelGone} on=${r.on}` : '(无)');
+    ok('成品里抽屉收起后 mpv 恢复全宽（重新贴满舞台）',
+      !!(r && r.mpv && r.client && (r.client.x + r.client.width - (r.mpv.x + r.mpv.width)) <= Math.round(300 * 1.5)),
+      r && r.mpv && r.client ? `右侧余量=${r.client.x + r.client.width - (r.mpv.x + r.mpv.width)}px` : '(无)');
+  }
+
+
   section('④-c 成品底栏：72px 深色条 + 单喇叭 + 单集无选集 + 菜单 Toggle');
   {
     const barGeo = await cli.eval(`(() => {

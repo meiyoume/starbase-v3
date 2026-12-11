@@ -285,9 +285,10 @@ describe('夸克播放：统一影院壳子 + 无闪烁过渡 + 返回不断层'
   });
 
   it('选集抽屉在壳子内部（与直播右栏同材质），可一键收起', () => {
-    expect(code).toMatch(/showRail = props\.rightOpen && episodes\.length > 1/);
+    /** v3.7.1：右侧栏改成互斥态 `rightPanel`，选集占用 `episodes` 那一格 */
+    expect(code).toMatch(/const showRail = panel === 'episodes'/);
     expect(player).toContain('选集');
-    expect(code).toMatch(/onToggleRight/);
+    expect(code).toMatch(/onSetRightPanel\('none'\)/);
   });
 
   it('返回网盘：停播 + 清缓存 + 退全屏，且不重置网盘浏览位置', () => {

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 单测：**顶栏命令条双模分流 + 央视限播自动顺延 + 发现大厅接入点**。
  *
  * 这组全是**静态断言**（读源码），因为它们是"接线是否正确"的问题：
@@ -77,31 +77,21 @@ describe('顶栏命令条双模分流', () => {
 });
 
 /* ============================================================
-   ② 央视限播自动顺延
+/* ============================================================
+   ② 央视限播：手动点台如实展示 + 显式「一键切到下一可播频道」
    ============================================================ */
 
-describe('直播：限播自动顺延', () => {
+describe('直播：限播状态卡（v3.7.1 口径）', () => {
   const live = codeOnly(read('src/renderer/app/LivePage.tsx'));
 
-  it('自动起播走 autoPlayWithFallback，而不是直接 play 第一台', () => {
-    expect(live).toContain('autoPlayWithFallback');
-    const at = live.indexOf('autoStartedRef.current = true');
-    expect(at).toBeGreaterThan(-1);
-    const body = live.slice(at, at + 900);
-    expect(body).toContain('autoPlayWithFallback(list)');
-    expect(body).not.toContain('playRef.current(list.find');
-  });
-
-  it('只对央视做顺延（卫视/自定义没有服务端限播）', () => {
-    const at = live.indexOf('const autoPlayWithFallback');
-    const body = live.slice(at, at + 1800);
-    expect(body).toContain("if (ch.kind !== 'cctv') return;");
-  });
-
-  it('顺延有上限（最多 3 台），不会无限试', () => {
-    const at = live.indexOf('const autoPlayWithFallback');
-    const body = live.slice(at, at + 1800);
-    expect(body).toMatch(/maxTry\s*=\s*Math\.min\(3,/);
+  it('进页不再自动起播，因此也没有"自动顺延"这条隐式换台路径', () => {
+    /**
+     * v3.7.0 及以前：进页自动起播第一台，遇到限播就偷偷顺延到下一台。
+     * v3.7.1：用户要求「选中频道才播」—— 自动起播连同 `autoPlayWithFallback`
+     * 一起删除，换台**只能由用户显式点击**触发，绝不会"点了 A 台变成 B 台"。
+     */
+    expect(live).not.toContain('autoPlayWithFallback');
+    expect(live).not.toContain('autoStartedRef');
   });
 
   it('限播判定只读 embedDiag().restricted（不做任何伪造请求绕过）', () => {
@@ -112,14 +102,24 @@ describe('直播：限播自动顺延', () => {
     expect(body).toContain('d.restricted');
   });
 
-  it('切换成功给白话提示「已自动切换至 XX 台」', () => {
-    const at = live.indexOf('const autoPlayWithFallback');
-    const body = live.slice(at, at + 1800);
-    expect(body).toContain('当前时段限播，已自动切换至');
+  it('手动点台命中限播 → 如实展示状态卡（不偷偷换台）', () => {
+    /** play() 里等限播结果，命中就 setRestrictedCh（渲染状态卡） */
+    const at = live.indexOf('const play = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const body = live.slice(at, at + 2400);
+    expect(body).toContain('waitRestrictionRef.current');
+    expect(body).toContain('setRestrictedCh');
   });
 
-  it('用户手动点台**不触发顺延**（尊重用户选择）', () => {
-    /** 手动路径是 onClick={() => void play(c)}，不能变成 autoPlayWithFallback */
+  it('状态卡给出「一键切到下一可播频道」的显式按钮', () => {
+    expect(live).toMatch(/data-role="live-restricted-next"/);
+    const at = live.indexOf('data-role="live-restricted-next"');
+    const body = live.slice(at, at + 900);
+    /** 显式按钮里调 play(next) —— 换台是用户点的，不是代码偷偷做的 */
+    expect(body).toMatch(/void play\(next\)/);
+  });
+
+  it('用户手动点台的路径原样保留（onClick → play）', () => {
     expect(live).toMatch(/onClick=\{\(\) => void play\(c\)\}/);
   });
 });

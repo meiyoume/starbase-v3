@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 单测：**本轮三个真机故障的回归钉**。
  *
  * 用户实测（附截图实锤）：
@@ -176,66 +176,76 @@ describe('Win11 DWM：透明 HUD 无圆角、无边框、无投影', () => {
   });
 });
 
+
 /* ============================================================
-   ③ 进直播页自动起播第 1 台
+   ③ 直播页：进页不再自动起播，选中频道才播（v3.7.1）
    ============================================================ */
 
-describe('进入直播页自动起播第 1 个频道', () => {
+describe('直播页进页自动起播已移除（v3.7.1）', () => {
   const live = codeOnly(read('src/renderer/app/LivePage.tsx'));
 
-  it('有自动起播 effect：清单到货后挑第一个可用频道播放', () => {
-    expect(live).toMatch(/autoStartedRef/);
-    expect(live).toMatch(/catalog\.length/);
-    const at = live.indexOf('if (autoStartedRef.current) return;');
-    expect(at).toBeGreaterThan(-1);
-    const body = live.slice(at, at + 1400);
-    // 只放行一次
-    expect(body).toMatch(/autoStartedRef\.current = true/);
+  it('没有自动起播 effect：清单一到货就拉第一台的那条逻辑已彻底删除', () => {
     /**
-     * 阶段 4 起，自动起播改走 `autoPlayWithFallback`（内部自己挑
-     * `available` 的台，并在央视限播时顺延到下一台），
-     * 所以断言的是"交给它 + 它内部确实挑了 available 的台"。
+     * 用户真机反馈原话：「不要再一进直播页就自动播放 CCTV-1，选中频道再播放」。
+     * 旧实现的三个特征符号必须一个都不剩 —— 留一个就说明链路还能被触发。
      */
-    expect(body).toMatch(/autoPlayWithFallback\(list\)/);
-    const fallbackAt = live.indexOf('const autoPlayWithFallback');
-    expect(fallbackAt).toBeGreaterThan(-1);
-    expect(live.slice(fallbackAt, fallbackAt + 800)).toMatch(/filter\(\(c\) => c\.available\)/);
-    expect(live).toMatch(/playRef\.current/);
+    expect(live).not.toMatch(/autoStartedRef/);
+    expect(live).not.toMatch(/busyRef/);
+    expect(live).not.toMatch(/catalogRef/);
+    expect(live).not.toMatch(/autoPlayWithFallback/);
   });
 
-  it('已有画面或正在起播时不自动播（不打断用户手动切台）', () => {
-    const at = live.indexOf('if (autoStartedRef.current) return;');
-    const body = live.slice(at, at + 1000);
-    expect(body).toMatch(/busyRef\.current\) return/);
+  it('没有依赖 catalog.length 的起播 effect（它是自动起播的触发器）', () => {
+    /** 任何 `}, [catalog.length]);` 形式的 effect 依赖都算回潮 */
+    expect(live).not.toMatch(/\},\s*\[\s*catalog\.length\s*\]\s*\)/);
   });
 
-  it('等一帧再播（舞台量测就绪），且帧内再确认一次', () => {
-    const at = live.indexOf('if (autoStartedRef.current) return;');
-    const body = live.slice(at, at + 1000);
-    expect(body).toMatch(/requestAnimationFrame/);
-    // rAF 回调里二次确认
-    expect(body).toMatch(/if \(!alive\) return;[\s\S]{0,120}if \(busyRef\.current\) return;/);
+  it('进页不发起任何视频流请求：没有 live:playChannel / live:playEmbed 的挂载调用', () => {
+    /**
+     * `play()` 是唯一发起点，它只该被"用户动作"调用：
+     *   · 频道行 `onClick={() => void play(c)}`
+     *   · 快捷胶囊 `onClick={() => void play(qc)}`
+     *   · 限播卡的「一键切到下一可播频道」
+     * 用一个 useEffect 直接调 `play` / `live:playChannel` 都是回潮。
+     */
+    expect(live).not.toMatch(/useEffect\([\s\S]{0,400}live:playChannel/);
+    expect(live).not.toMatch(/useEffect\([\s\S]{0,400}void play\(/);
   });
 
-  it('切页能中止：alive 标志 + cancelAnimationFrame', () => {
-    const at = live.indexOf('if (autoStartedRef.current) return;');
-    const body = live.slice(at, at + 1000);
-    expect(body).toMatch(/alive = false/);
-    expect(body).toMatch(/cancelAnimationFrame/);
-  });
-
-  it('自动起播 effect 不依赖 liveMeta / pendingChannel（否则会 cancel 自己）', () => {
-    const at = live.indexOf('if (autoStartedRef.current) return;');
-    const body = live.slice(at, at + 1000);
-    const dep = /\},\s*\[([^\]]*)\]\);/.exec(body);
-    expect(dep, '找不到依赖数组').toBeTruthy();
-    const deps = dep![1]!;
-    expect(deps).toMatch(/catalog\.length/);
-    expect(deps).not.toMatch(/liveMeta/);
-    expect(deps).not.toMatch(/pendingChannel/);
-  });
-
-  it('手动点击频道的行为完全保留（play 仍由 onClick 调用）', () => {
+  it('保留手动点台的完整行为（频道行仍由 onClick 调 play）', () => {
     expect(live).toMatch(/onClick=\{\(\) => void play\(c\)\}/);
+    /** 央视限播判定链路原样保留（手动点台时如实展示状态卡） */
+    expect(live).toMatch(/waitRestrictionRef\.current\?\.\(/);
+    expect(live).toMatch(/data-role="live-restricted"/);
+    expect(live).toMatch(/data-role="live-restricted-next"/);
+  });
+
+  it('有待选空闲舞台：电视图标 + 引导文案 + 快捷频道胶囊', () => {
+    /** 未选台（!active）且不在连接中 → 展示引导，不许是空白黑屏 */
+    expect(live).toMatch(/data-role="live-idle"/);
+    expect(live).toContain('请选择右侧频道开始观看');
+    expect(live).toMatch(/data-role="live-quick-list"/);
+    expect(live).toMatch(/data-role="live-quick"/);
+    /**
+     * 快捷胶囊只能从**真实清单**里挑：写死一个不存在的频道 id
+     * 会得到一个永远点不动的假按钮（本仓库没有内置「湖南卫视」）。
+     */
+    expect(live).toMatch(/function pickQuickChannels/);
+    expect(live).toMatch(/pickQuickChannels\(catalog\)/);
+    expect(live).not.toMatch(/cctv:hunan/);
+  });
+
+  it('待选态的快捷胶囊是真实可点按钮（不是装饰）', () => {
+    /** `data-role="live-quick"` 在 `<button>` 标签内靠前，`onClick` 在其后几千字符内 */
+    const at = live.indexOf('data-role="live-quick"');
+    expect(at).toBeGreaterThan(-1);
+    const block = live.slice(at - 500, at + 1200);
+    expect(block).toMatch(/onClick=\{\(\) => void play\(qc\)\}/);
+    /** 必须是 `<button>`：键盘可聚焦、语义正确，不是 div 假按钮 */
+    expect(block).toMatch(/<button[\s\S]{0,240}data-role="live-quick"/);
+  });
+
+  it('未选择频道时底栏如实显示「未选择频道」（不是假装在播）', () => {
+    expect(live).toMatch(/'未选择频道'/);
   });
 });

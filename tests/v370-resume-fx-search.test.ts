@@ -351,11 +351,24 @@ describe('⑦ 搜盘稳定化', () => {
     expect(ps).toContain('0 条且有源失败 → 不写缓存');
   });
 
-  it('0 条且有源成功 → 自动用精简词补搜一次', () => {
+  it('0 条且未被限流 → 自动用精简词补搜一次', () => {
     const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).toContain('r.sources.some((s) => s.ok)');
+    /**
+     * v3.7.1：判据从「至少一个源 ok」放宽到「没有源在限流冷却」。
+     * 上游成段变慢时所有源都是超时（`ok=false`），旧的 `some(s => s.ok)`
+     * 恰好把最该补搜的场景挡住（真机：三个关键词全 0 条）。
+     */
+    expect(ps).toContain('const rateLimited = r.sources.some((s) => (s.retryAfterMs ?? 0) > 0)');
+    expect(ps).toContain('if (!r.items.length && !rateLimited)');
     expect(ps).toContain('simplifyKeyword(q)');
     expect(ps).toContain('usedQuery: alt');
+  });
+
+  it('超时只打 1 次不补打（把预算让给精简词补搜）', () => {
+    const ps = read('src/main/discover/pan-search.ts');
+    /** 超时补打要多吃 1.5s + 12s，正好把 25s 整轮预算吃干 */
+    expect(ps).toMatch(/if \(aborted\) break;/);
+    expect(ps).toContain('超时只打 1 次，5xx 才重试');
   });
 
   it('PAN_COOLDOWN_MS 是 60 秒（明确限流才等 1 分钟）', () => {

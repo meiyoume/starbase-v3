@@ -51,6 +51,18 @@ export const PAN_SOURCE_TIMEOUT_MS = 12000;
  * 403/429 仍然**绝不重试**（那会加重频控，见 `http-client.ts` 的同类教训）。
  */
 const MAX_TRIES = 2;
+/**
+ * **超时只打 1 次，5xx 才重试**（v3.7.1）。
+ *
+ * 旧口径：超时也重试一次 → 单源最坏 `12s + 1.5s + 12s = 25.5s`，
+ * 正好把 `PAN_ROUND_BUDGET_MS=25s` 吃干，**连精简词补搜的机会都没有**。
+ * 真机实测上游 `so.252035.xyz` 会成段变慢（同一分钟连续几个词全超时），
+ * 于是用户看到的是"三个词全 0 条"，其实只要让出时间换个词就能搜到
+ * （同一轮里「肖申克的救赎」第二次 13s 就拿到 40 条）。
+ *
+ * 超时是"源站此刻太慢"，立刻重打同一个词大概率还是超时；而 5xx 是瞬时故障，
+ * 隔 1.5 秒再试是有效的。所以：超时 → 立刻让位给降级补搜；5xx → 仍然重试。
+ */
 const RETRY_BACKOFF_MS = 1500;
 /** 聚合结果缓存时长（ms） */
 export const PAN_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -400,12 +412,17 @@ export class PanSearchService {
     let r = await this.runAll(active, q);
 
     /**
-     * **自动关键词降级补搜**（v3.7.0）。
+     * **自动关键词降级补搜**（v3.7.0，v3.7.1 放宽触发条件）。
      *
      * 冷门片 / 外文片 / 中英混排标题常被整串关键词搜空，而精简核心词往往能命中。
-     * 判据：0 条 **且** 至少一个源成功（说明不是限流/网络问题，只是没搜到）。
+     *
+     * v3.7.1：**超时也允许补搜**。旧判据要求"至少一个源 `ok`"，而上游成段变慢时
+     * 所有源都是「超时」(ok=false) —— 正好是最该换个词再试的时候，却被判据挡住。
+     * 现在只要**没有源处于限流冷却**就补搜：限流时换什么词都会被 403，
+     * 而超时/5xx 属于"这个请求没成"，换词有意义。
      */
-    if (!r.items.length && r.sources.some((s) => s.ok)) {
+    const rateLimited = r.sources.some((s) => (s.retryAfterMs ?? 0) > 0);
+    if (!r.items.length && !rateLimited) {
       const alt = simplifyKeyword(q);
       if (alt && alt !== q) {
         this.log(`[pan] 「${q}」0 条 → 用精简词「${alt}」补搜一次`);
@@ -648,6 +665,14 @@ export class PanSearchService {
         const aborted = e instanceof Error && (e.name === 'AbortError' || /abort/i.test(e.message));
         lastErr = aborted ? `超时（${PAN_SOURCE_TIMEOUT_MS}ms）` : (e instanceof Error ? e.message : String(e));
         this.log(`[pan] 请求失败（第 ${attempt}/${MAX_TRIES} 次）：${lastErr}`);
+        /**
+         * **超时立刻收工，不补打**（v3.7.1）。
+         *
+         * 补打一次要多花 `1.5s + 12s`，而整轮预算只有 25s —— 一补打就
+         * 把「精简词补搜」的路堵死。上游慢的时候换个词往往能中
+         * （真机：同轮「肖申克的救赎」13s 拿到 40 条），所以让位。
+         */
+        if (aborted) break;
       } finally {
         clearTimeout(timer);
       }

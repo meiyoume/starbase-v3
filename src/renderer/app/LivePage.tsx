@@ -18,6 +18,36 @@ export interface LivePageProps {
   readonly playback?: PlaybackState | null;
 }
 
+/**
+ * **待选态快捷频道**（v3.7.1）。id 与 `cctv/channels.ts` 的 `'cctv:' + slug` 对齐。
+ *
+ * ⚠ 只从**真实清单**里挑（`pickQuickChannels`）：本仓库没有内置「湖南卫视」
+ * （精选卫视那两条是公开 HLS 测试流，不是真台），写死一个不存在的 id
+ * 只会得到一个永远灰着的假按钮 —— 宁可少一个，也不做点不动的胶囊。
+ */
+const QUICK_PREFERRED: ReadonlyArray<{ id: string; name: string }> = [
+  { id: 'cctv:cctv2', name: 'CCTV-2 财经' },
+  { id: 'cctv:cctv6', name: 'CCTV-6 电影' },
+  { id: 'cctv:cctv13', name: 'CCTV-13 新闻' },
+];
+
+/** 从清单里挑出快捷胶囊：优先偏好列表，不足 4 个时用其它央视台补齐 */
+function pickQuickChannels(list: readonly LiveChannel[]): LiveChannel[] {
+  const out: LiveChannel[] = [];
+  for (const p of QUICK_PREFERRED) {
+    const hit = list.find((c) => c.id === p.id);
+    if (hit && hit.available) out.push(hit);
+  }
+  if (out.length >= 4) return out.slice(0, 4);
+  for (const c of list) {
+    if (out.length >= 4) break;
+    if (!c.available || c.kind !== 'cctv') continue;
+    if (out.some((o) => o.id === c.id)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
 /** 分类（轻量文字 Tab，不做胶囊描边） */
 type CatKey = 'all' | 'cctv' | 'satellite' | 'custom';
 const CATS: ReadonlyArray<{ key: CatKey; label: string }> = [
@@ -307,82 +337,17 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const curQuality = active?.qualities.find((q) => q.id === active.qualityId)
     ?? active?.qualities.find((q) => q.selected);
 
-  /* ---------------- 进入页面自动起播第 1 台 ---------------- */
+  /* ---------------- 限播判定（进页自动起播已于 v3.7.1 移除） ---------------- */
   /**
-   * 用户要求：「点进直播页就该有画面，不用再手动点一次右侧列表」。
+   * ⚠ v3.7.1：用户推翻旧需求「进直播页自动放 CCTV-1」，现在**选中频道才播**。
    *
-   * 三条硬约束：
-   *  ① **只在真的空闲时自动播**：已经在播（`props.liveMeta` 有值）、或正在起播
-   *     （`pendingChannel` 非空）就什么都不做 —— 否则用户手动切台会被这条打断；
-   *  ② **必须等舞台量测就绪**：先 `requestAnimationFrame` 让 React 完成排版，
-   *     再读 `getBoundingClientRect()`；矩形不可信时主进程会退回安全区估算，
-   *     所以即使这里提前一点点也不会摆歪（由 `isPlausibleStageRect` 兜底）；
-   *  ③ **切页要能中止**：用 `alive` 标志 + 卸载清理。用户在起播还没回来时切走，
-   *     这里立刻放弃、不再 `onState`/`onToast`，避免把直播视图带到别的页面。
-   */
-  const autoStartedRef = useRef(false);
-  /**
-   * 用 ref 存"当前是否有画面/正在起播"，让自动起播的 effect **不依赖**这两个值。
-   * 依赖它们会导致：自己刚一起播 → `pendingChannel` 变非空 → effect 重跑 →
-   * cleanup 把还没执行的 rAF 取消掉 → 自动起播被自己掐死。
-   */
-  const busyRef = useRef(false);
-  busyRef.current = !!pendingChannel || !!props.liveMeta;
-
-  const catalogRef = useRef<LiveChannel[]>([]);
-  catalogRef.current = catalog;
-  const playRef = useRef(play);
-  playRef.current = play;
-
-  /**
-   * **首次自动起播 + 限播顺延**。
+   * 进页自动起播的 `useEffect` 与配套的 `autoStartedRef` / `busyRef` /
+   * `catalogRef` / `autoPlayWithFallback` **全部删除** —— 它们唯一的调用方
+   * 就是那个 effect。限播链路完整保留：手动点台命中限播 → 如实展示状态卡 →
+   * 「一键切到下一可播频道」由状态卡按钮显式触发（走 `play`，不偷偷换台）。
    *
-   * 央视有些频道在某些时段会被服务端限制（版权/排期），页面显示
-   * 「由于播出安排变更，暂不支持播放该时段内容」。这时：
-   *   · **自动起播**（用户没选）→ 顺延试下一台，成功后白话提示
-   *     「CCTV-1 当前时段限播，已自动切换至 XX 台」
-   *   · **用户手动点该台** → **停在原地如实展示**提示（尊重用户选择，
-   *     绝不偷偷换台 —— 那会让用户以为自己点错了）
-   *
-   * 限播判定只读 `live:embedDiag().restricted`（隔离脚本如实上报），
-   * 不做任何伪造请求去绕排期校验。
+   * 保留这段注释是为了让后来的人知道：**不要**再把自动起播加回来。
    */
-  const autoPlayWithFallback = useCallback(async (list: LiveChannel[]) => {
-    const avail = list.filter((c) => c.available);
-    if (avail.length === 0) { await playRef.current(list[0]!); return; }
-
-    /** 自动起播最多试 3 台，避免极端情况下无限顺延 */
-    const maxTry = Math.min(3, avail.length);
-    for (let i = 0; i < maxTry; i++) {
-      const ch = avail[i]!;
-      await playRef.current(ch);
-      /** 央视才可能有服务端限播；卫视/自定义源没有这个提示 */
-      if (ch.kind !== 'cctv') return;
-      /** 给页面一点时间把限播提示渲染出来（真实官网脚本较慢） */
-      const limited = await waitForRestriction(ch.id, 6000);
-      /**
-       * ⚠ 这里判断的是 **`.restricted` 字段**，不是对象本身。
-       * 写成 `if (!limited) return` 会恒为假（对象永远 truthy）——
-       * 真机后果：每个台起播 1 秒就被强杀换台，连 CCTV-1/2/3 能播的都被掐掉。
-       */
-      if (!limited.restricted) return;
-
-      const next = avail[i + 1];
-      if (!next) {
-        /** 没有下一台：**保留当前画面**，让限播提示如实留在界面上，不黑屏 */
-        setRestrictedCh({ id: ch.id, name: ch.name, text: limited.text });
-        props.onToast(
-          `${ch.name} 当前时段限播，其余频道也没能起播。${limited.text ? '（' + limited.text + '）' : ''}`,
-          'error',
-        );
-        return;
-      }
-      // 限播：停掉当前台，试下一台
-      setRestrictedCh(null);
-      try { await bridge().invoke('live:stop'); } catch { /* */ }
-      props.onToast(`${ch.name} 当前时段限播，已自动切换至 ${next.name}`);
-    }
-  }, [props]);
 
   /**
    * 轮询 `live:embedDiag()` 等限播提示出现。
@@ -422,31 +387,21 @@ export function LivePage(props: LivePageProps): JSX.Element {
   /** 给 `play()` 用的间接入口（避免 TDZ） */
   waitRestrictionRef.current = waitForRestriction;
 
-  useEffect(() => {
-    if (autoStartedRef.current) return;
-    const list = catalogRef.current;
-    if (list.length === 0) return;        // 清单还没到（`catalog.length` 进依赖，到货后本 effect 重跑）
-    if (busyRef.current) return;          // 已有画面或正在起播
-
-    autoStartedRef.current = true;
-    let alive = true;
-    /**
-     * 等一帧：让 React 把舞台真正排版好，`getBoundingClientRect()` 才有意义。
-     * 矩形仍不可信时主进程会退回安全区估算（`isPlausibleStageRect` 兜底），
-     * 所以这里只是尽量给准值，不承担正确性。
-     */
-    const raf = window.requestAnimationFrame(() => {
-      if (!alive) return;
-      if (busyRef.current) return;        // 一帧之内用户已手动点台
-      void autoPlayWithFallback(list);
-    });
-    return () => { alive = false; window.cancelAnimationFrame(raf); };
-    /**
-     * 只依赖**清单长度**：0 → n 时重跑一次就够。
-     * 依赖 `liveMeta` / `pendingChannel` 会让 effect 在自动起播刚开始时
-     * 重跑并 cancel 掉自己那一帧（见上面 `busyRef` 的说明）。
-     */
-  }, [catalog.length]);
+  /**
+   * ⚠ **进页自动起播已在 v3.7.1 彻底移除**。
+   *
+   * 用户原话：「不要再一进直播页就自动放 CCTV-1，选中频道再播放」。
+   * 旧实现挂着一个 `useEffect([catalog.length])`，清单一到货就
+   * `autoPlayWithFallback(list)` 拉起第一台 —— 进页立刻发起央视请求、
+   * 创建 WebContentsView、占满播放引擎，用户只是想看看频道列表也被强塞画面。
+   *
+   * 现在**点侧栏「直播」必须 0ms 丝滑进入、零卡顿、不触发任何视频流加载**：
+   * 舞台显示「请选择右侧频道开始观看」待选引导，只有用户真的点了
+   * 右侧频道行或快捷胶囊（`data-role="live-quick"`）才起播。
+   *
+   * 单测与门禁口径同步改成断言"本文件里没有自动起播 effect"
+   * （见 `tests/v370-live-idle-and-panel.test.ts`）。
+   */
 
   /* ---------------- 渲染 ---------------- */
   return (
@@ -476,7 +431,15 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
           {/* 空态/连接中：画在原生视图之下，出画面就被盖住 */}
           {!active ? (
-            <div className="pointer-events-none absolute inset-0 grid place-items-center">
+            <div
+              data-role="live-idle"
+              /**
+               * **待选态要能点**（v3.7.1）：快捷频道胶囊是真实按钮。
+               * 外层原本是 `pointer-events-none`，这里单独放开交互，
+               * 其余透明区域仍不拦鼠标（视图起来后不会挡住双击进全屏）。
+               */
+              className={pendingChannel || busy ? 'pointer-events-none absolute inset-0 grid place-items-center' : 'absolute inset-0 grid place-items-center'}
+            >
               <div className="text-center">
                 {pendingChannel || busy ? (
                   <>
@@ -491,12 +454,46 @@ export function LivePage(props: LivePageProps): JSX.Element {
                     </div>
                   </>
                 ) : (
+                  /**
+                   * **未选台空闲舞台**（v3.7.1）。
+                   *
+                   * 克制的深色影院引导：精致电视图标 + 一句引导 + 四个快捷频道胶囊。
+                   * 用户点胶囊或右侧频道行才起播 —— 进页 0 请求、0 卡顿。
+                   */
                   <>
-                    <div className="mb-2 text-[13px]" style={{ color: 'rgba(255,255,255,.55)' }}>
-                      从右侧选一个频道开始
+                    <div className="mb-5 flex items-center justify-center">
+                      <svg width="56" height="56" viewBox="0 0 24 24" fill="none"
+                        stroke="rgba(255,255,255,.34)" strokeWidth="1.15"
+                        strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="2.5" y="6.5" width="19" height="12.5" rx="2.4" />
+                        <path d="M8.5 3.2 12 6.4l3.5-3.2" />
+                        <path d="M9.5 12.4l4.6 2.7-4.6 2.7z" fill="rgba(255,255,255,.20)" stroke="none" />
+                      </svg>
                     </div>
-                    <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.28)' }}>
-                      央视 18 台 · 精选卫视 · 自定义源
+                    <div className="mb-1.5 text-[14px] font-medium" style={{ color: 'rgba(255,255,255,.80)' }}>
+                      请选择右侧频道开始观看
+                    </div>
+                    <div className="mb-4 text-[11.5px]" style={{ color: 'rgba(255,255,255,.34)' }}>
+                      央视 18 台 · 精选卫视 · 自定义源　·　点台后立刻起播
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2" data-role="live-quick-list">
+                      {pickQuickChannels(catalog).map((qc) => (
+                        <button
+                          key={qc.id}
+                          type="button"
+                          data-role="live-quick"
+                          data-channel={qc.id}
+                          className="rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors"
+                          style={{
+                            background: 'rgba(255,255,255,.07)',
+                            border: '1px solid rgba(255,255,255,.14)',
+                            color: 'rgba(255,255,255,.82)',
+                            cursor: 'pointer',
+                          }}
+                          title={`播放 ${qc.name}`}
+                          onClick={() => void play(qc)}
+                        >{qc.name}</button>
+                      ))}
                     </div>
                   </>
                 )}

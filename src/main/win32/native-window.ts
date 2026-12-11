@@ -692,6 +692,18 @@ export interface PlaceOptions {
    * 用户看到的就是"黑块压在底部控制栏上"。
    */
   readonly show?: boolean;
+  /**
+   * **是否允许顺带改 z 序**（v3.7.1）。
+   *
+   * 旧行为：没传 `insertAfterHwnd` 就用 `HWND_TOP` —— 即"每次摆位都把这个
+   * 窗口顶到同组最前"。mpv 与 HUD 都挂在同一条属主链上时，任何一次
+   * `placeWindow(mpv)`（resize / reconfig / 起播对账）都会把 mpv 顶到
+   * HUD 前面，菜单立刻点不动（v3.7.0 真机残留的就是这条）。
+   *
+   * 现在默认 **`SWP_NOZORDER`**：摆位只管几何，z 序唯一由属主链 +
+   * `raiseWindowAbove()` 决定。只有显式传了 `insertAfterHwnd` 才动 z 序。
+   */
+  readonly changeZOrder?: boolean;
 }
 
 /**
@@ -725,7 +737,14 @@ export function placeWindow(
    * 少了这个开关，"摆位"和"显示"就绑死了：想把窗口挪到某处却保持隐藏
    * 是做不到的 —— 而 HUD 恰恰需要这种行为（窗口态改尺寸时不许显示）。
    */
-  const flags = SWP_NOACTIVATE | (opts.show === false ? 0 : SWP_SHOWWINDOW);
+  const flags = SWP_NOACTIVATE
+    | (opts.show === false ? 0 : SWP_SHOWWINDOW)
+    /**
+     * **默认不改 z 序**（v3.7.1）：只有调用方明确给了 `insertAfterHwnd`
+     * 或显式 `changeZOrder: true` 才参与排序。否则一律 `SWP_NOZORDER`，
+     * 杜绝"摆位时把 mpv 顶到 HUD 前面"（那是窗口态增强面板点不动的根因之一）。
+     */
+    | (insertAfterHwnd === undefined && opts.changeZOrder !== true ? SWP_NOZORDER : 0);
   const after: bigint = insertAfterHwnd ?? HWND_TOP;
   const measure = opts.asClientArea === true
     ? (h: bigint) => getClientBounds(h)
