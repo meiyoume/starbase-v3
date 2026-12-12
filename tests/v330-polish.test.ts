@@ -628,8 +628,8 @@ describe('IPC：fx 通道全链路', () => {
   it('每项属性写入失败都如实记录（不让整批回滚）', () => {
     /** v3.5.1 起统一走 applyFxDiff（只下发变更项），失败仍逐条记录 */
     const at = ipc.indexOf('const applyFxDiff = ');
-    /** v3.8.0：applyFxDiff 里多了硬件探测 + engine 决策 + vf 排序，窗口放宽到 4200 */
-    const body = ipc.slice(at, at + 4200);
+    /** v3.8.1：又多了尺寸等待/复用 + 降级撤 vf，窗口放宽到 10000 */
+    const body = ipc.slice(at, at + 10000);
     expect(body).toContain('r.failed.length');
     expect(body).toContain("rlog('fx'");
   });

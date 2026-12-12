@@ -210,6 +210,8 @@ function HudFxRow(props: {
   onSnapshot(cb: (s: HudSnapshot) => void): () => void;
   /** 转码档异步补拉完成（画质菜单当场多出 4K/1080P/720P 档） */
   onQuarkQuality(cb: (u: { qualities: readonly { id: string; label: string }[]; selectedQuality: string }) => void): () => void;
+  /** 主进程改写补帧/画质配置（v3.8.1：熔断降档 / 4K 硬保护） */
+  onFx(cb: (s: FxSettings) => void): () => void;
 }
 
 declare global {
@@ -394,14 +396,20 @@ export function Hud(): JSX.Element {
 
   /** 增强项热应用：0ms 本地翻转（乐观）+ IPC 后台跑 */
   const applyFx = (patch: Partial<FxSettings>): void => {
-    /** 打上"刚改过"的时间戳，挡住轮询回写 */
+    /** 打上"刚改过"的时间戳，挡住轮询回写（保持 3 秒窗口，见下方 tick） */
     fxLocalEditAt.current = Date.now();
     setFxState((old) => (old ? { ...old, ...patch } : old));
     void window.hud.fxSet(patch).then((r) => {
       if (r && r.settings) {
-        /** 主进程回的是真值，可以撤回防覆盖锁 */
-        fxLocalEditAt.current = 0;
-        setFxState(r.settings);
+        /**
+         * ⚠ **不在这里 `setFxState(r.settings)`**（v3.8.1）。
+         *
+         * `fx:set` 是"合并最新 + 立刻返回"，返回的 `settings` 是主进程此刻的
+         * 配置；快速连点时它可能还是上一版（worker 还没跑完）——
+         * 拿它覆盖就会把刚点亮的胶囊又灭掉，用户看到"点了没反应"。
+         * 真正被改写（4K 硬保护 / 熔断降级）时主进程会推 `evt:fx`，
+         * 那条通道才写权威值（见下方 `onFx`）。
+         */
         /**
          * **逐条报失败**（v3.6.1）。
          *
@@ -459,7 +467,17 @@ export function Hud(): JSX.Element {
         ? { ...old, quark: { ...old.quark, qualities: u.qualities, selectedQuality: u.selectedQuality } }
         : old));
     });
-    return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); offQ(); };
+    /**
+     * **主进程改写配置 → 立刻采纳**（v3.8.1）。
+     *
+     * 熔断降档、4K 硬保护把 `cpu-mci` 改成 `gpu-smooth`，都会推这条。
+     * 这是权威值，必须无条件覆盖本地乐观态 + 解开防回写锁。
+     */
+    const offFx = window.hud.onFx((s) => {
+      fxLocalEditAt.current = 0;
+      setFxState(s);
+    });
+    return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); offQ(); offFx(); };
   }, []);
 
   /**

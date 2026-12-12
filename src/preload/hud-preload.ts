@@ -116,6 +116,17 @@ const bridge = {
     ipcRenderer.on('evt:quarkQuality', h as never);
     return () => ipcRenderer.removeListener('evt:quarkQuality', h as never);
   },
+  /**
+   * **主进程改写补帧/画质配置**（v3.8.1）。
+   *
+   * 熔断降档、4K 硬保护都会推这条。HUD 必须采纳（否则全屏面板里的
+   * 选中态会与实际跑的引擎分裂）。
+   */
+  onFx: (cb: (s: import('../shared/types').FxSettings) => void) => {
+    const h = (_e: unknown, s: import('../shared/types').FxSettings): void => cb(s);
+    ipcRenderer.on('evt:fx', h as never);
+    return () => ipcRenderer.removeListener('evt:fx', h as never);
+  },
 };
 
 contextBridge.exposeInMainWorld('hud', bridge);

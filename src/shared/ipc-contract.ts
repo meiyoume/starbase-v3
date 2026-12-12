@@ -564,6 +564,16 @@ export interface IpcEvents {
    * 渲染层不需要合并、也不会因为乱序而显示错误状态。
    */
   'evt:updateState': UpdateState;
+  /**
+   * **补帧/画质配置被主进程改写**（v3.8.1）。
+   *
+   * 典型场景：丢帧熔断自动降档（`fps60 → cinema2x → adaptive → off`）、
+   * 4K 硬保护把 `cpu-mci` 改成 `gpu-smooth`。这些改写**必须**让界面知道，
+   * 否则会出现"实际在跑轻量防抖、按钮却还死亮着 60 帧"的分裂状态。
+   *
+   * 推的是**完整 FxSettings 快照**（不是增量），渲染层直接 `setFx`。
+   */
+  'evt:fx': FxSettings;
 }
 
 export type IpcEventName = keyof IpcEvents;
@@ -571,7 +581,7 @@ export type IpcEventName = keyof IpcEvents;
 export const IPC_EVENTS: readonly IpcEventName[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
-  'evt:quarkQuality', 'evt:updateState',
+  'evt:quarkQuality', 'evt:updateState', 'evt:fx',
 ] as const;
 
 /* ============================================================

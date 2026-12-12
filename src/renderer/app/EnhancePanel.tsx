@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+﻿import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { FxEngine, FxSettings, ColorStyle, ScaleQuality, SharpenLevel, SmoothMotionMode } from '../../shared/types';
 import type { FxHardwareInfo, FxFpsInfo } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
+import { shortGpuName, tierLabel } from '../../shared/gpu-detect';
 import {
   COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS,
   SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS,
@@ -62,14 +63,94 @@ const COLOR_ORDER: readonly ColorStyle[] = ['natural', 'vivid', 'warm'];
 /** 补帧 4 档（v3.8.0：目标帧率档），顺序即界面顺序，与 HUD 面板完全一致 */
 const SMOOTH_ORDER: readonly SmoothMotionMode[] = ['off', 'cinema2x', 'fps60', 'adaptive'];
 
-/** 引擎 preference → 中文（v3.8.0，与 `ENGINE_LABELS` 对齐但含「自动」） */
+/**
+ * 引擎 preference → 中文（v3.8.1，与 `ENGINE_LABELS` 对齐但含「自动」）。
+ *
+ * **诚实命名**：没有"显卡光流"这种假档了。`rife` 只有运行时存在才出现。
+ * `gpu-smooth` 老老实实叫"GPU 防抖"，并标注"+0 帧"。
+ */
 const ENGINE_PREF_LABELS: Readonly<Record<FxEngine, string>> = {
   auto: '自动选择',
-  'gpu-mci': '显卡光流',
-  'cpu-mci': 'CPU 光流',
-  'cpu-smooth': '轻量防抖',
+  'cpu-mci': 'CPU 补帧',
+  'gpu-smooth': 'GPU 防抖',
   rife: '显卡 AI',
 };
+
+/** 引擎胶囊的副文案（说清"有没有新增帧数"，避免用户误以为防抖也是 60 帧） */
+const ENGINE_PREF_HINTS: Readonly<Record<FxEngine, string>> = {
+  auto: '按硬件与片源自动选（真补帧优先，4K 走防抖）',
+  'cpu-mci': '真 CPU 光流插帧，仅 1080P 及以下（4K 会拖垮机器）',
+  'gpu-smooth': 'GPU 合成器做平滑，不新增帧数，4K 也流畅',
+  rife: 'VapourSynth + RIFE 显卡 AI 补帧（需内置运行时）',
+};
+
+/**
+ * **分段胶囊**（模块级，v3.8.1 提出来）。
+ *
+ * ⚠ 原来 `Pill`/`Row` 定义在 `EnhancePanel` **函数体内部** —— 每次渲染都是
+ * 一个新的组件类型，React 会把整棵子树**卸载重建**：DOM 节点被整批替换。
+ * 后果有两个，真机都能看到：
+ * · 点一下面板，所有胶囊的真实 DOM 都换了一遍，`transition-colors` 每帧重来，
+ *   视觉上闪一下；验收脚本拿到的旧节点已成孤儿，`getAttribute('data-on')`
+ *   永远读回点击前的 `'false'`（假红）。
+ * · 输入焦点/`title` 悬停态每次点击都会丢。
+ * 提到模块作用域后组件类型稳定，React 只做属性更新 —— 节点原地不动。
+ *
+ * `k` 会写成 `data-k`（v3.7.1）：真机门禁按它定位按钮，
+ * 与 HUD 的 `[data-role="fx-opt"][data-k]` 同一套选择器，两端可共用断言。
+ */
+function Pill(p: {
+  on: boolean; onClick: () => void; children: string; title?: string; k?: string;
+}): JSX.Element {
+  return (
+    <button
+      data-role="fx-opt"
+      data-k={p.k}
+      /** ⚠ 必须显式字符串：React 对 `data-*={false}` 会**整条属性省略**，
+       *  验收里 `getAttribute('data-on')` 读回 null 就会误判"没生效"。 */
+      data-on={p.on ? 'true' : 'false'}
+      className="rounded-lg px-2 py-1 text-[11.5px] font-medium transition-colors"
+      style={{
+        background: p.on ? CINEMA.pillOn : CINEMA.pillOff,
+        color: p.on ? '#fff' : CINEMA.inkSoft,
+        border: '1px solid ' + (p.on ? CINEMA.pillOn : CINEMA.pillLine),
+      }}
+      title={p.title}
+      onClick={p.onClick}
+    >{p.children}</button>
+  );
+}
+
+/**
+ * **一行设置项**：标题 + 可选副文案 + 右侧胶囊组（模块级，同上）。
+ *
+ * ⚠ v3.8.1 改了取舍：v3.7.1 为了防面板"呼吸"写死了单行 + 省略号，
+ * 结果 320px 抽屉里副文案全被截成 `当前...`、`4K 上最轻，几...` ——
+ * 用户投诉"看不全、被截断"。现在改成**允许自然换行、不截断**：
+ *  · 副文案最多两行（`maxHeight` 控制），不会无限长；
+ *  · 面板整体高度变化用 `minHeight` 兜底，按钮不抖；
+ *  · 文案短的档位视觉高度不变，长的才多占一行（可接受，胜过看不清）。
+ */
+function Row(p: { title: string; hint?: string; children: JSX.Element | JSX.Element[] }): JSX.Element {
+  return (
+    <div className="flex items-start justify-between gap-3 py-2" style={{ minHeight: 46 }}>
+      <div className="min-w-0 flex-1">
+        <div className="text-[12.5px] font-medium" style={{ color: CINEMA.ink }}>{p.title}</div>
+        {p.hint ? (
+          <div
+            className="mt-0.5 text-[11px] leading-[1.45]"
+            style={{
+              color: CINEMA.inkMute,
+              whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 32, overflow: 'hidden',
+            }}
+            title={p.hint}
+          >{p.hint}</div>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">{p.children}</div>
+    </div>
+  );
+}
 
 export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   const [fx, setFx] = useState<FxSettings | null>(null);
@@ -82,6 +163,13 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   const [comparing, setComparing] = useState(false);
   /** 按住对比前的那套设置（松手要原样恢复 —— 见 startCompare 注释） */
   const savedRef = useRef<Partial<FxSettings> | null>(null);
+  /**
+   * **防回写锁**（v3.8.1）：用户刚点的选择在 3 秒内不许被后台轮询覆盖。
+   *
+   * 旧实现 1.5 秒轮询 `fx:get`，用户点了按钮、主进程还在下发中，
+   * 轮询回来的旧配置把刚亮起的胶囊又灭掉 —— 真机上就是"点了半天没反应"。
+   */
+  const optimisticUntil = useRef(0);
 
   const refreshFps = useCallback(async (): Promise<void> => {
     try {
@@ -95,7 +183,7 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
     void (async () => {
       try {
         const s = await bridge().invoke('fx:get');
-        if (alive) setFx(s);
+        if (alive && Date.now() > optimisticUntil.current) setFx(s);
       } catch { /* */ }
       try {
         const h = await bridge().invoke('fx:hardware');
@@ -105,24 +193,62 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
     })();
     /** 帧率/丢帧是实时量，1.5 秒刷一次（用户看的是趋势，左上角 OSD 由 mpv 自己刷） */
     const t = window.setInterval(() => { void refreshFps(); }, 1500);
-    return () => { alive = false; window.clearInterval(t); };
+    /**
+     * **主进程改写配置 → 立刻采纳**（v3.8.1）。
+     *
+     * 熔断降档、4K 硬保护都会推 `evt:fx`。这是**权威值**，
+     * 必须无条件覆盖本地乐观态（否则界面会一直亮着已经跑不起来的档位）。
+     */
+    const off = bridge().on('evt:fx', (s) => {
+      if (!alive) return;
+      optimisticUntil.current = 0;
+      setFx(s);
+    });
+    return () => { alive = false; window.clearInterval(t); try { off(); } catch { /* */ } };
   }, [refreshFps]);
 
-  const apply = useCallback(async (patch: Partial<FxSettings>, label: string): Promise<void> => {
+  /**
+   * **0ms 乐观更新**（v3.8.1 核心修复）。
+   *
+   * 点按钮的**同一帧**就把新值合进 `fx`（`setFx` 是同步调度，浏览器下一帧就重绘），
+   * 完全不 `await` 主进程 —— 用户看到的是"手一按，高亮立刻变"。
+   * 之后 `fx:set` 只是把结果落盘/下发，慢一点也影响不到手感。
+   */
+  const apply = useCallback((patch: Partial<FxSettings>, label: string): void => {
+    /** ① 0ms 乐观更新：先合成本地状态 */
+    setFx((old) => (old ? { ...old, ...patch } : old));
+    optimisticUntil.current = Date.now() + 3000;
     setBusy(label);
-    try {
-      const r = await bridge().invoke('fx:set', patch);
-      setFx(r.settings);
-      /** 有属性写失败就如实说（老版本 mpv 可能没有 sharpen 之类） */
-      if (r.failed.length) {
-        props.onToast(`「${label}」部分设置未生效：${r.failed.map((f) => f.name).join('、')}`, 'error');
+    void (async () => {
+      try {
+        const r = await bridge().invoke('fx:set', patch);
+        /**
+         * ⚠ **绝不拿 `r.settings` 覆盖本地乐观态**（v3.8.1 关键）。
+         *
+         * `fx:set` 是"合并最新 + 立刻返回"，返回值里的 `settings` 是
+         * **主进程此刻的配置**；用户快速连点时它可能还是上一版（worker 还没跑完），
+         * 拿它 `setFx` 就会把刚点亮的胶囊又灭掉 —— 真机实测：点击响应 4ms
+         * 但 `data-on` 全部回退成 false，用户看到"点了没反应"。
+         *
+         * 真正被改写（4K 硬保护 / 熔断降级）时主进程会推 `evt:fx`，
+         * 那个通道里才 `setFx` 权威值 + 解锁。这里只管成功/失败提示。
+         */
+        if (r.failed.length) {
+          props.onToast(`「${label}」部分设置未生效：${r.failed.map((f) => f.name).join('、')}`, 'error');
+        }
+        void refreshFps();
+      } catch (e) {
+        props.onToast(e instanceof Error ? e.message : String(e), 'error');
+        /** 请求本身失败（通道断了）→ 拉真实值兜底 */
+        try {
+          const real = await bridge().invoke('fx:get');
+          setFx(real);
+          optimisticUntil.current = 0;
+        } catch { /* */ }
+      } finally {
+        setBusy('');
       }
-      void refreshFps();
-    } catch (e) {
-      props.onToast(e instanceof Error ? e.message : String(e), 'error');
-    } finally {
-      setBusy('');
-    }
+    })();
   }, [props, refreshFps]);
 
   const reset = useCallback(async (): Promise<void> => {
@@ -182,62 +308,64 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
     try { await bridge().invoke('fx:set', saved); } catch { /* 恢复失败由 refresh 兜底 */ }
   }, [comparing]);
 
-  /**
-   * 一行设置项：标题 + 可选副文案 + 右侧胶囊组。
-   *
-   * ⚠ **行高必须恒定**（v3.7.1）：副文案随档位变化（「4K 上最轻，几乎不掉帧」
-   * 与「最顺滑，负载最高」字数差得多），在 340px 抽屉里会一行变两行 ——
-   * 整块面板高度跳一下，下面所有按钮跟着上下位移。用户看到的是面板"呼吸"，
-   * 真机门禁则是"量好坐标再点"的几百毫秒里点偏到相邻档（实测点「柔和」
-   * 落到「标准」，轨迹 `linear → oversample → oversample`）。
-   * 现在固定单行 + 省略号：文案长的用 `title` 悬停看全。
-   */
-  const Row = (p: { title: string; hint?: string; children: JSX.Element | JSX.Element[] }): JSX.Element => (
-    <div className="flex items-center justify-between gap-3 py-2">
-      <div className="min-w-0">
-        <div className="text-[12.5px] font-medium" style={{ color: CINEMA.ink }}>{p.title}</div>
-        {p.hint ? (
-          <div
-            className="mt-0.5 text-[11px]"
-            style={{
-              color: CINEMA.inkMute,
-              height: 15, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis',
-            }}
-            title={p.hint}
-          >{p.hint}</div>
-        ) : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-1">{p.children}</div>
-    </div>
-  );
-
-  /**
-   * 分段胶囊。`k` 会写成 `data-k`（v3.7.1）—— 真机门禁按它定位按钮，
-   * 与 HUD 的 `[data-role="fx-opt"][data-k]` 同一套选择器，两端可共用断言。
-   */
-  const Pill = (p: {
-    on: boolean; onClick: () => void; children: string; title?: string; k?: string;
-  }): JSX.Element => (
-    <button
-      data-role="fx-opt"
-      data-k={p.k}
-      data-on={p.on}
-      className="rounded-lg px-2 py-1 text-[11.5px] font-medium transition-colors"
-      style={{
-        background: p.on ? CINEMA.pillOn : CINEMA.pillOff,
-        color: p.on ? '#fff' : CINEMA.inkSoft,
-        border: '1px solid ' + (p.on ? CINEMA.pillOn : CINEMA.pillLine),
-      }}
-      title={p.title}
-      onClick={p.onClick}
-    >{p.children}</button>
-  );
 
   if (!fx) {
     return (
       <div className="p-4 text-[12px]" style={{ color: CINEMA.inkSoft }}>正在读取画面设置…</div>
     );
   }
+
+  /**
+   * **状态卡两行文案**（v3.8.1）。
+   *
+   * 第 1 行的判决顺序（先看用户是否开了，再看实际有没有真补帧）：
+   * ```
+   * 降级      黄  「已保护降级 · 4K 片源不跑 CPU 软补帧…」+ 原因
+   * 真补帧    绿  「真补帧生效 · 24.0 → 60.0 fps (+36) · 丢帧 0」
+   * 防抖      蓝  「GPU 防抖平滑 · 原片 24.0 fps（不新增帧数）· 丢帧 0」
+   * 未开启    灰  「未开启 · 原片 24.0 fps · 丢帧 0」
+   * ```
+   * 第 2 行固定是 `引擎：xxx · 硬件：RTX 4060（独显）`，显卡名走简写。
+   */
+  const srcF = fps?.sourceFps ?? 0;
+  const outF = fps?.outputFps ?? 0;
+  const dlt = fps?.deltaFrames ?? 0;
+  const drp = fps?.droppedFrames ?? 0;
+  const realSmooth = !!fps && fps.smoothMotion && dlt >= 2;
+  const lightMode = fx.smoothMotion !== 'off' && !realSmooth;
+
+  let statusTone: 'ok' | 'light' | 'off' | 'warn' = 'off';
+  let statusDot: string = '#7b848f';
+  let statusBorder: string = CINEMA.pillLine;
+  let statusLine1 = '';
+  if (fps?.downgradeReason) {
+    statusTone = 'warn'; statusDot = '#ffc45e'; statusBorder = 'rgba(255,196,94,.34)';
+    statusLine1 = `已保护降级 · ${fps.downgradeReason}`;
+  } else if (realSmooth) {
+    statusTone = 'ok'; statusDot = '#3ddc84'; statusBorder = 'rgba(61,220,132,.32)';
+    statusLine1 = `真补帧生效 · ${srcF.toFixed(1)} → ${outF.toFixed(1)} fps (+${Math.round(dlt)}) · 丢帧 ${Math.round(drp)}`;
+  } else if (lightMode) {
+    statusTone = 'light'; statusDot = '#5b9cff'; statusBorder = 'rgba(91,156,255,.32)';
+    statusLine1 = srcF > 0
+      ? `GPU 防抖平滑 · 原片 ${srcF.toFixed(1)} fps（不新增帧数）· 丢帧 ${Math.round(drp)}`
+      : 'GPU 防抖平滑（不新增帧数）· 起播后显示帧率';
+  } else {
+    statusTone = 'off'; statusDot = '#7b848f'; statusBorder = CINEMA.pillLine;
+    statusLine1 = srcF > 0
+      ? `未开启 · 原片 ${srcF.toFixed(1)} fps · 丢帧 ${Math.round(drp)}`
+      : '未开启 · 起播后显示实时帧率';
+  }
+
+  /**
+   * 第 2 行：引擎 + 硬件。
+   * `fps.engineLabel` 是**实际生效**的引擎（`lastEngine`），没有时退到配置偏好。
+   */
+  const engineText = fps?.engineLabel
+    || (fx.smoothMotion === 'off' ? '未启用' : ENGINE_PREF_LABELS[fx.engine] || fx.engine);
+  const hwText = hw
+    ? `${shortGpuName(hw.gpuName)}（${tierLabel(hw.tier)}）`
+    : '检测中…';
+  const statusLine2 = `引擎：${engineText} · 硬件：${hwText}`;
 
   return (
     /**
@@ -253,60 +381,44 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
         >关闭</button>
       </div>
 
-      {/* 实时帧率：原片 → 输出（+X 帧 · 引擎）· 丢帧 —— 全部来自 mpv 真实回读 */}
+      {/*
+        ============ 统一状态卡（v3.8.1 重做） ============
+        旧版是三条各自 `height:30; nowrap; ellipsis` 的单行横幅，320px 抽屉里
+        每条都被截成 `原片 24.0 fps → 补帧 60.0 fp...`，用户根本看不清结论。
+        现在合成**一张两行卡**：允许自然换行、不写死高度，一眼能读完。
+        第 1 行 = 补帧结论（彩色圆点：绿=真补帧 / 蓝=防抖 / 灰=未开 / 黄=降级）
+        第 2 行 = 引擎 + 硬件（显卡名简写，绝不溢出）
+      */}
       <div
-        data-role="fx-fps"
-        className="mb-2 rounded-lg px-2.5 py-1.5 text-[11.5px] tabular-nums"
+        data-role="fx-status-card"
+        data-state={statusTone}
+        className="mb-2 rounded-lg px-2.5 py-2 text-[11.5px] leading-[1.5]"
         style={{
-          background: CINEMA.fpsBg, color: CINEMA.inkSoft,
-          /**
-           * **固定两行高 + 不换行**（v3.7.1）。
-           *
-           * 这段文案每 1.5 秒刷新（`原片 24.0 fps → 补帧 60.0 fps（+35.8 帧 · CPU 光流）· 丢帧 1`），
-           * 字数一变就会折行/收回一行 —— 下面所有胶囊整体上下位移几个像素，
-           * 用户看到面板在"呼吸"，真机门禁"量好坐标再点击"那几百毫秒里
-           * 正好被抖掉，点偏到相邻行（实测连点三档都不生效）。
-           */
-          height: 34, overflow: 'hidden', whiteSpace: 'nowrap',
-          textOverflow: 'ellipsis', display: 'flex', alignItems: 'center',
+          background: CINEMA.fpsBg,
+          border: '1px solid ' + statusBorder,
         }}
-        title={fps?.text || '（未在播放，起播后显示实时帧率）'}
       >
-        {fps?.text || '（未在播放，起播后显示实时帧率）'}
-      </div>
-
-      {/* 硬件横幅（v3.8.0）：有独显/核显自动分档，一句话说清当前用什么引擎 */}
-      {hw ? (
-        <div
-          data-role="fx-hw"
-          data-tier={hw.tier}
-          className="mb-2 rounded-lg px-2.5 py-1.5 text-[11px]"
-          style={{
-            background: hw.tier === 'discrete' ? 'rgba(91,156,255,.10)' : 'rgba(255,255,255,.05)',
-            border: '1px solid ' + (hw.tier === 'discrete' ? 'rgba(91,156,255,.28)' : CINEMA.pillLine),
-            color: hw.tier === 'discrete' ? CINEMA.accent : CINEMA.inkSoft,
-            height: 30, overflow: 'hidden', whiteSpace: 'nowrap',
-            textOverflow: 'ellipsis', display: 'flex', alignItems: 'center',
-          }}
-          title={hw.summary}
-        >
-          {hw.summary}
+        <div className="flex items-start gap-1.5" data-role="fx-status-line1">
+          <span
+            data-role="fx-status-dot"
+            aria-hidden="true"
+            style={{
+              flex: '0 0 auto', width: 7, height: 7, borderRadius: 999,
+              marginTop: 5, background: statusDot,
+            }}
+          />
+          <span
+            data-role="fx-status-summary"
+            className="tabular-nums"
+            style={{ color: CINEMA.ink, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+          >{statusLine1}</span>
         </div>
-      ) : null}
-
-      {/* 保护降级提示（只在真的降级时出现，说清原因） */}
-      {fps?.downgradeReason ? (
         <div
-          data-role="fx-downgrade"
-          className="mb-2 rounded-lg px-2.5 py-1.5 text-[11px]"
-          style={{
-            background: 'rgba(255,196,94,.10)', border: '1px solid rgba(255,196,94,.28)',
-            color: '#ffd08a', height: 30, overflow: 'hidden', whiteSpace: 'nowrap',
-            textOverflow: 'ellipsis', display: 'flex', alignItems: 'center',
-          }}
-          title={fps.downgradeReason}
-        >{fps.downgradeReason}</div>
-      ) : null}
+          data-role="fx-status-line2"
+          className="mt-0.5"
+          style={{ color: CINEMA.inkSoft, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+        >{statusLine2}</div>
+      </div>
 
       <Row title="真补帧档位" hint={SMOOTH_MOTION_HINTS[fx.smoothMotion]}>
         {SMOOTH_ORDER.map((lv) => (
@@ -320,22 +432,28 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
         ))}
       </Row>
 
-      {/* 引擎偏好（v3.8.0）：自动按硬件选，也能手动强制对比 */}
-      <Row title="补帧引擎" hint={hw ? `当前生效：${hw.activeLabel}` : '自动按显卡能力选择'}>
-        {(['auto', ...((hw?.availableEngines ?? ['cpu-mci', 'cpu-smooth']).filter((e) => e !== 'off'))] as FxEngine[])
+      {/*
+        引擎偏好（v3.8.1 措辞重做）。
+        旧标题「补帧引擎」+ hint「当前生效：……」在 320px 里折成三行、
+        且被截断成 `当前...`。现在标题短、hint 走完整句子（允许换行）。
+        只列**真实可用**的引擎：`rife` 需要 `assets/vs` 运行时，
+        没有时 `fx:hardware` 不会返回它，这里也就不会渲染。
+      */}
+      <Row title="引擎" hint={hw ? `当前生效：${hw.activeLabel}` : '自动按显卡能力选择'}>
+        {(['auto', ...((hw?.availableEngines ?? ['cpu-mci', 'gpu-smooth']).filter((e) => e !== 'off'))] as FxEngine[])
           .map((e) => (
             <Pill
               key={e}
               k={`eng-${e}`}
               on={fx.engine === e}
-              title={e === 'auto' ? '有独显走显卡光流，核显走 CPU 光流' : ENGINE_PREF_LABELS[e]}
+              title={ENGINE_PREF_HINTS[e] || ENGINE_PREF_LABELS[e]}
               onClick={() => void apply({ engine: e }, `引擎·${ENGINE_PREF_LABELS[e]}`)}
             >{ENGINE_PREF_LABELS[e]}</Pill>
           ))}
       </Row>
 
-      {/* 左上角帧率浮标（v3.8.0）：mpv 原生 OSD，零性能损耗 */}
-      <Row title="左上角显示帧率" hint="短视频 OSD：`24 → 60 fps (+36 · CPU 光流)`">
+      {/* 左上角帧率浮标（v3.8.1：13 号小角标，不挡画面） */}
+      <Row title="左上角帧率" hint="小角标：`24 → 60 fps (+36)` / `24 fps · 防抖`">
         <Pill k="osd-off" on={!fx.fpsOsd} onClick={() => void apply({ fpsOsd: false }, '关闭帧率浮标')}>关</Pill>
         <Pill k="osd-on" on={fx.fpsOsd} onClick={() => void apply({ fpsOsd: true }, '开启帧率浮标')}>开</Pill>
       </Row>

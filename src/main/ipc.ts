@@ -5,11 +5,11 @@
  * 缺一个就**直接报错退出**。这样"界面调了没注册的方法"在启动期就爆，
  * 而不是等用户点下去才 `No handler registered`（旧项目的典型症状）。
  */
-import { BrowserWindow, dialog, ipcMain, app, shell } from 'electron';
+import { BrowserWindow, dialog, ipcMain, app, shell, webContents } from 'electron';
 import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult, type HudMenuKind, type FxFpsInfo } from '../shared/ipc-contract';
-import type { DipRect, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
+import type { DipRect, FxSettings, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
 import { appError, fail, ok, dipRect as dipRectOf, volume as mkVolume } from '../shared/types';
 import { MpvEngine } from './stage/mpv-engine';
 import { StageCoordinator } from './stage/stage-coordinator';
@@ -61,7 +61,7 @@ export interface IpcContext {
 
 /** 事件名（内联字符串常量，preload 也内联了一份，测试会比对） */
 export function evtName(
-  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality',
+  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality' | 'fx',
 ): string {
   return 'evt:' + k;
 }
@@ -291,6 +291,14 @@ export function registerIpc(ctx: IpcContext): void {
   let fxDropTimer: NodeJS.Timeout | null = null;
   let fxDropBase: number | null = null;
   let fxDropBaseAt = 0;
+  /**
+   * **最近一次成功读到的片源尺寸**（v3.8.1）。
+   *
+   * `width/height` 在 mpv 忙起来（`minterpolate` 占满主线程）时会读超时。
+   * 读不到就用这个缓存，避免把 1080P 误判成 4K 降级；
+   * `mpv:load` 等到真正首帧后会把它更新成新片源尺寸，所以换片会跟着走。
+   */
+  let lastKnownSize: { w: number; h: number } | null = null;
   /** 已经熔断过就不要连锁触发（等用户主动再开） */
   let fxBreakerTripped = false;
   /**
@@ -301,6 +309,25 @@ export function registerIpc(ctx: IpcContext): void {
    * 所以把 `decideEngine` 的结果存下来，两个通道都读它。
    */
   let lastEngine: ReturnType<typeof decideEngine> | null = null;
+
+  /**
+   * **把主进程改写后的配置推给渲染层**（v3.8.1）。
+   *
+   * 熔断自动降档、4K 硬保护把 `cpu-mci` 改成 `gpu-smooth` —— 这些改写
+   * 必须让界面立刻跟上，否则会出现"实际跑轻量防抖，按钮却还死亮着 60 帧"。
+   */
+  const pushFxToUi = (): void => {
+    try {
+      if (!fx) return;
+      const cur = fx.get();
+      mainWindow.webContents.send(evtName('fx'), cur);
+      /** HUD 是独立渲染进程，也要一份（全屏态的画质菜单在那边） */
+      for (const w of webContents.getAllWebContents()) {
+        if (w === mainWindow.webContents) continue;
+        try { if (/hud\/index\.html/.test(w.getURL())) w.send(evtName('fx'), cur); } catch { /* */ }
+      }
+    } catch { /* 窗口可能已销毁 */ }
+  };
 
   const tripFxBreaker = async (dropped: number): Promise<void> => {
     const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
@@ -332,6 +359,7 @@ export function registerIpc(ctx: IpcContext): void {
         mainWindow.webContents.send(evtName('error'),
           '当前画面负载较高，已自动从 60 帧降为 2× 影院（48fps），真补帧保留');
       } catch { /* 窗口可能已销毁 */ }
+      pushFxToUi();
       try { if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState()); } catch { /* */ }
       fxBreakerTripped = false;
       fxDropBase = null;
@@ -344,8 +372,9 @@ export function registerIpc(ctx: IpcContext): void {
       try { await applyFxProps({ smoothMotion: 'adaptive' }); } catch { /* */ }
       try {
         mainWindow.webContents.send(evtName('error'),
-          '当前片源补帧负载过高，已自动切换轻量防抖平滑（不再插帧）');
+          '当前片源补帧负载过高，已自动切换 GPU 防抖平滑（不再新增帧数）');
       } catch { /* 窗口可能已销毁 */ }
+      pushFxToUi();
       try { if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState()); } catch { /* */ }
       fxBreakerTripped = false;
       fxDropBase = null;
@@ -368,9 +397,10 @@ export function registerIpc(ctx: IpcContext): void {
     try {
       mainWindow.webContents.send(evtName('error'),
         cur.smoothMotion === 'adaptive'
-          ? '当前画面负载过高，轻量防抖也撑不住，已自动关闭补帧'
+          ? '当前画面负载过高，防抖平滑也撑不住，已自动关闭补帧'
           : '当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅');
     } catch { /* 窗口可能已销毁 */ }
+    pushFxToUi();
     /** ④ 通知渲染层 fx 状态变了（HUD 与设置页据此刷新开关） */
     try {
       if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState());
@@ -498,43 +528,128 @@ export function registerIpc(ctx: IpcContext): void {
      */
     const r = await stage.play(opts);
     if (r.ok) {
+      /**
+       * **换片：先作废尺寸缓存**（v3.8.1）。
+       *
+       * 这是 4K 保护最关键的一步 —— 从 1080P 切到 4K 时，如果这台机器
+       * 之前读过 1920×1080 并缓存着，而新首帧尺寸又恰好读超时，
+       * `applyFxDiff` 就会拿 1080P 去判 `cpuOk`，把 CPU 软补帧挂到 4K 上。
+       * 作废之后最坏情况退回"按 4K 兜底"，正是我们要的方向。
+       */
+      lastKnownSize = null;
       await afterLiveStarted();
       await applySmoothMotionTarget();
       /**
-       * **起播后补发"只能运行时决定"的那几项增强**（v3.8.0 真机修）。
+       * **起播后在后台补齐增强链**（v3.8.1 治本）。
        *
        * `startupProps` 只在 **mpv 进程第一次 spawn** 时读一次；而 mpv 是
        * `--idle=yes` 常驻的，之后每次 `loadfile` 都沿用老参数 ——
-       * 于是"用户设了锐化/暖色/补帧，换一部片就全丢"（真机复现：
-       * 配置在盘上、界面显示已开启，画面却是原样）。
+       * 真机复现：`锐化=强烈 / 影院暖色 / 影院超分` 全开着，换一部片之后
+       * 画面变回原样（`sharpen=0 scale=spline36`），用户以为设置丢了。
        *
-       * 为什么只补 `vf` 相关而不全量重发：`scale/cscale/sharpen/deband`
-       * 每一项写入都会让 mpv **重建视频输出链**（4K 实测掉 5 帧）。
-       * 这几项已经在 `startupProps` 里生效过（进程级），不需要重发；
-       * 真正必须按片源重算的只有 `vf`（取决于源帧率与宽高）。
+       * ⚠ **必须异步跑，绝不能 await 在 mpv:load 里**：这段要读几十个
+       * `get_property`，而 mpv 在出首帧之前这些读请求会挂住 ——
+       * 真机实测直接导致「窗口认领守卫超时 15s（mpv 迟迟不出首帧）」。
        */
-      try {
-        const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
-        let sFps = 0; let vw = 0; let vh = 0;
+      void (async () => {
         try {
-          const p = await mpv.readProps(['container-fps', 'width', 'height']);
-          sFps = Number(p['container-fps']) || 0;
-          vw = Number(p['width']) || 0;
-          vh = Number(p['height']) || 0;
-        } catch { /* 读不到按 0 */ }
-        const hwI = await detectGpu();
-        const dec = decideEngine({
-          mode: cur.smoothMotion, prefer: cur.engine, tier: hwI.tier,
-          sourceFps: sFps, width: vw, height: vh, drops: 0,
-        });
-        lastEngine = dec;
-        const wantVf = fxToProps(cur, sFps, dec.engine, dec.targetFps, { width: vw, height: vh }, resolveShaderDir())['vf'];
-        await mpv.applyProps({
-          'vf': wantVf,
-          'video-sync': isRealInterpolation(dec.engine) && dec.targetFps > 0 ? 'audio' : (cur.smoothMotion === 'adaptive' ? 'display-resample' : 'audio'),
-          'interpolation': !isRealInterpolation(dec.engine) && cur.smoothMotion === 'adaptive',
-        });
-      } catch { /* 补发失败不影响起播 */ }
+          const cur0 = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+          let sFps = 0; let vw = 0; let vh = 0;
+          /**
+           * **必须等到新片源真的出帧，`width/height` 才是这一部的**（v3.8.1）。
+           *
+           * 真机复现：切到 4K 片源后这里立刻读 `width/height`，mpv 还没解码
+           * 出新首帧，读回的是**上一部 1080P 的 1920×1080**（或 0）。
+           * `decideEngine` 于是认为"这不是 4K"，照样把
+           * `lavfi=[minterpolate=...]` 挂上去 —— 用户报的「4K 上挂 CPU 软补帧，
+           * RTX 4060 一点没用、丢 64 帧、IPC 全堵」就是这么来的。
+           *
+           * 现在轮询等到尺寸变化/非零（最多 6 秒），再决定引擎。
+           */
+          const readSize = async (): Promise<void> => {
+            const t0 = Date.now();
+            while (Date.now() - t0 < 6000) {
+              try {
+                const p = await mpv.readProps(['container-fps', 'width', 'height'], 1500);
+                const w = Number(p['width']); const h = Number(p['height']);
+                if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+                  sFps = Number(p['container-fps']) || 0;
+                  vw = w; vh = h;
+                  /** 换片后新尺寸就是最新事实，同步给 `applyFxDiff` 的兜底缓存 */
+                  lastKnownSize = { w, h };
+                  return;
+                }
+              } catch { /* 继续等 */ }
+              await new Promise((r) => { const t = setTimeout(r, 350); (t as unknown as { unref?: () => void }).unref?.(); });
+            }
+          };
+          await readSize();
+          /**
+           * **读不到尺寸时按"最高规格"处理**（v3.8.1 安全默认）。
+           * 尺寸未知就当成 4K：宁可只给 GPU 防抖，也绝不在可能 4K 的片源上
+           * 挂 CPU `minterpolate` —— 后者会直接把机器拖死。
+           */
+          const sizeKnown = vw > 0 && vh > 0;
+          const effW = sizeKnown ? vw : 3840;
+          const effH = sizeKnown ? vh : 2160;
+          const hwI = await detectGpu();
+          const dec = decideEngine({
+            mode: cur0.smoothMotion, prefer: cur0.engine, tier: hwI.tier,
+            sourceFps: sFps, width: effW, height: effH, drops: 0,
+            hasRife: rifeRuntimeAvailable(),
+          });
+          lastEngine = dec;
+          const dir = resolveShaderDir();
+          const want = fxToProps(cur0, sFps, dec.engine, dec.targetFps, { width: effW, height: effH }, dir);
+          /**
+           * 只读**关键几项**做比较（不是全部 20+ 项）：
+           * `vf` 决定滤镜链，`sharpen`/`scale`/`glsl-shaders` 决定观感，
+           * 其余（contrast/saturation/gamma/deband/tone-mapping）直接无条件写
+           * —— 它们写入代价极低，且换片时本来就该重建。
+           */
+          const now = await mpv.readProps(['vf', 'sharpen', 'scale', 'glsl-shaders']).catch(() => ({} as Record<string, unknown>));
+          const patch: Record<string, unknown> = {};
+          /** `vf` 排最前（挂滤镜会重建链，先挂后改标量只重建一次） */
+          if ('vf' in want) {
+            const curVf = now['vf'];
+            const curVfStr = Array.isArray(curVf)
+              ? (curVf as { enabled?: boolean; name?: string; params?: { graph?: string } }[])
+                .filter((f) => f.enabled !== false).map((f) => `${f.name}:${f.params?.graph ?? ''}`).join(';')
+              : String(curVf ?? '');
+            const wantVf = String(want['vf'] ?? '');
+            const wantGraph = wantVf.replace(/^lavfi=\[/, '').replace(/\]$/, '');
+            const mismatch = wantVf === ''
+              ? curVfStr !== ''
+              : !(wantGraph && curVfStr.includes(wantGraph));
+            if (mismatch) patch['vf'] = want['vf'];
+          }
+          for (const [k, v] of Object.entries(want)) {
+            if (k === 'vf' || k === 'sharpen' || k === 'scale' || k === 'glsl-shaders') continue;
+            patch[k] = v;
+          }
+          /** 这三项与读回值比对（写它们会重建链，能省则省） */
+          const rawSharpen = Number(now['sharpen']);
+          if (!Number.isFinite(rawSharpen) || Math.abs(rawSharpen - Number(want['sharpen'])) > 0.01) {
+            patch['sharpen'] = want['sharpen'];
+          }
+          if (String(now['scale'] ?? '') !== String(want['scale'] ?? '')) patch['scale'] = want['scale'];
+          if (String(now['glsl-shaders'] ?? '') !== String(want['glsl-shaders'] ?? '')) {
+            patch['glsl-shaders'] = want['glsl-shaders'];
+          }
+          /** `vf` 必须排最前 */
+          const ordered: Record<string, unknown> = {};
+          if ('vf' in patch) ordered['vf'] = patch['vf'];
+          for (const [k, v] of Object.entries(patch)) if (k !== 'vf') ordered[k] = v;
+          if (Object.keys(ordered).length) {
+            const pr = await mpv.applyProps(ordered);
+            if (pr.failed.length) {
+              rlog('fx', `换片后补发失败：${pr.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+            } else {
+              rlog('fx', `换片后补齐增强链：${pr.applied.join(', ')}`);
+            }
+          }
+        } catch { /* 补发失败不影响起播 */ }
+      })();
       /**
        * **起播后挂上高丢帧监视**（v3.5.1）。
        *
@@ -701,36 +816,122 @@ export function registerIpc(ctx: IpcContext): void {
     prev: ReturnType<typeof normalizeFx> | null,
   ): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> => {
     if (!mpv.isReady()) return { applied: [], failed: [] };
-    /** 读真实片源帧率与尺寸：≥48fps 跳过补帧；尺寸决定 uhd 降采样 */
+    /** 读真实片源帧率与尺寸：≥48fps 跳过补帧；尺寸决定是否允许 CPU 光流 */
     let srcFps = 0;
     let vw = 0;
     let vh = 0;
-    let drops = 0;
-    try {
-      const p = await mpv.readProps(['container-fps', 'width', 'height', 'frame-drop-count']);
-      const f = p['container-fps'];
-      srcFps = typeof f === 'number' ? f : Number(f);
-      vw = Number(p['width']) || 0;
-      vh = Number(p['height']) || 0;
-      drops = Number(p['frame-drop-count']) || 0;
-    } catch { /* 读不到按 0 */ }
+    let dropsTotal = 0;
+    /**
+     * **先等尺寸，等不到才兜底**（v3.8.1）。
+     *
+     * 换片瞬间 mpv 还没解出新首帧，`width/height` 是旧的（甚至 0）。
+     * 这里最多等 1.6 秒重读 —— 正常 1080P 片源 200ms 内就能读到真尺寸，
+     * 只有真的 4K 或读不到时才会一直等满。
+     *
+     * 为什么不直接"读不到就当 4K"：⑧b 那种「关补帧 → 立刻点 60 帧」的
+     * 快速连点会把还没稳定的窗口撞上，1080P 也被误判成 4K 降级，
+     * `engine=gpu-smooth` 让用户"点了 60 帧却是防抖"。先等一会儿再判更准。
+     */
+    const readSizeOnce = async (): Promise<void> => {
+      try {
+        const p = await mpv.readProps(['container-fps', 'width', 'height', 'frame-drop-count'], 2000);
+        const f = p['container-fps'];
+        srcFps = typeof f === 'number' ? f : Number(f);
+        vw = Number(p['width']) || 0;
+        vh = Number(p['height']) || 0;
+        dropsTotal = Number(p['frame-drop-count']) || 0;
+      } catch { /* 读不到按 0 */ }
+    };
+    await readSizeOnce();
+    if (vw <= 0 || vh <= 0) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < 1600 && (vw <= 0 || vh <= 0)) {
+        await new Promise((r) => { const t = setTimeout(r, 250); (t as unknown as { unref?: () => void }).unref?.(); });
+        await readSizeOnce();
+      }
+    }
+    /**
+     * **完全读不到尺寸时：先复用上次成功读到的尺寸，实在没有才按 4K 兜底**
+     * （v3.8.1）。
+     *
+     * 用户 v3.8.0 的头号缺陷：切到 4K 片源后立刻点「60 帧」，mpv 还没解出
+     * 新首帧，`width/height` 读回**上一部 1080P 的 1920×1080** ——
+     * `decideEngine` 判 `cpuOk=true`，把 `lavfi=[minterpolate...]` 挂到 4K 上，
+     * RTX 4060 一点没用、纯 CPU 软算、丢 64 帧、IPC 全堵。
+     *
+     * 但反过来也不能"读不到就当 4K"：`minterpolate` 正跑着时读 `width`
+     * 很容易超时，1080P 也会被误判成 4K 降级（⑧b 快速连点就撞上了）。
+     *
+     * 所以优先级：**本次读到 → 上次读到 → 3840×2160**。
+     * 上一次的尺寸在 `mpv:load` 等到真正首帧后就会更新成新片源的
+     * （`readSize` 会等到 `w>0 && h>0`），所以这个缓存跟随换片。
+     */
+    if (vw > 0 && vh > 0) {
+      lastKnownSize = { w: vw, h: vh };
+    } else if (lastKnownSize) {
+      vw = lastKnownSize.w; vh = lastKnownSize.h;
+      rlog('fx', `片源尺寸读超时 → 复用上次尺寸 ${vw}x${vh}`);
+    }
+    const sizeKnown = vw > 0 && vh > 0;
+    const effW = sizeKnown ? vw : 3840;
+    const effH = sizeKnown ? vh : 2160;
+    if (!sizeKnown) rlog('fx', '片源尺寸从未读到过 → 按 4K 安全档处理，不挂 CPU 软补帧');
+    /**
+     * ⚠ **绝对不能用历史累计丢帧做引擎决策**（v3.8.1 治本修）。
+     *
+     * `frame-drop-count` 是 mpv 进程生命周期内的**累计值**：一次 4K 补帧跑崩过，
+     * 它就永久停在 64 以上。旧实现把它直接喂给 `decideEngine`，于是
+     * **之后用户每次手动点任何档位都会被立刻改判成轻量防抖** ——
+     * 真机上表现就是"按钮点了半天没反应，选中态还死亮着 60 帧"。
+     *
+     * 现在只用"本次开关后的**新增**丢帧"（`fxDropBase` 由 `armFxDropWatch`
+     * 在每次开关补帧时重置为当时的累计值）。用户手动切换时基线也会被重置，
+     * 所以手动选择永远即时生效。
+     */
+    const drops = fxDropBase === null ? 0 : Math.max(0, dropsTotal - fxDropBase);
     /** 硬件分级（缓存，首次会等 Chromium 枚举完适配器） */
     const hw = await detectGpu();
+    const hasRife = rifeRuntimeAvailable();
     const engine = decideEngine({
       mode: next.smoothMotion,
       prefer: next.engine,
       tier: hw.tier,
       sourceFps: srcFps,
-      width: vw,
-      height: vh,
+      width: effW,
+      height: effH,
       drops,
+      hasRife,
     });
     /** 引擎偏好被保护规则改写时如实记一行（用户能对上界面提示） */
     if (engine.downgraded) rlog('fx', `引擎保护降级：${engine.reason}`);
+    /**
+     * **4K 硬保护 → 回写持久化配置，保证界面与实际不分裂**（v3.8.1）。
+     *
+     * 旧实现只把引擎算成 `gpu-smooth`，`smoothMotion` 仍是 `fps60` ——
+     * 界面上「60 帧」胶囊死亮着，实际跑的是防抖。用户投诉的
+     * "实际是轻量防抖，按钮却还死亮着 60 帧"就是这个。
+     *
+     * 现在把用户偏好一起改写成能真实跑的那套（`adaptive` + `gpu-smooth`），
+     * 并推 `evt:fx` 让界面立刻跟上。锐化/色彩/超分等设置原样保留。
+     */
+    const wantReal = next.engine === 'auto' || isRealInterpolation(next.engine as Exclude<typeof next.engine, 'auto'>);
+    if (wantReal && next.smoothMotion !== 'off' && engine.engine === 'gpu-smooth' && next.smoothMotion !== 'adaptive') {
+      try {
+        fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' });
+        pushFxToUi();
+        rlog('fx', '4K 硬保护：已把配置落成 adaptive + gpu-smooth（界面与实际一致）');
+      } catch { /* */ }
+    } else if (next.engine === 'cpu-mci' && engine.engine === 'gpu-smooth') {
+      /** 只改了引擎偏好（档位本来就是 adaptive）→ 只回写 engine */
+      try {
+        fx?.set({ engine: 'gpu-smooth' });
+        pushFxToUi();
+      } catch { /* */ }
+    }
     lastEngine = engine;
 
     const shaderDir = resolveShaderDir();
-    const nextProps = fxToProps(next, srcFps, engine.engine, engine.targetFps, { width: vw, height: vh }, shaderDir);
+    const nextProps = fxToProps(next, srcFps, engine.engine, engine.targetFps, { width: effW, height: effH }, shaderDir);
     const prevProps = prev
       ? (() => {
         /** 上一轮用的也是同一套硬件/片源条件，diff 才有意义 */
@@ -739,17 +940,34 @@ export function registerIpc(ctx: IpcContext): void {
           prefer: prev.engine,
           tier: hw.tier,
           sourceFps: srcFps,
-          width: vw,
-          height: vh,
+          width: effW,
+          height: effH,
           drops,
+          hasRife,
         });
-        return fxToProps(prev, srcFps, pe.engine, pe.targetFps, { width: vw, height: vh }, shaderDir);
+        /** ⚠ 必须与 `nextProps` 用**同一套尺寸**，否则 diff 会算出假差异 */
+        return fxToProps(prev, srcFps, pe.engine, pe.targetFps, { width: effW, height: effH }, shaderDir);
       })()
       : null;
     const diff: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(nextProps)) {
       if (!prevProps || prevProps[k] !== v) diff[k] = v;
     }
+    /**
+     * **降级到 `gpu-smooth` 时必须显式撤 `vf`**（v3.8.1 治本）。
+     *
+     * 真机复现的漏洞：`prev` 与 `next` 的 `smoothMotion/engine` 虽然不同，
+     * 但两边都按 `effW=3840` 被 `decideEngine` 判成 `gpu-smooth`，
+     * 于是 `prevProps.vf === nextProps.vf === ''` —— **diff 里没有 `vf`**。
+     * 而 mpv 上那条 `lavfi=[minterpolate...]` 是上一轮真挂上的，
+     * 它会一直留着重算光流：用户看到"4K 还在跑 CPU 软补帧、丢帧雪崩"。
+     *
+     * 只在**引擎真的降级了**（用户想要真补帧、结果落到防抖）时才强制，
+     * 普通 `gpu-smooth` 选择不会每次点击都重建链。
+     */
+    const downgradedToSmooth = engine.downgraded
+      || (engine.engine === 'gpu-smooth' && (next.smoothMotion === 'fps60' || next.smoothMotion === 'cinema2x'));
+    if (downgradedToSmooth && 'vf' in nextProps) diff['vf'] = nextProps['vf'];
     const keys = Object.keys(diff);
     if (!keys.length) {
       rlog('fx', '配置无实际变化，不下发任何 mpv 属性');
@@ -809,6 +1027,36 @@ export function registerIpc(ctx: IpcContext): void {
   };
 
   /**
+   * **VapourSynth + RIFE 运行时是否真的可用**（v3.8.1）。
+   *
+   * 判据是**目录 + 关键文件**都齐，而不是"目录存在"：
+   * `assets/vs/` 下必须有 `VSScript.dll`（VS 的 C API）与
+   * `rife-ncnn-vulkan.exe`（真 GPU 补帧进程）。少一个都算没有 ——
+   * 半个运行时挂上去只会让 mpv 在起播时报错然后静默不插帧。
+   *
+   * 当前打包环境**不内置**这套运行时（体积 840MB~3.4GB），
+   * 所以本函数在发行版里恒为 `false`，`rife` 也就不会出现在引擎列表里。
+   * 用户自己把运行时放进 `assets/vs/` 后立刻可用（可插拔）。
+   */
+  let rifeCache: boolean | undefined;
+  const rifeRuntimeAvailable = (): boolean => {
+    if (rifeCache !== undefined) return rifeCache;
+    const root = app.getAppPath();
+    const dirs = [
+      join(process.resourcesPath ?? '', 'vs'),
+      join(root, 'assets', 'vs'),
+      join(root, '..', 'assets', 'vs'),
+    ];
+    rifeCache = dirs.some((d) => {
+      try {
+        return existsSync(join(d, 'VSScript.dll'))
+          && (existsSync(join(d, 'rife-ncnn-vulkan.exe')) || existsSync(join(d, 'rife.dll')));
+      } catch { return false; }
+    });
+    return rifeCache;
+  };
+
+  /**
    * **着色器目录**（v3.8.0）：开发期 `assets/shaders`，打包后 `resources/shaders`。
    * 目录不存在时返回 `null` —— 宁可不挂 shader，也不让 mpv 收到一个
    * 指向空路径的 `glsl-shaders`（那会报错并让整条链挂掉）。
@@ -829,33 +1077,81 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('fx:get', () => (fx ? fx.get() : DEFAULT_FX_SETTINGS));
 
+  /**
+   * **`fx:set` 的"合并最新请求"队列**（v3.8.1 治本修）。
+   *
+   * 旧实现每个 `fx:set` 都 `await applyFxDiff(...)` 才返回 —— 用户快速连点
+   * 「锐化·强烈 → 暖色 → 60 帧」时，三次下发在 mpv IPC 上排成一条队，
+   * 每一项 `set_property` 又要重建视频输出链，真机上界面会"点半天没反应"。
+   *
+   * 新语义：
+   *  · 配置**立刻落盘**并**立刻返回**（界面 0ms 就能拿到新 settings 做乐观更新）；
+   *  · 下发由一条**串行 worker** 负责，队列里**只保留最新一份**（中间态直接丢弃
+   *    —— 用户连点 3 次只下发最后那次的结果，这正是他想要的）；
+   *  · worker 里每次下发都有**单项超时**（见 `applyPropsWithTimeout`），
+   *    某一项卡住不会拖死后面的按钮。
+   */
+  let fxWorkerRunning = false;
+  let fxPending: { settings: FxSettings; prev: FxSettings | null } | null = null;
+  let fxLastApplied: { applied: string[]; failed: { name: string; error: string }[] } = { applied: [], failed: [] };
+
+  const fxWorker = async (): Promise<void> => {
+    if (fxWorkerRunning) return;
+    fxWorkerRunning = true;
+    try {
+      while (fxPending) {
+        const job = fxPending;
+        fxPending = null;
+        try {
+          fxLastApplied = await applyFxDiff(job.settings, job.prev);
+        } catch (e) {
+          rlog('fx', `下发异常：${(e as Error).message}`);
+          fxLastApplied = { applied: [], failed: [{ name: '*', error: (e as Error).message }] };
+        }
+        /** 补帧开关变了 → 重挂丢帧监视（每次都重置基线，手动切换永不被旧丢帧拦住） */
+        try {
+          let srcFps = 0;
+          try {
+            const p = await mpv.readProps(['container-fps']);
+            const v = p['container-fps'];
+            srcFps = typeof v === 'number' ? v : Number(v);
+          } catch { srcFps = 0; }
+          armFxDropWatch(job.settings.smoothMotion !== 'off' && !isHighFrameSource(srcFps));
+        } catch { /* 停播时忽略 */ }
+        if (job.settings.smoothMotion !== 'off') {
+          try { await applySmoothMotionTarget(); } catch { /* */ }
+        }
+      }
+    } finally {
+      fxWorkerRunning = false;
+    }
+  };
+
   handle('fx:set', async (patch) => {
-    /** ① 先取旧值（用于算 diff），再落盘新配置 */
     const prev = fx ? fx.get() : null;
     const settings = fx ? fx.set(patch ?? {}) : normalizeFx({ ...DEFAULT_FX_SETTINGS, ...patch });
     /**
-     * ② **落盘已完成，立刻返回 diff 下发结果**。
-     * 切补帧开关时同步改目标刷新率 —— 但**关补帧已由极速通道处理**，
-     * 这里只有"开补帧"才需要那条带轮询的路径。
+     * **手动切换补帧 → 立刻重置丢帧基线**（v3.8.1 解除按钮死锁）。
+     *
+     * 用户点了按钮就是"我现在要看这个档"——历史累计丢帧一律不参与决策。
+     * 基线清空后 `applyFxDiff` 里的 `drops` 就是 0，`decideEngine` 不会降级。
      */
-    const r = await applyFxDiff(settings, prev);
-    if (settings.smoothMotion !== 'off') {
-      await applySmoothMotionTarget();
+    if (!prev || prev.smoothMotion !== settings.smoothMotion || prev.engine !== settings.engine) {
+      fxDropBase = null;
+      fxDropBaseAt = 0;
     }
-    /** 用户主动切补帧开关时同步挂/撤监视（v3.5.1） */
-    {
-      let srcFps = 0;
-      try {
-        const p = await mpv.readProps(['container-fps']);
-        const v = p['container-fps'];
-        srcFps = typeof v === 'number' ? v : Number(v);
-      } catch { srcFps = 0; }
-      armFxDropWatch(settings.smoothMotion !== 'off' && !isHighFrameSource(srcFps));
-    }
-    /** 帧率浮标开关（v3.8.0）：打开就起定时刷新，关掉立刻停 */
+    /** 合并最新：覆盖待处理任务（中间态丢弃），然后叫醒 worker */
+    fxPending = { settings, prev };
+    void fxWorker();
+    /** 帧率浮标开关：立即响应（OBD 只是本地定时器，无需等 mpv） */
     if (settings.fpsOsd) startFpsOsd();
     else stopFpsOsd();
-    return { settings, applied: r.applied, failed: r.failed };
+    /**
+     * **立刻返回**：界面拿到 `settings` 就能 0ms 切高亮。
+     * `applied`/`failed` 是上一次 worker 的结果（尽力而为），
+     * 用于日志与验收断言；真实生效状态由 `fx:fps` / `mpv:diagProps` 回读。
+     */
+    return { settings, applied: fxLastApplied.applied, failed: fxLastApplied.failed };
   });
 
   handle('fx:reset', async () => {
@@ -931,10 +1227,10 @@ export function registerIpc(ctx: IpcContext): void {
       decoderDropped: num(p['decoder-frame-drop-count']),
       engine,
       engineLabel,
-      /** 是否真的在补帧（真补帧 + 未因高帧率跳过） */
-      smoothMotion: engine !== 'off' && engine !== 'cpu-smooth' && !highFps && realDelta > 0,
-      /** 是否处于轻量模式（有引擎但 +0 帧） */
-      lightMode: engine === 'cpu-smooth',
+      /** 是否真的在补帧（真插帧引擎 + 未因高帧率跳过 + 帧率确实涨了） */
+      smoothMotion: isRealInterpolation(engine) && !highFps && realDelta > 0,
+      /** 是否处于防抖平滑模式（有引擎但 +0 帧） */
+      lightMode: engine === 'gpu-smooth',
       smoothSkippedByHighFps: cur.smoothMotion !== 'off' && highFps,
       /** 保护降级原因（非空时界面顶部显示白话提示） */
       downgradeReason: lastEngine?.downgraded ? lastEngine.reason : '',
@@ -960,9 +1256,21 @@ export function registerIpc(ctx: IpcContext): void {
      * **关掉必须清空 msg1 与 osd-level**（v3.8.0 真机）。
      * 只停定时器的话，最后一条 `osd-msg1` 会一直挂在属性上
      * （关闭后读回来还有值，界面上残留一行灰字）。
+     *
+     * ⚠ **还要补一条空 `show-text`**（v3.8.1 真机复现）：
+     * `osd-msg1` 只是"下一条消息的模板"。`show-text` 已经把内容画到屏幕上，
+     * 光把模板属性清空**不会擦掉已经画出来的那一行** ——
+     * 实测 `osd-level` 已是 0、`msg1` 属性也清了，但屏幕上仍留着
+     * `24 → 48 fps (+24)`，验收读属性也能读到它（mpv 把它缓存在消息层）。
+     * 发一条空串 `show-text` 才会真正把那一行刷掉。
      */
     if (mpv.isReady()) {
-      void mpv.applyProps({ 'osd-msg1': '', 'osd-level': 0 }).catch(() => { /* 已停播 */ });
+      void (async () => {
+        try {
+          await mpv.diagShowText('');
+          await mpv.applyProps({ 'osd-msg1': '', 'osd-level': 0 });
+        } catch { /* 已停播 */ }
+      })();
     }
   };
   const startFpsOsd = (): void => {
@@ -972,7 +1280,7 @@ export function registerIpc(ctx: IpcContext): void {
         try {
           const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
           if (!cur.fpsOsd || !mpv.isReady()) return;
-          const info = await readFpsInfo();
+          const info = await readFpsInfoCached();
           const text = info.compact || (info.sourceFps > 0 ? `${info.sourceFps.toFixed(0)} fps` : '');
           if (!text) return;
           await mpv.applyProps({ 'osd-msg1': text });
@@ -990,7 +1298,34 @@ export function registerIpc(ctx: IpcContext): void {
   /** 启动时就按当前配置决定要不要跑（用户上次可能已打开） */
   if ((fx ? fx.get() : DEFAULT_FX_SETTINGS).fpsOsd) startFpsOsd();
 
-  handle('fx:fps', async () => readFpsInfo());
+  handle('fx:fps', async () => readFpsInfoCached());
+
+  /**
+   * **`fx:fps` 单飞 + 复用**（v3.8.1 防堆叠）。
+   *
+   * 面板 1.5 秒轮询一次、OSD 每 2 秒读一次、每次点按钮还会额外读一次 ——
+   * mpv 挂着 `minterpolate` 时读一次要几百毫秒到几秒，这些调用会**在管道上叠加**，
+   * 越跑越慢，最终拖到"点了没反应"。
+   *
+   * 策略：同一时刻只有一个在途；600ms 内的结果直接复用。
+   * 帧率是给人看的趋势量，600ms 的新鲜度完全够，换来的是绝不堆叠。
+   */
+  let fpsInflight: Promise<FxFpsInfo> | null = null;
+  let fpsCachedAt = 0;
+  let fpsCached: FxFpsInfo | null = null;
+  async function readFpsInfoCached(): Promise<FxFpsInfo> {
+    const now = Date.now();
+    if (fpsCached && now - fpsCachedAt < 600) return fpsCached;
+    if (fpsInflight) return fpsInflight;
+    fpsInflight = (async () => {
+      try {
+        const r = await readFpsInfo();
+        fpsCached = r; fpsCachedAt = Date.now();
+        return r;
+      } finally { fpsInflight = null; }
+    })();
+    return fpsInflight;
+  }
 
   /**
    * **硬件信息 + 引擎能力**（v3.8.0）。
@@ -1004,28 +1339,36 @@ export function registerIpc(ctx: IpcContext): void {
    */
   handle('fx:hardware', async () => {
     const hw = await detectGpu();
-    const engines: FxEngineId[] = ['off', 'cpu-mci', 'cpu-smooth'];
-    if (hw.tier === 'discrete') engines.splice(1, 0, 'gpu-mci');
-    /** RIFE 运行时（VapourSynth）存在才暴露 —— 可插拔，不打包也能用 */
-    const vsDir = join(process.resourcesPath ?? '', 'vs');
-    const vsDev = join(app.getAppPath(), 'assets', 'vs');
-    const hasRife = existsSync(vsDir) || existsSync(vsDev);
-    if (hasRife) engines.splice(engines.length - 1, 0, 'rife');
+    const hasRife = rifeRuntimeAvailable();
+    /**
+     * **只列真实可用的引擎**（v3.8.1 诚实版）。
+     *
+     * 旧实现：有独显就塞一个 `gpu-mci`（"显卡光流"）—— 它其实是同一份
+     * CPU `minterpolate`，用户 RTX 4060 上 4K 丢 64 帧就是它干的。
+     * 现在 `gpu-mci` 彻底不存在了：真显卡补帧只有 `rife`（要运行时），
+     * 没有运行时就只有 `cpu-mci`（≤1080p 真插帧）+ `gpu-smooth`（防抖，+0 帧）。
+     */
+    const engines: FxEngineId[] = ['off', 'cpu-mci', 'gpu-smooth'];
+    if (hasRife) engines.splice(1, 0, 'rife');
+    const activeEngine = lastEngine?.engine ?? (hasRife ? 'rife' : 'cpu-mci');
+    const summary = hw.tier === 'discrete'
+      ? (hasRife
+        ? `检测到独显（${hw.gpuName}）· 显卡 AI 补帧就绪`
+        : `检测到独显（${hw.gpuName}）· 1080P 可跑 CPU 真补帧，4K 走 GPU 防抖`)
+      : `检测到核显（${hw.gpuName}）· 1080P 可跑 CPU 真补帧，4K 走 GPU 防抖`;
     return {
       tier: hw.tier,
       gpuName: hw.gpuName,
       cpuCores: hw.cpuCores,
       adapters: hw.adapters,
       /** 当前生效引擎（决策结果） */
-      activeEngine: lastEngine?.engine ?? (hw.tier === 'discrete' ? 'gpu-mci' : 'cpu-mci'),
-      activeLabel: ENGINE_LABELS[lastEngine?.engine ?? (hw.tier === 'discrete' ? 'gpu-mci' : 'cpu-mci')],
+      activeEngine,
+      activeLabel: ENGINE_LABELS[activeEngine],
       availableEngines: engines,
       availableLabels: engines.map((e) => ENGINE_LABELS[e]),
       hasRife,
-      /** 白话总结（面板顶部直接显示，不需要渲染层再拼） */
-      summary: hw.tier === 'discrete'
-        ? `检测到独显（${hw.gpuName}）· ${engines.includes('rife') ? '显卡 AI 补帧就绪' : '显卡光流补帧就绪'}`
-        : `检测到核显模式 · 已自动启用 CPU 光流补帧（无需独显）`,
+      /** 白话总结（面板第 2 行直接用，渲染层不再拼） */
+      summary,
     };
   });
 

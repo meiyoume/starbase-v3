@@ -169,6 +169,44 @@ export function classifyGpus(adapters: readonly GpuAdapterInfo[]): { tier: GpuTi
 }
 
 /**
+ * **显卡名简写**（v3.8.1，面板第 2 行要用）。
+ *
+ * 全名 `NVIDIA GeForce RTX 4060 Laptop GPU` 在 320px 抽屉里必然溢出截断，
+ * 用户的要求是"彻底不再溢出"。这里按规则压到 ≤ 20 字符：
+ * ```
+ * NVIDIA GeForce RTX 4060 Laptop GPU → RTX 4060
+ * INTEL Intel(R) UHD Graphics         → UHD Graphics
+ * AMD Radeon RX 7900 XTX              → RX 7900 XTX
+ * ```
+ */
+export function shortGpuName(raw: string): string {
+  let n = prettifyGpuName(raw);
+  if (!n || n === '未知显卡') return n || '未知显卡';
+  /** 去掉厂商前缀与 `GeForce`/`Radeon` 这类家族名（NVIDIA / AMD / INTEL / Google Inc.） */
+  n = n.replace(/^(nvidia|amd|intel|google\s*inc\.?)\s+/i, '');
+  n = n.replace(/^geforce\s+/i, '').replace(/^radeon\s+/i, '');
+  /** 去掉"笔记本/桌面"这类尾缀 */
+  n = n.replace(/\s+(laptop|notebook|desktop|mobile)\s*(gpu)?$/i, '');
+  n = n.replace(/\s+gpu$/i, '');
+  /** Intel 的 `Intel(R) UHD Graphics` 只剩型号（前缀已在上面去掉） */
+  n = n.replace(/^\(r\)\s*/i, '').replace(/^core\s+/i, '');
+  n = n.replace(/\s{2,}/g, ' ').trim();
+  /** 仍然太长就取最有信息量的尾部（RTX 4060 / RX 7900 XTX） */
+  if (n.length > 22) {
+    const m = /((?:rtx|gtx|rx|arc)\s*[a-z]?\d{3,4}(?:\s*(?:ti|super|xtx|xt))?)/i.exec(n);
+    if (m && m[1]) return m[1].toUpperCase().replace(/\s+/g, ' ').trim();
+  }
+  return n;
+}
+
+export type GpuTierShort = '独显' | '核显';
+
+/** 分级 → 中文短标签（面板第 2 行 `硬件：RTX 4060（独显）`） */
+export function tierLabel(tier: GpuTier): GpuTierShort {
+  return tier === 'discrete' ? '独显' : '核显';
+}
+
+/**
  * 名字"像不像一块显卡型号"打分（v3.8.0 真机修）。
  *
  * Chromium 的 `gpuDevice` 里常常只有 `driverVendor: "Intel"`（纯厂商名），
@@ -212,48 +250,99 @@ function prettifyGpuName(raw: string): string {
 }
 
 /**
- * 双轨引擎名（界面文案与 `activeEngine` 都用这一份）。
+ * 引擎名（界面文案与 `activeEngine` 都用这一份）。
  *
- * 诚实命名：这两个都是 mpv 内建 `minterpolate`（真运动补偿光流），
- * 区别在**谁在算** —— 独显档让 mpv 走独显 VO 并用高质量参数，
- * 核显档用标准参数纯 CPU 算。
- * `rife` 是预留的可插拔档：只有 `assets/vs` 运行时存在时才可选。
+ * **诚实命名铁律（v3.8.1）**：名字必须与真实实现一致，不许挂羊头卖狗肉。
+ *
+ *  · `rife`       —— VapourSynth + rife-ncnn-vulkan，**真·显卡 AI 补帧**。
+ *                    只有 `assets/vs` 运行时真的存在时才出现在可选列表里。
+ *  · `cpu-mci`    —— mpv 内建 `lavfi=minterpolate`，**纯 CPU 软件光流**。
+ *                    真插帧，但只对 ≤1080P 开放（4K 上会把 CPU 打满并堵死 IPC）。
+ *  · `gpu-smooth` —— mpv 原生 `interpolation`+`display-resample` 时域重采样。
+ *                    由 GPU 合成器做平滑，**不新增帧数**（+0 帧），4K 也零卡顿。
+ *                    旧名叫 `cpu-smooth`，但那个名字是在骗人：它根本不跑 CPU 光流。
+ *  · `off`        —— 原片直出。
+ *
+ * ⚠ v3.8.0 的 `gpu-mci` **已彻底删除**：它其实是同一份 CPU `minterpolate`，
+ * 只是被贴上了"显卡"标签（`src/shared/fx-settings.ts` 里两条分支拼出的
+ * `vf` 串一模一样）。用户实测 RTX 4060 机器 4K 片源纯 CPU 丢 64 帧，
+ * 这不是优化问题，是标签在撒谎。
  */
 export const ENGINE_LABELS = {
   rife: '显卡 AI 补帧',
-  'gpu-mci': '显卡光流补帧',
   'cpu-mci': 'CPU 光流补帧',
-  'cpu-smooth': '轻量防抖',
+  'gpu-smooth': 'GPU 防抖平滑',
   off: '关闭',
 } as const;
 
 export type FxEngineId = keyof typeof ENGINE_LABELS;
 
+/** 会真的新增帧数的引擎（`gpu-smooth` 与 `off` 都不新增） */
+export function isRealInterpolation(engine: FxEngineId): boolean {
+  return engine === 'rife' || engine === 'cpu-mci';
+}
+
 /**
- * **按硬件选默认引擎**（纯函数，界面与主进程共用）。
+ * **CPU 软补帧的分辨率上限**（v3.8.1 硬保护）。
  *
- * · 独显 + 非 4K → `gpu-mci`（高质量 mci，独显 VO 不抢 CPU）
- * · 独显 + 4K     → `gpu-mci` 但降采样（由 `mciParams` 决定 `uhd`）
- * · 核显          → `cpu-mci`
- * · 片源 ≥ 48fps  → `off`（高帧率片源无需补帧，这条老规则保留）
+ * 4K（3840×2072）上 `minterpolate` 要处理 4 倍像素，纯 CPU 算光流会把
+ * 所有核心打满 —— 用户实测 RTX 4060 + 4K 丢 64 帧，且 `mpv` IPC 被堵死
+ * （界面按钮点半天没反应）。所以这条线是**硬性禁止**，不是"建议"。
+ *
+ * 判定用像素数而不是宽或高单边：1920×1080 = 2.07M，
+ * 2560×1440 = 3.69M（4K 的一半以上，同样吃力，一并禁掉）。
+ */
+export const CPU_MCI_MAX_PIXELS = 1920 * 1200;
+
+/** 该尺寸是否允许挂 CPU `minterpolate`（4K/1440p 一律不许） */
+export function allowsCpuMci(width: number, height: number): boolean {
+  const w = Number.isFinite(width) ? width : 0;
+  const h = Number.isFinite(height) ? height : 0;
+  if (w <= 0 || h <= 0) return true; /** 尺寸未知（还没起播）时不拦，起播后按真实尺寸重算 */
+  return w * h <= CPU_MCI_MAX_PIXELS;
+}
+
+/**
+ * **按硬件 + 片源选默认引擎**（纯函数，界面与主进程共用）。
+ *
+ * ```
+ * 片源 ≥ 48fps                          → off        高帧率不必补
+ * 有 RIFE 运行时 + 独显 + < 48fps        → rife       真显卡 AI 补帧
+ * ≤ 1200p（1080p 级）+ < 48fps          → cpu-mci    真 CPU 光流（唯一真插帧的降级档）
+ * 4K / 1440p                            → gpu-smooth 只做平滑，绝不挂 CPU minterpolate
+ * ```
+ *
+ * ⚠ **签名只收 `width`**（历史原因：调用方大多还没读到 height）。
+ * 所以这里判 4K 用**宽度阈值 2560**（与 `needsUhdDownscale` 的宽判据一致），
+ * 不依赖 height —— 4K 片源宽度必然是 3840 或更宽。
+ *
+ * `prefer` 是用户显式选择：仍然要过 4K / 高帧率这两道硬保护 ——
+ * 用户选了 `cpu-mci` 但片源是 4K 时**不照做**，由 `decideEngine` 说明原因。
  */
 export function pickEngine(
   tier: GpuTier,
   sourceFps: number,
   width: number,
   prefer: 'auto' | FxEngineId = 'auto',
+  hasRife = false,
 ): FxEngineId {
   if (Number.isFinite(sourceFps) && sourceFps >= 48) return 'off';
-  if (prefer !== 'auto') return prefer;
-  if (tier === 'discrete') return 'gpu-mci';
-  return 'cpu-mci';
+  /** 只看宽度判"高分辨率"（height 常常还没读到，不能拿 0 当"未知所以放行"） */
+  const w = Number.isFinite(width) ? width : 0;
+  const cpuOk = w <= 0 || w <= 1920;
+  if (prefer === 'cpu-mci') return cpuOk ? 'cpu-mci' : 'gpu-smooth';
+  if (prefer === 'gpu-smooth' || prefer === 'off') return prefer;
+  if (prefer === 'rife') return hasRife ? 'rife' : (cpuOk ? 'cpu-mci' : 'gpu-smooth');
+  /** auto */
+  if (hasRife && tier === 'discrete') return 'rife';
+  if (cpuOk) return 'cpu-mci';
+  return 'gpu-smooth';
 }
 
 /**
- * **4K / 低配保护**：`minterpolate` 在 4K 上要处理 4 倍像素，
- * 用 `uhd` 先降采样算光流（画质几乎无感，开销大降）。
+ * **4K / 高分辨率判定**：`minterpolate` 在这里一律不许挂。
  *
- * 阈值取 2560 宽：1440p 以上一律开 uhd，1080p 及以下不需要。
+ * 与 `allowsCpuMci` 互补：宽 ≥ 2560 或高 ≥ 1440 就算"高分辨率"。
  */
 export function needsUhdDownscale(width: number, height: number): boolean {
   const w = Number.isFinite(width) ? width : 0;
@@ -262,30 +351,31 @@ export function needsUhdDownscale(width: number, height: number): boolean {
 }
 
 /**
- * `minterpolate` 的完整参数串（产品唯一真相源）。
+ * `minterpolate` 的**轻快参数串**（v3.8.1 换掉旧的 aobmc/bidir 高成本组合）。
  *
- * `mi_mode=mci` + `mc_mode=aobmc` + `me_mode=bidir` + `vsbmc=1` 是
- * **真运动补偿**组合（FFmpeg 官方推荐的高质量配置），实测 4K 24→60
- * 8 秒仅丢 1 帧。`mi_mode=blend` 看似更轻，实测反而丢 169 帧 ——
- * 因为它不做运动估计，帧数翻倍后解码压力全落在输出端。
+ * ```
+ * mi_mode=mci    运动补偿插帧（真插帧，不是 blend 混合）
+ * mc_mode=obmc   重叠块补偿（aobmc 自适应版更贵，1080p 上收益不明显）
+ * me_mode=bilat  双向对称搜索（bidir 要跑两遍运动估计，成本约 1.6 倍）
+ * me=epzs        EPZS 快速搜索（默认 esa 是全搜索，慢一个数量级）
+ * mb_size=16     宏块 16×16（8×8 精度更高但算力翻倍）
+ * scd=fdiff      场景切换检测，避免转场鬼影
+ * ```
  *
- * `scd=fdiff`（场景切换检测）避免转场处出现鬼影。
+ * 旧串 `aobmc + bidir + vsbmc=1` 在 1080p 上实测把 16 核 CPU 打满仍追不上
+ * 60fps 输出。这组参数是 mpv/FFmpeg 社区公认的"能实时"配置。
  */
-export function mciFilter(targetFps: number, uhd: boolean): string {
+export function mciFilter(targetFps: number): string {
   const fps = Math.max(24, Math.min(120, Math.round(targetFps)));
   const parts = [
     `fps=${fps}`,
     'mi_mode=mci',
-    'mc_mode=aobmc',
-    'me_mode=bidir',
-    'vsbmc=1',
+    'mc_mode=obmc',
+    'me_mode=bilat',
+    'me=epzs',
+    'mb_size=16',
     'scd=fdiff',
   ];
-  if (uhd) parts.push('search_param=32'); // uhd 模式下减小搜索半径，等价于降负载
   return `lavfi=[minterpolate=${parts.join(':')}]`;
 }
 
-/** 引擎是否属于"真补帧"（会真的改变输出帧率） */
-export function isRealInterpolation(engine: FxEngineId): boolean {
-  return engine === 'gpu-mci' || engine === 'cpu-mci' || engine === 'rife';
-}

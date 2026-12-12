@@ -13,8 +13,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
-  adaptersFromGpuInfo, adapterVendor, classifyGpus, isDiscreteAdapter,
+  adaptersFromGpuInfo, adapterVendor, allowsCpuMci, classifyGpus, isDiscreteAdapter,
   isRealInterpolation, mciFilter, needsUhdDownscale, pickEngine,
+  shortGpuName, tierLabel,
   ENGINE_LABELS,
 } from '../src/shared/gpu-detect';
 import {
@@ -216,11 +217,30 @@ describe('显卡自动检测与分级（v3.8.0）', () => {
    ② 双轨引擎路由
    ============================================================ */
 
-describe('双轨补帧引擎自动路由（v3.8.0）', () => {
-  it('有独显 → 自动选显卡光流；无独显 → 自动选 CPU 光流', () => {
-    /** 签名：pickEngine(tier, sourceFps, width, prefer?) */
-    expect(pickEngine('discrete', 24, 1920)).toBe('gpu-mci');
+describe('双轨补帧引擎自动路由（v3.8.1 诚实版）', () => {
+  it('**没有"显卡光流"这种假档**（v3.8.1 治本）', () => {
+    /** 引擎清单里绝不能出现 gpu-mci —— 它本质是 CPU minterpolate 却贴显卡标签 */
+    expect(Object.keys(ENGINE_LABELS)).toEqual(['rife', 'cpu-mci', 'gpu-smooth', 'off']);
+    expect('gpu-mci' in ENGINE_LABELS).toBe(false);
+    expect('cpu-smooth' in ENGINE_LABELS).toBe(false);
+  });
+
+  it('无 RIFE 运行时：独显与核显都走 cpu-mci（1080P）', () => {
+    /** 签名：pickEngine(tier, sourceFps, width, prefer?, hasRife?) */
+    expect(pickEngine('discrete', 24, 1920)).toBe('cpu-mci');
     expect(pickEngine('integrated', 24, 1920)).toBe('cpu-mci');
+  });
+
+  it('有 RIFE 运行时 + 独显 → 真显卡 AI 补帧', () => {
+    expect(pickEngine('discrete', 24, 1920, 'auto', true)).toBe('rife');
+    /** 核显即使有运行时也不默认走 rife（算力不够） */
+    expect(pickEngine('integrated', 24, 1920, 'auto', true)).toBe('cpu-mci');
+  });
+
+  it('**4K 绝不选 cpu-mci**（自动路由层）', () => {
+    expect(pickEngine('discrete', 24, 3840)).toBe('gpu-smooth');
+    expect(pickEngine('integrated', 24, 3840)).toBe('gpu-smooth');
+    expect(pickEngine('discrete', 24, 2560)).toBe('gpu-smooth');
   });
 
   it('片源已 ≥48fps → 一律 off（不做任何补帧）', () => {
@@ -230,78 +250,115 @@ describe('双轨补帧引擎自动路由（v3.8.0）', () => {
     expect(isHighFrameSource(47.9)).toBe(false);
   });
 
-  it('用户手动指定引擎时优先于自动（用于对比测试）', () => {
+  it('用户手动指定 cpu-mci 时优先（1080P），但 4K 会被硬保护改判', () => {
     expect(pickEngine('discrete', 24, 1920, 'cpu-mci')).toBe('cpu-mci');
-    expect(pickEngine('integrated', 24, 1920, 'gpu-mci')).toBe('gpu-mci');
+    /** 用户在 4K 上点 CPU 补帧 → 直接不照做，退 gpu-smooth */
+    expect(pickEngine('discrete', 24, 3840, 'cpu-mci')).toBe('gpu-smooth');
+    expect(pickEngine('discrete', 24, 1920, 'gpu-smooth')).toBe('gpu-smooth');
   });
 
-  it('4K 判定阈值：≥2560 宽或 ≥1440 高（uhd 降采样）', () => {
+  it('allowsCpuMci：≤1920×1200 才允许 CPU 光流', () => {
+    expect(allowsCpuMci(1920, 1080)).toBe(true);
+    expect(allowsCpuMci(1280, 720)).toBe(true);
+    expect(allowsCpuMci(1920, 1200)).toBe(true);
+    expect(allowsCpuMci(3840, 2072)).toBe(false);
+    expect(allowsCpuMci(2560, 1440)).toBe(false);
+    /** 尺寸未知（还没起播）时不拦 */
+    expect(allowsCpuMci(0, 0)).toBe(true);
+  });
+
+  it('4K 判定阈值：≥2560 宽或 ≥1440 高', () => {
     expect(needsUhdDownscale(3840, 2160)).toBe(true);
+    expect(needsUhdDownscale(3840, 2072)).toBe(true);
     expect(needsUhdDownscale(2560, 1440)).toBe(true);
     expect(needsUhdDownscale(1920, 1080)).toBe(false);
     expect(needsUhdDownscale(1280, 720)).toBe(false);
   });
 
-  it('mciFilter 用真运动补偿参数（不是 blend），uhd 时收窄搜索半径', () => {
-    const f = mciFilter(60, false);
+  it('mciFilter 用**轻快**参数（v3.8.1 换掉 aobmc/bidir 高成本组合）', () => {
+    const f = mciFilter(60);
     expect(f).toContain('mi_mode=mci');
-    expect(f).toContain('mc_mode=aobmc');
-    expect(f).toContain('me_mode=bidir');
-    expect(f).toContain('vsbmc=1');
+    expect(f).toContain('mc_mode=obmc');
+    expect(f).toContain('me_mode=bilat');
+    expect(f).toContain('me=epzs');
+    expect(f).toContain('mb_size=16');
+    expect(f).toContain('scd=fdiff');
     expect(f).toContain('fps=60');
+    /** blend 是假补帧（不做运动估计），必须排除 */
     expect(f).not.toContain('mi_mode=blend');
-    /** 真机实测 blend 在 4K 24→60 丢 169 帧，必须在代码层面就排除 */
-    expect(mciFilter(60, true)).toContain('search_param=32');
+    /** aobmc/bidir 是旧的高成本组合，1080p 上追不上 60fps */
+    expect(f).not.toContain('aobmc');
+    expect(f).not.toContain('bidir');
+    expect(f).not.toContain('vsbmc=1');
   });
 
-  it('4 档目标帧率：2×影院 → 源×2，60帧 → 60，adaptive/off → 0（非真补帧）', () => {
+  it('4 档目标帧率：2×影院 → 源×2，60帧 → 60，adaptive/off → 0', () => {
     expect(targetFpsFor('cinema2x', 24)).toBe(48);
     expect(targetFpsFor('fps60', 24)).toBe(60);
     expect(targetFpsFor('adaptive', 24)).toBe(0);
     expect(targetFpsFor('off', 24)).toBe(0);
-    /** 源帧率未知时的合理默认 */
     expect(targetFpsFor('cinema2x', 0)).toBe(48);
     expect(targetFpsFor('fps60', 0)).toBe(60);
-    /** 不把 30fps 拉到 90（限制 3 倍） */
     expect(targetFpsFor('fps60', 20)).toBe(60);
   });
 
-  it('decideEngine：4K + 核显 + 60帧 → 降为 2× 影院并标记降级', () => {
+  it('decideEngine：**4K 任何真补帧档都退 gpu-smooth**（无 RIFE 时）', () => {
+    for (const mode of ['cinema2x', 'fps60', 'adaptive'] as const) {
+      const d = decideEngine({
+        mode, prefer: 'auto', tier: 'discrete',
+        sourceFps: 24, width: 3840, height: 2072, drops: 0,
+      });
+      expect(d.engine, mode).toBe('gpu-smooth');
+      expect(d.targetFps, mode).toBe(0);
+      expect(d.reason, mode).toContain('4K');
+      expect(d.reason, mode).toContain('1080P');
+    }
+  });
+
+  it('decideEngine：4K + 有 RIFE 运行时 → 走 rife（真 GPU 计算，不受 CPU 限制）', () => {
+    const d = decideEngine({
+      mode: 'fps60', prefer: 'auto', tier: 'discrete',
+      sourceFps: 24, width: 3840, height: 2072, drops: 0, hasRife: true,
+    });
+    expect(d.engine).toBe('rife');
+    expect(d.targetFps).toBe(60);
+  });
+
+  it('decideEngine：1080P + cpu-mci 正常真补帧 60', () => {
+    const d = decideEngine({
+      mode: 'fps60', prefer: 'auto', tier: 'discrete',
+      sourceFps: 24, width: 1920, height: 1080, drops: 0,
+    });
+    expect(d.engine).toBe('cpu-mci');
+    expect(d.targetFps).toBe(60);
+    expect(d.downgraded).toBe(false);
+  });
+
+  it('decideEngine：核显跑 60 帧 → 降为 2× 影院（48fps）', () => {
     const d = decideEngine({
       mode: 'fps60', prefer: 'auto', tier: 'integrated',
-      sourceFps: 24, width: 3840, height: 2160, drops: 0,
+      sourceFps: 24, width: 1920, height: 1080, drops: 0,
     });
     expect(d.engine).toBe('cpu-mci');
     expect(d.targetFps).toBe(48);
     expect(d.downgraded).toBe(true);
-    expect(d.reason).toContain('4K');
-    expect(d.reason).toContain('无独显');
+    expect(d.reason).toContain('核显');
   });
 
-  it('decideEngine：丢帧超标 → 退轻量防抖（cpu-smooth，+0 帧）', () => {
+  it('decideEngine：丢帧超标 → 退 gpu-smooth（+0 帧）', () => {
     const d = decideEngine({
       mode: 'fps60', prefer: 'auto', tier: 'discrete',
       sourceFps: 24, width: 1920, height: 1080, drops: DROP_BUDGET + 1,
     });
-    expect(d.engine).toBe('cpu-smooth');
+    expect(d.engine).toBe('gpu-smooth');
     expect(d.targetFps).toBe(0);
     expect(d.downgraded).toBe(true);
     expect(d.reason).toContain('丢');
   });
 
-  it('decideEngine：adaptive + 4K + 核显 → 直接轻量（不做真补帧）', () => {
+  it('decideEngine：off 档不做任何事', () => {
     const d = decideEngine({
-      mode: 'adaptive', prefer: 'auto', tier: 'integrated',
-      sourceFps: 24, width: 3840, height: 2160, drops: 0,
-    });
-    expect(d.engine).toBe('cpu-smooth');
-    expect(d.targetFps).toBe(0);
-    expect(d.downgraded).toBe(true);
-  });
-
-  it('decideEngine：偏好吃效时 off 档不做任何事', () => {
-    const d = decideEngine({
-      mode: 'off', prefer: 'gpu-mci', tier: 'discrete',
+      mode: 'off', prefer: 'cpu-mci', tier: 'discrete',
       sourceFps: 24, width: 1920, height: 1080, drops: 0,
     });
     expect(d.engine).toBe('off');
@@ -309,19 +366,32 @@ describe('双轨补帧引擎自动路由（v3.8.0）', () => {
     expect(d.downgraded).toBe(false);
   });
 
-  it('isRealInterpolation 只对真补帧引擎为 true', () => {
-    expect(isRealInterpolation('gpu-mci')).toBe(true);
-    expect(isRealInterpolation('cpu-mci')).toBe(true);
+  it('isRealInterpolation 只对真插帧引擎为 true', () => {
     expect(isRealInterpolation('rife')).toBe(true);
-    expect(isRealInterpolation('cpu-smooth')).toBe(false);
+    expect(isRealInterpolation('cpu-mci')).toBe(true);
+    /** gpu-smooth 不新增帧数，绝不算真补帧 */
+    expect(isRealInterpolation('gpu-smooth')).toBe(false);
     expect(isRealInterpolation('off')).toBe(false);
   });
 
-  it('ENGINE_LABELS 里没有"AI"字样的引擎不许冒充 GPU AI（诚实命名）', () => {
-    expect(ENGINE_LABELS['cpu-mci']).toContain('CPU');
-    expect(ENGINE_LABELS['gpu-mci']).not.toContain('AI');
+  it('ENGINE_LABELS 诚实：只有 rife 能带"AI"，gpu-smooth 明说"防抖"', () => {
     expect(ENGINE_LABELS.rife).toContain('AI');
-    expect(ENGINE_LABELS['cpu-smooth']).toContain('轻量');
+    expect(ENGINE_LABELS['cpu-mci']).toContain('CPU');
+    expect(ENGINE_LABELS['cpu-mci']).not.toContain('显卡');
+    expect(ENGINE_LABELS['gpu-smooth']).toContain('防抖');
+    expect(ENGINE_LABELS['gpu-smooth']).not.toContain('AI');
+  });
+
+  it('shortGpuName：长型号压到 ≤22 字符（面板不截断）', () => {
+    expect(shortGpuName('NVIDIA GeForce RTX 4060 Laptop GPU')).toBe('RTX 4060');
+    expect(shortGpuName('ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028A0) Direct3D11 vs_5_0 ps_5_0, D3D11-32.0.16.2101)')).toBe('RTX 4060');
+    expect(shortGpuName('ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11-31.0.101.5186)')).toBe('UHD Graphics');
+    expect(shortGpuName('未知显卡')).toBe('未知显卡');
+  });
+
+  it('tierLabel：discrete → 独显 / integrated → 核显', () => {
+    expect(tierLabel('discrete')).toBe('独显');
+    expect(tierLabel('integrated')).toBe('核显');
   });
 });
 
@@ -360,14 +430,14 @@ describe('真实帧率与 +X 帧文案（v3.8.0）', () => {
     expect(t).toContain('+0 帧');
   });
 
-  it('轻量模式：+0 帧 · 轻量模式（如实说没插帧）', () => {
+  it('防抖模式：+0 帧 · GPU 防抖平滑（如实说没新增帧数）', () => {
     const t = describeFps(
       { 'container-fps': 24, 'estimated-vf-fps': 24, 'frame-drop-count': 0 },
-      '轻量防抖',
+      'GPU 防抖平滑', false, 'full', 'gpu-smooth',
     );
-    expect(t).toContain('平滑抗抖动');
+    expect(t).toContain('防抖平滑');
     expect(t).toContain('+0 帧');
-    expect(t).toContain('轻量防抖');
+    expect(t).toContain('GPU 防抖平滑');
   });
 
   it('高帧率片源：已是高帧率，无需补帧', () => {
@@ -377,17 +447,26 @@ describe('真实帧率与 +X 帧文案（v3.8.0）', () => {
     expect(t).not.toContain('补帧 60');
   });
 
-  it('compact 布局给左上角 OSD：`24 → 60 fps (+36 · CPU 光流)`', () => {
+  it('compact 布局（左上角 OSD）极简：`24 → 60 fps (+36)`，不带引擎名', () => {
     const t = describeFps(
       { 'container-fps': 24, 'estimated-vf-fps': 60, 'frame-drop-count': 0 },
-      'CPU 光流', false, 'compact',
+      'CPU 光流补帧', false, 'compact', 'cpu-mci',
     );
-    expect(t).toBe('24 → 60 fps (+36 · CPU 光流)');
+    /** 13 号小角标放不下引擎名，用户要求只留核心数字 */
+    expect(t).toBe('24 → 60 fps (+36)');
   });
 
-  it('compact 布局在未补帧时不编造增量', () => {
+  it('compact 布局在未补帧时只给 `24 fps`（不编造 +0）', () => {
     const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 24 }, null, false, 'compact');
-    expect(t).toBe('24 fps (+0)');
+    expect(t).toBe('24 fps');
+  });
+
+  it('compact 布局在防抖档给 `24 fps · 防抖`', () => {
+    const t = describeFps(
+      { 'container-fps': 24, 'estimated-vf-fps': 24 },
+      'GPU 防抖平滑', false, 'compact', 'gpu-smooth',
+    );
+    expect(t).toBe('24 fps · 防抖');
   });
 
   it('缺数据时不编造（绝不出现 NaN / undefined）', () => {
@@ -545,10 +624,13 @@ describe('4 档目标帧率与旧配置兼容（v3.8.0）', () => {
     expect(asSmoothMode(42)).toBe(DEFAULT_FX_SETTINGS.smoothMotion);
   });
 
-  it('引擎偏好规整', () => {
-    for (const e of ['auto', 'rife', 'gpu-mci', 'cpu-mci', 'cpu-smooth'] as const) {
+  it('引擎偏好规整 + **旧引擎名平滑迁移**（v3.8.1）', () => {
+    for (const e of ['auto', 'rife', 'cpu-mci', 'gpu-smooth'] as const) {
       expect(asEngine(e)).toBe(e);
     }
+    /** v3.8.0 的假档名必须被改写成真实引擎，不能原样放行 */
+    expect(asEngine('gpu-mci')).toBe('cpu-mci');
+    expect(asEngine('cpu-smooth')).toBe('gpu-smooth');
     expect(asEngine('bogus')).toBe('auto');
     expect(asEngine(null)).toBe('auto');
   });
@@ -592,11 +674,22 @@ describe('vf 属性拼装（v3.8.0 真补帧入口）', () => {
   it('fxToProps 真补帧时同时设 vf + video-sync=audio + interpolation=false', () => {
     const p = fxToProps(
       { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' },
-      24, 'gpu-mci', 60, { width: 1920, height: 1080 }, null,
+      24, 'cpu-mci', 60, { width: 1920, height: 1080 }, null,
     );
     expect(String(p['vf'])).toContain('minterpolate');
     expect(p['video-sync']).toBe('audio');
     expect(p['interpolation']).toBe(false);
+  });
+
+  it('**4K 上 fxToProps 绝不写 mci**（第二道闸：vfFor 返回 null 就退平滑）', () => {
+    const p = fxToProps(
+      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' },
+      24, 'cpu-mci', 60, { width: 3840, height: 2072 }, null,
+    );
+    /** 关键：不能是''以外的任何东西，也不能让 mpv 沿用上一条片子的 mci 串 */
+    expect(p['vf']).toBe('');
+    expect(p['video-sync']).toBe('display-resample');
+    expect(p['interpolation']).toBe(true);
   });
 
   it('fxToProps 关闭时必须清空 vf（否则滤镜链还在跑）', () => {
@@ -604,14 +697,23 @@ describe('vf 属性拼装（v3.8.0 真补帧入口）', () => {
     expect(p['vf']).toBe('');
   });
 
-  it('fxToProps 轻量模式清空 vf 但开 interpolation', () => {
+  it('fxToProps 防抖模式清空 vf 但开 interpolation', () => {
     const p = fxToProps(
       { ...DEFAULT_FX_SETTINGS, smoothMotion: 'adaptive' },
-      24, 'cpu-smooth', 0, { width: 1920, height: 1080 }, null,
+      24, 'gpu-smooth', 0, { width: 1920, height: 1080 }, null,
     );
     expect(p['vf']).toBe('');
     expect(p['video-sync']).toBe('display-resample');
     expect(p['interpolation']).toBe(true);
+  });
+
+  it('OSD 字号 ≤ 14 且关闭窗口缩放（v3.8.1 小角标）', () => {
+    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, fpsOsd: true }, 24, 'cpu-mci', 60, { width: 1920, height: 1080 }, null);
+    expect(Number(p['osd-font-size'])).toBeLessThanOrEqual(14);
+    expect(p['osd-scale-by-window']).toBe('no');
+    /** 关掉时必须 osd-level=0（否则留一块空灰底） */
+    const off = fxToProps({ ...DEFAULT_FX_SETTINGS, fpsOsd: false }, 24, 'off', 0, { width: 1920, height: 1080 }, null);
+    expect(off['osd-level']).toBe(0);
   });
 
   it('高帧率片源即使选了 fps60 也不下发真补帧', () => {
@@ -667,23 +769,38 @@ describe('主进程接线（v3.8.0）', () => {
     expect(ipc).toContain('lastEngine = engine');
   });
 
-  it('**mpv:load 后必须补发 vf**（换片/二次起播才不会丢补帧，v3.8.0 真机修）', () => {
+  it('**mpv:load 后必须补齐增强链**（换片/二次起播才不会丢设置，v3.8.1 治本）', () => {
     /**
      * `startupProps` 只在 mpv 进程第一次 spawn 时读一次；mpv 是 `--idle=yes`
      * 常驻的，之后每次 loadfile 都沿用老参数 —— 不补发就会出现
      * "配置在盘上、界面显示已开启，换一部片就变回原样"。
+     * v3.8.0 只补 `vf`；v3.8.1 补**整条链**（锐化/超分/色彩也会丢）。
      */
     const at = ipc.indexOf("handle('mpv:load'");
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, at + 3600);
-    expect(body).toContain("'vf': wantVf");
-    expect(body).toContain('decideEngine({');
-    /** 必须按当前片源重算（源帧率/宽高决定 vf 串） */
+    const body = ipc.slice(at, at + 7000);
+    /** 按当前片源重算整条属性 */
+    expect(body).toContain('fxToProps(cur0, sFps, dec.engine, dec.targetFps');
     expect(body).toContain("'container-fps', 'width', 'height'");
-    /** 不能顺手重发 scaler 类属性（每项都会重建视频输出链） */
-    expect(body).not.toContain("'scale':");
-    expect(body).not.toContain("'cscale':");
-    expect(body).not.toContain("'dscale':");
+    expect(body).toContain('decideEngine({');
+    /**
+     * **必须是 fire-and-forget 异步**（v3.8.1 治本）：
+     * 这段要读几十个 `get_property`，而 mpv 出首帧之前这些读会挂住 ——
+     * 真机实测直接导致「窗口认领守卫超时 15s（mpv 迟迟不出首帧）」。
+     */
+    expect(body).toContain('void (async () => {');
+    expect(body).toContain('})();');
+    /** 内部整段包在 try/catch 里，绝不让补发失败影响起播 */
+    expect(body).toContain('} catch { /* 补发失败不影响起播 */ }');
+    /** 只下发与 mpv 当前值不同的项（避免无谓重建链） */
+    expect(body).toContain('const patch: Record<string, unknown> = {}');
+    expect(body).toContain("if (mismatch) patch['vf'] = want['vf']");
+    /** `vf` 必须走特殊比较（mpv 读回是滤镜对象数组，不是字符串） */
+    expect(body).toContain("if ('vf' in want)");
+    /** 只读关键 4 项比对，其余标量无条件写回（读太多会拖慢起播） */
+    expect(body).toContain("['vf', 'sharpen', 'scale', 'glsl-shaders']");
+    /** 不许写死重发这三种（每项都会重建视频输出链） */
+    expect(body).not.toContain("'scale': k.scale");
   });
 
   it('硬件检测走 Electron 原生 getGPUInfo（不 exec 外部进程）', () => {
@@ -735,16 +852,101 @@ describe('主进程接线（v3.8.0）', () => {
     expect(endBody).not.toContain('fx.sharpen');
   });
 
-  it('硬件横幅有 data-role=fx-hw，降级提示有 data-role=fx-downgrade', () => {
+  it('**状态卡是两行完整卡片**（v3.8.1：不再有三条被截断的单行横幅）', () => {
     const panel = read('src/renderer/app/EnhancePanel.tsx');
-    expect(panel).toContain('data-role="fx-hw"');
-    expect(panel).toContain('data-role="fx-downgrade"');
-    expect(panel).toContain('data-tier={hw.tier}');
+    expect(panel).toContain('data-role="fx-status-card"');
+    expect(panel).toContain('data-role="fx-status-line1"');
+    expect(panel).toContain('data-role="fx-status-line2"');
+    expect(panel).toContain('data-role="fx-status-dot"');
+    /** 卡片允许换行，不许再写死 nowrap + ellipsis 截断 */
+    expect(panel).toContain('whiteSpace: \'pre-wrap\'');
+    /** 第 1 行四种状态都有明确文案 */
+    expect(panel).toContain('真补帧生效 ·');
+    expect(panel).toContain('GPU 防抖平滑 ·');
+    expect(panel).toContain('未开启 ·');
+    expect(panel).toContain('已保护降级 ·');
+    /** 第 2 行必须是「引擎 + 硬件」且显卡名走简写 */
+    expect(panel).toContain('引擎：${engineText} · 硬件：${hwText}');
+    expect(panel).toContain('shortGpuName(hw.gpuName)');
+    expect(panel).toContain('tierLabel(hw.tier)');
+    /** 旧的截断横幅已删除 */
+    expect(panel).not.toContain('data-role="fx-hw"');
+    expect(panel).not.toContain('textOverflow: \'ellipsis\'');
   });
 
   it('package.json description 是真中文（不是 GBK 乱码）', () => {
     const pkg = JSON.parse(read('package.json')) as { description: string };
     expect(pkg.description).toContain('星幕影院');
     expect(pkg.description).not.toMatch(/[鏄箷褰遍櫌]/);
+  });
+
+  it('**读属性必须并发 + 单项超时**（v3.8.1：串行读会把 IPC 管道堵死）', () => {
+    /**
+     * 真机表现：4K 挂 `minterpolate` 时单次 `get_property` 几秒不回，
+     * 旧实现 `for (const n of names) await getProp(n)` 串行等待，4 项最坏 32 秒；
+     * 而 `fx:fps` 每 1.5 秒、OSD 每 2 秒都在读 → 请求在管道上越堆越多，
+     * 最后连"点按钮"的 `set_property` 都排不上，且 `fx:fps` 返回空文案。
+     */
+    const eng = read('src/main/stage/mpv-engine.ts');
+    const at = eng.indexOf('async diagGetProps(');
+    expect(at).toBeGreaterThan(-1);
+    const body = eng.slice(at, at + 1600);
+    /** 并发发出（map + Promise.all），不是串行 for-await */
+    expect(body).toContain('names.map(');
+    expect(body).toContain('Promise.all(');
+    expect(body).not.toContain('for (const n of names)');
+    /** 单项超时兜底 */
+    expect(body).toContain('read timeout');
+    expect(body).toContain('perItemTimeoutMs');
+  });
+
+  it('**fx:fps 单飞 + 短缓存**（轮询不许在管道上叠加）', () => {
+    const src = ipc;
+    expect(src).toContain('readFpsInfoCached');
+    const at = src.indexOf('function readFpsInfoCached');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 900);
+    expect(body).toContain('fpsInflight');
+    expect(body).toContain('fpsCached');
+  });
+
+  it('**片源尺寸未知时按 4K 处理**（v3.8.1：这是用户头号缺陷的真根因）', () => {
+    /**
+     * 真机复现：切到 4K 片源后立刻点「60 帧」，mpv 还没解出新首帧，
+     * `width/height` 读回的是**上一部 1080P 的 1920×1080**（或 0）。
+     * `decideEngine` 于是判 `cpuOk=true`，把 `lavfi=[minterpolate=...]`
+     * 挂到 4K 上 —— RTX 4060 一点没用、纯 CPU 软算、丢 64 帧、IPC 全堵。
+     */
+    const src = ipc;
+    /** 两处入口都要有安全默认：applyFxDiff（手动点击）与 mpv:load（换片补发） */
+    expect((src.match(/const sizeKnown = vw > 0 && vh > 0;/g) || []).length).toBeGreaterThanOrEqual(2);
+    expect((src.match(/const effW = sizeKnown \? vw : 3840;/g) || []).length).toBeGreaterThanOrEqual(2);
+    expect(src).toContain('const effH = sizeKnown ? vh : 2160;');
+    /** 决策与属性拼装都必须吃 effW/effH，不能再用裸 vw/vh */
+    expect(src).toContain('width: effW');
+    expect(src).toContain('height: effH');
+    expect(src).toContain('{ width: effW, height: effH }');
+    expect(src).not.toContain('width: vw,\n      height: vh,');
+  });
+
+  it('**降级到防抖时必须显式撤 vf**（否则 4K 上 mci 链永远拆不掉）', () => {
+    /**
+     * `prev` 与 `next` 都按 `effW=3840` 被判定成 `gpu-smooth` 时，
+     * `prevProps.vf === nextProps.vf === ''` → diff 里没有 `vf` →
+     * mpv 上那条 `lavfi=[minterpolate...]` 一直留着重算光流。
+     */
+    const src = ipc;
+    expect(src).toContain('const downgradedToSmooth');
+    expect(src).toContain("if (downgradedToSmooth && 'vf' in nextProps) diff['vf'] = nextProps['vf'];");
+  });
+
+  it('mpv:load 换片后要等新首帧的尺寸再决定引擎', () => {
+    const src = ipc;
+    const at = src.indexOf("handle('mpv:load'");
+    const body = src.slice(at, at + 8000);
+    /** 轮询等尺寸（最多 6 秒），不能一 loadfile 就立刻读 */
+    expect(body).toContain('const readSize = async');
+    expect(body).toContain('await readSize();');
+    expect(body).toContain('Date.now() - t0 < 6000');
   });
 });

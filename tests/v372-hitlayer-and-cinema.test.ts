@@ -244,6 +244,28 @@ describe('窗口态右侧抽屉强制影院暗色（v3.7.2）', () => {
   it('增强面板的胶囊仍带 data-role/data-k/data-on（门禁与视觉同时靠它）', () => {
     expect(codeOnly(panel)).toContain('data-role="fx-opt"');
     expect(codeOnly(panel)).toContain('data-k={p.k}');
-    expect(codeOnly(panel)).toContain('data-on={p.on}');
+    /**
+     * ⚠ v3.8.1 起必须写成**显式字符串**：React 对 `data-on={false}`
+     * 会整条省略属性，验收里 `getAttribute('data-on')` 读回 null → 误判没生效。
+     */
+    expect(codeOnly(panel)).toContain("data-on={p.on ? 'true' : 'false'}");
+  });
+
+  it('**Pill / Row 必须是模块级组件**（写在组件体里会让 DOM 每帧整棵重建）', () => {
+    /**
+     * v3.8.1 真机根因：`const Pill = (p) => (<button .../>)` 定义在
+     * `EnhancePanel` 函数体内部 → **每次渲染都是新组件类型** →
+     * React 卸载重建整棵子树，胶囊的真实 DOM 节点每次点击都被替换。
+     * 表现：点击响应 4ms 很快，但验收拿到的旧节点已成孤儿，
+     * `getAttribute('data-on')` 永远读回点击前的 'false'（假红）；
+     * 视觉上 transition 每帧重来、悬停态丢失。
+     */
+    const src = panel;
+    /** 模块级定义：缩进 0 的 `function Pill(` / `function Row(` */
+    expect(src).toMatch(/^function Pill\(/m);
+    expect(src).toMatch(/^function Row\(/m);
+    /** 组件体内不得再有 `const Pill =` / `const Row =` */
+    expect(src).not.toMatch(/^\s{2}const Pill =/m);
+    expect(src).not.toMatch(/^\s{2}const Row =/m);
   });
 });

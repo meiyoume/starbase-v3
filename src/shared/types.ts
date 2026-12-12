@@ -83,13 +83,20 @@ export type EngineKind = 'mpv' | 'embed';
 export type SmoothMotionMode = 'off' | 'cinema2x' | 'fps60' | 'adaptive';
 
 /**
- * **补帧引擎偏好**（v3.8.0）。
+ * **补帧引擎偏好**（v3.8.1 诚实版）。
  *
- * `auto` 按硬件自动选（有独显 → `gpu-mci`，核显 → `cpu-mci`）；
- * 其余四个是用户手动指定，用于对比测试或强制省资源。
- * `rife` 是预留的可插拔档：只有 `assets/vs` 运行时存在时才能真正启用。
+ * ```
+ * auto       → 按硬件 + 片源自动选（见 pickEngine）
+ * rife       → 真·显卡 AI 补帧（VapourSynth + rife-ncnn-vulkan，需 assets/vs 运行时）
+ * cpu-mci    → 真 CPU 光流插帧（仅 ≤1200p，4K 一律不挂）
+ * gpu-smooth → GPU 防抖平滑（+0 帧，不新增帧数，4K 也流畅）
+ * ```
+ *
+ * ⚠ v3.8.0 的 `gpu-mci` **已删除**：它本质就是同一份 CPU `minterpolate`，
+ * 却挂着"显卡"的名义。用户在 RTX 4060 上实测 4K 纯 CPU 丢 64 帧 + IPC 堵死。
+ * 旧配置里的 `gpu-mci` / `cpu-smooth` 由 `asEngine` 平滑迁移（不重置其它设置）。
  */
-export type FxEngine = 'auto' | 'rife' | 'gpu-mci' | 'cpu-mci' | 'cpu-smooth';
+export type FxEngine = 'auto' | 'rife' | 'cpu-mci' | 'gpu-smooth';
 
 /** 清晰度锐化档（对应 mpv `sharpen` 属性 + GLSL CAS 着色器） */
 export type SharpenLevel = 'off' | 'light' | 'standard' | 'strong';

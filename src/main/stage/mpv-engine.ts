@@ -767,11 +767,44 @@ export class MpvEngine {
    *
    * 只读为主（`get_property` / `screenshot-to-file`），不暴露任意命令执行。
    */
-  async diagGetProps(names: readonly string[]): Promise<Record<string, unknown>> {
+  /**
+   * 读一组属性（热切换后回读校验；失败项不抛错）。
+   *
+   * ⚠ **必须并发 + 单项短超时**（v3.8.1 治本）。
+   *
+   * 旧实现是 `for (const n of names) await this.getProp(n)` —— **串行**。
+   * mpv 挂着 `minterpolate`（CPU 光流吃满主线程）时单次 `get_property` 应答
+   * 可能几秒不回，4 项串行最坏 4×8s=32s；而 `fx:fps` 每 1.5 秒、OSD 每 2 秒
+   * 都在读，请求就**在管道上越堆越多**，最后连 `set_property`（点按钮）都排不上
+   * —— 用户看到的就是「点了半天没反应」，且 `fx:fps` 返回空文案。
+   *
+   * 现在：① 所有项一次性并发发出（mpv IPC 支持同管道多请求、按 request_id 回来）；
+   * ② 单项 2.5 秒就放弃并记 `{error}`；③ 读失败只是「这一项读不到」，
+   * 绝不允许拖住任何写操作。
+   *
+   * 为什么是 2.5 秒而不是更短：`minterpolate` 跑满 CPU 时，mpv 主线程
+   * 处理一条 `get_property` 实测要 300~1500ms（1080p）。给 1.2 秒会让
+   * 真机验收大面积读不到（假红），2.5 秒既能覆盖真实延迟，
+   * 又远小于旧实现的 8 秒×4 项串行。
+   */
+  async diagGetProps(names: readonly string[], perItemTimeoutMs = 2500): Promise<Record<string, unknown>> {
     const out: Record<string, unknown> = {};
-    for (const n of names) {
-      try { out[n] = await this.getProp(n); } catch (e) { out[n] = { error: (e as Error).message }; }
-    }
+    const pending = names.map(async (n): Promise<void> => {
+      try {
+        out[n] = await Promise.race([
+          this.getProp(n),
+          new Promise<never>((_, rej) => {
+            const t = setTimeout(() => rej(new Error('read timeout')), perItemTimeoutMs);
+            /** 别让定时器挂住事件循环 */
+            (t as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+      } catch (e) {
+        /** 超时/不可用都归一成 `{error}`，调用方用 `unwrap` 判空 */
+        out[n] = { error: (e as Error).message };
+      }
+    });
+    await Promise.all(pending);
     return out;
   }
 
@@ -785,14 +818,34 @@ export class MpvEngine {
    * 返回**逐项结果**：某一项写失败不该让整批回滚 ——
    * 比如老版本 mpv 没有 `sharpen`，其余项仍应生效。
    */
+  /**
+   * **逐项 `set_property`，每项 1.5 秒超时**（v3.8.1 防堵队）。
+   *
+   * 真机踩过：4K 上挂 `vf=lavfi=[minterpolate...]` 时 mpv 主线程被 CPU 光流
+   * 吃满，`set_property` 的应答要等好几秒甚至不回。旧实现 `await` 到底，
+   * 于是**后面所有按钮（关补帧、切锐化、切色彩）全排在它后面** ——
+   * 用户看到的就是"点了半天没反应"。
+   *
+   * 现在每项独立超时：超时就记 `failed` 继续下一项。
+   * `vf` 排在 diff 最前（`ipc.ts` 已保证），所以它超时也**不会**阻塞
+   * 后面的 `sharpen` / `contrast` / `glsl-shaders`。
+   */
   async applyProps(
     props: Readonly<Record<string, unknown>>,
+    perItemTimeoutMs = 1500,
   ): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> {
     const applied: string[] = [];
     const failed: { name: string; error: string }[] = [];
     for (const [name, value] of Object.entries(props)) {
       try {
-        await this.setProp(name, value);
+        await Promise.race([
+          this.setProp(name, value),
+          new Promise<never>((_, rej) => {
+            const t = setTimeout(() => rej(new Error(`超时 ${perItemTimeoutMs}ms`)), perItemTimeoutMs);
+            /** 不让这个定时器挂住进程退出（Node 的 Timeout 有 unref） */
+            (t as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
         applied.push(name);
       } catch (e) {
         failed.push({ name, error: (e as Error).message });
@@ -886,8 +939,8 @@ export class MpvEngine {
     ];
   }
   /** 读一组属性（热切换后回读校验；失败项不抛错） */
-  async readProps(names: readonly string[]): Promise<Record<string, unknown>> {
-    return this.diagGetProps(names);
+  async readProps(names: readonly string[], perItemTimeoutMs = 2500): Promise<Record<string, unknown>> {
+    return this.diagGetProps(names, perItemTimeoutMs);
   }
 
   /**

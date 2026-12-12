@@ -256,14 +256,32 @@ describe('④ 关闭补帧走极速逃生通道', () => {
     expect(body).toMatch(/setTimeout\([\s\S]{0,120}1000\)/);
   });
 
-  it('关补帧时走极速通道，不再 await applySmoothMotionTarget()', () => {
+  it('fx:set 立刻返回（不 await 下发），下发交给串行 worker（v3.8.1 防堵队）', () => {
     const at = ipc.indexOf("handle('fx:set'");
-    const body = ipc.slice(at, at + 1600);
-    /** 只有「开档」才走带轮询的路径（关补帧由 fastDisableSmooth 负责） */
-    expect(body).toMatch(/if \(settings\.smoothMotion !== 'off'\) \{\s*await applySmoothMotionTarget\(\);\s*\}/);
-    /** 该分支外不许再有无条件 await（那正是旧的慢路径） */
-    const outside = body.replace(/if \(settings\.smoothMotion !== 'off'\) \{\s*await applySmoothMotionTarget\(\);\s*\}/, '');
-    expect(outside).not.toMatch(/await applySmoothMotionTarget\(\)/);
+    /** 只截到 handler 自己的结尾（`});`），别吞进下一个 handler */
+    const endAt = ipc.indexOf("handle('fx:reset'", at);
+    const body = ipc.slice(at, endAt > 0 ? endAt : at + 2200);
+    /** ① handler 里绝不能出现 await applyFxDiff（那正是"点了半天没反应"的根因） */
+    expect(body).not.toContain('await applyFxDiff');
+    /** ② 必须立刻返回新 settings（界面拿去做 0ms 乐观更新） */
+    expect(body).toContain('return { settings, applied: fxLastApplied.applied, failed: fxLastApplied.failed }');
+    /** ③ 下发交给 worker，且只保留最新一份（合并连点） */
+    expect(body).toContain('fxPending = { settings, prev }');
+    expect(body).toContain('void fxWorker()');
+    /** ④ worker 里才调 applyFxDiff + applySmoothMotionTarget */
+    const wAt = ipc.indexOf('const fxWorker = async');
+    expect(wAt).toBeGreaterThan(-1);
+    const wBody = ipc.slice(wAt, wAt + 1800);
+    expect(wBody).toContain('await applyFxDiff(job.settings, job.prev)');
+    expect(wBody).toMatch(/if \(job\.settings\.smoothMotion !== 'off'\) \{[\s\S]{0,120}applySmoothMotionTarget\(\)/);
+  });
+
+  it('手动切换补帧/引擎时**立刻重置丢帧基线**（解除按钮死锁）', () => {
+    const at = ipc.indexOf("handle('fx:set'");
+    const body = ipc.slice(at, at + 2200);
+    /** 用户点按钮 = 我现在要看这个档，历史累计丢帧一律不参与决策 */
+    expect(body).toContain("prev.smoothMotion !== settings.smoothMotion || prev.engine !== settings.engine");
+    expect(body).toContain('fxDropBase = null');
   });
 });
 
@@ -306,7 +324,8 @@ describe('⑤ 高丢帧自动熔断', () => {
 
   it('起播与用户切换补帧两处都挂监视（任何非 off 档）', () => {
     expect(ipc).toMatch(/armFxDropWatch\(cur\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
-    expect(ipc).toMatch(/armFxDropWatch\(settings\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
+    /** v3.8.1：开关监视搬到 worker 里（`job.settings`），语义不变 */
+    expect(ipc).toMatch(/armFxDropWatch\(job\.settings\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
   });
 
   it('熔断后不会连锁触发（幂等）', () => {
@@ -396,14 +415,22 @@ describe('⑦ HUD 不再把状态弹回旧值', () => {
     expect(hud).toMatch(/if \(s && !fresh\) setFxState\(s\);/);
   });
 
-  it('applyFx 先打锁再乐观翻转，成功后解锁', () => {
+  it('applyFx 先打锁再乐观翻转，且**成功后不解锁**（v3.8.1）', () => {
     const at = hud.indexOf('const applyFx = ');
-    const body = hud.slice(at, at + 900);
+    const body = hud.slice(at, at + 1400);
     const lockAt = body.indexOf('fxLocalEditAt.current = Date.now();');
     const setAt = body.indexOf('setFxState((old)');
     expect(lockAt).toBeGreaterThan(-1);
     expect(lockAt).toBeLessThan(setAt);
-    expect(body).toContain('fxLocalEditAt.current = 0;');
+    /**
+     * ⚠ v3.8.1 起**不允许**在成功回调里清锁：
+     * 清了之后 2 秒轮询立刻又把状态覆盖回去，用户看到刚点亮的胶囊被灭掉。
+     * 锁必须保持满 3 秒（由 `tick()` 的时间比较负责）。
+     */
+    expect(body).not.toContain('fxLocalEditAt.current = 0;');
+    /** 但主进程主动推 evt:fx（权威改写）时必须解锁并采纳 */
+    expect(hud).toContain('window.hud.onFx');
+    expect(hud).toContain('fxLocalEditAt.current = 0;');
   });
 });
 

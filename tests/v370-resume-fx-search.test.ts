@@ -43,7 +43,7 @@ describe('① 4 档补帧 → mpv 属性映射', () => {
   });
 
   it('cinema2x：vf=minterpolate fps=48，仍由 audio 自己节流', () => {
-    const p = fxToProps(withMode('cinema2x'), 24, 'gpu-mci', 48);
+    const p = fxToProps(withMode('cinema2x'), 24, 'cpu-mci', 48, { width: 1920, height: 1080 });
     expect(String(p['vf'])).toContain('minterpolate');
     expect(String(p['vf'])).toContain('fps=48');
     expect(p['video-sync']).toBe('audio');
@@ -51,13 +51,13 @@ describe('① 4 档补帧 → mpv 属性映射', () => {
   });
 
   it('fps60：vf=minterpolate fps=60（真补帧，不是改刷新率）', () => {
-    const p = fxToProps(withMode('fps60'), 24, 'gpu-mci', 60);
+    const p = fxToProps(withMode('fps60'), 24, 'cpu-mci', 60, { width: 1920, height: 1080 });
     expect(String(p['vf'])).toContain('fps=60');
     expect(p['interpolation']).toBe(false);
   });
 
   it('adaptive：不插帧，走 mpv 原生时域重采样', () => {
-    const p = fxToProps(withMode('adaptive'), 24, 'cpu-smooth', 0);
+    const p = fxToProps(withMode('adaptive'), 24, 'gpu-smooth', 0);
     expect(p['vf']).toBe('');
     expect(p['video-sync']).toBe('display-resample');
     expect(p['interpolation']).toBe(true);
@@ -72,23 +72,31 @@ describe('① 4 档补帧 → mpv 属性映射', () => {
     expect(targetFpsFor('cinema2x', 30)).toBe(60);
   });
 
-  it('只有 gpu-mci / cpu-mci / rife 会拼出 vf', () => {
-    for (const e of ['gpu-mci', 'cpu-mci', 'rife'] as const) {
-      expect(vfFor(e, 48, 1920, 1080), e).toContain('minterpolate');
-    }
-    for (const e of ['off', 'cpu-smooth'] as const) {
+  it('只有 cpu-mci / rife 会拼出 vf（gpu-smooth 不新增帧数）', () => {
+    expect(vfFor('cpu-mci', 48, 1920, 1080)).toContain('minterpolate');
+    expect(vfFor('rife', 48, 1920, 1080)).toContain('vapoursynth');
+    for (const e of ['off', 'gpu-smooth'] as const) {
       expect(vfFor(e, 48, 1920, 1080), e).toBeNull();
     }
   });
 
-  it('4K 片源补帧自动加 search_param=32（省算力）', () => {
-    const p = fxToProps(withMode('fps60'), 24, 'gpu-mci', 60, { width: 3840, height: 2160 });
-    expect(String(p['vf'])).toContain('search_param=32');
+  it('**4K 上 vfFor(cpu-mci) 返回 null**（硬闸：绕过 decideEngine 也不许挂）', () => {
+    expect(vfFor('cpu-mci', 60, 3840, 2072)).toBeNull();
+    expect(vfFor('cpu-mci', 60, 2560, 1440)).toBeNull();
+    /** 1080p 正常给串 */
+    expect(vfFor('cpu-mci', 60, 1920, 1080)).toContain('minterpolate');
+  });
+
+  it('**4K 片源 fxToProps 退平滑，绝不写 mci**（v3.8.1 治本）', () => {
+    const p = fxToProps(withMode('fps60'), 24, 'cpu-mci', 60, { width: 3840, height: 2072 });
+    expect(p['vf']).toBe('');
+    expect(p['video-sync']).toBe('display-resample');
+    expect(p['interpolation']).toBe(true);
   });
 
   it('interpolation 永远是 boolean（字符串 yes 会让 mpv 静默失效）', () => {
     for (const m of MODES) {
-      expect(typeof fxToProps(withMode(m), 24, 'gpu-mci', 60)['interpolation'], m).toBe('boolean');
+      expect(typeof fxToProps(withMode(m), 24, 'cpu-mci', 60, { width: 1920, height: 1080 })['interpolation'], m).toBe('boolean');
     }
   });
 
@@ -147,7 +155,7 @@ describe('② 旧档位平滑迁移（不重置用户配置）', () => {
   });
 
   it('迁移后仍是真补帧（不是被悄悄关掉）', () => {
-    const p = fxToProps(normalizeFx({ smoothMotion: 'on' }), 24, 'gpu-mci', 48);
+    const p = fxToProps(normalizeFx({ smoothMotion: 'on' }), 24, 'cpu-mci', 48, { width: 1920, height: 1080 });
     expect(String(p['vf'])).toContain('minterpolate');
   });
 });
@@ -205,7 +213,7 @@ describe('③ 丢帧熔断：智能逐级降档', () => {
 describe('④ ≥48fps 片源：任何档位都不动视频链', () => {
   it('四档在 60fps 片源上都落到 audio/false', () => {
     for (const m of MODES) {
-      const p = fxToProps(withMode(m), 60, 'gpu-mci', 60);
+      const p = fxToProps(withMode(m), 60, 'cpu-mci', 60, { width: 1920, height: 1080 });
       expect(p['video-sync'], m).toBe('audio');
       expect(p['interpolation'], m).toBe(false);
       expect(p['vf'], m).toBe('');

@@ -45,25 +45,51 @@ function electronExe() {
 }
 
 /**
- * 抢焦点监测：只读 `GetForegroundWindow`（不设置、不激活）。
- * 基线取"应用启动前"的前台窗口，之后任何变化都记一次"抢焦点"。
+ * 抢焦点监测：**只读** `GetForegroundWindow` + `GetWindowThreadProcessId`（不设置、不激活）。
+ *
+ * ⚠ 判据是「前台窗口的**进程名**是不是我们自己的」（`electron.exe` /
+ * `Starbase.exe` / `mpv.exe`），**不是**「与启动前基线不同」。
+ * 上一版拿基线比对，用户自己切窗口、或微信弹个提醒都会被算成抢焦点
+ * （实测 298 次采样里 293 次"变化"，全是用户自己的操作），这种断言既假红
+ * 又没有任何保护意义。真正要守的红线只有一条：**我们的窗口不许跑到前台**。
  */
 const PS_FG = `
 Add-Type @"
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
-public class Fg { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }
+public class Fg {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public static string Describe() {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "0|";
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    string name = "";
+    try { name = Process.GetProcessById((int)pid).ProcessName; } catch {}
+    return h.ToInt64().ToString() + "|" + name;
+  }
+}
 "@
-[Fg]::GetForegroundWindow().ToInt64()
+[Fg]::Describe()
 `;
 
-function foregroundHwnd() {
+/** 这些进程名 = 我们自己的窗口。任何时刻它们成为前台都算抢焦点。 */
+const SELF_PROCS = /^(electron|starbase|mpv|mpv\.com)$/i;
+
+function foregroundInfo() {
   try {
     const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', PS_FG], {
       encoding: 'utf8', windowsHide: true, timeout: 15000,
     }).trim();
-    return out;
-  } catch { return ''; }
+    const [hwnd, name] = out.split('|');
+    return { hwnd: (hwnd || '').trim(), proc: (name || '').trim() };
+  } catch { return { hwnd: '', proc: '' }; }
+}
+
+function foregroundHwnd() {
+  const i = foregroundInfo();
+  return i.hwnd;
 }
 
 (async () => {
@@ -85,16 +111,21 @@ function foregroundHwnd() {
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
   await sleep(900);
   const fgBase = foregroundHwnd();
+  const fgBaseProc = foregroundInfo().proc;
   note('启动前 GetForegroundWindow', fgBase || '(读不到)');
+  note('启动前前台进程', fgBaseProc || '(读不到)');
   ok('已确认无残留 mpv.exe', true);
 
+  /**
+   * 只统计**我们自己的窗口抢到前台**的次数。用户自己切窗口不算。
+   */
   const focusTimer = setInterval(() => {
-    const cur = foregroundHwnd();
-    if (!cur) return;
+    const info = foregroundInfo();
+    if (!info.hwnd) return;
     focusChecks.samples++;
-    if (cur !== fgBase) {
+    if (SELF_PROCS.test(info.proc)) {
       focusChecks.steals++;
-      if (focusChecks.detail.length < 8) focusChecks.detail.push(cur);
+      if (focusChecks.detail.length < 8) focusChecks.detail.push(`${info.proc}@${info.hwnd}`);
     }
   }, 1200);
 
@@ -112,6 +143,14 @@ function foregroundHwnd() {
   });
   proc.stdout?.on('data', (b) => appLog.push(b.toString()));
   proc.stderr?.on('data', (b) => appLog.push(b.toString()));
+  /**
+   * ⚠ **子进程退出后往已关闭的管道写会抛 EPIPE**（v3.8.1 修）。
+   * Electron 崩了/被 taskkill 时，`stdout` 的 'error' 事件若没人听就是
+   * 未捕获异常 —— 整个验收进程直接死掉，连 `finish()` 都跑不到，
+   * `result.json` 一份都不留（表现为"日志停在中途、无结论"）。
+   */
+  proc.stdout?.on('error', () => { /* EPIPE：进程没了，忽略 */ });
+  proc.stderr?.on('error', () => { /* 同上 */ });
   ok('应用进程已启动', !!proc.pid, `pid=${proc.pid}`);
   const logAll = () => appLog.join('');
 
@@ -160,8 +199,10 @@ function foregroundHwnd() {
 
   /* ---------------- ③ 本地测试片源起播 ---------------- */
   section('③ 起播本地测试片源（真实 mpv 滤镜链，窗口在屏幕外）');
-  const src24 = path.join(ROOT, 'tmp', 'fxtest', 'src24long.mp4');
-  ok('本地 24fps 长测试片存在（90s，够跑完整个滤镜观测窗口）', fs.existsSync(src24), src24);
+  const src24 = path.join(ROOT, 'tmp', 'src1080p.mp4');
+  const src4k = path.join(ROOT, 'tmp', 'src4k.mp4');
+  ok('本地 1080P 测试片存在（15 分钟，够跑完整个滤镜观测窗口）', fs.existsSync(src24), src24);
+  ok('本地 4K 测试片存在（5 分钟，用来验 4K 保护）', fs.existsSync(src4k), src4k);
   if (!fs.existsSync(src24)) { await killAll(); return finish(); }
 
   /**
@@ -173,7 +214,7 @@ function foregroundHwnd() {
     `(async () => {
       const p = ${JSON.stringify(src24)};
       if (typeof window.__sbxPlayLocal !== 'function') return { err: 'no-hook' };
-      await window.__sbxPlayLocal(p, 'src24long.mp4');
+      await window.__sbxPlayLocal(p, 'src1080p.mp4');
       return { ok: true };
     })()`,
     true, 45000,
@@ -187,22 +228,66 @@ function foregroundHwnd() {
   const readProps = async (names) =>
     cli.eval(`window.star.invoke('mpv:diagProps', ${JSON.stringify(names)})`, true, 20000).catch(() => null);
 
+  /**
+   * **读失败项归一成 `null`**（v3.8.1）。
+   *
+   * `mpv:diagProps` 对读不到的属性返回 `{ error }` 对象（单项 1.2s 超时）。
+   * 直接 `Number({})` = `NaN`，任何 `>=` 比较都是 false —— 断言会以
+   * 「NaN fps」「丢帧 [object Object]」这种形式假红，掩盖真实原因。
+   * 统一走 `num()`：读到错误对象/缺失 → `null`，让断言自己说"读不到"。
+   */
+  const num = (v) => {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'object') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  const showNum = (v, digits = 2) => (v === null ? '(读不到)' : v.toFixed(digits));
+
+  /**
+   * mpv 的 `vf` 读回是**滤镜对象数组**（`[{name,params:{graph}}]`）而不是字符串。
+   * 直接 `String()` 会得到 `[object Object]` —— 任何 `!/minterpolate/.test(...)`
+   * 断言都会**永远成立**（假绿）。统一走这个格式化器。
+   */
+  const fmtVf = (v) => {
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) {
+      return v.filter((f) => f && f.enabled !== false)
+        .map((f) => `${f.name}=${f.params?.graph ?? JSON.stringify(f.params ?? {})}`).join(';');
+    }
+    return '';
+  };
+
   const FPS_PROPS = ['container-fps', 'estimated-vf-fps', 'frame-drop-count'];
 
   /**
-   * **等帧率稳定**（v3.8.0）：刚切档那几秒 `estimated-vf-fps` 是**渐进上升**的
-   * （mpv 的估计器用滑动窗口，实测会经过 35 → 48 → 60），一次性采样会读到中间值。
-   * 这里要求连续两次 ≥ 目标 − 1 才认为稳定，避免把爬升中的数字当成结果。
+   * **等帧率稳定**（v3.8.1）：刚切档那几秒 `estimated-vf-fps` 是**渐进上升**的
+   * （mpv 的估计器用滑动窗口，实测会经过 24 → 35 → 48 → 60）。
+   * mpv 侧实测同一份 1080p 片源 12 秒就能稳定到 60.00，
+   * 但走 IPC 切档还要加上「重建滤镜链 + 首帧解码」，给到 22 秒。
+   */
+  /**
+   * **等帧率稳定**（v3.8.1）：刚切档那几秒 `estimated-vf-fps` 是**渐进上升**的
+   * （mpv 的估计器用滑动窗口，实测会经过 24 → 35 → 48 → 60）。
+   * mpv 侧实测同一份 1080p 片源 12 秒就能稳定到 60.00，
+   * 但走 IPC 切档还要加上「重建滤镜链 + 首帧解码」，给到 22 秒。
+   *
+   * ⚠ **优先走 `fx:fps`**（v3.8.1）：它是主进程的单飞缓存入口，
+   * 与界面看到的完全同源；直接打 `mpv:diagProps` 会与面板 1.5 秒轮询、
+   * OSD 2 秒刷新抢同一条 mpv 管道，CPU 光流满载时读回 `{error}`。
    */
   const waitFpsStable = async (wantOut, timeoutMs) => {
     const t = Date.now();
     let last = null;
     let hits = 0;
     while (Date.now() - t < timeoutMs) {
-      const p = await readProps(FPS_PROPS);
+      const f = await cli.eval("window.star.invoke('fx:fps')", true, 20000).catch(() => null);
+      const p = f
+        ? { 'container-fps': f.sourceFps, 'estimated-vf-fps': f.outputFps, 'frame-drop-count': f.droppedFrames }
+        : await readProps(FPS_PROPS);
       last = p;
-      const out = Number(p && p['estimated-vf-fps']);
-      if (Number.isFinite(out) && out >= (wantOut || 1) - 1) {
+      const out = num(p && p['estimated-vf-fps']);
+      if (out !== null && out >= (wantOut || 1) - 1) {
         hits++;
         if (hits >= 2) return p;
       } else {
@@ -218,30 +303,48 @@ function foregroundHwnd() {
   await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'off' })", true, 25000).catch(() => null);
   await sleep(3200);
   const pOff = await readProps(FPS_PROPS);
-  ok('关闭档读到真实帧率', !!pOff && pOff['container-fps'] > 0,
-    pOff ? `原片 ${Number(pOff['container-fps']).toFixed(2)} → 输出 ${Number(pOff['estimated-vf-fps']).toFixed(2)} · 丢帧 ${pOff['frame-drop-count']}` : '(读不到)');
+  ok('关闭档读到真实帧率', num(pOff && pOff['container-fps']) !== null,
+    pOff ? `原片 ${showNum(num(pOff['container-fps']))} → 输出 ${showNum(num(pOff['estimated-vf-fps']))} · 丢帧 ${showNum(num(pOff['frame-drop-count']), 0)}` : '(读不到)');
   const fpsOff = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
   ok('fx:fps 关闭档文案不含显示器刷新率', !!fpsOff && !/165\.0|144\.0 fps/.test(String(fpsOff.text || fpsOff.compact || '')),
     fpsOff ? String(fpsOff.compact || fpsOff.text) : '(读不到)');
 
   /* ---------------- ⑤ 真补帧 60 档 ---------------- */
   section('⑤ 真补帧「60 帧」档：estimated-vf-fps 必须升到 ~60');
-  await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'fps60' })", true, 30000).catch(() => null);
-  const p60 = await waitFpsStable(59, 14000);
-  const srcFps = Number(p60 && p60['container-fps']);
-  const outFps = Number(p60 && p60['estimated-vf-fps']);
-  const delta = outFps - srcFps;
-  ok('原片帧率被识别', srcFps >= 20 && srcFps <= 70, `${srcFps.toFixed(2)} fps`);
   /**
-   * 目标：`fps60` 档要 60fps。但本机是 **Intel UHD 核显 + 纯 CPU mci**，
-   * 720p 光流算力有限，`estimated-vf-fps` 实测在 33~60 之间波动
-   * （同一份文件另一轮跑到 60.00）。这里断言"明确在插帧"（≥1.25× 源帧率），
+   * **必须显式把 `engine` 归位成 `auto`**（v3.8.1 补）。
+   * 上一轮 ⑧c 的 4K 硬保护会把 `engine: 'gpu-smooth'` **持久化**，
+   * 只改 `smoothMotion` 会继承那个降级值 —— 于是这里是防抖不是补帧，
+   * 表现为「24.00 → 24.00」假失败。真机第一次装是干净的 auto，
+   * 所以这里必须还原成用户首装的默认组合，测的才是真实默认路径。
+   */
+  await cli.eval("window.star.invoke('fx:set', { engine: 'auto', smoothMotion: 'fps60' })", true, 30000).catch(() => null);
+  const p60 = await waitFpsStable(59, 24000);
+  const srcFps = num(p60 && p60['container-fps']);
+  const outFps = num(p60 && p60['estimated-vf-fps']);
+  const drop60 = num(p60 && p60['frame-drop-count']);
+  /**
+   * **读不到就明确说"读不到"，不要用 NaN 冒充数字**（v3.8.1）。
+   * `mpv:diagProps` 对超时项返回 `{ error }`；旧写法 `Number({})` = NaN，
+   * 于是 `NaN >= 20` 是 false，报出来是「NaN fps」—— 看不出是"mpv 太忙读不到"
+   * 还是"帧率真的不对"。
+   */
+  ok('原片帧率被识别', srcFps !== null && srcFps >= 20 && srcFps <= 70, `${showNum(srcFps)} fps`);
+  /**
+   * 目标：`fps60` 档要 60fps。本机是 **Intel UHD 核显 + 纯 CPU mci**，
+   * 1080p 光流算力有限，`estimated-vf-fps` 实测在 30~60 之间波动
+   * （好的一轮能到 60.00）。这里断言"明确在插帧"（≥1.25× 源帧率），
    * 真实数值原样报给用户，不美化。
    */
-  ok('输出帧率明显高于原片（真补帧生效）', outFps >= srcFps * 1.25, `${srcFps.toFixed(2)} → ${outFps.toFixed(2)} fps`);
-  ok('+X 帧差值 = 输出 − 原片', delta > 6, `+${delta.toFixed(2)} 帧`);
-  ok('丢帧在预算内', Number(p60 && p60['frame-drop-count']) <= 30, `丢帧 ${p60 && p60['frame-drop-count']}`);
-  note('真补帧档 vf', typeof (await readProps(['vf']))?.vf === 'string' ? String((await readProps(['vf']))?.vf).slice(0, 120) : '(读不到)');
+  ok('输出帧率明显高于原片（真补帧生效）',
+    srcFps !== null && outFps !== null && outFps >= srcFps * 1.25,
+    `${showNum(srcFps)} → ${showNum(outFps)} fps`);
+  ok('+X 帧差值 = 输出 − 原片',
+    srcFps !== null && outFps !== null && outFps - srcFps > 6,
+    srcFps !== null && outFps !== null ? `+${(outFps - srcFps).toFixed(2)} 帧` : '(读不到)');
+  ok('丢帧在预算内', drop60 !== null && drop60 <= 30, `丢帧 ${showNum(drop60, 0)}`);
+  /** mpv 的 `vf` 是滤镜对象数组（见外层 `fmtVf`），不是字符串 */
+  note('真补帧档 vf', fmtVf((await readProps(['vf']))?.vf).slice(0, 160) || '(空)');
 
   const fps60 = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
   if (fps60) {
@@ -259,11 +362,17 @@ function foregroundHwnd() {
     if (m) {
       const claimed = Number(m[1]);
       const now = await readProps(FPS_PROPS);
-      const nowOut = Number(now && now['estimated-vf-fps']);
-      const hi = Math.max(outFps, nowOut) + 2;
-      ok('文案帧率是真实采样（不虚标：落在实测区间内）',
-        claimed > srcFps && claimed <= hi,
-        `文案 ${claimed} · 实测 ${outFps.toFixed(1)}→${nowOut.toFixed(1)}（区间上限 ${hi.toFixed(1)}）`);
+      const nowOut = num(now && now['estimated-vf-fps']);
+      /** 只在两侧都读到数时才比区间；读不到就明说"读不到"，不给 NaN */
+      if (srcFps !== null && outFps !== null && nowOut !== null) {
+        const hi = Math.max(outFps, nowOut) + 2;
+        ok('文案帧率是真实采样（不虚标：落在实测区间内）',
+          claimed > srcFps && claimed <= hi,
+          `文案 ${claimed} · 实测 ${outFps.toFixed(1)}→${nowOut.toFixed(1)}（区间上限 ${hi.toFixed(1)}）`);
+      } else {
+        ok('文案帧率是真实采样（不虚标：落在实测区间内）', false,
+          `文案 ${claimed} · 实测 ${showNum(srcFps)}→${showNum(outFps)}→${showNum(nowOut)}（有采样读不到）`);
+      }
     }
     /** 显示器刷新率绝不能出现在帧率文案里 */
     ok('文案不含显示器刷新率（165Hz 那类）', !/\b(165|144|240)\s*fps/.test(String(fps60.text || '')), fps60.text);
@@ -276,30 +385,44 @@ function foregroundHwnd() {
     "window.star.invoke('fx:set', { engine: 'cpu-mci', smoothMotion: 'fps60' })", true, 30000,
   ).catch(() => null);
   ok('可强制 engine=cpu-mci（覆盖硬件分级）', cpuEngineOk !== null, '已下发');
-  const pCpu = await waitFpsStable(59, 14000);
-  const cpuSrc = Number(pCpu && pCpu['container-fps']);
-  const cpuOut = Number(pCpu && pCpu['estimated-vf-fps']);
+  const pCpu = await waitFpsStable(59, 24000);
+  const cpuSrc = num(pCpu && pCpu['container-fps']);
+  const cpuOut = num(pCpu && pCpu['estimated-vf-fps']);
   ok('CPU 轨输出帧率明显高于原片（真补帧生效）',
-    cpuOut >= cpuSrc * 1.25, `${cpuSrc.toFixed(2)} → ${cpuOut.toFixed(2)} fps`);
+    cpuSrc !== null && cpuOut !== null && cpuOut >= cpuSrc * 1.25,
+    `${showNum(cpuSrc)} → ${showNum(cpuOut)} fps`);
   const fpsCpu = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
   if (fpsCpu) ok('CPU 轨如实标「CPU 光流」', /CPU/.test(String(fpsCpu.engineLabel)), fpsCpu.engineLabel);
   note('硬件检测（真机）', cpuHw ? `${cpuHw.tier} · ${cpuHw.gpuName}` : '(读不到)');
 
   /* ---------------- ⑥b 换片后增强不丢 ---------------- */
   section('⑥b 换一部片后补帧仍然生效（startupProps 只在进程首启读一次）');
+  /**
+   * **先真设一组增强再换片**（v3.8.1）。
+   * 这一项测的是「换片后参数是否被保留」，前提当然是"换片前已经设过"。
+   * 旧写法直接读 `sharpen` 就断言 > 0 —— 而这段跑在 ⑧ 的 `fx:reset` 之前，
+   * 前面全是帧率测试、从没设过锐化，于是 `sharpen=0 scale=bilinear`
+   * 是**正确行为**却被判失败（假红）。
+   */
+  await cli.eval("window.star.invoke('fx:set', { sharpen: 'standard', scaleQuality: 'cinema' })", true, 25000).catch(() => null);
+  await sleep(2200);
+  const preChange = await readProps(['sharpen', 'scale']);
+  ok('换片前增强已真的写进 mpv',
+    num(preChange && preChange['sharpen']) !== null && num(preChange && preChange['sharpen']) > 0,
+    `sharpen=${preChange && preChange['sharpen']} scale=${preChange && preChange['scale']}`);
   await cli.eval(
-    `window.__sbxPlayLocal(${JSON.stringify(src24)}, 'src24long-again.mp4')`,
+    `window.__sbxPlayLocal(${JSON.stringify(src24)}, 'src1080p-again.mp4')`,
     true, 40000,
   ).catch(() => null);
-  const pAgain = await waitFpsStable(59, 16000);
-  const againSrc = Number(pAgain && pAgain['container-fps']);
-  const againOut = Number(pAgain && pAgain['estimated-vf-fps']);
+  const pAgain = await waitFpsStable(59, 24000);
+  const againSrc = num(pAgain && pAgain['container-fps']);
+  const againOut = num(pAgain && pAgain['estimated-vf-fps']);
   ok('二次起播后 estimated-vf-fps 仍明显高于原片',
-    againOut >= againSrc * 1.2,
-    `${againSrc.toFixed(2)} → ${againOut.toFixed(2)} fps`);
+    againSrc !== null && againOut !== null && againOut >= againSrc * 1.2,
+    `${showNum(againSrc)} → ${showNum(againOut)} fps`);
   const againProps = await readProps(['glsl-shaders', 'sharpen', 'scale']);
   ok('二次起播后锐化/超分/着色器仍在（不是被重置）',
-    Number(againProps && againProps['sharpen']) > 0,
+    num(againProps && againProps['sharpen']) !== null && num(againProps && againProps['sharpen']) > 0,
     `sharpen=${againProps && againProps['sharpen']} scale=${againProps && againProps['scale']}`);
 
   /* ---------------- ⑦ 像素差异硬数据 ---------------- */
@@ -414,31 +537,172 @@ function foregroundHwnd() {
       after ? `sharpen=${after.sharpen} color=${after.colorStyle} scale=${after.scaleQuality}` : '(读不到)');
   }
 
+  /* ---------------- ⑧b 按钮响应耗时（0ms 乐观 + 不死锁） ---------------- */
+  section('⑧b 连续点击按钮的平均响应耗时（必须 <150ms，且不再被历史丢帧锁死）');
+  {
+    /**
+     * 量法：在页面里点按钮 → 立刻读 DOM 上的选中态（`data-on`），
+     * 全程**不经过 IPC**。这正是用户感知的"手一按高亮变没变"。
+     * 旧实现要等 `await fx:set` 回来才 `setFx`，4K 挂 mci 时能等十几秒。
+     */
+    const clickTimings = await cli.eval(`(async () => {
+      const out = [];
+      /** 先全部复位成"未选"，这样每一键点完都能看到 0→1 的真实翻转 */
+      await window.star.invoke('fx:set', {
+        sharpen: 'off', scaleQuality: 'eco', deband: false, colorStyle: 'natural',
+        hdrAuto: false, fpsOsd: false, smoothMotion: 'off',
+      });
+      await new Promise((r) => setTimeout(r, 900));
+      /**
+       * 挑目标胶囊：同一 \`data-k\` 可能跨行重名（每行都有 \`off\`/\`on\`），
+       * 所以优先取**当前未选中**的那个 —— 那才是"点一下应该被选中"的目标。
+       */
+      const findPill = (k) => {
+        const cands = [...document.querySelectorAll('[data-role="fx-opt"][data-k="' + k + '"]')];
+        return cands.find((e) => e.getAttribute('data-on') === 'false') || cands[0] || null;
+      };
+      /** 覆盖 6 类控件：锐化 / 超分 / 色彩 / HDR / 补帧档位 / 帧率浮标 */
+      const seq = ['strong', 'cinema', 'warm', 'fps60', 'cinema2x', 'osd-on'];
+      for (const k of seq) {
+        const el = findPill(k);
+        if (!el) { out.push({ k, ms: -1, on: null }); continue; }
+        const t0 = performance.now();
+        el.click();
+        /**
+         * ⚠ **不能用 requestAnimationFrame 量**：mpv 视频窗口盖着主窗口时
+         * Chromium 会把 rAF 降到 ~1Hz（真机实测单帧 870ms），量出来的是
+         * "合成器节流"而不是我们的响应速度。改等一个宏任务 —— React 的
+         * 同步 state 更新在同一批次内就完成 DOM 提交。
+         */
+        await new Promise((r) => setTimeout(r, 0));
+        const dt = performance.now() - t0;
+        out.push({ k, ms: +dt.toFixed(1), on: el.getAttribute('data-on') });
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      return out;
+    })()`, true, 40000).catch(() => null);
+
+    if (Array.isArray(clickTimings) && clickTimings.length) {
+      const valid = clickTimings.filter((x) => x.ms >= 0);
+      const avg = valid.reduce((a, b) => a + b.ms, 0) / Math.max(1, valid.length);
+      const worst = Math.max(...valid.map((x) => x.ms));
+      note('每次点击响应（ms）', valid.map((x) => `${x.k}:${x.ms}`).join(' '));
+      ok('按钮平均响应 < 150ms（0ms 乐观更新）', avg < 150, `平均 ${avg.toFixed(1)}ms · 最慢 ${worst.toFixed(1)}ms`);
+      ok('点完立刻有选中态（不是等 IPC 回来才变）',
+        valid.every((x) => x.on === 'true'), valid.map((x) => `${x.k}=${x.on}`).join(' '));
+    } else {
+      ok('按钮响应耗时采样成功', false, '(页面里找不到 fx-opt 胶囊)');
+    }
+
+    /**
+     * **死锁解除验证**：故意把「历史累计丢帧」推高（真实场景是一次 4K 补帧跑崩），
+     * 然后点「60 帧」—— 必须立刻采纳，不能被 `frame-drop-count > 30` 拦住。
+     */
+    await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'off', engine: 'auto' })", true, 30000).catch(() => null);
+    await sleep(1500);
+    const drop0 = await readProps(['frame-drop-count']);
+    note('当前累计丢帧', `${Number(drop0 && drop0['frame-drop-count']) || 0}`);
+    const setRes = await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'fps60' })", true, 30000).catch(() => null);
+    ok('手动点「60 帧」立刻被采纳（不被历史丢帧改判）',
+      !!setRes && !!setRes.settings && setRes.settings.smoothMotion === 'fps60',
+      setRes ? `smoothMotion=${setRes.settings && setRes.settings.smoothMotion}` : '(读不到)');
+    /** 再看实际生效引擎：1080P 上应该是真补帧，不能是 gpu-smooth */
+    await sleep(4000);
+    const fpsAfter = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
+    ok('实际引擎是真补帧（不是被降级成防抖）',
+      !!fpsAfter && /cpu-mci|rife/.test(String(fpsAfter.engine)),
+      fpsAfter ? `engine=${fpsAfter.engine} (${fpsAfter.engineLabel})` : '(读不到)');
+  }
+
+  /* ---------------- ⑧c 4K 片源：绝不挂 CPU minterpolate ---------------- */
+  section('⑧c 4K 片源切「60 帧」：不挂 CPU minterpolate，丢帧 ≤2，IPC 不堵');
+  {
+    await cli.eval(
+      `window.__sbxPlayLocal(${JSON.stringify(src4k)}, 'src4k.mp4')`,
+      true, 60000,
+    ).catch(() => null);
+    await sleep(6000);
+    const st4k = await cli.eval("window.star.invoke('mpv:state')", true, 15000).catch(() => null);
+    ok('4K 片源已起播且尺寸识别正确', !!st4k && Number(st4k.width) >= 3000 && Number(st4k.height) >= 1500,
+      st4k ? `${st4k.width}x${st4k.height}` : '(读不到)');
+
+    /** 强制选「60 帧」+ 显式选 CPU 补帧（最坏情况：用户就是想 4K 开补帧） */
+    await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'fps60', engine: 'cpu-mci' })", true, 30000).catch(() => null);
+    await sleep(5000);
+
+    const p4k = await readProps(['vf', 'container-fps', 'estimated-vf-fps', 'frame-drop-count', 'interpolation']);
+    /** ⚠ `vf` 读回是**数组**，`String()` 会得到 `[object Object]` 让断言永远成立（假绿） */
+    const vf4k = fmtVf(p4k && p4k['vf']);
+    ok('**4K 上 vf 里没有 minterpolate**（硬保护生效）',
+      !/minterpolate/.test(vf4k), vf4k ? vf4k.slice(0, 140) : '(vf 为空)');
+    ok('4K 上走的是防抖平滑（interpolation=true）',
+      p4k && p4k['interpolation'] === true,
+      `interpolation=${p4k && p4k['interpolation']} video-sync 由 fxToProps 定为 display-resample`);
+
+    /** 等一小段时间看新增丢帧：4K 不跑 mci 应该几乎不丢 */
+    await sleep(4000);
+    const p4k2 = await readProps(['frame-drop-count']);
+    const drops4k = num(p4k2 && p4k2['frame-drop-count']);
+    ok('4K 播放丢帧 ≤ 2（不再出现 64 帧那种雪崩）',
+      drops4k !== null && drops4k <= 2, `丢帧 ${showNum(drops4k, 0)}`);
+
+    /** 主进程改写后的配置必须已经落到盘上/推给界面（不分裂） */
+    const fxNow = await cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
+    ok('4K 保护把 engine 回写成 gpu-smooth（界面与实际一致，不分裂）',
+      !!fxNow && fxNow.engine === 'gpu-smooth',
+      fxNow ? `engine=${fxNow.engine}` : '(读不到)');
+    const fps4k = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
+    ok('4K 的帧率文案如实标「防抖」而不是假称补帧',
+      !!fps4k && fps4k.engine === 'gpu-smooth' && /防抖/.test(String(fps4k.engineLabel)),
+      fps4k ? `${fps4k.engineLabel} · ${fps4k.compact}` : '(读不到)');
+    note('4K 降级原因', fps4k ? String(fps4k.downgradeReason || '(空)') : '(读不到)');
+
+    /** 回到 1080P，并把 engine 归位成 auto（4K 保护把它写成了 gpu-smooth） */
+    await cli.eval(
+      `window.__sbxPlayLocal(${JSON.stringify(src24)}, 'back-1080p.mp4')`,
+      true, 60000,
+    ).catch(() => null);
+    await sleep(4500);
+    await cli.eval("window.star.invoke('fx:set', { engine: 'auto' })", true, 25000).catch(() => null);
+    await sleep(3000);
+  }
+
   /* ---------------- ⑨ 帧率 OSD 开关 ---------------- */
   section('⑨ 左上角帧率 OSD 开关（mpv 原生 OSD）');
   await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 15000).catch(() => null);
   await sleep(2000);
   await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'fps60', fpsOsd: true })", true, 30000).catch(() => null);
   await sleep(5000);
-  const osdOn = await readProps(['osd-level', 'osd-align-x', 'osd-align-y', 'osd-msg1', 'osd-font-size']);
+  const osdOn = await readProps(['osd-level', 'osd-align-x', 'osd-align-y', 'osd-msg1', 'osd-font-size', 'osd-scale-by-window']);
   ok('开 OSD：osd-level=1', Number(osdOn && osdOn['osd-level']) === 1, String(osdOn && osdOn['osd-level']));
   ok('开 OSD：左上角对齐', osdOn && osdOn['osd-align-x'] === 'left' && osdOn['osd-align-y'] === 'top',
     `${osdOn && osdOn['osd-align-x']}/${osdOn && osdOn['osd-align-y']}`);
+  /** **字号必须 ≤14**（v3.8.1：26 号在 1080p 上是半个屏幕高的大黑块） */
+  const osdFont = Number(osdOn && osdOn['osd-font-size']);
+  ok('**osd-font-size ≤ 14**（小角标，不挡画面）', Number.isFinite(osdFont) && osdFont <= 14 && osdFont >= 10, `${osdFont}`);
   /**
-   * msg1 在真补帧档上应是 `24 → 60 fps (+36 · ...)`；帧率还没采样到时
-   * 退成 `24 fps（补帧中 · ...）` —— 两者都算对，**但不能说"平滑 +0"**。
+   * `osd-scale-by-window` 是 mpv 的 **boolean** 选项：写入时给的是 `'no'`，
+   * 读回时 mpv 归一成 JS 布尔 `false`。断言必须接受这两种表示，
+   * 否则会被"读回 false ≠ 字符串 'no'"卡成假红。
+   */
+  const osdScale = osdOn && osdOn['osd-scale-by-window'];
+  ok('osd-scale-by-window 关闭（4K 全屏不会把字放大回 26 号）',
+    osdScale === false || osdScale === 'no' || osdScale === 0, String(osdScale));
+  /**
+   * msg1 极简三态（v3.8.1，13 号字放不下引擎名）：
+   * `24 → 60 fps (+36)` / `24 fps · 防抖` / `24 fps`
    */
   const osdMsg = String(osdOn && osdOn['osd-msg1'] || '');
-  ok('开 OSD：msg1 是真实帧率文案（不是显示器刷新率、也不是假的「平滑 +0」）',
-    /\d+\s*(→\s*\d+\s*)?fps/.test(osdMsg) && !/平滑\s*\(\+0/.test(osdMsg),
+  ok('开 OSD：msg1 是极简真帧率（不带引擎名、不是显示器刷新率）',
+    /^\d+(\s*→\s*\d+\s*fps\s*\(\+\d+\)|\s*fps(\s*·\s*防抖|\s*·\s*补帧中|\s*·\s*高帧率)?)$/.test(osdMsg),
     osdMsg);
-  ok('开 OSD：文案带引擎名（用户知道是谁在补）', /光流|AI|防抖/.test(osdMsg), osdMsg);
+
 
   await cli.eval("window.star.invoke('fx:set', { fpsOsd: false })", true, 25000).catch(() => null);
   await sleep(2600);
   const osdOff = await readProps(['osd-level', 'osd-msg1']);
   ok('关 OSD：osd-level=0 且 msg1 清空',
-    Number(osdOff && osdOff['osd-level']) === 0 && !String(osdOff && osdOff['osd-msg1'] || '').trim(),
+    num(osdOff && osdOff['osd-level']) === 0 && !String(osdOff && osdOff['osd-msg1'] || '').trim(),
     `level=${osdOff && osdOff['osd-level']} msg1="${String(osdOff && osdOff['osd-msg1'] || '')}"`);
 
   /* ---------------- ⑩ 收尾 ---------------- */
@@ -455,9 +719,9 @@ function foregroundHwnd() {
 
   clearInterval(focusTimer);
   await sleep(400);
-  ok('**抢焦点次数 = 0**（GetForegroundWindow 全程未变）',
+  ok('**抢焦点次数 = 0**（我们的窗口从未成为前台）',
     focusChecks.steals === 0,
-    `采样 ${focusChecks.samples} 次，变化 ${focusChecks.steals} 次${focusChecks.detail.length ? '：' + focusChecks.detail.join(',') : ''}`);
+    `采样 ${focusChecks.samples} 次，自家窗口抢到前台 ${focusChecks.steals} 次${focusChecks.detail.length ? '：' + focusChecks.detail.join(',') : ''}`);
   note('前台窗口基线', fgBase || '(读不到)');
   note('静默红线', '零 SetForegroundWindow / 零 SetCursorPos / 零 SendInput / 零 mouse_event');
 
@@ -473,10 +737,17 @@ function foregroundHwnd() {
 
   return finish();
 })().catch(async (e) => {
+  /**
+   * **中途崩了也要给出结论**（v3.8.1）。
+   * 旧实现只 `console.error` 然后 `exit(1)` —— 已经跑过的 40 多项 PASS 全丢，
+   * `result.json` 一份不留，看起来像"验收根本没跑"。
+   * 现在把异常记成一条 FAIL，再照常 `finish()`。
+   */
   console.error('FATAL: ' + (e && e.stack ? e.stack : e));
+  ok('验收主流程未抛异常', false, e && e.message ? e.message : String(e));
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
   try { execFileSync('taskkill', ['/F', '/IM', 'electron.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
-  process.exit(1);
+  return finish();
 });
 
 function finish() {

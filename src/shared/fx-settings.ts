@@ -21,7 +21,7 @@ import {
   type SharpenLevel,
   type SmoothMotionMode,
 } from './types';
-import { type FxEngineId, type GpuTier, isRealInterpolation, mciFilter, needsUhdDownscale, pickEngine } from './gpu-detect';
+import { type FxEngineId, type GpuTier, allowsCpuMci, isRealInterpolation, mciFilter, needsUhdDownscale, pickEngine } from './gpu-detect';
 
 /** 档位 → 中文标签（界面直接用，避免两处各写一套） */
 export const SHARPEN_LABELS: Readonly<Record<SharpenLevel, string>> = {
@@ -89,15 +89,19 @@ export function targetFpsFor(mode: SmoothMotionMode, sourceFps: number): number 
 }
 
 /**
- * **引擎自动路由 + 4K 保护**（纯函数，界面与主进程共用）。
+ * **引擎自动路由 + 4K 硬保护**（纯函数，界面与主进程共用）。
  *
- * 输入：用户偏好、硬件分级、片源尺寸/帧率、**当前丢帧数**。
- * 输出：实际要用的引擎 id 与目标帧率，以及是否发生了保护降级。
+ * 输入：用户偏好、硬件分级、片源尺寸/帧率、**自上次开关后的新增丢帧**。
+ * 输出：实际要用的引擎 id 与目标帧率、是否发生保护降级、以及一句人话原因。
  *
- * 降级规则（任何一条命中就退到 `cpu-smooth`，即 +0 帧的轻量防抖）：
- *  ① `adaptive` 档 + 4K + 核显 → 直接轻量（核显跑 4K 光流必卡）；
- *  ② 真补帧档 + 丢帧数已超阈值（`DROP_BUDGET`）→ 立刻退；
- *  ③ 4K + 核显 + `fps60` 档 → 退到 `cinema2x`（48fps 比 60fps 省 20% 算力）。
+ * ⚠ **v3.8.1 三条硬规则（不再有"显卡光流"这种假档）**：
+ *  ① **4K / 1440p 绝不挂 CPU `minterpolate`** —— 这不是性能调优，是硬性禁止
+ *     （用户实测 RTX 4060 + 4K 纯 CPU 丢 64 帧并把 mpv IPC 堵死）。
+ *     自动退 `gpu-smooth`（+0 帧，GPU 合成器做平滑，4K 零卡顿）。
+ *  ② `cpu-mci` 只在 ≤1200p 且片源 < 48fps 时可用。
+ *  ③ 有 RIFE 运行时（`assets/vs` 存在）+ 独显 → `rife`；否则不列出假选项。
+ *
+ * **丢帧只影响"熔断降档"，绝不拦截用户手动选择**（那个 bug 已删）。
  */
 export const DROP_BUDGET = 30;
 
@@ -116,65 +120,100 @@ export function decideEngine(opts: {
   readonly sourceFps: number;
   readonly width: number;
   readonly height: number;
+  /** 自上次开关补帧以来的**新增**丢帧（不是历史累计值） */
   readonly drops: number;
+  /** `assets/vs`（VapourSynth + RIFE）运行时是否真的可用 */
+  readonly hasRife?: boolean;
 }): EngineDecision {
   const { mode, prefer, tier, sourceFps, width, height, drops } = opts;
+  const hasRife = opts.hasRife === true;
 
   if (mode === 'off') {
     return { engine: 'off', targetFps: 0, downgraded: false, reason: '关闭' };
   }
-  /** 高帧率片源：不动（保留下面的老规则，但如实说明原因） */
+  /** 高帧率片源：不动，如实说明 */
   if (isHighFrameSource(sourceFps)) {
     return { engine: 'off', targetFps: 0, downgraded: false, reason: '片源已是高帧率，无需补帧' };
   }
 
-  /** `adaptive`：先按硬件选真补帧，但 4K + 核显直接走轻量 */
+  /**
+   * **4K / 1440p 硬保护**：任何"想真插帧"的档位都退 `gpu-smooth`。
+   *
+   * 只有 RIFE 例外（它是真 GPU Vulkan 计算，不是 CPU 光流）。
+   */
+  const uhd = needsUhdDownscale(width, height);
+  if (uhd && !hasRife) {
+    const wantReal = mode !== 'adaptive';
+    return {
+      engine: 'gpu-smooth',
+      targetFps: 0,
+      downgraded: wantReal,
+      reason: '4K 片源不跑 CPU 软补帧（切 1080P 画质档可开启真 60 帧）',
+    };
+  }
+
+  /** `adaptive`：按硬件挑，但 4K 已在上面拦掉 */
   if (mode === 'adaptive') {
-    const is4k = needsUhdDownscale(width, height);
-    if (is4k && tier !== 'discrete') {
-      return { engine: 'cpu-smooth', targetFps: 0, downgraded: true, reason: '4K 片源 + 无独显，已自动切换省资源平滑' };
+    const base = pickEngine(tier, sourceFps, width, prefer, hasRife);
+    if (!isRealInterpolation(base)) {
+      return { engine: base === 'off' ? 'gpu-smooth' : base, targetFps: 0, downgraded: false, reason: '自适应 · 平滑' };
     }
-    /** adaptive 在独显上仍走真补帧 60，在核显 1080p 走 48 */
-    const base = pickEngine(tier, sourceFps, width, prefer);
     const fps = targetFpsFor(tier === 'discrete' ? 'fps60' : 'cinema2x', sourceFps);
     return { engine: base, targetFps: fps, downgraded: false, reason: '自适应' };
   }
 
-  /** `cinema2x` / `fps60`：真补帧 */
-  let engine = pickEngine(tier, sourceFps, width, prefer);
-  if (engine === 'off') engine = tier === 'discrete' ? 'gpu-mci' : 'cpu-mci';
+  /** `cinema2x` / `fps60` */
+  let engine = pickEngine(tier, sourceFps, width, prefer, hasRife);
+  /** 用户偏好落到了不可用引擎上 → 如实退到能用的那个 */
+  if (!isRealInterpolation(engine)) {
+    return {
+      engine: 'gpu-smooth',
+      targetFps: 0,
+      downgraded: true,
+      reason: allowsCpuMci(width, height)
+        ? '当前硬件无可用真补帧引擎，已切 GPU 防抖平滑（不新增帧数）'
+        : '4K 片源不跑 CPU 软补帧（切 1080P 画质档可开启真 60 帧）',
+    };
+  }
+
   let mode2: SmoothMotionMode = mode;
   let downgraded = false;
   let reason = '正常';
-
-  const is4k = needsUhdDownscale(width, height);
-  /** 规则③：4K + 核显 + fps60 → 退 2× */
-  if (mode === 'fps60' && is4k && tier !== 'discrete') {
+  /** `fps60` + 核显 → 退 48fps（算力差一半）；RIFE/独显不降 */
+  if (mode === 'fps60' && tier !== 'discrete' && engine === 'cpu-mci') {
     mode2 = 'cinema2x';
     downgraded = true;
-    reason = '4K 片源 + 无独显，已降为 2× 影院档保流畅';
+    reason = '核显跑 60 帧吃力，已降为 2× 影院档（48fps）保流畅';
   }
-  /** 规则②：丢帧超标 → 轻量 */
+  /**
+   * **熔断**：只按"本次开关后的新增丢帧"判，且不改变用户的持久化选择
+   * （由 `ipc.ts` 的 `tripFxBreaker` 负责同步落盘 + 通知界面）。
+   */
   if (drops > DROP_BUDGET) {
-    return { engine: 'cpu-smooth', targetFps: 0, downgraded: true, reason: `已丢 ${Math.round(drops)} 帧，自动切换轻量防抖` };
+    return {
+      engine: 'gpu-smooth',
+      targetFps: 0,
+      downgraded: true,
+      reason: `新增丢帧 ${Math.round(drops)} 已超阈值，自动切换 GPU 防抖平滑`,
+    };
   }
 
-  return {
-    engine,
-    targetFps: targetFpsFor(mode2, sourceFps),
-    downgraded,
-    reason,
-  };
+  return { engine, targetFps: targetFpsFor(mode2, sourceFps), downgraded, reason };
 }
 
 /**
- * **拼装 `vf` 属性**（v3.8.0 关键函数）。
+ * **拼装 `vf` 属性**（v3.8.1 关键函数）。
  *
  * `minterpolate` 通过 `vf` 下发，格式为 `lavfi=[...]`。返回 **null** 表示
  * 要清空 `vf`（`set_property vf ''`），否则返回完整串。
  *
- * 诚实边界：只有 `gpu-mci` / `cpu-mci` / `rife` 会真的插帧；
- * `cpu-smooth` 与 `off` 返回 null（由 `interpolation` 那条链路负责）。
+ * **硬边界**：只有 `rife` / `cpu-mci` 会真的插帧，且 `cpu-mci` 在
+ * 4K/1440p 上**直接返回 null**（第二道闸，防止任何调用方绕过 `decideEngine`）。
+ * `gpu-smooth` 与 `off` 返回 null（走 `interpolation` 那条链路）。
+ *
+ * `rife` 需要 `assets/vs` 运行时；运行时不在时由 `decideEngine` 先降级，
+ * 这里若仍收到 `rife` 会拼 VS 脚本路径（运行时缺失时 mpv 会报一条错并
+ * 静默不插帧 —— 不会卡死，因为 `assets/vs` 不存在时根本不该走到这里）。
  */
 export function vfFor(
   engine: FxEngineId,
@@ -184,11 +223,14 @@ export function vfFor(
 ): string | null {
   if (!isRealInterpolation(engine)) return null;
   if (!Number.isFinite(targetFps) || targetFps < 24) return null;
-  /**
-   * `rife` 预留：运行时不存在时由主进程降级成 mci（见 fx-store）。
-   * 这里只负责拼串，`rife` 走与 mci 相同的 lavfi 形态（占位，后续接 VS 时替换）。
-   */
-  return mciFilter(targetFps, needsUhdDownscale(width, height));
+  /** ⚠ 4K / 1440p 的硬闸：CPU 光流一律不许（防止绕过 decideEngine 的调用方） */
+  if (engine === 'cpu-mci' && !allowsCpuMci(width, height)) return null;
+  if (engine === 'rife') {
+    /** 真 GPU AI 补帧：VS 脚本 + rife-ncnn-vulkan 模型，4K 走 uhd 半分辨率流场 */
+    const uhd = needsUhdDownscale(width, height);
+    return `vapoursynth=starbase_rife.vpy:rifeFps=${Math.round(targetFps)}:uhd=${uhd ? 1 : 0}`;
+  }
+  return mciFilter(targetFps);
 }
 
 /**
@@ -255,11 +297,27 @@ export function fxToProps(
       out['video-sync'] = 'audio';
       out['interpolation'] = false;
       out['tscale'] = 'linear';
+    } else {
+      /**
+       * ⚠ **`vfFor` 拒了就必须退到平滑**（v3.8.1 第二道闸）。
+       *
+       * 4K 上 `vfFor('cpu-mci', ...)` 返回 null —— 若这里什么都不写，
+       * mpv 会沿用**上一条片子的 mci 串**（`set_property` 只跳过没写的项），
+       * 于是 4K 又跑上了 CPU 光流。必须显式退到 `gpu-smooth` 链路。
+       */
+      out['vf'] = '';
+      out['video-sync'] = 'display-resample';
+      out['interpolation'] = true;
+      out['tscale'] = 'linear';
     }
-  } else if (!isHighFrameSource(sourceFps) && (fx.smoothMotion === 'adaptive' || engine === 'cpu-smooth')) {
+  } else if (!isHighFrameSource(sourceFps) && (fx.smoothMotion === 'adaptive' || engine === 'gpu-smooth')) {
     /**
-     * **轻量防抖**：mpv 原生时域重采样（+0 帧，如实标注）。
-     * 这正是 v3.7.x 的 `interpolation` 链路，保留给 4K/核显场景。
+     * **GPU 防抖平滑**：mpv 原生时域重采样（+0 帧，如实标注）。
+     * 由 GPU 合成器做帧混合/重复，4K 也零卡顿 —— 这是 4K 片源的默认档。
+     * 旧名 `cpu-smooth` 是错的（它不跑 CPU 光流），v3.8.1 已更名。
+     *
+     * ⚠ 4K 时 **必须** 确保 `vf=''`：否则上一层 `vfFor` 若因历史配置
+     * 残留了 mci 串，这里会被覆盖成空 —— 这是第二道保险。
      */
     out['vf'] = '';
     out['video-sync'] = 'display-resample';
@@ -317,11 +375,18 @@ export function fxToProps(
   out['hdr-compute-peak'] = 'no';
   out['target-colorspace-hint'] = 'no';
 
-  /* ---- ⑧ 左上角帧率浮标（v3.8.0，mpv 原生 OSD） ---- */
+  /* ---- ⑧ 左上角帧率浮标（v3.8.1 改小改精致） ---- */
   /**
    * `osd-msg1` 是 mpv 的第一条 OSD，但**它只在有消息时显示**。
    * 所以产品用主进程定时 `show-text` 刷新（内容由 `describeFps(compact)` 生成），
    * 这里只负责开关与样式。
+   *
+   * ⚠ **字号 26 → 13**（v3.8.1 用户实测）：26 号在 1080p 窗口上是一个
+   * 半屏高的大黑底块，直接盖住画面左上角。13 号在 1080p 上约 14~16px 高，
+   * 是一个不挡画面的小角标。
+   * · `osd-scale-by-window=no`：mpv 默认会按窗口尺寸缩 OSD，
+   *   4K 全屏时 13 号会被放大回 26 号 —— 关掉它才能保持同一视觉大小。
+   * · 边框 1.0 + 半透明黑底，白字可读但不刺眼。
    *
    * 关掉时必须把 `osd-level` 归 0 —— 只清 msg1 不清 level，
    * mpv 会继续显示一个空的 OSD 框（真机上就是左上角一块灰底）。
@@ -331,14 +396,21 @@ export function fxToProps(
     out['osd-duration'] = 0;
     out['osd-align-x'] = 'left';
     out['osd-align-y'] = 'top';
-    out['osd-font-size'] = 26;
-    out['osd-color'] = '#CCFFFFFF';
-    out['osd-border-size'] = 1.4;
+    out['osd-font-size'] = 13;
+    out['osd-scale-by-window'] = 'no';
+    out['osd-color'] = '#E6FFFFFF';
+    out['osd-border-size'] = 1.0;
     out['osd-border-color'] = '#99000000';
-    out['osd-margin-x'] = 18;
-    out['osd-margin-y'] = 14;
+    out['osd-margin-x'] = 12;
+    out['osd-margin-y'] = 10;
   } else {
+    /**
+     * **关掉时必须把 `osd-msg1` 也写空**（v3.8.1 真机复现）。
+     * 只写 `osd-level=0` 的话，属性层里上一次 `show-text` 的内容还在 ——
+     * 验收/重启/再次开启时都会读到那条陈旧帧率（用户看到「关了又自己回来」）。
+     */
     out['osd-level'] = 0;
+    out['osd-msg1'] = '';
   }
 
   return out;
@@ -441,10 +513,21 @@ export function asSmoothMode(v: unknown): SmoothMotionMode {
   return DEFAULT_FX_SETTINGS.smoothMotion;
 }
 
-/** 引擎偏好规整 */
+/**
+ * **引擎偏好规整 + 旧值平滑迁移**（v3.8.1）。
+ *
+ * ```
+ * gpu-mci    → cpu-mci     它本来就是 CPU minterpolate，别再假称"显卡"
+ * cpu-smooth → gpu-smooth  它本来就是 GPU 合成器做平滑，不是 CPU 光流
+ * ```
+ *
+ * 迁移**不重置**其它设置（锐化/色彩保持原样）—— 用户只是被错误命名误导过。
+ */
 export function asEngine(v: unknown): FxEngine {
   const s = typeof v === 'string' ? v : '';
-  if (s === 'auto' || s === 'rife' || s === 'gpu-mci' || s === 'cpu-mci' || s === 'cpu-smooth') return s;
+  if (s === 'gpu-mci') return 'cpu-mci';
+  if (s === 'cpu-smooth') return 'gpu-smooth';
+  if (s === 'auto' || s === 'rife' || s === 'cpu-mci' || s === 'gpu-smooth') return s;
   return DEFAULT_FX_SETTINGS.engine;
 }
 
@@ -536,17 +619,29 @@ export function describeFps(
    */
   const realEngine = isRealInterpolation(engineId);
 
-  /** ---- compact：左上角 OSD（极简） ---- */
+  /**
+   * ---- compact：左上角 OSD（v3.8.1 极简三态） ----
+   *
+   * 用户明确要求只留最核心的数字与状态，**不带引擎名**（13 号字放不下）：
+   * ```
+   * 未补帧：      24 fps
+   * 真补帧生效：  24 → 60 fps (+36)
+   * 轻量防抖：    24 fps · 防抖
+   * 高帧率源：    60 fps · 高帧率
+   * ```
+   */
   if (layout === 'compact') {
     if (!hasSrc) return '';
     const s = src.toFixed(0);
-    if (highFps) return `${s} fps（高帧率源）`;
+    if (highFps) return `${s} fps · 高帧率`;
     if (hasOut && Math.abs(outFps - src) >= 2) {
       const d = outFps - src;
-      return `${s} → ${outFps.toFixed(0)} fps (+${d.toFixed(0)}${engineLabel ? ' · ' + engineLabel : ''})`;
+      return `${s} → ${outFps.toFixed(0)} fps (+${d.toFixed(0)})`;
     }
-    if (realEngine) return engineLabel ? `${s} fps（补帧中 · ${engineLabel}）` : `${s} fps（补帧中）`;
-    return engineLabel ? `${s} → 平滑 (+0 · ${engineLabel})` : `${s} fps (+0)`;
+    /** 真插帧引擎但这一刻量不到输出帧率 → 只说"补帧中"，不编数字 */
+    if (realEngine) return `${s} fps · 补帧中`;
+    if (engineId === 'gpu-smooth') return `${s} fps · 防抖`;
+    return `${s} fps`;
   }
 
   /** ---- full：面板状态行 ---- */
@@ -561,8 +656,8 @@ export function describeFps(
     /** 真插帧引擎但这一刻量不到输出帧率：如实说"在补帧，帧率待采样" */
     parts.push(`→ 补帧中（帧率待采样${engineLabel ? ' · ' + engineLabel : ''}）`);
   } else if (engineLabel) {
-    /** 有引擎但确认 +0 帧 → 轻量模式，如实说 */
-    parts.push(`→ 平滑抗抖动（+0 帧 · ${engineLabel}）`);
+    /** 有引擎但确认 +0 帧 → 平滑模式，如实说（不新增帧数） */
+    parts.push(`→ 防抖平滑（+0 帧 · ${engineLabel}）`);
   } else if (hasOut) {
     parts.push(`→ 输出 ${outFps.toFixed(1)} fps（+0 帧 · 未补帧）`);
   }
