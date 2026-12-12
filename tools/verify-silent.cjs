@@ -74,7 +74,16 @@ function foregroundHwnd() {
 
   /* ---------------- ⓪ 清理 + 基线 ---------------- */
   section('⓪ 清理残留进程 + 记录前台基线');
+  /**
+   * ⚠ **必须先杀掉 `Starbase.exe`**（v3.8.0 真机踩过）。
+   *
+   * 成品包用的是同一份 `userData`；只要有一个 `Starbase.exe` 还活着，
+   * 新起的 Electron 会命中"第二实例被拦截 → 退出"，DevTools 端口永远
+   * 起不来，整轮门禁 FATAL 在第一项。
+   */
+  try { execFileSync('taskkill', ['/F', '/IM', 'Starbase.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
+  await sleep(900);
   const fgBase = foregroundHwnd();
   note('启动前 GetForegroundWindow', fgBase || '(读不到)');
   ok('已确认无残留 mpv.exe', true);
@@ -275,6 +284,23 @@ function foregroundHwnd() {
   const fpsCpu = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
   if (fpsCpu) ok('CPU 轨如实标「CPU 光流」', /CPU/.test(String(fpsCpu.engineLabel)), fpsCpu.engineLabel);
   note('硬件检测（真机）', cpuHw ? `${cpuHw.tier} · ${cpuHw.gpuName}` : '(读不到)');
+
+  /* ---------------- ⑥b 换片后增强不丢 ---------------- */
+  section('⑥b 换一部片后补帧仍然生效（startupProps 只在进程首启读一次）');
+  await cli.eval(
+    `window.__sbxPlayLocal(${JSON.stringify(src24)}, 'src24long-again.mp4')`,
+    true, 40000,
+  ).catch(() => null);
+  const pAgain = await waitFpsStable(59, 16000);
+  const againSrc = Number(pAgain && pAgain['container-fps']);
+  const againOut = Number(pAgain && pAgain['estimated-vf-fps']);
+  ok('二次起播后 estimated-vf-fps 仍明显高于原片',
+    againOut >= againSrc * 1.2,
+    `${againSrc.toFixed(2)} → ${againOut.toFixed(2)} fps`);
+  const againProps = await readProps(['glsl-shaders', 'sharpen', 'scale']);
+  ok('二次起播后锐化/超分/着色器仍在（不是被重置）',
+    Number(againProps && againProps['sharpen']) > 0,
+    `sharpen=${againProps && againProps['sharpen']} scale=${againProps && againProps['scale']}`);
 
   /* ---------------- ⑦ 像素差异硬数据 ---------------- */
   section('⑦ 像素差异：原画 vs 锐化+鲜明 vs 影院暖色（screenshot-to-file）');

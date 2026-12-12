@@ -28,6 +28,7 @@ import type { FxStore } from './stage/fx-store';
 import type { UpdateService } from './updater/service';
 import { INITIAL_UPDATE_STATE } from './updater/service';
 import { fxToProps, describeFps, isHighFrameSource, nextSmoothDowngrade, normalizeFx, smoothMotionTargetFps, decideEngine } from '../shared/fx-settings';
+import { isRealInterpolation } from '../shared/gpu-detect';
 import { detectGpu } from './stage/gpu-info';
 import { ENGINE_LABELS, type FxEngineId } from '../shared/gpu-detect';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
@@ -499,6 +500,41 @@ export function registerIpc(ctx: IpcContext): void {
     if (r.ok) {
       await afterLiveStarted();
       await applySmoothMotionTarget();
+      /**
+       * **起播后补发"只能运行时决定"的那几项增强**（v3.8.0 真机修）。
+       *
+       * `startupProps` 只在 **mpv 进程第一次 spawn** 时读一次；而 mpv 是
+       * `--idle=yes` 常驻的，之后每次 `loadfile` 都沿用老参数 ——
+       * 于是"用户设了锐化/暖色/补帧，换一部片就全丢"（真机复现：
+       * 配置在盘上、界面显示已开启，画面却是原样）。
+       *
+       * 为什么只补 `vf` 相关而不全量重发：`scale/cscale/sharpen/deband`
+       * 每一项写入都会让 mpv **重建视频输出链**（4K 实测掉 5 帧）。
+       * 这几项已经在 `startupProps` 里生效过（进程级），不需要重发；
+       * 真正必须按片源重算的只有 `vf`（取决于源帧率与宽高）。
+       */
+      try {
+        const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+        let sFps = 0; let vw = 0; let vh = 0;
+        try {
+          const p = await mpv.readProps(['container-fps', 'width', 'height']);
+          sFps = Number(p['container-fps']) || 0;
+          vw = Number(p['width']) || 0;
+          vh = Number(p['height']) || 0;
+        } catch { /* 读不到按 0 */ }
+        const hwI = await detectGpu();
+        const dec = decideEngine({
+          mode: cur.smoothMotion, prefer: cur.engine, tier: hwI.tier,
+          sourceFps: sFps, width: vw, height: vh, drops: 0,
+        });
+        lastEngine = dec;
+        const wantVf = fxToProps(cur, sFps, dec.engine, dec.targetFps, { width: vw, height: vh }, resolveShaderDir())['vf'];
+        await mpv.applyProps({
+          'vf': wantVf,
+          'video-sync': isRealInterpolation(dec.engine) && dec.targetFps > 0 ? 'audio' : (cur.smoothMotion === 'adaptive' ? 'display-resample' : 'audio'),
+          'interpolation': !isRealInterpolation(dec.engine) && cur.smoothMotion === 'adaptive',
+        });
+      } catch { /* 补发失败不影响起播 */ }
       /**
        * **起播后挂上高丢帧监视**（v3.5.1）。
        *

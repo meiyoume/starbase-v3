@@ -667,6 +667,25 @@ describe('主进程接线（v3.8.0）', () => {
     expect(ipc).toContain('lastEngine = engine');
   });
 
+  it('**mpv:load 后必须补发 vf**（换片/二次起播才不会丢补帧，v3.8.0 真机修）', () => {
+    /**
+     * `startupProps` 只在 mpv 进程第一次 spawn 时读一次；mpv 是 `--idle=yes`
+     * 常驻的，之后每次 loadfile 都沿用老参数 —— 不补发就会出现
+     * "配置在盘上、界面显示已开启，换一部片就变回原样"。
+     */
+    const at = ipc.indexOf("handle('mpv:load'");
+    expect(at).toBeGreaterThan(-1);
+    const body = ipc.slice(at, at + 3600);
+    expect(body).toContain("'vf': wantVf");
+    expect(body).toContain('decideEngine({');
+    /** 必须按当前片源重算（源帧率/宽高决定 vf 串） */
+    expect(body).toContain("'container-fps', 'width', 'height'");
+    /** 不能顺手重发 scaler 类属性（每项都会重建视频输出链） */
+    expect(body).not.toContain("'scale':");
+    expect(body).not.toContain("'cscale':");
+    expect(body).not.toContain("'dscale':");
+  });
+
   it('硬件检测走 Electron 原生 getGPUInfo（不 exec 外部进程）', () => {
     const info = read('src/main/stage/gpu-info.ts');
     expect(info).toContain("app.getGPUInfo('complete')");
