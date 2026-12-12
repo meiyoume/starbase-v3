@@ -162,9 +162,6 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
   }
 
   if (!result || !result.items.length) {
-    const srcLine = result && result.sources.length
-      ? result.sources.map((s) => `${s.name}${s.ok ? '' : `（${s.error || '失败'}）`}`).join(' · ')
-      : '';
     /**
      * **限流 / 失败各自给可执行动作**（v3.7.0）。
      *
@@ -178,11 +175,24 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
     const limited = retryMs > 0;
     const anyFail = !!result && result.sources.some((s) => !s.ok);
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8" data-role="pan-empty">
+      /**
+       * ⚠ **底部必须留足内边距**（v3.8.2 真机）。
+       *
+       * 旧实现是 `justify-center p-8`：内容短时居中没问题，但一旦加了
+       * 「逐源状态」几行字，容器在抽屉里被 `overflow` 裁掉底部 ——
+       * 用户看到的是"提示文字被切一半、重试按钮点不到"。
+       *
+       * 现在改成 `justify-start` + `pb-6`（24px 底部留白）+ `overflow-y-auto`：
+       * 内容短就贴顶，内容多可以滚，按钮永远够得到。
+       */
+      <div
+        className="flex flex-1 flex-col items-center justify-start gap-2 overflow-y-auto p-6 pb-6"
+        data-role="pan-empty"
+      >
         <div className="text-[13px]" style={{ color: 'var(--ink)' }}>
           {limited ? '搜盘源正在限流' : anyFail ? '这次没搜到（有源没响应）' : '没搜到可用的夸克资源'}
         </div>
-        <div className="text-[12px]" style={{ color: 'var(--ink-mute)' }}>
+        <div className="text-[12px] text-center" style={{ color: 'var(--ink-mute)' }}>
           {limited
             ? `源站限流，${Math.ceil(retryMs / 1000)} 秒后可重试`
             : anyFail
@@ -194,7 +204,32 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
             已自动用精简词「{result.usedQuery}」补搜过
           </div>
         ) : null}
-        {srcLine ? <div className="text-[11px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>源状态：{srcLine}</div> : null}
+        {/*
+          **逐源明细**（v3.8.2）：把每个源的真实报错原样摊开 ——
+          超时多少毫秒、HTTP 多少、被风控、还是真 0 条。
+          旧实现只挤在一行 `源状态：A（超时（12000ms））· B（HTTP 502）`，
+          在 320px 抽屉里被折成三行还被裁掉，用户根本看不清是哪个源坏了。
+        */}
+        {result?.sources?.length ? (
+          <div
+            data-role="pan-source-detail"
+            className="mt-1 w-full max-w-[320px] rounded-lg px-2.5 py-2 text-[11px]"
+            style={{ background: 'var(--surface-2)', color: 'var(--ink-mute)' }}
+          >
+            <div className="mb-1 font-medium" style={{ color: 'var(--ink)' }}>各源状态</div>
+            {result.sources.map((s) => (
+              <div key={s.id} className="flex items-start justify-between gap-2 py-0.5" data-role="pan-source-row">
+                <span className="min-w-0 flex-1" style={{ wordBreak: 'break-word' }}>{s.name}</span>
+                <span
+                  className="shrink-0 tabular-nums"
+                  style={{ color: s.ok ? '#3ddc84' : 'var(--ink-mute)' }}
+                >
+                  {s.ok ? `${s.count} 条` : (s.error || '失败')}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
         {props.onRetry ? (
           <button
             data-role="pan-retry"

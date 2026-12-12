@@ -162,6 +162,10 @@ interface NativeBindings {
     WindowFromPoint: (pt: Point32) => bigint;
     SetProcessDpiAwarenessContext: (ctx: number) => boolean;
     PostMessageW: (hwnd: bigint, msg: number, w: number, l: number) => boolean;
+    /** 强杀（v3.8.2）：kernel32 直调，微秒级，不用起 taskkill 进程 */
+    OpenProcess: (access: number, inherit: boolean, pid: number) => bigint;
+    TerminateProcess: (h: bigint, code: number) => boolean;
+    CloseHandle: (h: bigint) => boolean;
   };
 }
 
@@ -234,6 +238,15 @@ export function initNative(): boolean {
 
     const user32 = koffi.load('user32.dll') as KoffiLib;
     const dwmapi = koffi.load('dwmapi.dll') as KoffiLib;
+    /**
+     * **kernel32 直调强杀**（v3.8.2）。
+     *
+     * 退出路径要"返回时进程已死"，`execFileSync('taskkill')` 每次要起一个
+     * 新进程（实测 200~400ms），而且它自己也要排队等调度。
+     * `OpenProcess + TerminateProcess` 是**同进程内的两次系统调用**，
+     * 微秒级完成 —— 这才是"关窗 500ms 内 mpv 归零"能达标的关键。
+     */
+    const kernel32 = koffi.load('kernel32.dll') as KoffiLib;
 
     /**
      * ⚠ **koffi 输出参数必须用 `'_Out_ X*'` 声明**。
@@ -274,6 +287,10 @@ export function initNative(): boolean {
       WindowFromPoint: user32.func('WindowFromPoint', 'void*', ['SBX_POINT']) as unknown as NativeBindings['fns']['WindowFromPoint'],
       SetProcessDpiAwarenessContext: user32.func('SetProcessDpiAwarenessContext', 'bool', ['intptr']) as unknown as NativeBindings['fns']['SetProcessDpiAwarenessContext'],
       PostMessageW: user32.func('PostMessageW', 'bool', ['void*', 'uint32', 'intptr', 'intptr']) as unknown as NativeBindings['fns']['PostMessageW'],
+      /** 强杀用（v3.8.2）：OpenProcess → TerminateProcess → CloseHandle */
+      OpenProcess: kernel32.func('OpenProcess', 'void*', ['uint32', 'bool', 'uint32']) as unknown as NativeBindings['fns']['OpenProcess'],
+      TerminateProcess: kernel32.func('TerminateProcess', 'bool', ['void*', 'uint32']) as unknown as NativeBindings['fns']['TerminateProcess'],
+      CloseHandle: kernel32.func('CloseHandle', 'bool', ['void*']) as unknown as NativeBindings['fns']['CloseHandle'],
     };
 
     // Per-Monitor V2 = -4。必须在建窗口前调用。
@@ -669,6 +686,41 @@ export function raiseWindowAbove(hwnd: bigint, aboveIs: bigint): boolean {
 
 export function setWindowVisible(hwnd: bigint, visible: boolean): boolean {
   return showWindow(hwnd, visible && !HIDE_WINDOWS ? SW_SHOWNOACTIVATE : SW_HIDE);
+}
+
+/**
+ * **同步终止一个进程**（v3.8.2）—— `kernel32!TerminateProcess` 直调。
+ *
+ * 为什么不用 `taskkill`：
+ *  · `execFileSync('taskkill', ...)` 每次要 **新建一个进程**，
+ *    实测 200~400ms（进程创建 + 参数解析 + 服务调用）；
+ *  · 而 `OpenProcess + TerminateProcess` 是**同进程内两次系统调用**，微秒级。
+ *
+ * 退出路径的硬指标是「关窗后 500ms 内 `mpv.exe` 归零」，靠 taskkill 做不到
+ * （实测 796ms）。这里返回 `true` 表示**系统已经受理终止**，进程随即消失。
+ *
+ * @param pid       目标进程 id
+ * @param exitCode  传给 TerminateProcess 的退出码（默认 1）
+ */
+export function terminateProcessSync(pid: number, exitCode = 1): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  let b: NativeBindings;
+  /** 退出路径不能抛：原生模块不可用时如实返回 false，让调用方回落 taskkill */
+  try { b = need(); } catch { return false; }
+  /** PROCESS_TERMINATE(0x0001) | PROCESS_QUERY_LIMITED_INFORMATION(0x1000) */
+  const ACCESS = 0x0001 | 0x1000;
+  let h: bigint | null = null;
+  try {
+    h = b.fns.OpenProcess(ACCESS, false, pid);
+    /** 0n = 打不开（进程已退出 / 权限不足），都算"目标不在了" */
+    if (!h || h === 0n) return false;
+    const okTerm = b.fns.TerminateProcess(h, exitCode);
+    return okTerm;
+  } catch {
+    return false;
+  } finally {
+    if (h && h !== 0n) { try { b.fns.CloseHandle(h); } catch { /* */ } }
+  }
 }
 
 /**

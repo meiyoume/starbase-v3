@@ -433,13 +433,29 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
       </Row>
 
       {/*
-        引擎偏好（v3.8.1 措辞重做）。
+        引擎偏好（v3.8.1 措辞重做；v3.8.2 修"文案自相矛盾"）。
         旧标题「补帧引擎」+ hint「当前生效：……」在 320px 里折成三行、
         且被截断成 `当前...`。现在标题短、hint 走完整句子（允许换行）。
         只列**真实可用**的引擎：`rife` 需要 `assets/vs` 运行时，
         没有时 `fx:hardware` 不会返回它，这里也就不会渲染。
+
+        ⚠ **「当前生效」必须读 `fps.engineLabel`，不能读 `hw.activeLabel`**
+        （v3.8.2 真机）。`hw` 是**组件挂载时**取一次的静态快照，
+        之后引擎怎么变它都不更新；而顶部状态卡读的是 `fx:fps` 的实时值。
+        两者不同源就会出现真机那种错乱：
+        ```
+        状态卡：引擎：GPU 防抖平滑          ← 实时，对
+        引擎行：当前生效：CPU 光流补帧       ← 挂载时的旧值，错
+        ```
+        现在两条都读 `fps?.engineLabel`（同一个 `lastEngine`），
+        取不到时才退到"按偏好显示"，绝不出现两个"当前生效"。
       */}
-      <Row title="引擎" hint={hw ? `当前生效：${hw.activeLabel}` : '自动按显卡能力选择'}>
+      <Row
+        title="引擎"
+        hint={fps?.engineLabel
+          ? `当前生效：${fps.engineLabel}`
+          : (fx.smoothMotion === 'off' ? '补帧已关闭' : '自动按显卡能力选择')}
+      >
         {(['auto', ...((hw?.availableEngines ?? ['cpu-mci', 'gpu-smooth']).filter((e) => e !== 'off'))] as FxEngine[])
           .map((e) => (
             <Pill

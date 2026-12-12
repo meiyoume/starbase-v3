@@ -175,6 +175,20 @@ export function registerIpc(ctx: IpcContext): void {
       return fail(appError('NATIVE', '打开浏览器失败：' + (e instanceof Error ? e.message : String(e))));
     }
   });
+  /**
+   * **退出应用**（v3.8.2）。
+   *
+   * 渲染层「关闭」按钮 / 验收脚本都用它。走 `app.quit()`，
+   * 于是 `before-quit` 里的同步清理（隐藏 mpv → 强杀 → 解属主）一定执行，
+   * 不会留下任务栏紫色的 mpv 图标。
+   */
+  handle('app:quit', () => {
+    /**
+     * 下一个 tick 再 quit：让这条 IPC 的 reply 有机会先回去。
+     * 直接同步 quit 会让渲染层的 invoke promise 永远悬着（进程已没）。
+     */
+    setImmediate(() => { try { app.quit(); } catch { /* 退出路径不抛 */ } });
+  });
   /* ---------------- 应用内更新（v3.5.0）---------------- */
   /**
    * 更新服务由 `main.ts` 注入。未注入时（单测 / 精简启动）返回白话错误，

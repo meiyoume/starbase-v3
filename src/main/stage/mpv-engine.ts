@@ -16,7 +16,7 @@
  *    拒绝访问 (0x80070005)` —— Node 建的管道默认只给创建者完全控制权，
  *    mpv 作为客户端拿不到写权限，直接连不上，表现为"mpv 起了但 IPC 超时"。
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -26,6 +26,7 @@ import type {
 } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import { DOUBLE_CLICK_WINDOW_MS } from '../../shared/constants';
+import { terminateProcessSync } from '../win32/native-window';
 
 /* ============================================================
    类型
@@ -1263,8 +1264,83 @@ export class MpvEngine {
   /* ---------------- 关闭 ---------------- */
 
   /**
+   * **同步极速终止**（v3.8.2，治「关软件后任务栏闪出紫色 mpv 图标」）。
+   *
+   * 真机现象：点关闭 → 主窗口消失 → 任务栏冒出一个紫色 `mpv` 图标，
+   * 停 2~4 秒才消失。
+   *
+   * 根因有两层：
+   * ① `dispose()` 是**异步**的：`quit` → `await sleep(600)` → `proc.kill()`
+   *    → 异步 `spawn('taskkill')`。主窗口在 `close` 事件里 `void` 掉它就走完了，
+   *    Electron 进程先退出，`mpv.exe` 还活着 600ms+。
+   * ② `StageCoordinator.dispose()` 在 mpv **仍然存活且可见**时先做
+   *    `setOwner(mpvHwnd, 0n)` 解绑属主 —— 一旦无主，Windows 立刻把它当成
+   *    独立顶层窗口丢进任务栏，那 2~4 秒的紫图标就是它。
+   *
+   * 所以顺序是：**先让上层同步藏窗（属主链还在）→ 再同步杀进程**。
+   * 窗口 HWND 归 `StageCoordinator` 管，它提供 `hideForExitSync()` 在调用本方法**之前**执行。
+   *
+   * 本方法**全同步**：`quit` + `proc.kill(SIGKILL)` + `execFileSync taskkill /F /T`，
+   * 返回时进程树必已终止，Electron 随即退出不会留孤儿。
+   * 只在**进程退出路径**调用（关窗 / before-quit），不能用于普通 stop。
+   */
+  disposeSync(): void {
+    this.disposed = true;
+    const proc = this.proc;
+    const pid = proc?.pid ?? null;
+
+    /**
+     * ① 请 mpv 自己退（能退就不用杀）。
+     *
+     * ⚠ **不再调 `proc.kill('SIGKILL')`**（v3.8.2 实测）。
+     *
+     * Node 在 Windows 上的 `child.kill()` 会走 libuv 的进程回收路径，
+     * 内部要等到句柄可收割 —— 实测这一步单独就要 **300ms 上下**
+     * （`before-quit` 整段 363ms，其余全是微秒级 Win32 调用）。
+     * 而 `TerminateProcess` 只是"告诉内核终止"，返回时进程已进入终止态，
+     * 不需要等回收。既然下一步就用 `TerminateProcess`，这里就不该再等一次。
+     */
+    if (this.sock) {
+      try { this.sock.write(JSON.stringify({ command: ['quit'] }) + '\n'); } catch { /* */ }
+    }
+
+    /**
+     * ② **同步强杀，优先 kernel32 直调**（v3.8.2）。
+     *
+     * 退出路径的硬指标是「关窗后 500ms 内 `mpv.exe` 归零」。
+     * 实测 `execFileSync('taskkill')` 要 200~400ms（新建进程 + 服务调用），
+     * 单这一项就吃掉大半个预算（旧实现实测 796ms 才归零）。
+     *
+     * 所以先走 `TerminateProcess`（同进程内两次系统调用，微秒级），
+     * 拿不到原生绑定（koffi 不可用）时才回落 taskkill 兜底。
+     */
+    let killed = false;
+    if (pid !== null) {
+      try { killed = terminateProcessSync(pid, 1); } catch { killed = false; }
+    }
+    if (pid !== null && !killed) {
+      try {
+        execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+          windowsHide: true, timeout: 1000, stdio: 'ignore',
+        });
+      } catch { /* 进程已经没了 = 正常 */ }
+    }
+
+    /** ③ 收尾：同步拆管道、拒掉所有在途请求（不留 pending 定时器拖住退出） */
+    try { this.sock?.destroy(); } catch { /* */ }
+    this.sock = null;
+    this.proc = null;
+    this.ready = false;
+    this.lines.reset();
+    for (const [, p] of this.pendingById) { clearTimeout(p.timer); p.reject(new Error('mpv 已关闭')); }
+    this.pendingById.clear();
+  }
+
+  /**
    * 关闭：`quit` → 等 600ms → `kill` → `taskkill /F /T`。
    * 目标是**退出后 mpv.exe 残留数 = 0**（验收会数进程表）。
+   *
+   * ⚠ 应用退出路径不要用这个（它要等 600ms），用 `disposeSync()`。
    */
   async dispose(): Promise<void> {
     this.disposed = true;

@@ -48,6 +48,15 @@ export interface IpcMap {
    * `file://` / `javascript:` / 自定义协议 —— 那是本地文件读取与命令执行的口子。
    */
   'app:openExternal': { args: [string]; ret: Result<void> };
+  /**
+   * **退出应用**（v3.8.2）。
+   *
+   * 走的是和「点右上角关闭」完全相同的链路：`app.quit()` →
+   * `before-quit` → `stage.disposeForExitSync()`（同步隐藏 + 强杀 mpv）。
+   * 验收用它测「关窗后 mpv 归零」——直接打这条 IPC 得到的计时才是
+   * 我们自己的退出开销，不含 CDP 关页面的协议往返。
+   */
+  'app:quit': { args: []; ret: void };
   /* ---- 应用内更新（v3.5.0，对接 GitHub Releases）---- */
   /**
    * 检查更新。
@@ -417,6 +426,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'app:info',
   'app:theme',
   'app:openExternal',
+  'app:quit',
   'updater:check',
   'updater:download',
   'updater:cancel',

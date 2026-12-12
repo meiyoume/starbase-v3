@@ -213,14 +213,56 @@ describe('引擎启动参数与 dispose（源码级守卫）', () => {
   });
 
   it('dispose 顺序：quit → 等 → kill → taskkill /F /T', () => {
-    const i1 = src.indexOf("['quit']");
-    const i2 = src.indexOf('proc.kill()');
-    const i3 = src.indexOf("'taskkill'");
+    /**
+     * ⚠ v3.8.2 起 `mpv-engine.ts` 里有**两个**关闭方法：
+     *  · `disposeSync()`  应用退出路径，全同步（无 sleep）
+     *  · `dispose()`      普通停止，保留 `await sleep(600)` 让 mpv 优雅退
+     *
+     * 所以断言必须**只看 `dispose()` 那一段**，否则会误抓到 `disposeSync`
+     * 里的 `taskkill`（它排在 `sleep(600)` 之前，`i3 > i2` 就会假红）。
+     */
+    const at = src.indexOf('async dispose(): Promise<void>');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 1800);
+    const i1 = body.indexOf("['quit']");
+    const i2 = body.indexOf('proc.kill()');
+    const i3 = body.indexOf("'taskkill'");
     expect(i1).toBeGreaterThan(-1);
     expect(i2).toBeGreaterThan(i1);
     expect(i3).toBeGreaterThan(i2);
-    expect(src).toMatch(/'\/F',\s*'\/T',\s*'\/PID'/);
-    expect(src).toMatch(/await sleep\(600\)/);
+    expect(body).toMatch(/'\/F',\s*'\/T',\s*'\/PID'/);
+    expect(body).toMatch(/await sleep\(600\)/);
+  });
+
+  it('**disposeSync 全同步强杀**（v3.8.2 治关窗任务栏紫图标）', () => {
+    /**
+     * 真机：点关闭 → 主窗口消失 → 任务栏闪出紫色 mpv 图标停 2~4 秒。
+     * 根因是异步 dispose 里 `await sleep(600)`，Electron 先退出、mpv 还活着。
+     * 退出路径必须走全同步版本（无 await）+ kernel32 直调强杀。
+     */
+    const at = src.indexOf('disposeSync(): void {');
+    expect(at).toBeGreaterThan(-1);
+    /** 按方法边界切（后面的 `async dispose()` 里有 await sleep(600)） */
+    const end = src.indexOf('async dispose(): Promise<void>', at);
+    expect(end).toBeGreaterThan(at);
+    const body = src.slice(at, end);
+    const codeOnly = body
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    expect(codeOnly).not.toMatch(/\bawait\b/);
+    /**
+     * ⚠ **不许调 Node 的 `proc.kill()`**（v3.8.2 实测）。
+     * Windows 上它走 libuv 进程回收，单独就要 ~300ms
+     * （`before-quit` 整段 363ms 基本全是它）；而 `TerminateProcess`
+     * 只是通知内核终止，不等回收。先 kill 再 Terminate 等于白等一次。
+     */
+    expect(codeOnly).not.toMatch(/proc\.kill\(/);
+    /** 优先 kernel32 直调强杀（微秒级），taskkill 仅兜底 */
+    expect(codeOnly).toContain('terminateProcessSync');
+    expect(codeOnly).toContain("'taskkill'");
+    expect(codeOnly).toMatch(/'\/F',\s*'\/T',\s*'\/PID'/);
+    /** 不许在这里再 sleep 等 mpv 优雅退出 */
+    expect(codeOnly).not.toMatch(/sleep\(/);
   });
 
   it('getTracks 区分 video/audio/sub 并按视频分辨率降序', () => {

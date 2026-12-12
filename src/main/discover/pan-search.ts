@@ -27,14 +27,20 @@ import { buildSearchUrl, normalizeKeyword, normalizePanSource, parsePansou, simp
 /**
  * 单源超时（ms）。
  *
- * v3.2.0 真机复测：上游 `so.252035.xyz` 的延迟**波动极大** ——
- * 同一关键词连打三次拿到 400 / **200（5508ms）** / 502。
- * 原来的 6000ms 只比成功那次的 5.5 秒多 0.5 秒余量，
- * 网络稍抖就被判超时 → 用户看到"搜盘 0 条"（日志里
- * `[pan] 搜索「流浪地球」→ 0 条（全部 1 个源都没响应）`）。
- * 放宽到 12 秒，并在 5xx 时重试一次（见 `searchOne`）。
+ * **v3.8.2 从 12 秒放宽到 14 秒**。2026-12-12 多轮真实 HTTP 实测（同一份进程）：
+ * ```
+ * 流浪地球   GET ?cloud_types=quark  95 条  10948ms / 40 条 12600ms / 40 条 15700ms
+ * 可能的爱   GET ?cloud_types=quark  502 289ms  /  28 条 8500ms
+ * 繁花       GET ?cloud_types=quark  81 条 5731ms / 861 条 4471ms / 超时 >18s
+ * ```
+ * 最慢成功 15.7 秒、常态 5~12 秒。
+ *
+ * 为什么不取 18 秒：单源最坏路径是「首发超时 + 3s 退避 + 补打超时」，
+ * 18+3+18 = 39 秒，正好把 40 秒整轮预算吃干 —— 补打刚发出就被预算掐断，
+ * 等于白等。14+3+14 = 31 秒才留得住补打。
+ * 而 14 秒仍覆盖实测最慢的 15.7 秒之下的绝大多数情况，超出那一档靠补打兜。
  */
-export const PAN_SOURCE_TIMEOUT_MS = 12000;
+export const PAN_SOURCE_TIMEOUT_MS = 14000;
 /**
  * **单源最多发几次请求**（v3.2.0）。
  *
@@ -94,8 +100,14 @@ export const PAN_MIN_INTERVAL_MS = 4000;
  * 主源两次超时（24s）+ 备援再一次超时（12s）+ 节流等待会把一次搜索拖到 44 秒
  * （真机实测「繁花」）。超过预算就用现有结果收工 —— 0 条也照实说明
  * "有源没响应"，用户点重试即可（失败不进缓存）。
+ *
+ * **v3.8.2 调到 45 秒**：现在只有一个源（同域的重复源已删），
+ * 预算要覆盖「首发 14s 超时 + 3s 退避 + 补打 14s = 31s」这条最坏路径，
+ * 再给精简词补搜留 14s 空间。40 秒时补搜刚好被掐断（实测「繁花」37.5s 后
+ * 报超时、0 条），45 秒才能让两条兜底路径都跑完。
+ * 正常情况 5~12 秒就返回，用户不会等满。
  */
-export const PAN_ROUND_BUDGET_MS = 25000;
+export const PAN_ROUND_BUDGET_MS = 45000;
 /** 单源最多保留多少条（防止某个源刷几百条把界面拖死） */
 const MAX_PER_SOURCE = 40;
 /** 聚合后最多返回多少条 */
@@ -149,32 +161,25 @@ export const DEFAULT_PAN_SOURCES: readonly PanSourceConfig[] = [
     kind: 'builtin',
   },
   /**
-   * **同一站点的"全类型"接口做备援**（v3.7.0 探活新增）。
+   * ⚠ **v3.8.2 删掉了同站的第二条"全类型备援"源**（原来叫 `so-252035-all`，
+   * 打的是 `.../api/search?kw={kw}`）。
    *
-   * 2026-12-11 复测（3 个关键词 × 15 个候选域名）：
+   * 真机账单（3 个片名 × 3 种打法，2026-12-12 实测）：
    * ```
-   * so.252035.xyz?cloud_types=quark   36 / 29 / 81 条   3.1s / 5.2s / 11.6s  ✓
-   * so.252035.xyz（不加 cloud_types） 29 / 96 / 85 条   18.0s / 5.4s / 5.1s  ✓
-   * pansou.cc / .pro / .hk / .link / .xyz / api.pansou.com …  全 404 或 DNS 失败
+   * GET  ?cloud_types=quark  流浪地球 95 条 10.9s / 可能的爱 HTTP 502 0.3s / 繁花 81 条 5.7s
+   * GET  （不加过滤）        流浪地球 36 条 5.7s  / 可能的爱 30 条 6.4s      / 繁花 861 条 4.5s
+   * POST ?cloud_types=[quark] 流浪地球 200 但空 / 可能的爱 HTTP 400 0.2s / 繁花 861 条 7.9s
    * ```
-   * 两个路径**返回的集合并不相同**（`cloud_types=quark` 是服务端过滤，
-   * 不加则返回全类型再由 `parsePansou` 挑 quark 链接；后者常常更多）。
    *
-   * 为什么这条值得作为独立源：`cloud_types=quark` 那条在"繁花"上要 11.6 秒
-   * （接近 12 秒超时线），而全类型那条只要 5.1 秒 —— 换关键词时延迟差异很大，
-   * 互为主备能显著降低"某一次搜索卡在超时"的概率。
+   * 两条源**同域**（`so.252035.xyz`），而行级节流是**按 host 算**的
+   * （`PAN_MIN_INTERVAL_MS`）；主源一失败就 `skipThrottle: true` 打备援，
+   * 等于对同一台 nginx 在几百毫秒内连发两次重查询 —— 站点的响应是
+   * `502` / `400` / 直接挂住 12 秒超时。**用户看到的"全部无响应"就是自己打自己。**
    *
-   * ⚠ **不是凑数源**：它同样满足"免登录 / 换词结果会变 / 真实夸克链接"
-   * 三条硬标准（上面 3/3 关键词实测），且与第一条是**不同查询路径**，
-   * 不是同一份结果的镜像（去重交给上层 `shareId` 去重）。
+   * 而且这两条返回的是**同一个上游索引**（只是服务端过滤与否），
+   * 合并后 `shareId` 去重会把重复项吃掉，真正新增的极少。
+   * 结论：删掉备援，只留一条，把额度全给它、把超时放宽。
    */
-  {
-    id: 'so-252035-all',
-    name: 'PanSou 全类型备援',
-    endpoint: 'https://so.252035.xyz/api/search?kw={kw}',
-    enabled: true,
-    kind: 'builtin',
-  },
 ];
 
 export interface PanSearchOptions {
@@ -206,15 +211,51 @@ export class PanSearchService {
   private readonly lastHitByHost = new Map<string, number>();
   /**
    * **每源限流冷却截止时间**（v3.7.0）：只有 403/429 才写，超时/5xx 不写。
+   *
+   * ⚠ **v3.8.2 起会落盘**（`pan-cooldown.json`）。真机复现：三次连搜拿到
+   * `40 / 28 条` 之后，第四次立刻被 `HTTP 403` 挡了 60 秒；此时只要
+   * **退出重开应用**，内存里的冷却就没了，用户看到"刚才还能搜、现在一条都没有"，
+   * 越点越被拒（每次重开都先把额度打满）。落盘之后重启也尊重站点冷却。
    */
   private readonly cooldownUntilByHost = new Map<string, number>();
+  /** 冷却落盘文件（与源配置同目录） */
+  private readonly cooldownFile: string;
 
   constructor(opts: PanSearchOptions) {
     this.log = opts.log ?? (() => { /* 静默 */ });
     this.doFetch = opts.fetchImpl ?? fetch;
     /** `userData/pan-sources.json`：和 discover-cache 平级，不污染其它目录 */
     this.file = join(opts.userDataDir, 'pan-sources.json');
+    this.cooldownFile = join(opts.userDataDir, 'pan-cooldown.json');
     this.load();
+    this.loadCooldown();
+  }
+
+  /** 读冷却（过期项直接丢；文件坏了一律当空，绝不因坏文件锁死搜索） */
+  private loadCooldown(): void {
+    try {
+      if (!existsSync(this.cooldownFile)) return;
+      const raw = JSON.parse(readFileSync(this.cooldownFile, 'utf8')) as Record<string, unknown>;
+      const now = Date.now();
+      for (const [host, v] of Object.entries(raw ?? {})) {
+        const t = Number(v);
+        if (Number.isFinite(t) && t > now) this.cooldownUntilByHost.set(host, t);
+      }
+      if (this.cooldownUntilByHost.size) {
+        this.log(`[pan] 恢复 ${this.cooldownUntilByHost.size} 个未到期的源冷却（重启不重置额度）`);
+      }
+    } catch { /* 坏文件 = 无冷却 */ }
+  }
+
+  /** 冷却落盘（只写未到期的；同步写、几十字节，成本可忽略） */
+  private saveCooldown(): void {
+    try {
+      mkdirSync(this.cooldownFile.replace(/[^\\/]+$/, ''), { recursive: true });
+      const now = Date.now();
+      const obj: Record<string, number> = {};
+      for (const [host, t] of this.cooldownUntilByHost) if (t > now) obj[host] = t;
+      writeFileSync(this.cooldownFile, JSON.stringify(obj), 'utf8');
+    } catch { /* 写不进去不影响搜索 */ }
   }
 
   /** 取 URL 的 host（节流/冷却的分桶键；解析失败用 endpoint 原文兜底） */
@@ -409,6 +450,7 @@ export class PanSearchService {
      * **首轮：全部源并发**（`Promise.allSettled`：任一源抛错都被吃掉）。
      * 每源自己的节流等待在 `searchOne` 里做，不再有全局 8 秒锁。
      */
+    const t0 = Date.now();
     let r = await this.runAll(active, q);
 
     /**
@@ -420,18 +462,30 @@ export class PanSearchService {
      * 所有源都是「超时」(ok=false) —— 正好是最该换个词再试的时候，却被判据挡住。
      * 现在只要**没有源处于限流冷却**就补搜：限流时换什么词都会被 403，
      * 而超时/5xx 属于"这个请求没成"，换词有意义。
+     *
+     * ⚠ **v3.8.2：预算不足就别补搜**。现在只有一个源、超时 18 秒，
+     * 首轮最坏 18s + 补打 18s = 36s，再补搜 18s 就是 54s —— 预算 40s 会把它砍掉，
+     * 结果是**又慢又没结果**。所以这里先看剩余预算，装不下就跳过，
+     * 把 `retryAfterMs`/错误如实返回，用户点重试比傻等 54 秒好。
      */
     const rateLimited = r.sources.some((s) => (s.retryAfterMs ?? 0) > 0);
+    const elapsedMs = Date.now() - t0;
+    const budgetLeftMs = PAN_ROUND_BUDGET_MS - elapsedMs;
     if (!r.items.length && !rateLimited) {
       const alt = simplifyKeyword(q);
       if (alt && alt !== q) {
-        this.log(`[pan] 「${q}」0 条 → 用精简词「${alt}」补搜一次`);
-        const r2 = await this.runAll(active, alt);
-        if (r2.items.length) {
-          this.log(`[pan] 精简词补搜成功：${alt} → ${r2.items.length} 条`);
-          return { ...r2, query: q, usedQuery: alt };
+        if (budgetLeftMs < PAN_SOURCE_TIMEOUT_MS) {
+          /** 剩下的时间连一次完整请求都不够，别让用户干等 */
+          this.log(`[pan] 「${q}」0 条，但只剩 ${Math.round(budgetLeftMs / 1000)}s 预算（<${Math.round(PAN_SOURCE_TIMEOUT_MS / 1000)}s）→ 跳过精简词补搜，直接如实报错`);
+        } else {
+          this.log(`[pan] 「${q}」0 条 → 用精简词「${alt}」补搜一次（剩余 ${Math.round(budgetLeftMs / 1000)}s）`);
+          const r2 = await this.runAll(active, alt);
+          if (r2.items.length) {
+            this.log(`[pan] 精简词补搜成功：${alt} → ${r2.items.length} 条`);
+            return { ...r2, query: q, usedQuery: alt };
+          }
+          this.log(`[pan] 精简词补搜也 0 条：${alt}`);
         }
-        this.log(`[pan] 精简词补搜也 0 条：${alt}`);
       }
     }
     return r;
@@ -623,8 +677,10 @@ export class PanSearchService {
            */
           if (res.status === 403 || res.status === 429) {
             this.cooldownUntilByHost.set(host, Date.now() + PAN_COOLDOWN_MS);
+            /** 落盘：重启应用也要尊重站点冷却（否则每次重开都先把额度打满） */
+            this.saveCooldown();
             lastErr = `源站限流 HTTP ${res.status}（${Math.ceil(PAN_COOLDOWN_MS / 1000)} 秒后可重试）`;
-            this.log(`[pan] ${host} 明确限流 ${res.status} → 冷却 ${PAN_COOLDOWN_MS}ms`);
+            this.log(`[pan] ${host} 明确限流 ${res.status} → 冷却 ${PAN_COOLDOWN_MS}ms（已落盘）`);
             return {
               items: [],
               stat: {
@@ -635,6 +691,23 @@ export class PanSearchService {
           }
           const retriable = res.status >= 500;
           lastErr = `HTTP ${res.status}${retriable ? '（源站故障，稍后重试）' : ''}`;
+          /**
+           * **HTTP 400 要重试，不能当"接口不对"立刻放弃**（v3.8.2 真机）。
+           *
+           * 实测账单：3 个词刚成功拿到 40/3/40 条，紧接着同一进程再搜
+           * 「流浪地球」「繁花」→ **0.6~0.8 秒内返回 HTTP 400**。
+           * 这不是路径错了（上一秒还在正常返回 JSON），而是站点的
+           * **瞬时拒绝**（短时间连打的保护）。旧实现把它归进
+           * "4xx = 配置问题，立刻返回"，用户看到的就是「这次没搜到」。
+           *
+           * 现在把 400 也算可重试：退避 1.5s 再打一次，正常就会过。
+           * 401/403/404/405 仍是配置错误，绝不重试。
+           */
+          if (res.status === 400) {
+            this.log(`[pan] 上游 HTTP 400（瞬时拒绝，第 ${attempt}/${MAX_TRIES} 次）→ 将退避重试`);
+            lastErr = `HTTP 400（源站瞬时拒绝，已重试）`;
+            continue;
+          }
           if (!retriable) {
             return {
               items: [],
@@ -666,13 +739,19 @@ export class PanSearchService {
         lastErr = aborted ? `超时（${PAN_SOURCE_TIMEOUT_MS}ms）` : (e instanceof Error ? e.message : String(e));
         this.log(`[pan] 请求失败（第 ${attempt}/${MAX_TRIES} 次）：${lastErr}`);
         /**
-         * **超时立刻收工，不补打**（v3.7.1）。
+         * **超时也要补打一次**（v3.8.2 改）。
          *
-         * 补打一次要多花 `1.5s + 12s`，而整轮预算只有 25s —— 一补打就
-         * 把「精简词补搜」的路堵死。上游慢的时候换个词往往能中
-         * （真机：同轮「肖申克的救赎」13s 拿到 40 条），所以让位。
+         * v3.7.1 是"超时立刻收工，不补打"，理由是补打要多花 `1.5s + 12s`
+         * 而整轮预算只有 25 秒。那个策略成立的**前提是有多个源**：
+         * 让位给"精简词补搜"，换个词往往能中。
+         *
+         * 但 v3.8.2 只有一个源（同域重复源已删），超时之后**没有任何别的
+         * 路径能救** —— 直接 break 等于静默放弃，用户看到的就是
+         * 「这次没搜到（有源没响应）」。上游边缘节点是**成段**变慢的
+         * （实测同一分钟连续 4 次：5.9s / 7.9s / 超时 / 超时），
+         * 补打一次刚好跨过那个窗口。整轮预算已放宽到 40 秒，装得下。
          */
-        if (aborted) break;
+        if (aborted && attempt >= MAX_TRIES) break;
       } finally {
         clearTimeout(timer);
       }
@@ -685,7 +764,18 @@ export class PanSearchService {
           this.log(`[pan] ${src.name} 超时，但已有别的源出结果 → 放弃补打`);
           break;
         }
-        await new Promise((r) => setTimeout(r, RETRY_BACKOFF_MS));
+        /**
+         * **重试退避按失败类型区分**（v3.8.2）。
+         *
+         * HTTP 400 是站点的**瞬时连打保护**（实测连打后 0.6~0.8 秒即拒），
+         * 它的窗口比网络抖动长一些，1.5 秒退避往往还在窗口内 ——
+         * 退 3 秒命中率高得多。超时/5xx 仍用 1.5 秒（那是纯网络问题，
+         * 退太久只是白等）。
+         */
+        const isInstantReject = /HTTP 400/.test(lastErr);
+        const backoff = isInstantReject ? 3000 : RETRY_BACKOFF_MS;
+        this.log(`[pan] ${src.name} 退避 ${backoff}ms 后补打（原因：${lastErr}）`);
+        await new Promise((r) => setTimeout(r, backoff));
       }
     }
     /**

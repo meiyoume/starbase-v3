@@ -21,6 +21,7 @@ const CHANNELS: readonly string[] = [
   'app:info',
   'app:theme',
   'app:openExternal',
+  'app:quit',
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',

@@ -761,8 +761,26 @@ app.whenReady().then(async () => {
   });
 
   mainWindow.on('close', () => {
+    /**
+     * **第一行就同步干掉 mpv + HUD**（v3.8.2，治「关软件后任务栏闪出紫色
+     * mpv 图标」）。
+     *
+     * 旧实现：`void stage?.dispose()` —— 异步，内部要 `await sleep(600)`
+     * 再 taskkill，而且它**先解属主再销毁**。主窗口一关，Electron 立刻退出，
+     * 中间这段时间 mpv 已经是个无主、可见的顶层窗口 → Windows 把它丢进
+     * 任务栏，用户看到那个紫图标停 2~4 秒。
+     *
+     * 现在改成同步方法，顺序是：隐藏 HUD → 隐藏 mpv 窗口（属主链还在）
+     * → `TerminateProcess` 直调强杀 → 最后才解属主。
+     * 函数返回时 mpv.exe 已被系统受理终止。
+     *
+     * ⚠ **后面的异步 `dispose()` 不再调用**：它只对 `embed` 引擎
+     * （`WebContentsView`，无独立进程）有意义，而那条路径由 `before-quit`
+     * 里的 `void mpv.dispose()` 兜。放在这里会让本进程多活一轮 ——
+     * 实测把 "mpv 归零" 从 650ms 拖到 796ms。
+     */
+    try { stage?.disposeForExitSync('mainWindow:close'); } catch { /* 退出路径不抛 */ }
     stopPump();
-    void stage?.dispose();
   });
 
   const mainHwnd = readHwndFromBuffer(mainWindow);
@@ -779,9 +797,18 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  /**
+   * **第一行同步清 mpv + HUD**（v3.8.2）。
+   *
+   * 这条兜住「不经主窗口 close 的退出路径」：任务管理器结束、系统关机、
+   * `app.quit()` 直接调用等。仍然是同步顺序：藏 HUD → 藏 mpv（属主链在）
+   * → taskkill 进程树 → 解属主。
+   */
+  try { stage?.disposeForExitSync('before-quit'); } catch { /* 退出路径不抛 */ }
   /** 退出前把日志缓冲刷干净（此时才能接受一次同步写盘） */
   rlog('main', '=== 退出 ===');
   try { flushRuntimeLogSync(); } catch { /* */ }
+  /** 前面同步版已经把进程杀了；这里只是异步兜底（对 embed 引擎有效） */
   void mpv.dispose();
   hunCleanup();
   /**

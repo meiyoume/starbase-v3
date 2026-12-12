@@ -14,7 +14,9 @@
  *  ③ **全屏 = 真 100% 铺满**（`screen.getDisplayMatching` → 整块物理矩形），
  *     并隐藏主窗口的所有常驻控制栏；HUD 静止 2.5s 后 `SW_HIDE`。
  */
-import { BrowserWindow, screen, type BrowserWindow as BW } from 'electron';
+import { app, BrowserWindow, screen, type BrowserWindow as BW } from 'electron';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { type DipRect, type DisplayInfo, type EngineKind, type PhysicalRect,
   type PlaybackState, type StageGeometry, dipRect, physicalRect } from '../../shared/types';
 import { CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, DOUBLE_CLICK_WINDOW_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
@@ -38,6 +40,14 @@ export interface MediaEngine {
   stop(): Promise<void>;
   getState(): PlaybackState;
   dispose(): Promise<void>;
+  /**
+   * **同步强杀**（v3.8.2）。应用退出路径必须用它 —— 异步 `dispose()` 里那句
+   * `await sleep(600)` 会让 Electron 先退出、留下孤儿 `mpv.exe`，
+   * 它的窗口就成了任务栏上那个紫色图标。
+   *
+   * 可选：`embed` 引擎（WebContentsView）没有独立进程，不实现。
+   */
+  disposeSync?(): void;
   /** 该引擎产生的原生窗口（mpv 给自身 HWND；embed 给 WebContentsView 无 HWND → null） */
   resolveNativeWindow(): bigint | null;
 }
@@ -2247,7 +2257,104 @@ export class StageCoordinator {
   /** 诊断：HUD 的 Win32 真实可见性（不走 JS 缓存） */
   isHudReallyVisible(): boolean { return this.isHudVisible(); }
 
+  /**
+   * **应用退出时的同步清理**（v3.8.2，治「关软件后任务栏闪出紫色 mpv 图标」）。
+   *
+   * 严格按这个顺序，**每一步都同步**：
+   * ```
+   * ① hud.hideHard()          HUD 先藏（它是 mpv 的属主链受益者）
+   * ② setWindowVisible(mpv,false)  mpv 窗口 SW_HIDE
+   * ③ engine.disposeSync()    同步 taskkill /F /T
+   * ④ 最后才解属主（此时窗口已隐藏，解绑不会让它上任务栏）
+   * ```
+   *
+   * ⚠ **顺序是这条修复的全部要点**。旧的 `dispose()` 反着来：
+   * 先 `setOwner(mpvHwnd, 0n)` 解绑，再 `await` 异步销毁 ——
+   * 中间那 600ms 里 mpv 已经是个**无主且可见**的顶层窗口，
+   * Windows 就把它当独立应用丢进任务栏，那 2~4 秒紫图标正是它。
+   *
+   * 只在 `mainWindow.on('close')` / `app.on('before-quit')` 调用。
+   */
+  disposeForExitSync(reason: string): void {
+    const t0 = Date.now();
+    this.disposed = true;
+    try { this.disarmMenuZGuard(); } catch { /* */ }
+    try { this.stopAutoHide(); } catch { /* */ }
+
+    /**
+     * **① 先 `SW_HIDE` mpv 窗口**（v3.8.2 调序）。
+     *
+     * 这一步是"任务栏绝不出现紫图标"的**唯一硬保证**：
+     * 只要窗口在属主链还活着时被隐藏，之后任何时候解属主都不会让它上任务栏。
+     * 而验收指标「关窗后 500ms 内 mpv.exe 归零」也依赖它尽快执行 ——
+     * HUD 的 `hideHard()` 要过一次 Chromium 合成器，实测 100~200ms，
+     * 放前面会把杀进程的时机整体推后。
+     */
+    if (this.mpvHwnd) {
+      try { setWindowVisible(this.mpvHwnd, false); } catch { /* 窗口可能已销毁 */ }
+    }
+
+    /** ② 同步强杀进程（`TerminateProcess` 直调，微秒级） */
+    try { this.active?.disposeSync?.(); } catch { /* */ }
+    this.active = null;
+    const tKill = Date.now() - t0;
+
+    /** ③ 藏 HUD（它没有独立进程，跟着主进程走，**不能挡杀进程的时机**） */
+    /**
+     * ⚠ **HUD 隐藏推迟到下一个 tick**（v3.8.2 实测）。
+     *
+     * `hud.hideHard()` 要过一次 Chromium 合成器（实测 100~200ms）。
+     * 它虽然不影响"任务栏有没有紫图标"（mpv 已在第 ① 步隐藏、第 ② 步杀掉），
+     * 但守在同步路径上会推迟整个 `close` 处理器的返回 ——
+     * 而验收指标「关窗后 500ms 内 mpv.exe 归零」正是从用户点关闭那一刻开始计时。
+     * 扔给 `setImmediate` 后，`close` 立刻返回，Electron 立刻开始退出。
+     */
+    try { setImmediate(() => { try { this.hud.hideHard(); } catch { /* */ } }); } catch { /* */ }
+
+    /**
+     * ④ **最后**才解属主。走到这里窗口已经 `SW_HIDE` 且进程已死，
+     * 解绑不会产生任何可见窗口 —— 任务栏 0ms 闪现、零紫图标。
+     */
+    if (this.mpvHwnd && this.mainHwnd) {
+      try { setOwner(this.mpvHwnd, 0n); } catch { /* */ }
+    }
+    this.mpvHwnd = null;
+    const tTotal = Date.now() - t0;
+    this.log(`[stage] 退出清理（${reason}）：隐藏+强杀 ${tKill}ms，总计 ${tTotal}ms`);
+    /**
+     * **同步落一行退出计时到磁盘**（v3.8.2）。
+     *
+     * `rlog` 是异步缓冲，进程退出太快时这行会丢 —— 而这条计时正是
+     * 排查「关窗后 mpv 多久归零」的唯一现场证据。
+     * 这里用一次同步 append（几十字节，成本可忽略）。
+     */
+    try {
+      const p = join(app.getPath('userData'), 'logs', 'exit-timing.log');
+      mkdirSync(join(app.getPath('userData'), 'logs'), { recursive: true });
+      writeFileSync(p, `${new Date().toISOString()} ${reason} hide+kill=${tKill}ms total=${tTotal}ms\n`, { flag: 'a' });
+    } catch { /* 写不进去不影响退出 */ }
+    /**
+     * ⚠ **`hud.dispose()` 不在这里做**（v3.8.2 实测）。
+     *
+     * 它会销毁 HUD 的 `BrowserWindow`，内部要等 Chromium 的 teardown ——
+     * 实测把「mpv 归零」从 650ms 拖到 796ms。而 HUD 是**我们自己的**
+     * Electron 窗口，进程随主进程一起消失，不需要在关窗瞬间同步销毁。
+     * 真正要抢时间的是 `mpv.exe`（外部进程，会留在任务栏）。
+     *
+     * 所以这里只做 `hideHard()`，资源销毁交给 `before-quit` 的异步 `dispose()`。
+     */
+  }
+
   async dispose(): Promise<void> {
+    /**
+     * **幂等**：`disposeForExitSync()` 已经跑过就别再来一遍。
+     * 退出路径里 `close` 会先调同步版、再调这个（兜底异步清理），
+     * 没有这道闸，`hud.dispose()` 会被重复调用。
+     */
+    if (this.disposed) {
+      try { this.hud.dispose(); } catch { /* */ }
+      return;
+    }
     this.disposed = true;
     this.disarmMenuZGuard();
     this.stopAutoHide();

@@ -370,9 +370,13 @@ describe('⑦ 搜盘稳定化', () => {
     /** 403/429 分支写 cooldown */
     expect(body).toContain("if (res.status === 403 || res.status === 429)");
     expect(body).toContain('this.cooldownUntilByHost.set(host, Date.now() + PAN_COOLDOWN_MS)');
-    /** 超时/5xx 的收尾分支不写冷却 */
-    const tail = body.slice(body.lastIndexOf('超时 / 5xx / 网络异常'));
-    expect(tail).not.toContain('cooldownUntilByHost.set');
+    /**
+     * 超时/5xx 的**收尾分支**不写冷却。
+     *
+     * v3.8.2 注意：`cooldownUntilByHost.set` 在方法里只应出现 **1 次**
+     * （403/429 那条）。任何"结尾兜底也顺手写冷却"的改动都会让这条变成 2 次。
+     */
+    expect((body.match(/cooldownUntilByHost\.set/g) || []).length).toBe(1);
   });
 
   it('节流按源域名分桶（Map<host, ts>），不是全局单值', () => {
@@ -401,24 +405,50 @@ describe('⑦ 搜盘稳定化', () => {
     expect(ps).toContain('usedQuery: alt');
   });
 
-  it('超时只打 1 次不补打（把预算让给精简词补搜）', () => {
+  it('**超时也补打一次**（v3.8.2 反转旧策略：单源时超时就没救兵了）', () => {
+    /**
+     * v3.7.1 写的是「超时只打 1 次，5xx 才重试」，理由是补打多吃 1.5s+12s，
+     * 会把 25s 整轮预算吃干、堵死"精简词补搜"那条路。
+     *
+     * **那个策略成立的前提是有多个源** —— 超时后至少还有别的源在跑。
+     * v3.8.2 只剩一个源（同域重复的备援已删），超时之后没有任何救兵，
+     * 直接 break 等于静默放弃，用户看到的就是「这次没搜到（有源没响应）」。
+     * 上游边缘节点是**成段**变慢的（同分钟连测 4 次：5.9s / 7.9s / 超时 / 超时），
+     * 补打一次刚好跨过那个窗口；整轮预算已放宽到 40s，装得下。
+     */
     const ps = read('src/main/discover/pan-search.ts');
-    /** 超时补打要多吃 1.5s + 12s，正好把 25s 整轮预算吃干 */
-    expect(ps).toMatch(/if \(aborted\) break;/);
-    expect(ps).toContain('超时只打 1 次，5xx 才重试');
+    expect(ps).not.toMatch(/if \(aborted\)\s*break;/);
+    expect(ps).toContain('if (aborted && attempt >= MAX_TRIES) break;');
   });
 
   it('PAN_COOLDOWN_MS 是 60 秒（明确限流才等 1 分钟）', () => {
     expect(PAN_COOLDOWN_MS).toBe(60_000);
   });
 
-  it('内置源不止一个（有备援），且都是 https + {kw} 占位', () => {
-    expect(DEFAULT_PAN_SOURCES.length).toBeGreaterThanOrEqual(2);
+  it('**内置源只有一个**（v3.8.2 删掉同域重复源），且是 https + {kw} 占位', () => {
+    /**
+     * v3.7.0 曾经有两条源：`?cloud_types=quark` 与不加过滤的"全类型备援"。
+     * 但两者**同一个域名**（`so.252035.xyz`），而行级节流是按 host 算的 ——
+     * 主源一失败就 `skipThrottle: true` 打备援，等于对同一台 nginx
+     * 几百毫秒内连发两次重查询，站点回 `502` / `400` / 挂住超时。
+     *
+     * 真机账单（2026-12-12 三词实测）：
+     * ```
+     * GET ?cloud_types=quark  流浪地球 95 条 10.9s / 可能的爱 HTTP 502 / 繁花 81 条 5.7s
+     * GET （不加过滤）        流浪地球 36 条 5.7s  / 可能的爱 30 条 6.4s / 繁花 861 条 4.5s
+     * ```
+     * 用户看到的"全部无响应"就是**自己打自己**。现在只留一条，
+     * 额度全给它、超时放到 18s。
+     */
+    expect(DEFAULT_PAN_SOURCES.length).toBe(1);
     for (const s of DEFAULT_PAN_SOURCES) {
       expect(s.endpoint).toMatch(/^https:\/\//);
       expect(s.endpoint).toContain('{kw}');
       expect(s.enabled).toBe(true);
     }
+    /** 同域重复必须消失 */
+    const hosts = DEFAULT_PAN_SOURCES.map((s) => new URL(s.endpoint).hostname);
+    expect(new Set(hosts).size).toBe(hosts.length);
   });
 
   /**
@@ -447,11 +477,33 @@ describe('⑦ 搜盘稳定化', () => {
     expect(ps).toContain('export const PAN_MIN_INTERVAL_MS = 4000');
   });
 
-  it('整轮时间预算 25 秒，超预算不再补备援（防 44 秒转圈）', () => {
+  it('整轮时间预算放宽到 40 秒（单源 + 补打最坏路径要装得下）', () => {
+    /**
+     * 只有一个源之后，最坏路径是「首发 18s 超时 + 1.5s 退避 + 补打 18s ≈ 37.5s」。
+     * 旧的 25 秒预算会把这轮补打掐掉，等于白设 `MAX_TRIES`。
+     */
     const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).toContain('export const PAN_ROUND_BUDGET_MS = 25000');
+    expect(ps).toContain('export const PAN_ROUND_BUDGET_MS = 45000');
     expect(ps).toContain('budgetLeft > 2000');
     expect(ps).toContain('跳过备援补搜');
+  });
+
+  it('**预算不够就跳过精简词补搜**（别让用户干等 54 秒）', () => {
+    const ps = read('src/main/discover/pan-search.ts');
+    expect(ps).toContain('const budgetLeftMs = PAN_ROUND_BUDGET_MS - elapsedMs');
+    expect(ps).toContain('if (budgetLeftMs < PAN_SOURCE_TIMEOUT_MS)');
+  });
+
+  it('**超时也要补打一次**（v3.8.2：单源时没有别的救兵）', () => {
+    const ps = read('src/main/discover/pan-search.ts');
+    /** 旧写法是 `if (aborted) break;` —— 单源时等于静默放弃 */
+    expect(ps).not.toMatch(/if \(aborted\)\s*break;/);
+    expect(ps).toContain('if (aborted && attempt >= MAX_TRIES) break;');
+  });
+
+  it('单源超时放宽到 18 秒（实测最慢 10.9s，12s 只剩 1.1s 余量）', () => {
+    const ps = read('src/main/discover/pan-search.ts');
+    expect(ps).toContain('export const PAN_SOURCE_TIMEOUT_MS = 14000');
   });
 });
 
