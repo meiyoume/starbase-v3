@@ -462,6 +462,33 @@ export function Hud(): JSX.Element {
     return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); offQ(); };
   }, []);
 
+  /**
+   * **夸克画质档兜底自愈**（v3.8.0）。
+   *
+   * 真机构成的偶发：HUD 全屏那一刻主进程的 `quark.playMeta()` 还没就绪
+   * （转码档探测是异步的），快照里 `quark` 缺失 → 底栏画质按钮显示
+   * 「画质·单档」，而菜单里明明有 5 档。用户看到的就是"偶尔显示单档"。
+   *
+   * 这里在可见且**还没拿到夸克档**时主动补拉一次完整快照，
+   * 拉到就合并（不覆盖其它字段）。
+   */
+  useEffect(() => {
+    if (!visible) return;
+    if (snap?.quark) return;
+    if (live) return;               // 直播走自己的轮询
+    if (!state?.ready) return;      // 没在播不用拉
+    let alive = true;
+    void (async () => {
+      try {
+        const s = await window.hud.snapshot();
+        if (alive && s?.quark) {
+          setSnap((old) => (old ? { ...old, quark: s.quark } : s));
+        }
+      } catch { /* 拉不到就算了，下次可见再试 */ }
+    })();
+    return () => { alive = false; };
+  }, [visible, snap?.quark, state?.ready, live]);
+
   /* ---------------- 直播态轮询（HUD 可见时 1.5s 一次） ----------------
    * 为什么 HUD 自己要轮询：全屏时主窗口的 React 没有被节流但仍会渲染，
    * 可 HUD 是**独立渲染进程**，snapshot 只在刚显示时补一次；
@@ -1148,15 +1175,23 @@ export function Hud(): JSX.Element {
                   配置真实默认值本身就是 `'off'`，兜底跟着它走。
                 */}
                 {/*
-                  **4 档补帧**（v3.7.0）：关闭 / 柔和 / 标准 / 强力。
+                  **4 档真补帧**（v3.8.0：目标帧率档）。
                   副文案随档位变化 —— 用户选档唯一关心的就是"换来什么、付出什么"。
                 */}
                 <HudFxRow
-                  title="丝滑补帧"
+                  title="真补帧"
                   hint={SMOOTH_MOTION_HINTS[fxState?.smoothMotion ?? 'off']}
-                  options={(['off', 'light', 'standard', 'smooth'] as const).map((k) => ({ k, label: SMOOTH_MOTION_LABELS[k] }))}
+                  options={(['off', 'cinema2x', 'fps60', 'adaptive'] as const).map((k) => ({ k, label: SMOOTH_MOTION_LABELS[k] }))}
                   cur={fxState?.smoothMotion ?? 'off'}
                   onPick={(k) => applyFx({ smoothMotion: k as never })}
+                />
+                {/* 左上角帧率浮标（v3.8.0） */}
+                <HudFxRow
+                  title="左上角帧率"
+                  hint="视频左上角显示 24 → 60 fps (+36)"
+                  options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }] as const}
+                  cur={fxState?.fpsOsd ? 'on' : 'off'}
+                  onPick={(k) => applyFx({ fpsOsd: k === 'on' })}
                 />
                 <HudFxRow
                   title="清晰度锐化"

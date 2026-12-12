@@ -7,8 +7,8 @@
  */
 import { BrowserWindow, dialog, ipcMain, app, shell } from 'electron';
 import { existsSync } from 'node:fs';
-import { basename } from 'node:path';
-import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult, type HudMenuKind } from '../shared/ipc-contract';
+import { basename, join } from 'node:path';
+import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult, type HudMenuKind, type FxFpsInfo } from '../shared/ipc-contract';
 import type { DipRect, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
 import { appError, fail, ok, dipRect as dipRectOf, volume as mkVolume } from '../shared/types';
 import { MpvEngine } from './stage/mpv-engine';
@@ -27,7 +27,9 @@ import { rlog, runtimeLogPath } from './log/runtime-log';
 import type { FxStore } from './stage/fx-store';
 import type { UpdateService } from './updater/service';
 import { INITIAL_UPDATE_STATE } from './updater/service';
-import { fxToProps, describeFps, isHighFrameSource, nextSmoothDowngrade, normalizeFx, smoothMotionTargetFps } from '../shared/fx-settings';
+import { fxToProps, describeFps, isHighFrameSource, nextSmoothDowngrade, normalizeFx, smoothMotionTargetFps, decideEngine } from '../shared/fx-settings';
+import { detectGpu } from './stage/gpu-info';
+import { ENGINE_LABELS, type FxEngineId } from '../shared/gpu-detect';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 
 export interface IpcContext {
@@ -290,54 +292,60 @@ export function registerIpc(ctx: IpcContext): void {
   let fxDropBaseAt = 0;
   /** 已经熔断过就不要连锁触发（等用户主动再开） */
   let fxBreakerTripped = false;
+  /**
+   * **最近一次真正下发的引擎决策**（v3.8.0）。
+   *
+   * `fx:hardware` / `fx:fps` 都要报"当前生效引擎"，但它不是配置里的
+   * `engine`（那是**偏好**）—— 偏好 `auto` 时真实引擎由硬件 + 片源决定。
+   * 所以把 `decideEngine` 的结果存下来，两个通道都读它。
+   */
+  let lastEngine: ReturnType<typeof decideEngine> | null = null;
 
   const tripFxBreaker = async (dropped: number): Promise<void> => {
     const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
     /**
-     * **智能逐级降档**（v3.7.0）。
+     * **智能逐级降档**（v3.8.0：目标帧率档）。
      *
-     * 旧实现不管当前档位是多少，一熔断就直接关补帧 —— 用户在「强力」档上
+     * 旧实现不管当前档位是多少，一熔断就直接关补帧 —— 用户在「60 帧」档上
      * 遇到一次负载尖峰，就永久丢掉补帧（还得手动再开）。
      *
-     * 现在按档位分级：
-     *   `smooth`（强力）→ 先降到 `light`（柔和），**保留补帧**；
-     *   `light` / `standard` → 撑不住才走极速逃生通道关掉。
+     * 现在按档位分级（见 `nextSmoothDowngrade`）：
+     *   `fps60`     → 先降到 `cinema2x`（48fps），**保留真补帧**；
+     *   `cinema2x`  → 退 `adaptive`（轻量防抖，+0 帧）；
+     *   `adaptive`  → 撑不住才关。
      * 只降一档就复位熔断标志，允许下次再触发（继续观察）。
      */
     const next = nextSmoothDowngrade(cur.smoothMotion);
-    if (next === 'light') {
-      rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：强力档负载过高 → 自动降为柔和档`);
-      try { fx?.set({ smoothMotion: 'light' }); } catch { /* */ }
+    if (next === 'cinema2x') {
+      rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：60 帧档负载过高 → 自动降为 2× 影院（48fps）`);
+      try { fx?.set({ smoothMotion: 'cinema2x' }); } catch { /* */ }
       /**
-       * **只写变化的那几个属性**（v3.7.0）。
-       *
-       * 强力 → 柔和 的差别仅在 `tscale`（mitchell → linear）与 `tscale-clamp`，
-       * 直接 `applyProps` 写这两项即可 —— 绝不能重发 `scale/cscale/dscale`，
-       * 那会让 mpv 重建视频输出链，反而再丢一批帧。
+       * **重算整条 vf 链**（v3.8.0）：降档改变的是目标帧率，
+       * 必须重新拼 `vf=lavfi=[minterpolate=fps=48...]` 而不是只改 tscale。
+       * 复用 `applyFxProps` 的完整链路，保证 vf / interpolation / 目标帧率一致。
        */
       try {
-        let srcFps = 0;
-        try {
-          const pr = await mpv.readProps(['container-fps']);
-          const v = pr['container-fps'];
-          srcFps = typeof v === 'number' ? v : Number(v);
-        } catch { srcFps = 0; }
-        const a = await mpv.applyProps({
-          'video-sync': 'display-resample',
-          interpolation: true,
-          tscale: 'linear',
-        });
-        if (a.failed.length) {
-          rlog('fx', `降档写入失败：${a.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
-        }
-        void srcFps;
+        await applyFxProps({ smoothMotion: 'cinema2x' });
       } catch { /* 降档失败也继续走 Toast */ }
       try {
         mainWindow.webContents.send(evtName('error'),
-          '当前 4K/高刷下强力补帧负载较高，已自动降为柔和档');
+          '当前画面负载较高，已自动从 60 帧降为 2× 影院（48fps），真补帧保留');
       } catch { /* 窗口可能已销毁 */ }
       try { if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState()); } catch { /* */ }
-      /** 复位：允许继续观察（柔和档若仍爆，下一轮会走到 off） */
+      fxBreakerTripped = false;
+      fxDropBase = null;
+      fxDropBaseAt = 0;
+      return;
+    }
+    if (next === 'adaptive') {
+      rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：48fps 也撑不住 → 退轻量防抖`);
+      try { fx?.set({ smoothMotion: 'adaptive' }); } catch { /* */ }
+      try { await applyFxProps({ smoothMotion: 'adaptive' }); } catch { /* */ }
+      try {
+        mainWindow.webContents.send(evtName('error'),
+          '当前片源补帧负载过高，已自动切换轻量防抖平滑（不再插帧）');
+      } catch { /* 窗口可能已销毁 */ }
+      try { if (fx) mainWindow.webContents.send(evtName('state'), mpv.getState()); } catch { /* */ }
       fxBreakerTripped = false;
       fxDropBase = null;
       fxDropBaseAt = 0;
@@ -358,8 +366,8 @@ export function registerIpc(ctx: IpcContext): void {
     /** ③ 中文 Toast（走主窗渲染层） */
     try {
       mainWindow.webContents.send(evtName('error'),
-        cur.smoothMotion === 'light' || cur.smoothMotion === 'standard'
-          ? '当前画面负载过高，柔和/标准补帧也撑不住，已自动关闭补帧'
+        cur.smoothMotion === 'adaptive'
+          ? '当前画面负载过高，轻量防抖也撑不住，已自动关闭补帧'
           : '当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅');
     } catch { /* 窗口可能已销毁 */ }
     /** ④ 通知渲染层 fx 状态变了（HUD 与设置页据此刷新开关） */
@@ -610,7 +618,14 @@ export function registerIpc(ctx: IpcContext): void {
   const fastDisableSmooth = async (): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> => {
     if (!mpv.isReady()) return { applied: [], failed: [] };
     const props: Record<string, unknown> = {
-      /** 先撤插帧：这一条一落地 GPU 立刻不再每帧重采样 */
+      /**
+       * **先撤 `vf`（v3.8.0 关键）**：真补帧是 `vf=lavfi=[minterpolate...]`，
+       * 不清它的话"关补帧"只是关掉了 `interpolation`，滤镜链还在每帧做
+       * 双向光流 —— 用户看到的是"关了补帧还是卡"。
+       * 放在最前面：它一落地 mpv 立刻销毁整条 lavfi 链。
+       */
+      vf: '',
+      /** 再撤时域重采样：这一条一落地 GPU 不再每帧重采样 */
       interpolation: false,
       'video-sync': 'audio',
       'display-fps-override': 0,
@@ -650,15 +665,51 @@ export function registerIpc(ctx: IpcContext): void {
     prev: ReturnType<typeof normalizeFx> | null,
   ): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> => {
     if (!mpv.isReady()) return { applied: [], failed: [] };
-    /** 读真实片源帧率：≥48fps 时 `fxToProps` 会自动跳过补帧 */
+    /** 读真实片源帧率与尺寸：≥48fps 跳过补帧；尺寸决定 uhd 降采样 */
     let srcFps = 0;
+    let vw = 0;
+    let vh = 0;
+    let drops = 0;
     try {
-      const p = await mpv.readProps(['container-fps']);
-      const v = p['container-fps'];
-      srcFps = typeof v === 'number' ? v : Number(v);
-    } catch { srcFps = 0; }
-    const nextProps = fxToProps(next, srcFps);
-    const prevProps = prev ? fxToProps(prev, srcFps) : null;
+      const p = await mpv.readProps(['container-fps', 'width', 'height', 'frame-drop-count']);
+      const f = p['container-fps'];
+      srcFps = typeof f === 'number' ? f : Number(f);
+      vw = Number(p['width']) || 0;
+      vh = Number(p['height']) || 0;
+      drops = Number(p['frame-drop-count']) || 0;
+    } catch { /* 读不到按 0 */ }
+    /** 硬件分级（缓存，首次会等 Chromium 枚举完适配器） */
+    const hw = await detectGpu();
+    const engine = decideEngine({
+      mode: next.smoothMotion,
+      prefer: next.engine,
+      tier: hw.tier,
+      sourceFps: srcFps,
+      width: vw,
+      height: vh,
+      drops,
+    });
+    /** 引擎偏好被保护规则改写时如实记一行（用户能对上界面提示） */
+    if (engine.downgraded) rlog('fx', `引擎保护降级：${engine.reason}`);
+    lastEngine = engine;
+
+    const shaderDir = resolveShaderDir();
+    const nextProps = fxToProps(next, srcFps, engine.engine, engine.targetFps, { width: vw, height: vh }, shaderDir);
+    const prevProps = prev
+      ? (() => {
+        /** 上一轮用的也是同一套硬件/片源条件，diff 才有意义 */
+        const pe = decideEngine({
+          mode: prev.smoothMotion,
+          prefer: prev.engine,
+          tier: hw.tier,
+          sourceFps: srcFps,
+          width: vw,
+          height: vh,
+          drops,
+        });
+        return fxToProps(prev, srcFps, pe.engine, pe.targetFps, { width: vw, height: vh }, shaderDir);
+      })()
+      : null;
     const diff: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(nextProps)) {
       if (!prevProps || prevProps[k] !== v) diff[k] = v;
@@ -674,11 +725,11 @@ export function registerIpc(ctx: IpcContext): void {
      */
     if (prev && prev.smoothMotion !== 'off' && next.smoothMotion === 'off') {
       const r = await fastDisableSmooth();
-      /** 其余 diff（如果有）单独补发，失败也只记日志 */
       const rest: Record<string, unknown> = { ...diff };
       delete rest['interpolation'];
       delete rest['video-sync'];
       delete rest['display-fps-override'];
+      delete rest['vf'];
       if (Object.keys(rest).length) {
         try { await mpv.applyProps(rest); } catch { /* 极速通道优先 */ }
       }
@@ -686,13 +737,58 @@ export function registerIpc(ctx: IpcContext): void {
         + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
       return r;
     }
-    const r = await mpv.applyProps(diff);
-    rlog('fx', `热应用（仅变更 ${keys.length}/${Object.keys(nextProps).length} 项）：${keys.join(', ')}`
+    /**
+     * ⚠ **`vf` 必须最先写**：`minterpolate` 一挂上，mpv 会重建整条滤镜链。
+     * 若先写 `scale/cscale` 再写 `vf`，等于重建两次（4K 上一次几百毫秒）。
+     * 顺序：vf → 其余标量属性。
+     */
+    const ordered: Record<string, unknown> = {};
+    if ('vf' in diff) ordered['vf'] = diff['vf'];
+    for (const [k, v] of Object.entries(diff)) {
+      if (k !== 'vf') ordered[k] = v;
+    }
+    const r = await mpv.applyProps(ordered);
+    rlog('fx', `热应用（仅变更 ${keys.length}/${Object.keys(nextProps).length} 项 · 引擎=${engine.engine}`
+      + ` 目标=${engine.targetFps}fps）：${keys.join(', ')}`
       + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
     if (r.failed.length) {
       rlog('fx', `部分属性写入失败：${r.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
     }
     return r;
+  };
+
+  /**
+   * **按"新配置"整条链路重算并下发**（v3.8.0，熔断降档用）。
+   *
+   * 与 `applyFxDiff(settings, prev)` 的区别：这里 `prev` 传 `null`，
+   * 等于**全量下发**。降档改变的是目标帧率（vf 串整个变了），
+   * 用 diff 只会漏掉"看起来没变"的属性。
+   */
+  const applyFxProps = async (patch: Partial<ReturnType<typeof normalizeFx>>): Promise<void> => {
+    const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+    const next = normalizeFx({ ...cur, ...patch });
+    const r = await applyFxDiff(next, null);
+    if (r.failed.length) rlog('fx', `降档下发失败：${r.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+    await applySmoothMotionTarget();
+  };
+
+  /**
+   * **着色器目录**（v3.8.0）：开发期 `assets/shaders`，打包后 `resources/shaders`。
+   * 目录不存在时返回 `null` —— 宁可不挂 shader，也不让 mpv 收到一个
+   * 指向空路径的 `glsl-shaders`（那会报错并让整条链挂掉）。
+   */
+  let shaderDirCache: string | null | undefined;
+  const resolveShaderDir = (): string | null => {
+    if (shaderDirCache) return shaderDirCache;
+    const root = app.getAppPath();
+    const cands = [
+      join(process.resourcesPath ?? '', 'shaders'),
+      join(root, 'assets', 'shaders'),
+      join(root, '..', 'assets', 'shaders'),
+    ];
+    const hit = cands.find((c) => c && existsSync(c)) ?? null;
+    shaderDirCache = hit;
+    return hit;
   };
 
   handle('fx:get', () => (fx ? fx.get() : DEFAULT_FX_SETTINGS));
@@ -720,6 +816,9 @@ export function registerIpc(ctx: IpcContext): void {
       } catch { srcFps = 0; }
       armFxDropWatch(settings.smoothMotion !== 'off' && !isHighFrameSource(srcFps));
     }
+    /** 帧率浮标开关（v3.8.0）：打开就起定时刷新，关掉立刻停 */
+    if (settings.fpsOsd) startFpsOsd();
+    else stopFpsOsd();
     return { settings, applied: r.applied, failed: r.failed };
   });
 
@@ -727,6 +826,7 @@ export function registerIpc(ctx: IpcContext): void {
     const prev = fx ? fx.get() : null;
     const settings = fx ? fx.reset() : DEFAULT_FX_SETTINGS;
     const r = await applyFxDiff(settings, prev);
+    stopFpsOsd();
     return { settings, applied: r.applied };
   });
 
@@ -737,10 +837,24 @@ export function registerIpc(ctx: IpcContext): void {
    * `frame-drop-count` —— 不是估算值，所以用户能看到开关的真实效果。
    */
 
-  handle('fx:fps', async () => {
+  /**
+   * **真实帧率 + 补帧增量**（v3.8.0 重写）。
+   *
+   * 旧版把 `display-fps`（显示器 165Hz）当成"显示 165 fps"——那是刷新率不是
+   * 输出帧率，用户一眼看出是假的。现在报的每一项都有出处：
+   *  · `sourceFps`   ← `container-fps`（片源声明帧率）
+   *  · `outputFps`   ← `estimated-vf-fps`（mpv **实际**输出帧率，真补帧后才上升）
+   *  · `deltaFrames` ← `outputFps - sourceFps`（补帧增量，界面 `+X 帧`）
+   *  · `droppedFrames` ← `frame-drop-count`
+   *  · `engine` / `engineLabel` ← 最近一次真实下发的决策
+   */
+  /**
+   * **算一次真实帧率信息**（v3.8.0，`fx:fps` 与左上角 OSD 共用）。
+   */
+  const readFpsInfo = async (): Promise<FxFpsInfo> => {
     const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
     const p = mpv.isReady()
-      ? await mpv.readProps(['container-fps', 'estimated-vf-fps', 'display-fps', 'frame-drop-count', 'decoder-frame-drop-count'])
+      ? await mpv.readProps(['container-fps', 'estimated-vf-fps', 'frame-drop-count', 'decoder-frame-drop-count'])
       : {};
     const num = (v: unknown): number => {
       const n = typeof v === 'number' ? v : Number(v);
@@ -748,21 +862,134 @@ export function registerIpc(ctx: IpcContext): void {
     };
     const sourceFps = num(p['container-fps']);
     /**
-     * **实际是否在插帧**（v3.5.1）：开关在「开」但片源 ≥48fps 时是**跳过**的。
-     * 界面要如实显示"高帧率无需补帧"，不能还写着"补帧已开"。
+     * ⚠ `estimated-vf-fps` 在**片尾/停帧**时是 `unavailable`，`diagGetProps`
+     * 会把它变成 `{ error }`，旧实现 `Number({})` = NaN，界面就显示 "NaN fps"。
+     * 这里如实当成"当前无输出帧率"，并让 `describeFps` 走"片尾/暂停"分支。
      */
+    const rawOut = p['estimated-vf-fps'];
+    const outputFps = typeof rawOut === 'object' && rawOut !== null ? 0 : num(rawOut);
     const highFps = isHighFrameSource(sourceFps);
-    const effective = cur.smoothMotion !== 'off' && !highFps;
+    /** 真实引擎：优先用最近一次下发结果，没有就按硬件/档位现算一次 */
+    let engine: FxEngineId = 'off';
+    if (lastEngine && cur.smoothMotion !== 'off') engine = lastEngine.engine;
+    else if (cur.smoothMotion !== 'off') {
+      const hw = await detectGpu();
+      engine = decideEngine({
+        mode: cur.smoothMotion, prefer: cur.engine, tier: hw.tier,
+        sourceFps, width: 0, height: 0, drops: num(p['frame-drop-count']),
+      }).engine;
+    }
+    const engineLabel = engine === 'off' ? null : ENGINE_LABELS[engine];
+    /**
+     * `deltaFrames` 只在**真补帧**时才算：`estimated-vf-fps` 与 `container-fps`
+     * 相差 < 2 说明没插帧（`interpolation` 重采样不会改这个值）。
+     */
+    const delta = sourceFps > 0 && outputFps > 0 ? outputFps - sourceFps : 0;
+    const realDelta = Math.abs(delta) >= 2 ? delta : 0;
     return {
       sourceFps,
-      outputFps: num(p['estimated-vf-fps']),
-      displayFps: num(p['display-fps']),
+      outputFps,
+      /** 补帧增量（≥2 才算，否则 0）—— 界面 `+X 帧` 直接用它 */
+      deltaFrames: realDelta,
       droppedFrames: num(p['frame-drop-count']),
       decoderDropped: num(p['decoder-frame-drop-count']),
-      smoothMotion: effective,
-      /** 开关在开、但因高帧率被跳过（界面据此显示专门文案） */
+      engine,
+      engineLabel,
+      /** 是否真的在补帧（真补帧 + 未因高帧率跳过） */
+      smoothMotion: engine !== 'off' && engine !== 'cpu-smooth' && !highFps && realDelta > 0,
+      /** 是否处于轻量模式（有引擎但 +0 帧） */
+      lightMode: engine === 'cpu-smooth',
       smoothSkippedByHighFps: cur.smoothMotion !== 'off' && highFps,
-      text: describeFps(p, cur.smoothMotion !== 'off', highFps),
+      /** 保护降级原因（非空时界面顶部显示白话提示） */
+      downgradeReason: lastEngine?.downgraded ? lastEngine.reason : '',
+      text: describeFps(p, engineLabel, highFps, 'full', engine),
+      /** 左上角 OSD 用的紧凑文案 */
+      compact: describeFps(p, engineLabel, highFps, 'compact', engine),
+    };
+  };
+
+  /**
+   * **左上角帧率浮标刷新**（v3.8.0）。
+   *
+   * mpv 的 `osd-msg1` 不是"常驻文本"，`show-text` 写的消息会按
+   * `osd-duration` 消失。所以这里每 2 秒重新 `show-text` 一次，
+   * 内容用 `describeFps(compact)`（`24 → 60 fps (+36 · CPU 光流)`）。
+   *
+   * 只在 `fx.fpsOsd === true` 且 mpv 就绪时跑；`osd-duration=0` 让消息不淡出。
+   */
+  let osdTimer: NodeJS.Timeout | null = null;
+  const stopFpsOsd = (): void => {
+    if (osdTimer) { clearInterval(osdTimer); osdTimer = null; }
+    /**
+     * **关掉必须清空 msg1 与 osd-level**（v3.8.0 真机）。
+     * 只停定时器的话，最后一条 `osd-msg1` 会一直挂在属性上
+     * （关闭后读回来还有值，界面上残留一行灰字）。
+     */
+    if (mpv.isReady()) {
+      void mpv.applyProps({ 'osd-msg1': '', 'osd-level': 0 }).catch(() => { /* 已停播 */ });
+    }
+  };
+  const startFpsOsd = (): void => {
+    if (osdTimer) return;
+    osdTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const cur = fx ? fx.get() : DEFAULT_FX_SETTINGS;
+          if (!cur.fpsOsd || !mpv.isReady()) return;
+          const info = await readFpsInfo();
+          const text = info.compact || (info.sourceFps > 0 ? `${info.sourceFps.toFixed(0)} fps` : '');
+          if (!text) return;
+          await mpv.applyProps({ 'osd-msg1': text });
+          /**
+           * ⚠ **`osd-msg1` 只是"下一条消息的模板"，单独写它 mpv 什么都不会画**。
+           * 必须再发一次 `show-text`（带 `osd-duration=0` = 不淡出）才真正上屏。
+           * 这是 v3.8.0 真机实测出来的：属性读回来是对的，画面上却是空的。
+           */
+          await mpv.diagShowText(text);
+        } catch { /* 播放停止时 mpv 不在，忽略 */ }
+      })();
+    }, 2000);
+    osdTimer.unref?.();
+  };
+  /** 启动时就按当前配置决定要不要跑（用户上次可能已打开） */
+  if ((fx ? fx.get() : DEFAULT_FX_SETTINGS).fpsOsd) startFpsOsd();
+
+  handle('fx:fps', async () => readFpsInfo());
+
+  /**
+   * **硬件信息 + 引擎能力**（v3.8.0）。
+   *
+   * 增强面板顶部用它渲染两句话：
+   *  · 独显：`检测到独显（NVIDIA ...）· 显卡光流补帧就绪`
+   *  · 核显：`检测到核显模式 · 已自动启用 CPU 光流补帧（无需独显）`
+   *
+   * `availableEngines` 里 `rife` 只在 `assets/vs` 运行时真的存在时才出现 ——
+   * 不存在的引擎不列出来，避免"选了没反应"。
+   */
+  handle('fx:hardware', async () => {
+    const hw = await detectGpu();
+    const engines: FxEngineId[] = ['off', 'cpu-mci', 'cpu-smooth'];
+    if (hw.tier === 'discrete') engines.splice(1, 0, 'gpu-mci');
+    /** RIFE 运行时（VapourSynth）存在才暴露 —— 可插拔，不打包也能用 */
+    const vsDir = join(process.resourcesPath ?? '', 'vs');
+    const vsDev = join(app.getAppPath(), 'assets', 'vs');
+    const hasRife = existsSync(vsDir) || existsSync(vsDev);
+    if (hasRife) engines.splice(engines.length - 1, 0, 'rife');
+    return {
+      tier: hw.tier,
+      gpuName: hw.gpuName,
+      cpuCores: hw.cpuCores,
+      adapters: hw.adapters,
+      /** 当前生效引擎（决策结果） */
+      activeEngine: lastEngine?.engine ?? (hw.tier === 'discrete' ? 'gpu-mci' : 'cpu-mci'),
+      activeLabel: ENGINE_LABELS[lastEngine?.engine ?? (hw.tier === 'discrete' ? 'gpu-mci' : 'cpu-mci')],
+      availableEngines: engines,
+      availableLabels: engines.map((e) => ENGINE_LABELS[e]),
+      hasRife,
+      /** 白话总结（面板顶部直接显示，不需要渲染层再拼） */
+      summary: hw.tier === 'discrete'
+        ? `检测到独显（${hw.gpuName}）· ${engines.includes('rife') ? '显卡 AI 补帧就绪' : '显卡光流补帧就绪'}`
+        : `检测到核显模式 · 已自动启用 CPU 光流补帧（无需独显）`,
     };
   });
 

@@ -19,7 +19,7 @@ const ALLOWED = new Set<string>([
   'live:playMeta', 'live:stepChannel', 'live:setVolume', 'live:stop',
   'cctv:login', 'cctv:status', 'cctv:qualities', 'cctv:setQuality',
   /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
-  'fx:get', 'fx:set', 'fx:reset', 'fx:fps',
+  'fx:get', 'fx:set', 'fx:reset', 'fx:fps', 'fx:hardware',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -66,6 +66,8 @@ const bridge = {
     call<{ settings: import('../shared/types').FxSettings; applied: string[]; failed: { name: string; error: string }[] }>('fx:set', patch),
   fxReset: () => call<{ settings: import('../shared/types').FxSettings; applied: string[] }>('fx:reset'),
   fxFps: () => call<import('../shared/ipc-contract').FxFpsInfo>('fx:fps'),
+  /** 硬件检测 + 引擎能力（v3.8.0：有独显/无独显自动分档） */
+  fxHardware: () => call<import('../shared/ipc-contract').FxHardwareInfo>('fx:hardware'),
   exitFullscreen: async () => {
     await call<unknown>('stage:setFullscreen', false);
     return call<FullscreenState>('ui:fullscreenState');

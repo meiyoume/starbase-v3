@@ -187,15 +187,26 @@ describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
 
   it('当前版本 → 不动（用户自己选的档位要保住）', () => {
     const cur = {
-      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'extreme',
+      smoothMotion: 'fps60', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
     };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('light');
+    expect(m.settings.smoothMotion).toBe('fps60');
     expect(m.settings.scaleQuality).toBe('extreme');
     expect(m.settings.sharpen).toBe('strong');
     expect(m.settings.deband).toBe(true);
+  });
+
+  it('同一 schemaVersion 下的旧档位名仍被平滑迁移（不重置其它字段）', () => {
+    const m = migrateFxFromDisk({
+      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'extreme',
+      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
+    });
+    expect(m.migrated).toBe(false);
+    expect(m.settings.smoothMotion).toBe('cinema2x');
+    expect(m.settings.sharpen).toBe('strong');
+    expect(m.settings.scaleQuality).toBe('extreme');
   });
 
   it('非法字段在合法版本里仍被规整（不把脏值喂给 mpv）', () => {

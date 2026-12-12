@@ -56,6 +56,7 @@ const CHANNELS: readonly string[] = [
   'fx:set',
   'fx:reset',
   'fx:fps',
+  'fx:hardware',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',

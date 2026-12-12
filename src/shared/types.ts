@@ -62,27 +62,39 @@ export type EngineKind = 'mpv' | 'embed';
    ============================================================ */
 
 /**
- * **丝滑补帧档位**（v3.7.0：`on` → 4 档）。
+ * **补帧档位 = 目标帧率档**（v3.8.0 重构；旧值是模糊的柔和/标准/强力）。
  *
  * ```
- * off       关闭：video-sync=audio + interpolation=false              原生直出，最省电
- * light     柔和：display-resample + tscale=linear                    最轻，消除 3:2 抖动（4K 推荐）
- * standard  标准：display-resample + tscale=oversample                mpv 官方影院推荐，清晰无振铃
- * smooth    强力：display-resample + tscale=mitchell + clamp=0        过渡最顺滑（1080P 动画/剧集）
+ * off        关闭：原片直出，video-sync=audio             最省电
+ * cinema2x   2× 影院：24 → 48 fps，均衡省资源
+ * fps60      60 帧：24 → 60 fps，高刷电视级丝滑
+ * adaptive   流畅自适应：4K/低配自动走零掉帧防抖平滑
  * ```
  *
- * 全部走 `set_property` 热切换，**不重启 mpv 进程、不中断播放**。
+ * **实现层**：前两档与 `fps60` 走真运动补偿（mpv `minterpolate=mci`，
+ * `estimated-vf-fps` 会真的上升）；`adaptive` 在 4K/高负载时退回
+ * mpv 原生 `interpolation` 时域重采样（+0 帧，如实标注"轻量模式"）。
  *
- * **兼容旧配置**：v3.7.0 之前盘上只有 `'on' | 'off'`；读到 `'on'` 一律映射成
- * `'light'`（当年 `'on'` 用的正是 `tscale=linear`，语义完全一致），
- * 不重置用户配置、不破坏观看偏好。
+ * **兼容旧配置**：v3.7.x 盘上是 `'off' | 'light' | 'standard' | 'smooth'`
+ * （以及更早的 `'on'`），`asSmoothMode` 逐个映射到最接近的新档，
+ * 不重置用户偏好。语义上旧的 `light` 最轻 → `cinema2x`，
+ * `standard` → `fps60`，`smooth` → `adaptive`。
  */
-export type SmoothMotionMode = 'off' | 'light' | 'standard' | 'smooth';
+export type SmoothMotionMode = 'off' | 'cinema2x' | 'fps60' | 'adaptive';
 
-/** 清晰度锐化档（对应 mpv `sharpen` 属性） */
+/**
+ * **补帧引擎偏好**（v3.8.0）。
+ *
+ * `auto` 按硬件自动选（有独显 → `gpu-mci`，核显 → `cpu-mci`）；
+ * 其余四个是用户手动指定，用于对比测试或强制省资源。
+ * `rife` 是预留的可插拔档：只有 `assets/vs` 运行时存在时才能真正启用。
+ */
+export type FxEngine = 'auto' | 'rife' | 'gpu-mci' | 'cpu-mci' | 'cpu-smooth';
+
+/** 清晰度锐化档（对应 mpv `sharpen` 属性 + GLSL CAS 着色器） */
 export type SharpenLevel = 'off' | 'light' | 'standard' | 'strong';
 
-/** 缩放/超分档（决定 mpv 的 scale/cscale/dscale） */
+/** 缩放/超分档（决定 mpv 的 scale/cscale/dscale + clarity 着色器） */
 export type ScaleQuality = 'eco' | 'cinema' | 'extreme';
 
 /** 色彩风格预设 */
@@ -97,6 +109,8 @@ export type ColorStyle = 'natural' | 'vivid' | 'warm';
  */
 export interface FxSettings {
   readonly smoothMotion: SmoothMotionMode;
+  /** 补帧引擎偏好（v3.8.0） */
+  readonly engine: FxEngine;
   readonly sharpen: SharpenLevel;
   readonly scaleQuality: ScaleQuality;
   /** 暗部去色带（mpv `deband=yes/no`） */
@@ -104,6 +118,8 @@ export interface FxSettings {
   readonly colorStyle: ColorStyle;
   /** HDR 自动防发灰（tone-mapping + hdr-compute-peak） */
   readonly hdrAuto: boolean;
+  /** 画面左上角帧率浮标（mpv 原生 OSD，v3.8.0） */
+  readonly fpsOsd: boolean;
   /**
    * **配置结构版本**（v3.3.1 新增）。
    *
@@ -131,11 +147,24 @@ export const SCALE_KERNELS: Readonly<Record<ScaleQuality, { scale: string; cscal
   extreme: { scale: 'ewa_lanczossharp', cscale: 'spline36', dscale: 'mitchell' },
 };
 
-/** 色彩风格 → mpv 对比度/饱和度偏移（0 = 不动） */
-export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number; saturation: number }>> = {
-  natural: { contrast: 0, saturation: 0 },
-  vivid: { contrast: 4, saturation: 10 },
-  warm: { contrast: 2, saturation: 4 },
+/**
+ * **色彩风格 → mpv 对比度/饱和度/gamma 偏移**（v3.8.0 拉大梯度）。
+ *
+ * 用户反馈"点了影院暖色还是原色" —— 旧值 `warm: contrast=2, saturation=4`
+ * 在大多数片源上肉眼完全看不出来。新值把梯度拉开到一眼可见：
+ *
+ * | 档位 | contrast | saturation | gamma | 视觉 |
+ * |---|---|---|---|---|
+ * | natural | 0 | 0 | 0 | 原色 |
+ * | vivid | 9 | 20 | 4 | 去灰、提亮、通透 |
+ * | warm | 5 | 8 | -2 | 暖红黄高光、微降蓝 |
+ *
+ * `warm` 另外挂 `warm-cinema.glsl`（真色温矩阵），三重叠加才明显。
+ */
+export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number; saturation: number; gamma: number }>> = {
+  natural: { contrast: 0, saturation: 0, gamma: 0 },
+  vivid: { contrast: 9, saturation: 20, gamma: 4 },
+  warm: { contrast: 5, saturation: 8, gamma: -2 },
 };
 
 /**
@@ -152,13 +181,16 @@ export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number;
  */
 export const DEFAULT_FX_SETTINGS: FxSettings = {
   smoothMotion: 'off',
+  engine: 'auto',
   sharpen: 'off',
   scaleQuality: 'eco',
   deband: false,
   colorStyle: 'natural',
   hdrAuto: true,
+  fpsOsd: false,
   schemaVersion: 3,
 };
+
 
 /**
  * 当前配置结构版本；读到更低版本时整份重置为默认。

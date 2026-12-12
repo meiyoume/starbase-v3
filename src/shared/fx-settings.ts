@@ -2,8 +2,11 @@
  * **画面增强 / 补帧配置 ↔ mpv 属性映射**（纯函数，零 I/O、零网络）。
  *
  * 为什么单独拆出来：这层是"用户点一下 → mpv 收到什么属性"的唯一真相，
- * 错了就是"开关点了没反应"。拆成纯函数后 `tests/fx-settings.test.ts`
- * 可以把每个档位的映射逐条钉死，不依赖真机。
+ * 错了就是"开关点了没反应"。拆成纯函数后单测可以把每个档位的映射逐条钉死。
+ *
+ * v3.8.0 起补帧不再只是 `interpolation` 重采样 —— 真补帧走
+ * **mpv 内建 `minterpolate=mci`**（真运动补偿光流），`estimated-vf-fps`
+ * 会真的上升。`adaptive` 档才是旧的时域重采样（+0 帧）。
  */
 import {
   COLOR_STYLE_PARAMS,
@@ -12,11 +15,13 @@ import {
   SCALE_KERNELS,
   SHARPEN_VALUE,
   type ColorStyle,
+  type FxEngine,
   type FxSettings,
   type ScaleQuality,
   type SharpenLevel,
   type SmoothMotionMode,
 } from './types';
+import { type FxEngineId, type GpuTier, isRealInterpolation, mciFilter, needsUhdDownscale, pickEngine } from './gpu-detect';
 
 /** 档位 → 中文标签（界面直接用，避免两处各写一套） */
 export const SHARPEN_LABELS: Readonly<Record<SharpenLevel, string>> = {
@@ -49,9 +54,8 @@ export const COLOR_LABELS: Readonly<Record<ColorStyle, string>> = {
  *
  * 补帧的唯一价值是把 24/25/30fps 电影/动画的 3:2 抖动抹平。
  * 片源本身就是 48fps 以上（50 / 60fps 的体育、动漫、高码流）时，
- * 人眼已经看不到抖动，而 `display-resample` + `interpolation` 仍会把
- * 每一帧重采样到显示器刷新率 —— 4K 60fps 在 165Hz 屏上等于每秒 165 次
- * 4K 全屏重采样，真机实测直接打爆显卡（3 秒丢 2839 帧）。
+ * 人眼已经看不到抖动，而任何补帧都会白烧算力 —— 4K 60fps 在 165Hz 屏上
+ * 实测直接打爆显卡（3 秒丢 2839 帧）。
  * 所以 `container-fps >= 48` 时**无论开关如何都不插帧**。
  */
 export const SMOOTH_MOTION_MAX_SOURCE_FPS = 48;
@@ -62,55 +66,212 @@ export function isHighFrameSource(sourceFps: number): boolean {
 }
 
 /**
+ * **补帧档 → 目标帧率倍数**（v3.8.0）。
+ *
+ * · `cinema2x`  → 2.0（24→48）
+ * · `fps60`     → 目标绝对 60fps（`60 / 24 = 2.5`，由 `targetFpsFor` 算）
+ * · `adaptive`  → 0（走时域重采样，不插帧，返回 0 表示"非真补帧"）
+ * · `off`       → 0
+ */
+export function targetFpsFor(mode: SmoothMotionMode, sourceFps: number): number {
+  if (mode === 'off' || mode === 'adaptive') return 0;
+  const src = Number.isFinite(sourceFps) && sourceFps > 0 ? sourceFps : 0;
+  if (mode === 'cinema2x') {
+    if (src <= 0) return 48;
+    return Math.min(120, Math.round(src * 2));
+  }
+  /** fps60：直接对齐 60，但不超过源帧率的 3 倍（24→72 太夸张，24→60 正好） */
+  if (src <= 0) return 60;
+  const want = 60;
+  const ratio = want / src;
+  if (ratio > 3) return Math.round(src * 3);
+  return want;
+}
+
+/**
+ * **引擎自动路由 + 4K 保护**（纯函数，界面与主进程共用）。
+ *
+ * 输入：用户偏好、硬件分级、片源尺寸/帧率、**当前丢帧数**。
+ * 输出：实际要用的引擎 id 与目标帧率，以及是否发生了保护降级。
+ *
+ * 降级规则（任何一条命中就退到 `cpu-smooth`，即 +0 帧的轻量防抖）：
+ *  ① `adaptive` 档 + 4K + 核显 → 直接轻量（核显跑 4K 光流必卡）；
+ *  ② 真补帧档 + 丢帧数已超阈值（`DROP_BUDGET`）→ 立刻退；
+ *  ③ 4K + 核显 + `fps60` 档 → 退到 `cinema2x`（48fps 比 60fps 省 20% 算力）。
+ */
+export const DROP_BUDGET = 30;
+
+export interface EngineDecision {
+  readonly engine: FxEngineId;
+  readonly targetFps: number;
+  /** 是否因为保护规则而降级（界面据此显示白话提示） */
+  readonly downgraded: boolean;
+  readonly reason: string;
+}
+
+export function decideEngine(opts: {
+  readonly mode: SmoothMotionMode;
+  readonly prefer: FxEngine;
+  readonly tier: GpuTier;
+  readonly sourceFps: number;
+  readonly width: number;
+  readonly height: number;
+  readonly drops: number;
+}): EngineDecision {
+  const { mode, prefer, tier, sourceFps, width, height, drops } = opts;
+
+  if (mode === 'off') {
+    return { engine: 'off', targetFps: 0, downgraded: false, reason: '关闭' };
+  }
+  /** 高帧率片源：不动（保留下面的老规则，但如实说明原因） */
+  if (isHighFrameSource(sourceFps)) {
+    return { engine: 'off', targetFps: 0, downgraded: false, reason: '片源已是高帧率，无需补帧' };
+  }
+
+  /** `adaptive`：先按硬件选真补帧，但 4K + 核显直接走轻量 */
+  if (mode === 'adaptive') {
+    const is4k = needsUhdDownscale(width, height);
+    if (is4k && tier !== 'discrete') {
+      return { engine: 'cpu-smooth', targetFps: 0, downgraded: true, reason: '4K 片源 + 无独显，已自动切换省资源平滑' };
+    }
+    /** adaptive 在独显上仍走真补帧 60，在核显 1080p 走 48 */
+    const base = pickEngine(tier, sourceFps, width, prefer);
+    const fps = targetFpsFor(tier === 'discrete' ? 'fps60' : 'cinema2x', sourceFps);
+    return { engine: base, targetFps: fps, downgraded: false, reason: '自适应' };
+  }
+
+  /** `cinema2x` / `fps60`：真补帧 */
+  let engine = pickEngine(tier, sourceFps, width, prefer);
+  if (engine === 'off') engine = tier === 'discrete' ? 'gpu-mci' : 'cpu-mci';
+  let mode2: SmoothMotionMode = mode;
+  let downgraded = false;
+  let reason = '正常';
+
+  const is4k = needsUhdDownscale(width, height);
+  /** 规则③：4K + 核显 + fps60 → 退 2× */
+  if (mode === 'fps60' && is4k && tier !== 'discrete') {
+    mode2 = 'cinema2x';
+    downgraded = true;
+    reason = '4K 片源 + 无独显，已降为 2× 影院档保流畅';
+  }
+  /** 规则②：丢帧超标 → 轻量 */
+  if (drops > DROP_BUDGET) {
+    return { engine: 'cpu-smooth', targetFps: 0, downgraded: true, reason: `已丢 ${Math.round(drops)} 帧，自动切换轻量防抖` };
+  }
+
+  return {
+    engine,
+    targetFps: targetFpsFor(mode2, sourceFps),
+    downgraded,
+    reason,
+  };
+}
+
+/**
+ * **拼装 `vf` 属性**（v3.8.0 关键函数）。
+ *
+ * `minterpolate` 通过 `vf` 下发，格式为 `lavfi=[...]`。返回 **null** 表示
+ * 要清空 `vf`（`set_property vf ''`），否则返回完整串。
+ *
+ * 诚实边界：只有 `gpu-mci` / `cpu-mci` / `rife` 会真的插帧；
+ * `cpu-smooth` 与 `off` 返回 null（由 `interpolation` 那条链路负责）。
+ */
+export function vfFor(
+  engine: FxEngineId,
+  targetFps: number,
+  width: number,
+  height: number,
+): string | null {
+  if (!isRealInterpolation(engine)) return null;
+  if (!Number.isFinite(targetFps) || targetFps < 24) return null;
+  /**
+   * `rife` 预留：运行时不存在时由主进程降级成 mci（见 fx-store）。
+   * 这里只负责拼串，`rife` 走与 mci 相同的 lavfi 形态（占位，后续接 VS 时替换）。
+   */
+  return mciFilter(targetFps, needsUhdDownscale(width, height));
+}
+
+/**
+ * **GLSL 着色器列表**（v3.8.0）。
+ *
+ * 三组互不冲突的着色器，各自独立开关：
+ *  · 锐化：CAS 三档（`cas-light/std/strong.glsl`）
+ *  · 色彩：`warm-cinema.glsl`（只在 `warm` 档挂）
+ *  · 通透：`clarity-upscale.glsl`（`cinema`/`extreme` 超分档挂）
+ *
+ * 返回的路径由调用方补绝对前缀（`assets/shaders/`）。
+ * 顺序有意义：先锐化、再暖色、最后通透（通透要基于已锐化的细节做局部对比）。
+ */
+export function shaderFilesFor(fx: FxSettings): string[] {
+  const out: string[] = [];
+  if (fx.sharpen === 'light') out.push('cas-light.glsl');
+  else if (fx.sharpen === 'standard') out.push('cas-std.glsl');
+  else if (fx.sharpen === 'strong') out.push('cas-strong.glsl');
+  if (fx.colorStyle === 'warm') out.push('warm-cinema.glsl');
+  if (fx.scaleQuality === 'cinema' || fx.scaleQuality === 'extreme') out.push('clarity-upscale.glsl');
+  return out;
+}
+
+/**
  * 把增强配置翻译成一组 `mpv` 属性。
  *
  * **每一项都对应一个真实存在的 mpv 属性**（不是装饰）：
- *  · 补帧：`video-sync` + `interpolation` + `tscale`
- *  · 锐化：`sharpen`（0 / 0.35 / 0.7 / 1.1）
- *  · 超分：`scale` / `cscale` / `dscale`
+ *  · 补帧：`vf`（真插帧）或 `video-sync`+`interpolation`（轻量重采样）
+ *  · 锐化：`sharpen`（0 / 0.35 / 0.7 / 1.1）+ CAS 着色器
+ *  · 超分：`scale` / `cscale` / `dscale` + clarity 着色器
  *  · 去色带：`deband`
- *  · 色彩：`contrast` / `saturation`
+ *  · 色彩：`contrast` / `saturation` / `gamma` + warm 着色器
  *  · HDR 防发灰：`tone-mapping` / `hdr-compute-peak` / `target-colorspace-hint`
- *
- * 返回的键名会原样进 `set_property`，所以**顺序无所谓**（mpv 逐条生效）。
+ *  · 帧率浮标：`osd-msg1`（mpv 原生 OSD，随 `osd-level` 显示）
  *
  * @param sourceFps 当前片源帧率（mpv `container-fps`），未知传 0。
- *   **≥ 48 时强制不插帧**（见 `SMOOTH_MOTION_MAX_SOURCE_FPS`）。
+ * @param engine    实际生效的引擎（由 `decideEngine` 算出）
+ * @param targetFps 目标帧率（0 = 非真补帧）
+ * @param size      片源宽高（决定 uhd 降采样）
+ * @param shaderDir 着色器绝对目录（null = 不挂 shader）
  */
-export function fxToProps(fx: FxSettings, sourceFps = 0): Record<string, unknown> {
+export function fxToProps(
+  fx: FxSettings,
+  sourceFps = 0,
+  engine: FxEngineId = 'off',
+  targetFps = 0,
+  size: { width: number; height: number } = { width: 0, height: 0 },
+  shaderDir: string | null = null,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
 
-  /* ---- ① 丝滑补帧 ---- */
-  /**
-   * ⚠ **高帧率片源强制跳过**（v3.5.1 真机阻塞级缺陷）。
-   *
-   * 用户播 `4K 60.0 fps` + `165Hz` 屏，开关在「开」：
-   * `display-resample` + `interpolation` 会把 60fps 重采样到 165Hz，
-   * 即每秒 165 次 4K 全屏混合 —— 显卡直接崩，实测丢 2839 帧，
-   * 且完播时连"关掉开关"都卡不进去（IPC 管道被 video-reconfig 堵死）。
-   *
-   * 60fps 本来就不抖，补帧在这一档没有任何收益。所以：
-   * `container-fps >= SMOOTH_MOTION_MAX_SOURCE_FPS` 时**一律走关闭分支**。
-   */
-  const wantSmooth = isSmoothOn(fx.smoothMotion) && !isHighFrameSource(sourceFps);
-  /**
-   * 4 档映射统一从 `SMOOTH_MOTION_PROPS` 取（单一真相源）。
-   * 高帧率片源强制走 off 分支 —— 但**请求的档位保留**，界面照实显示
-   * 「已是高帧率，无需补帧」，不会把用户的档位选择抹掉。
-   */
-  const mode = wantSmooth ? fx.smoothMotion : 'off';
-  const sm = SMOOTH_MOTION_PROPS[mode];
-  out['video-sync'] = sm.sync;
-  out['interpolation'] = sm.interpolation;
-  out['tscale'] = sm.tscale;
-  /**
-   * `tscale-clamp` 只有 `smooth` 档显式下发。
-   *
-   * mpv 默认 `tscale-clamp=0`（不钳制）—— 对 mitchell 来说钳制会让振铃更少、
-   * 过渡更稳，正是"强力档"要的效果。其它档**不下发**，免得把用户/其它工具
-   * 设过的值无意义地重置（Diff Apply 只看差异）。
-   */
-  if (sm.clamp !== undefined) out['tscale-clamp'] = sm.clamp;
+  /* ---- ① 补帧 ---- */
+  const realInterp = isRealInterpolation(engine) && targetFps > 0 && !isHighFrameSource(sourceFps);
+  if (realInterp) {
+    /**
+     * **真补帧**：`vf` 走 minterpolate，`video-sync` 必须留在 `audio`
+     * 让 mpv 自己按帧数节流。⚠ 实测：`--fps=` 覆盖或
+     * `--video-sync=display-resample` 与 minterpolate 同时存在会让 mpv
+     * 起不来 / 大量丢帧（4K blend 档丢 169 帧），所以这里**两条都不设**。
+     */
+    const vf = vfFor(engine, targetFps, size.width, size.height);
+    if (vf) {
+      out['vf'] = vf;
+      out['video-sync'] = 'audio';
+      out['interpolation'] = false;
+      out['tscale'] = 'linear';
+    }
+  } else if (!isHighFrameSource(sourceFps) && (fx.smoothMotion === 'adaptive' || engine === 'cpu-smooth')) {
+    /**
+     * **轻量防抖**：mpv 原生时域重采样（+0 帧，如实标注）。
+     * 这正是 v3.7.x 的 `interpolation` 链路，保留给 4K/核显场景。
+     */
+    out['vf'] = '';
+    out['video-sync'] = 'display-resample';
+    out['interpolation'] = true;
+    out['tscale'] = 'linear';
+  } else {
+    /** 关闭：清掉 vf，回到原生直出 */
+    out['vf'] = '';
+    out['video-sync'] = 'audio';
+    out['interpolation'] = false;
+    out['tscale'] = 'linear';
+  }
 
   /* ---- ② 清晰度锐化 ---- */
   out['sharpen'] = SHARPEN_VALUE[fx.sharpen];
@@ -128,92 +289,88 @@ export function fxToProps(fx: FxSettings, sourceFps = 0): Record<string, unknown
   const c = COLOR_STYLE_PARAMS[fx.colorStyle];
   out['contrast'] = c.contrast;
   out['saturation'] = c.saturation;
+  out['gamma'] = c.gamma;
 
-  /* ---- ⑥ HDR 自动防发灰 ---- */
+  /* ---- ⑥ GLSL 着色器 ---- */
   /**
-   * **v3.3.1：`target-colorspace-hint` 一律 `no`**。
+   * `glsl-shaders` 是**列表属性**，mpv 里用 `;` 或 `:` 分隔的字符串下发。
+   * 清空用空串（不能省略 —— 省略就等于"保持不变"，切回原色时 shader 会留着）。
+   */
+  if (shaderDir) {
+    const files = shaderFilesFor(fx);
+    out['glsl-shaders'] = files.length
+      ? files.map((f) => `${shaderDir}/${f}`).join(';')
+      : '';
+  }
+
+  /* ---- ⑦ HDR 自动防发灰 ---- */
+  /**
+   * **`target-colorspace-hint` 一律 `no`**（v3.3.1）。
    *
    * 这是「4K DV 片屏纯黑」的根因修复。旧配置在 `vo=gpu-next` + `gpu-api=d3d11`
    * 下把 `target-colorspace-hint` 设成 `yes`，等于要求系统按内容色彩空间
    * 切到 HDR 交换链；这台机器是 SDR 桌面，Windows 会给 D3D11 flip model
    * 挂一层硬件覆盖层承载 HDR 帧 —— 桌面合成看不到它，
    * **用户看到的就是纯黑**（`CopyFromScreen` 也是纯黑，不是抓不到，是真的没画）。
-   *
-   * 现在的口径：永远在 SDR 交换链里做 tone-mapping，
-   * `hdrAuto` 只控制用哪条曲线：
-   *  · 开：`bt.2446a`（高光/暗部折中最稳，DV 不发灰不死黑）
-   *  · 关：mpv 默认 `spline`
-   * 两种情况都 `hdr-compute-peak=no`（动态峰值在 SDR 输出上没有意义，
-   * 只白烧 GPU，也是 v3.3.0 掉帧的帮手）。
    */
-  if (fx.hdrAuto) {
-    out['tone-mapping'] = 'bt.2446a';
-  } else {
-    out['tone-mapping'] = 'spline';
-  }
+  out['tone-mapping'] = fx.hdrAuto ? 'bt.2446a' : 'spline';
   out['hdr-compute-peak'] = 'no';
   out['target-colorspace-hint'] = 'no';
+
+  /* ---- ⑧ 左上角帧率浮标（v3.8.0，mpv 原生 OSD） ---- */
+  /**
+   * `osd-msg1` 是 mpv 的第一条 OSD，但**它只在有消息时显示**。
+   * 所以产品用主进程定时 `show-text` 刷新（内容由 `describeFps(compact)` 生成），
+   * 这里只负责开关与样式。
+   *
+   * 关掉时必须把 `osd-level` 归 0 —— 只清 msg1 不清 level，
+   * mpv 会继续显示一个空的 OSD 框（真机上就是左上角一块灰底）。
+   */
+  if (fx.fpsOsd) {
+    out['osd-level'] = 1;
+    out['osd-duration'] = 0;
+    out['osd-align-x'] = 'left';
+    out['osd-align-y'] = 'top';
+    out['osd-font-size'] = 26;
+    out['osd-color'] = '#CCFFFFFF';
+    out['osd-border-size'] = 1.4;
+    out['osd-border-color'] = '#99000000';
+    out['osd-margin-x'] = 18;
+    out['osd-margin-y'] = 14;
+  } else {
+    out['osd-level'] = 0;
+  }
 
   return out;
 }
 
 /** 热切换后要回读校验的属性名（真机验收用同一份清单） */
 export const FX_VERIFY_PROPS: readonly string[] = [
-  'video-sync', 'interpolation', 'tscale', 'sharpen',
+  'vf', 'video-sync', 'interpolation', 'tscale', 'sharpen',
   'scale', 'cscale', 'dscale', 'deband',
-  'contrast', 'saturation', 'tone-mapping', 'hdr-compute-peak',
+  'contrast', 'saturation', 'gamma', 'tone-mapping', 'hdr-compute-peak',
+  'glsl-shaders',
 ];
 
-/** 帧率展示需要的属性（"片源 24fps → 显示 60fps · 丢帧 0"） */
+/** 帧率展示需要的属性（"原片 24fps → 补帧 60fps (+36) · 丢帧 0"） */
 export const FX_FPS_PROPS: readonly string[] = [
-  'estimated-vf-fps', 'container-fps', 'display-fps', 'frame-drop-count', 'decoder-frame-drop-count',
+  'estimated-vf-fps', 'container-fps', 'frame-drop-count', 'decoder-frame-drop-count',
 ];
 
-/**
- * **补帧 4 档的 mpv 属性映射**（v3.7.0）。
- *
- * | 档位 | video-sync | interpolation | tscale | 额外 | 定位 |
- * |---|---|---|---|---|---|
- * | `off` | `audio` | `false` | `linear` | — | 原生直出，最省电 |
- * | `light` | `display-resample` | `true` | `linear` | — | 最轻，消除 3:2 抖动（4K 推荐） |
- * | `standard` | `display-resample` | `true` | `oversample` | — | mpv 官方影院推荐，清晰无振铃 |
- * | `smooth` | `display-resample` | `true` | `mitchell` | `tscale-clamp=0.0` | 过渡最顺滑（1080P 动画/剧集） |
- *
- * ⚠ `interpolation` **必须传 boolean**（v3.3.0 真机踩到）：传字符串 `'yes'`
- * 时 mpv 接受写入但回读恒为 `false`，表现就是"开关点了没反应"。
- *
- * ⚠ `tscale` 在补帧关时也**始终下发**：真机验收要逐项回读清单，缺项会误判。
- */
-export const SMOOTH_MOTION_PROPS: Readonly<Record<SmoothMotionMode, {
-  readonly sync: string;
-  readonly interpolation: boolean;
-  readonly tscale: string;
-  readonly clamp?: number;
-}>> = {
-  off: { sync: 'audio', interpolation: false, tscale: 'linear' },
-  light: { sync: 'display-resample', interpolation: true, tscale: 'linear' },
-  standard: { sync: 'display-resample', interpolation: true, tscale: 'oversample' },
-  smooth: { sync: 'display-resample', interpolation: true, tscale: 'mitchell', clamp: 0 },
-};
-
-/** 4 档的中文名（界面 + 日志 + 断言共用一份） */
+/** 4 档中文名（界面 + 日志 + 断言共用一份） */
 export const SMOOTH_MOTION_LABELS: Readonly<Record<SmoothMotionMode, string>> = {
   off: '关闭',
-  light: '柔和',
-  standard: '标准',
-  smooth: '强力',
+  cinema2x: '2× 影院',
+  fps60: '60 帧',
+  adaptive: '流畅自适应',
 };
 
-/**
- * 4 档的效果/负载说明（HUD 副文案直接用）。
- *
- * 每一句都要说清"换来什么 / 付出什么" —— 用户选择档位时唯一关心的就是这两件事。
- */
+/** 4 档的效果/负载说明 */
 export const SMOOTH_MOTION_HINTS: Readonly<Record<SmoothMotionMode, string>> = {
-  off: '原生帧率直出，最省电',
-  light: '最轻负载，抹平 3:2 抖动（4K 推荐）',
-  standard: 'mpv 官方影院档，清晰无振铃',
-  smooth: '过渡最顺滑，适合 1080P 动画/剧集',
+  off: '原片直出，最省电',
+  cinema2x: '24 → 48 fps 真补帧，均衡省资源',
+  fps60: '24 → 60 fps 真补帧，高刷电视级丝滑',
+  adaptive: '4K/低配自动走零掉帧防抖平滑',
 };
 
 /** 补帧是否属于"开着"（任何非 off 档） */
@@ -222,78 +379,40 @@ export function isSmoothOn(mode: SmoothMotionMode): boolean {
 }
 
 /**
- * **丢帧熔断时的降档目标**（v3.7.0 智能逐级降档）。
+ * **丢帧熔断时的降档目标**（v3.8.0 逐级降档）。
  *
  * ```
- * smooth   → light     强力太贵，先退到最轻（真机 4K/高刷下这是唯一稳的档）
- * standard → off       标准也撑不住 → 直接关（中间没有更轻的"开"档了）
- * light    → off       最轻都不行 → 关
- * off      → null      已经关了，不再降
+ * fps60    → cinema2x   60 帧太贵，先退 48（仍真补帧）
+ * cinema2x → adaptive   48 也撑不住 → 退轻量防抖（+0 帧）
+ * adaptive → off        轻量都丢帧 → 关
+ * off      → null       已经关了
  * ```
- *
- * 中间不降 `standard`（smooth → standard 仍然可能打爆，等于多烧一轮 GPU）。
  */
 export function nextSmoothDowngrade(mode: SmoothMotionMode): SmoothMotionMode | null {
-  if (mode === 'smooth') return 'light';
-  if (mode === 'standard' || mode === 'light') return 'off';
+  if (mode === 'fps60') return 'cinema2x';
+  if (mode === 'cinema2x') return 'adaptive';
+  if (mode === 'adaptive') return 'off';
   return null;
 }
 
 /**
  * **补帧的目标刷新率**（写进 `display-fps-override`）。
  *
- * v3.3.0 的旧实现在这里硬锁 `max(48, fps×2)`：165Hz 屏 + 24fps 片
- * 得到 48Hz —— 48 不是 165 的约数，DWM 每 8 个刷新周期才凑齐一次，
- * 卡顿感比不补帧还明显。用户原话："别再硬锁 48Hz"。
- *
- * 现在的规则（按优先级）：
- *  ① 补帧关闭 → 返回 **0**（调用方据此把 `display-fps-override` 清成 0，
- *     mpv 跟随真实刷新率，不做任何覆盖）；
- *  ② 片源帧率未知 → 0（不覆盖）；
- *  ③ 真实刷新率已知，且是片源帧率的**整数倍** → 跟随真实刷新率（返回 0，
- *     因为"不覆盖"天然就等于跟随）；
- *  ④ 真实刷新率不是整数倍 → 取「真实刷新率 / N」里最接近源帧率整数倍、
- *     且 **能整除真实刷新率** 的那一档（165 → 55 = 165/3，24fps 在 55Hz 上
- *     2.29 倍、仍非整数，也不理想；所以真正可用的只有"能被整除且 ≥ 2×源"）；
- *  ⑤ 找不到可整除档 → 0（跟随真实刷新率，由 `tscale=linear` 吸收抖动）。
- *
- * 一句话：**只在能整除时才降刷新率，绝不锁一个非约数**。
- *
- * @param sourceFps 片源帧率（mpv `container-fps`）
- * @param smoothOn  补帧是否开启
- * @param displayFps 显示器真实刷新率（mpv `display-fps`），未知传 0
- * @returns 目标刷新率；0 表示"清掉 display-fps-override，跟随真实刷新率"
+ * 真补帧（`vf=minterpolate`）时**不覆盖刷新率**（返回 0）：mpv 用
+ * `video-sync=audio` 自己节流，改刷新率只会引入额外抖动。
+ * 只有轻量防抖（`interpolation`）时才需要考虑刷新率整除。
  */
 export function smoothMotionTargetFps(sourceFps: number, smoothOn = true, displayFps = 0): number {
-  /** ① 补帧关：绝不动刷新率 */
   if (!smoothOn) return 0;
-  /** ② 片源帧率未知：不覆盖 */
   if (!Number.isFinite(sourceFps) || sourceFps < 10) return 0;
   const disp = Number.isFinite(displayFps) && displayFps >= 24 ? displayFps : 0;
-
-  /**
-   * ③/⑤ 没有真实刷新率可依据 → 不覆盖。
-   * （v3.3.0 在这里凭空造了个 48，正是"非约数硬锁"的来源。）
-   */
   if (disp <= 0) return 0;
-
-  /**
-   * ④ 在真实刷新率的整数分之一里找"最接近源帧率 2 倍"的档，
-   * 且该档必须是源帧率的整数倍（否则补帧后仍有 3:2 抖动）。
-   *
-   * 165Hz / 24fps → 候选 165/1=165, 165/2=82.5, 165/3=55, 165/5=33, 165/11=15
-   * 其中 55 不是 24 的整数倍、33 也不是 → 一个都不合格 → 返回 0（跟随 165Hz）。
-   * 120Hz / 24fps → 120/1=120（5×24 ✓）→ 120 是 24 的整数倍，但它太贵；
-   * 优先挑「≥ 2× 源帧率」的最小合格档 → 120 只有 2 档不合格时才会选它。
-   * 60Hz / 24fps → 60 不是 24 的整数倍 → 0（跟随 60Hz，由 tscale 吸收）。
-   */
   const minTarget = sourceFps * 2;
   let best = 0;
   for (let div = 1; div <= 6; div++) {
     const cand = disp / div;
     if (cand < minTarget) break;
     if (cand > 144) continue;
-    /** 必须是源帧率的整数倍（容差 0.5%，覆盖 23.976 这类） */
     const ratio = cand / sourceFps;
     if (Math.abs(ratio - Math.round(ratio)) > 0.005) continue;
     if (best === 0 || cand < best) best = cand;
@@ -302,23 +421,31 @@ export function smoothMotionTargetFps(sourceFps: number, smoothOn = true, displa
 }
 
 /**
- * 把上游 JSON（可能是任意脏数据）规整成合法 `FxSettings`。
+ * **补帧档位规整 + 旧值兼容**（v3.8.0）。
  *
- * 每一个字段都过白名单：配置被手动改坏 / 未来版本删了某个档位时，
- * 回落到默认值而不是让 mpv 收到一个不认识的属性值（那会直接报错）。
- */
-/**
- * **补帧档位规整 + 旧 `'on'` 兼容**（v3.7.0）。
- *
- * v3.7.0 之前盘上只有 `'on' | 'off'`；`'on'` 当年用的正是
- * `display-resample + interpolation + tscale=linear` —— 与新的 `'light'` 一模一样。
- * 所以映射到 `'light'` 语义完全等价，**不需要重置用户配置**。
+ * 旧盘上可能的取值，逐个映射到语义最接近的新档：
+ * ```
+ * on       → cinema2x   （最轻的真补帧，当年 interpolation 的语义）
+ * light    → cinema2x   （旧"柔和"= 最轻）
+ * standard → fps60      （旧"标准" = 影院 60）
+ * smooth   → adaptive   （旧"强力" = 最重，交给自适应保护）
+ * ```
+ * **不重置用户配置**：用户主动选的档位语义被保留，只是换了更直观的命名。
  */
 export function asSmoothMode(v: unknown): SmoothMotionMode {
   const s = typeof v === 'string' ? v : '';
-  if (s === 'on') return 'light';
-  if (s === 'light' || s === 'standard' || s === 'smooth' || s === 'off') return s;
+  if (s === 'on' || s === 'light') return 'cinema2x';
+  if (s === 'standard') return 'fps60';
+  if (s === 'smooth') return 'adaptive';
+  if (s === 'cinema2x' || s === 'fps60' || s === 'adaptive' || s === 'off') return s;
   return DEFAULT_FX_SETTINGS.smoothMotion;
+}
+
+/** 引擎偏好规整 */
+export function asEngine(v: unknown): FxEngine {
+  const s = typeof v === 'string' ? v : '';
+  if (s === 'auto' || s === 'rife' || s === 'gpu-mci' || s === 'cpu-mci' || s === 'cpu-smooth') return s;
+  return DEFAULT_FX_SETTINGS.engine;
 }
 
 export function normalizeFx(raw: unknown): FxSettings {
@@ -328,33 +455,33 @@ export function normalizeFx(raw: unknown): FxSettings {
 
   return {
     smoothMotion: asSmoothMode(o['smoothMotion']),
+    engine: asEngine(o['engine']),
     sharpen: pick(o['sharpen'], ['off', 'light', 'standard', 'strong'] as const, DEFAULT_FX_SETTINGS.sharpen),
     scaleQuality: pick(o['scaleQuality'], ['eco', 'cinema', 'extreme'] as const, DEFAULT_FX_SETTINGS.scaleQuality),
     deband: typeof o['deband'] === 'boolean' ? o['deband'] : DEFAULT_FX_SETTINGS.deband,
     colorStyle: pick(o['colorStyle'], ['natural', 'vivid', 'warm'] as const, DEFAULT_FX_SETTINGS.colorStyle),
     hdrAuto: typeof o['hdrAuto'] === 'boolean' ? o['hdrAuto'] : DEFAULT_FX_SETTINGS.hdrAuto,
+    fpsOsd: typeof o['fpsOsd'] === 'boolean' ? o['fpsOsd'] : DEFAULT_FX_SETTINGS.fpsOsd,
     schemaVersion: FX_SCHEMA_VERSION,
   };
 }
 
 /**
- * **读盘时的迁移入口**（v3.3.1）：带 schemaVersion 判定，老配置整份重置。
+ * **读盘时的迁移入口**：带 schemaVersion 判定，老配置整份重置。
  *
  * 与 `normalizeFx` 的分工：
  *  · `normalizeFx` 只管"字段值合法不合法"，用于**运行时局部更新**（`patchFx`）；
  *  · `migrateFxFromDisk` 管**版本**，只有读 `fx-settings.json` 时用 ——
- *    因为只有那里才可能是 v3.3.0 留下的重载默认。
+ *    因为只有那里才可能是老版本留下的重载默认。
+ *
+ * ⚠ v3.8.0 **保持 schemaVersion = 3**：`asSmoothMode` 已经把旧档位
+ * 映射到新档，不需要重置（重置会把用户辛苦调的锐化/色彩一起清掉）。
  */
 export function migrateFxFromDisk(raw: unknown): { settings: FxSettings; migrated: boolean } {
   const o = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
   const v = Number(o['schemaVersion']);
   const version = Number.isFinite(v) && v > 0 ? v : 1;
   if (version >= FX_SCHEMA_VERSION) return { settings: normalizeFx(o), migrated: false };
-  /**
-   * 版本过低：整份重置。旧文件里 `smoothMotion:'on'` + `scaleQuality:'cinema'`
-   * 是 v3.3.0 的出厂值（面板上线一版，实际没人改过），
-   * 逐字段迁移无法区分"用户主动选的"和"坏默认"，重置最安全。
-   */
   return { settings: DEFAULT_FX_SETTINGS, migrated: true };
 }
 
@@ -364,20 +491,30 @@ export function patchFx(cur: FxSettings, patch: Partial<FxSettings>): FxSettings
 }
 
 /**
- * 帧率白话文本：`片源 24.0 fps → 显示 60.0 fps（补帧已开）· 丢帧 0`
+ * **真实帧率白话文本**（v3.8.0 重写，彻底删掉"用显示器刷新率充数"）。
  *
- * 数据来源是 mpv 的 `container-fps`（片源声明帧率）、`estimated-vf-fps`
- * （实际输出帧率）、`display-fps`（显示器刷新率）与 `frame-drop-count`。
- * 任何一项缺失都不编造，直接省略那一段。
+ * 旧版把 `display-fps`（显示器 165Hz）当成"显示 165 fps"显示 —— 那是
+ * 刷新率不是输出帧率，用户一眼看出是假的。现在只认
+ * `container-fps`（片源）与 `estimated-vf-fps`（mpv 实际输出帧率）：
  *
- * @param highFps 片源是否已属高帧率（≥48fps）。为 true 时**不说"补帧已开"** ——
- *   那种片源无论如何都不会插帧（见 `SMOOTH_MOTION_MAX_SOURCE_FPS`），
- *   如实写成「已是高帧率，无需补帧」，否则用户会以为开关坏了。
+ * ```
+ * 关闭：      原片 24.0 fps → 输出 24.0 fps（+0 帧 · 未补帧）· 丢帧 0
+ * 真补帧：    原片 24.0 fps → 补帧 60.0 fps（+35.8 帧 · CPU 光流）· 丢帧 1
+ * 独显补帧：  原片 24.0 fps → 补帧 60.0 fps（+35.8 帧 · 显卡光流）· 丢帧 1
+ * 轻量防抖：  原片 24.0 fps → 平滑抗抖动（+0 帧 · 轻量模式）· 丢帧 0
+ * 高帧率源：  原片 60.0 fps（已是高帧率，无需补帧）· 丢帧 0
+ * ```
+ *
+ * @param engineLabel 引擎中文名（如「CPU 光流」），`null` 表示未补帧
+ * @param highFps     片源是否已属高帧率
+ * @param layout      `compact` 用于左上角 OSD（`24 → 60 fps (+36 · CPU 光流)`）
  */
 export function describeFps(
   props: Readonly<Record<string, unknown>>,
-  smoothOn: boolean,
+  engineLabel: string | null,
   highFps = false,
+  layout: 'full' | 'compact' = 'full',
+  engineId: FxEngineId = 'off',
 ): string {
   const num = (v: unknown): number => {
     const n = typeof v === 'number' ? v : Number(v);
@@ -385,32 +522,51 @@ export function describeFps(
   };
   const src = num(props['container-fps']);
   const outFps = num(props['estimated-vf-fps']);
-  const disp = num(props['display-fps']);
   const drops = num(props['frame-drop-count']);
 
-  const parts: string[] = [];
-  if (Number.isFinite(src) && src > 0) parts.push(`片源 ${src.toFixed(1)} fps`);
+  const hasSrc = Number.isFinite(src) && src > 0;
+  const hasOut = Number.isFinite(outFps) && outFps > 0;
   /**
-   * **"显示 x fps" 用显示器刷新率**（v3.3.0 真机修正）。
+   * **帧率采样缺失 ≠ 没补帧**（v3.8.0 真机）。
    *
-   * 用户要的是"片源 24 → 显示 60"这个对照：`estimated-vf-fps` 在
-   * 补帧开启时**仍报片源帧率**（24），读出来是"片源 24 · 显示 24"，
-   * 完全看不出补帧起没起作用。真正表示目标刷新率的是
-   * `display-fps`（真机回读 165.0）。只有它缺失时才退回输出帧率。
+   * 片尾 / 停在尾帧 / 刚切档的那几百毫秒里，mpv 的 `estimated-vf-fps`
+   * 是 `unavailable`。旧文案直接落到"平滑 (+0)"，等于把真补帧说成轻量防抖
+   * —— 对用户是假信息。这里按**引擎是不是真插帧器**分支：
+   * 真插帧就说"补帧中（帧率待采样）"，轻量才说 +0。
    */
-  const shown = Number.isFinite(disp) && disp > 0
-    ? disp
-    : (Number.isFinite(outFps) && outFps > 0 ? outFps : NaN);
-  if (Number.isFinite(shown) && shown > 0) parts.push(`显示 ${shown.toFixed(1)} fps`);
-  if (parts.length) {
-    /**
-     * 高帧率片源单独一句：`（已是高帧率，无需补帧）`。
-     * 这是用户能看到的"为什么我开了补帧却没生效"的答案。
-     */
-    if (highFps) parts.push('（已是高帧率，无需补帧）');
-    else parts.push(smoothOn ? '（补帧已开）' : '（补帧已关）');
+  const realEngine = isRealInterpolation(engineId);
+
+  /** ---- compact：左上角 OSD（极简） ---- */
+  if (layout === 'compact') {
+    if (!hasSrc) return '';
+    const s = src.toFixed(0);
+    if (highFps) return `${s} fps（高帧率源）`;
+    if (hasOut && Math.abs(outFps - src) >= 2) {
+      const d = outFps - src;
+      return `${s} → ${outFps.toFixed(0)} fps (+${d.toFixed(0)}${engineLabel ? ' · ' + engineLabel : ''})`;
+    }
+    if (realEngine) return engineLabel ? `${s} fps（补帧中 · ${engineLabel}）` : `${s} fps（补帧中）`;
+    return engineLabel ? `${s} → 平滑 (+0 · ${engineLabel})` : `${s} fps (+0)`;
+  }
+
+  /** ---- full：面板状态行 ---- */
+  const parts: string[] = [];
+  if (hasSrc) parts.push(`原片 ${src.toFixed(1)} fps`);
+  if (highFps) {
+    parts.push('（已是高帧率，无需补帧）');
+  } else if (hasOut && Math.abs(outFps - src) >= 2) {
+    const d = outFps - src;
+    parts.push(`→ 补帧 ${outFps.toFixed(1)} fps（+${d.toFixed(1)} 帧${engineLabel ? ' · ' + engineLabel : ''}）`);
+  } else if (realEngine) {
+    /** 真插帧引擎但这一刻量不到输出帧率：如实说"在补帧，帧率待采样" */
+    parts.push(`→ 补帧中（帧率待采样${engineLabel ? ' · ' + engineLabel : ''}）`);
+  } else if (engineLabel) {
+    /** 有引擎但确认 +0 帧 → 轻量模式，如实说 */
+    parts.push(`→ 平滑抗抖动（+0 帧 · ${engineLabel}）`);
+  } else if (hasOut) {
+    parts.push(`→ 输出 ${outFps.toFixed(1)} fps（+0 帧 · 未补帧）`);
   }
   if (Number.isFinite(drops) && drops >= 0) parts.push(`丢帧 ${Math.round(drops)}`);
 
-  return parts.length ? parts.join(' · ').replace(' · （', '（') : '';
+  return parts.join(' · ').replace(' · （', '（');
 }

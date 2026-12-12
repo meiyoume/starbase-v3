@@ -107,12 +107,17 @@ describe('① mpv 不再脱管成独立大窗', () => {
 
   it('geometryArgs：负坐标原样拼（不出现 +-），显式关掉三种脱管状态', () => {
     const at = mpv.indexOf('private geometryArgs()');
-    const body = mpv.slice(at, at + 1800);
+    const body = mpv.slice(at, at + 2600);
     expect(body).toContain('const sx = x >= 0 ? `+${x}` : `${x}`');
     expect(body).toContain('const sy = y >= 0 ? `+${y}` : `${y}`');
     expect(body).not.toMatch(/`--geometry=\$\{size\}\+\$\{x\}\+\$\{y\}`/);
     expect(body).toContain("'--window-maximized=no'");
-    expect(body).toContain("'--window-minimized=no'");
+    /**
+     * v3.8.0：`--window-minimized` 改为受 `STARBASE_HIDE_WINDOWS` 控制 ——
+     * 静默验收要它对 `yes`（真机上这是**唯一**能让 mpv 窗口不进前台的开关），
+     * 日常使用仍必须是 `no`。
+     */
+    expect(body).toContain("hidden ? '--window-minimized=yes' : '--window-minimized=no'");
     expect(body).toContain("'--ontop=no'");
   });
 

@@ -668,8 +668,17 @@ export function raiseWindowAbove(hwnd: bigint, aboveIs: bigint): boolean {
 }
 
 export function setWindowVisible(hwnd: bigint, visible: boolean): boolean {
-  return showWindow(hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+  return showWindow(hwnd, visible && !HIDE_WINDOWS ? SW_SHOWNOACTIVATE : SW_HIDE);
 }
+
+/**
+ * **静默验收：全程不许显示任何窗口**（`STARBASE_HIDE_WINDOWS=1`）。
+ *
+ * 只读一次环境变量：`placeWindow` / `setWindowVisible` 都靠它决定要不要
+ * 真把窗口摆上屏。视频链仍要真实 VO 才跑（`--vo=null` 不产帧），
+ * 所以窗口必须建、必须摆到离屏位置，只是不能 `SWP_SHOWWINDOW`。
+ */
+export const HIDE_WINDOWS = process.env['STARBASE_HIDE_WINDOWS'] === '1';
 
 export interface PlaceOptions {
   /**
@@ -733,12 +742,23 @@ export function placeWindow(
    */
   if (!(rect.width >= 1) || !(rect.height >= 1)) return null;
   /**
+   * **静默验收：完全不碰窗口几何**（v3.8.0 真机实测）。
+   *
+   * 即使不带 `SWP_SHOWWINDOW`，`SetWindowPos` 对一个**最小化**的窗口
+   * 也会让 Windows 先把它还原（且抢走前台）—— 实测 209 次采样里
+   * 109 次 `GetForegroundWindow` 变成 mpv 的窗口。
+   *
+   * 静默模式下窗口本来就不该被看见，几何对齐毫无意义：
+   * 直接返回当前几何，连 `SetWindowPos` 都不调。
+   */
+  if (HIDE_WINDOWS) return getVisibleBounds(hwnd) ?? null;
+  /**
    * `SWP_SHOWWINDOW` 只在明确要求显示时才带。
    * 少了这个开关，"摆位"和"显示"就绑死了：想把窗口挪到某处却保持隐藏
    * 是做不到的 —— 而 HUD 恰恰需要这种行为（窗口态改尺寸时不许显示）。
    */
   const flags = SWP_NOACTIVATE
-    | (opts.show === false ? 0 : SWP_SHOWWINDOW)
+    | (opts.show === false || HIDE_WINDOWS ? 0 : SWP_SHOWWINDOW)
     /**
      * **默认不改 z 序**（v3.7.1）：只有调用方明确给了 `insertAfterHwnd`
      * 或显式 `changeZOrder: true` 才参与排序。否则一律 `SWP_NOZORDER`，

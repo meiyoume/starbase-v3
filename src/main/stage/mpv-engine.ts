@@ -834,12 +834,26 @@ export class MpvEngine {
    * 拿不到矩形时返回空数组，行为与 v3.3.1 完全一致（不会更差）。
    */
   private geometryArgs(): string[] {
+    /**
+     * **静默验收：`--window-minimized=yes`**（v3.8.0 真机实测）。
+     *
+     * 只写负坐标没用：mpv 的 `--geometry` 里 `-3200-3200` 被解释成
+     * "相对右下角的偏移"，窗口仍会落在屏幕内（实测 -1289,-1733，vis=1）
+     * 并被 Windows 当成唯一可见窗口抢走前台（195 次 GetForegroundWindow 变化）。
+     *
+     * 真正有效的只有 `--window-minimized=yes`：实测窗口 `vis=0`，
+     * 且 `estimated-vf-fps` 照样从 24 升到 60（滤镜链不受最小化影响）。
+     */
+    const hidden = process.env['STARBASE_HIDE_WINDOWS'] === '1';
     let rect: { x: number; y: number; width: number; height: number } | undefined;
     try { rect = this.opts.initialGeometry?.(); } catch { rect = undefined; }
-    if (!rect) return [];
+    if (hidden) rect = { x: -3200, y: -3200, width: rect?.width ?? 640, height: rect?.height ?? 360 };
+    if (!rect) return hidden ? ['--window-minimized=yes'] : [];
     const w = Math.round(rect.width);
     const h = Math.round(rect.height);
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40) return [];
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 40 || h < 40) {
+      return hidden ? ['--window-minimized=yes'] : [];
+    }
     const x = Math.round(rect.x);
     const y = Math.round(rect.y);
     const size = `${w}x${h}`;
@@ -867,13 +881,23 @@ export class MpvEngine {
        * 命令行参数的优先级高于配置文件，所以显式写 `no` 就能压住。
        */
       '--window-maximized=no',
-      '--window-minimized=no',
+      hidden ? '--window-minimized=yes' : '--window-minimized=no',
       '--ontop=no',
     ];
   }
   /** 读一组属性（热切换后回读校验；失败项不抛错） */
   async readProps(names: readonly string[]): Promise<Record<string, unknown>> {
     return this.diagGetProps(names);
+  }
+
+  /**
+   * **左上角帧率浮标真正上屏**（v3.8.0）。
+   *
+   * `osd-msg1` 只是"消息模板"，单写属性 mpv 不会画任何东西 ——
+   * 必须发 `show-text`。`osd-duration=0`（fx 侧已设）让消息常驻不淡出。
+   */
+  async diagShowText(text: string): Promise<void> {
+    try { await this.command(['show-text', String(text), '0']); } catch { /* 停止播放时忽略 */ }
   }
 
   /** 让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 的输出，不是 DOM 截图） */

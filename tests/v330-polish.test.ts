@@ -133,23 +133,47 @@ describe('4 路并发预读：常量与实现', () => {
    ============================================================ */
 
 describe('画面增强：档位 → mpv 属性', () => {
-  it('补帧开：display-resample + interpolation(true) + tscale=linear', () => {
-    const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'light' });
-    expect(p['video-sync']).toBe('display-resample');
+  /**
+   * ⚠ **v3.8.0 起补帧语义变了**：真补帧走 `vf=minterpolate`（帧率真的上升），
+   * 不再是 `display-resample + interpolation` 的时域重采样。
+   * 旧断言（补帧开 = display-resample）保护的是"开关点了要有反应"这个意图，
+   * 现在由下面两条等价覆盖：
+   *  · 真补帧档（cinema2x/fps60）→ `vf` 里出现 minterpolate，且 `video-sync=audio`；
+   *  · 轻量档（adaptive）→ 仍是 display-resample + interpolation=true（旧行为保留）。
+   */
+  it('真补帧档：vf=minterpolate + video-sync=audio + interpolation=false', () => {
+    const p = fxToProps(
+      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'cinema2x' },
+      24, 'cpu-mci', 48, { width: 1920, height: 1080 }, null,
+    );
+    expect(String(p['vf'])).toContain('minterpolate');
+    expect(String(p['vf'])).toContain('fps=48');
+    expect(p['video-sync']).toBe('audio');
     /**
-     * ⚠ 必须是 **boolean**，不能是字符串 `'yes'`（v3.3.0 真机实测）：
+     * ⚠ `interpolation` 必须是 **boolean**，不能是字符串 `'yes'`（v3.3.0 真机实测）：
      * `set_property interpolation 'yes'` 被接受但回读恒为 false，
      * 用户看到"补帧开关点了没反应"。`true` / `false` 才能真的生效。
      */
+    expect(p['interpolation']).toBe(false);
+  });
+
+  it('轻量档：display-resample + interpolation(true) + tscale=linear（旧重采样行为保留给 4K/核显）', () => {
+    const p = fxToProps(
+      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'adaptive' },
+      24, 'cpu-smooth', 0, { width: 1920, height: 1080 }, null,
+    );
+    expect(p['video-sync']).toBe('display-resample');
     expect(p['interpolation']).toBe(true);
-    /** v3.3.1：oversample 在 4K/165Hz 上每帧全屏采样，换成最轻的 linear */
     expect(p['tscale']).toBe('linear');
+    /** 轻量档必须清空 vf（否则滤镜链还在跑） */
+    expect(p['vf']).toBe('');
   });
 
   it('补帧关：audio + interpolation(false)（原生帧率直出）', () => {
     const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'off' });
     expect(p['video-sync']).toBe('audio');
     expect(p['interpolation']).toBe(false);
+    expect(p['vf']).toBe('');
   });
 
   it('锐化四档映射到 0 / 0.35 / 0.7 / 1.1', () => {
@@ -202,7 +226,7 @@ describe('画面增强：档位 → mpv 属性', () => {
      * **用户肉眼看到的也是黑屏**。任何档位都不许再开。
      */
     for (const hdrAuto of [true, false]) {
-      for (const smoothMotion of ['off', 'light', 'standard', 'smooth'] as const) {
+      for (const smoothMotion of ['off', 'cinema2x', 'fps60', 'adaptive'] as const) {
         const p = fxToProps({ ...DEFAULT_FX_SETTINGS, hdrAuto, smoothMotion });
         expect(p['target-colorspace-hint']).toBe('no');
         expect(p['hdr-compute-peak']).toBe('no');
@@ -211,8 +235,12 @@ describe('画面增强：档位 → mpv 属性', () => {
   });
 
   it('每个档位都会生成全部校验属性（真机回读清单一致）', () => {
-    const p = fxToProps(DEFAULT_FX_SETTINGS);
-    for (const name of FX_VERIFY_PROPS) expect(p[name]).toBeDefined();
+    /**
+     * v3.8.0：`glsl-shaders` 只有拿到 shaderDir 时才下发（目录不存在就不发，
+     * 避免 mpv 收到指向空路径的列表）。所以这里带一个假目录，覆盖全清单。
+     */
+    const p = fxToProps(DEFAULT_FX_SETTINGS, 0, 'off', 0, { width: 0, height: 0 }, 'C:/shaders');
+    for (const name of FX_VERIFY_PROPS) expect(p[name], name).toBeDefined();
   });
 
   it('默认配置：补帧关、超分省电、HDR 开（只做 tone-mapping）、其余关/原色', () => {
@@ -237,12 +265,18 @@ describe('画面增强：配置规整与持久化', () => {
     expect(bad).toEqual(DEFAULT_FX_SETTINGS);
   });
 
-  it('合法值原样保留（并补上 schemaVersion）', () => {
+  it('合法值原样保留（并补上 schemaVersion + v3.8.0 新字段默认值）', () => {
     const ok: FxSettings = {
       smoothMotion: 'off', sharpen: 'strong', scaleQuality: 'extreme',
       deband: true, colorStyle: 'warm', hdrAuto: false,
     };
-    expect(normalizeFx(ok)).toEqual({ ...ok, schemaVersion: FX_SCHEMA_VERSION });
+    expect(normalizeFx(ok)).toEqual({
+      ...ok,
+      /** v3.8.0 新增：引擎偏好默认自动、帧率浮标默认关 */
+      engine: DEFAULT_FX_SETTINGS.engine,
+      fpsOsd: DEFAULT_FX_SETTINGS.fpsOsd,
+      schemaVersion: FX_SCHEMA_VERSION,
+    });
   });
 
   it('⚠ 旧版重负载配置（无 schemaVersion）整份重置为轻载默认', () => {
@@ -264,12 +298,13 @@ describe('画面增强：配置规整与持久化', () => {
 
   it('已是当前版本的配置不会被误迁移（用户自己选的影院档要保住）', () => {
     const vCur = {
-      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'cinema',
+      smoothMotion: 'fps60', sharpen: 'strong', scaleQuality: 'cinema',
       deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
     };
     const m = migrateFxFromDisk(vCur);
     expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('light');
+    /** v3.8.0：`fps60` 就是新档位名，原样保住 */
+    expect(m.settings.smoothMotion).toBe('fps60');
     expect(m.settings.scaleQuality).toBe('cinema');
     expect(m.settings.sharpen).toBe('strong');
   });
@@ -317,38 +352,45 @@ describe('帧率白话文案', () => {
     expect(smoothMotionTargetFps(24, true, 0)).toBe(0);
   });
 
-  it('片源 24 / 显示 60 / 丢帧 0', () => {
-    const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 60, 'display-fps': 60, 'frame-drop-count': 0 }, true);
-    expect(t).toContain('片源 24.0 fps');
-    expect(t).toContain('显示 60.0 fps');
-    expect(t).toContain('补帧已开');
+  /**
+   * ⚠ **v3.8.0 重写了这条文案**：旧版拿 `display-fps`（显示器刷新率）当
+   * "显示 x fps"，用户一眼看出是假的（165Hz 屏永远显示 165，跟补帧无关）。
+   * 现在只认 `container-fps` 与 `estimated-vf-fps`，并给出 `+X 帧` 增量。
+   * 下面 5 条按新语义覆盖同一批场景（"别编造"这个意图完全保留）。
+   */
+  it('片源 24 → 补帧 60（+36 帧 · 引擎）· 丢帧 0', () => {
+    const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 60, 'frame-drop-count': 0 }, 'CPU 光流');
+    expect(t).toContain('原片 24.0 fps');
+    expect(t).toContain('补帧 60.0 fps');
+    expect(t).toContain('+36.0 帧');
+    expect(t).toContain('CPU 光流');
     expect(t).toContain('丢帧 0');
   });
 
-  it('关补帧时文案如实说"已关"', () => {
-    const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 24 }, false);
-    expect(t).toContain('补帧已关');
+  it('关补帧时文案如实说"未补帧"且 +0 帧', () => {
+    const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 24 }, null);
+    expect(t).toContain('未补帧');
+    expect(t).toContain('+0 帧');
   });
 
-  it('没有输出帧率时退回显示器刷新率（不编造）', () => {
-    const t = describeFps({ 'container-fps': 23.976, 'display-fps': 144 }, true);
-    expect(t).toContain('显示 144.0 fps');
+  it('**绝不拿显示器刷新率充数**（旧 bug：165Hz 屏永远显示 165 fps）', () => {
+    const t = describeFps(
+      { 'container-fps': 24, 'estimated-vf-fps': 24, 'display-fps': 165 },
+      null,
+    );
+    expect(t).not.toContain('165');
+    expect(t).toContain('+0 帧');
   });
 
-  it('真机案例：补帧开着但 estimated-vf-fps 仍报片源帧率 → 用 display-fps', () => {
-    /**
-     * 真机实测（4K 24fps 片 + 165Hz 屏）：`estimated-vf-fps` 回读 24，
-     * `display-fps` 回读 165.0。旧逻辑优先用前者，界面显示
-     * "片源 24 · 显示 24（补帧已开）" —— 用户完全看不出补帧在起作用。
-     */
-    const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 24, 'display-fps': 165.0 }, true);
-    expect(t).toContain('片源 24.0 fps');
-    expect(t).toContain('显示 165.0 fps');
-    expect(t).not.toContain('显示 24.0 fps');
+  it('没有输出帧率时不编造增量', () => {
+    const t = describeFps({ 'container-fps': 23.976 }, null);
+    expect(t).toContain('原片 24.0 fps');
+    expect(t).not.toContain('+3');
+    expect(t).not.toContain('NaN');
   });
 
   it('全缺失时返回空串（界面显示占位文案而不是 "NaN"）', () => {
-    expect(describeFps({}, true)).toBe('');
+    expect(describeFps({}, null)).toBe('');
   });
 });
 
@@ -586,7 +628,8 @@ describe('IPC：fx 通道全链路', () => {
   it('每项属性写入失败都如实记录（不让整批回滚）', () => {
     /** v3.5.1 起统一走 applyFxDiff（只下发变更项），失败仍逐条记录 */
     const at = ipc.indexOf('const applyFxDiff = ');
-    const body = ipc.slice(at, at + 2400);
+    /** v3.8.0：applyFxDiff 里多了硬件探测 + engine 决策 + vf 排序，窗口放宽到 4200 */
+    const body = ipc.slice(at, at + 4200);
     expect(body).toContain('r.failed.length');
     expect(body).toContain("rlog('fx'");
   });

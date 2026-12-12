@@ -48,10 +48,14 @@ describe('① mpv 建窗即舞台：启动参数里就带目标几何', () => {
     expect(mpv).toMatch(/`--geometry` 走物理像素|--geometry.*物理像素/);
   });
 
-  it('拿不到矩形时返回空数组（行为退回 v3.3.1，不会更差）', () => {
+  it('拿不到矩形时只留最小安全参数（行为不会比 v3.3.1 更差）', () => {
     const at = code.indexOf('private geometryArgs()');
-    const body = code.slice(at, at + 1400);
-    expect(body).toMatch(/if\s*\(!rect\)\s*return \[\];/);
+    const body = code.slice(at, at + 2400);
+    /**
+     * v3.8.0：拿不到矩形时**静默模式仍要给最小可见性护栏**
+     * （`--window-minimized=yes`），普通模式返回空数组退回旧行为。
+     */
+    expect(body).toMatch(/return hidden \? \['--window-minimized=yes'\] : \[\];/);
     /** 尺寸下限保护：太小/非法的矩形不喂给 mpv */
     expect(body).toMatch(/w < 40 \|\| h < 40/);
   });
@@ -435,9 +439,16 @@ describe('⑧ 防闪跳真机监测脚本存在且断言完整', () => {
 
   it('采样在点击之前就开跑（否则抓不到"出现的第一帧"）', () => {
     const samplerAt = tool.indexOf('const sampler = (async () =>');
-    const clickAt = tool.indexOf("type: 'mousePressed'");
     expect(samplerAt).toBeGreaterThan(-1);
-    expect(clickAt).toBeGreaterThan(samplerAt);
+    /**
+     * `Input.dispatchMouseEvent` 只是 `realClick()` **helper 的定义**
+     * （源文件里在采样器之前），真正发出点击是 `await playOnce(...)`。
+     * 所以断言"第一次真点"在"采样器定义"之后。
+     */
+    const firstPlayAt = tool.indexOf('await playOnce(');
+    expect(firstPlayAt).toBeGreaterThan(samplerAt);
+    /** 采样器必须是真异步先跑起来的 IIFE，不是被 await 住再点 */
+    expect(tool.slice(samplerAt, firstPlayAt)).not.toContain('await sampler');
   });
 
   it('npm script 已注册', () => {

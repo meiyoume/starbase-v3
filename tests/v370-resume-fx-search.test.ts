@@ -2,14 +2,19 @@
  * **v3.7.0 单测**：4 档补帧 / 智能降档 / 搜盘去死锁 / 续播 fast + 精准分类。
  *
  * 全部离线、零网络（搜盘用注入的本地 mock fetch）。
+ *
+ * ⚠ v3.8.0 重写①~④段：补帧档位从「柔和/标准/强力」换成
+ * 「2× 影院 / 60 帧 / 流畅自适应」，真补帧改由 `vf=lavfi=[minterpolate=...]`
+ * 实现（`estimated-vf-fps` 才真的会升）。旧档位名由 `asSmoothMode` 平滑迁移。
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_FX_SETTINGS, type FxSettings } from '../src/shared/types';
 import {
-  SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS, SMOOTH_MOTION_PROPS,
-  asSmoothMode, fxToProps, isSmoothOn, nextSmoothDowngrade, normalizeFx,
+  SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS,
+  asSmoothMode, decideEngine, fxToProps, isSmoothOn, nextSmoothDowngrade, normalizeFx,
+  targetFpsFor, vfFor,
 } from '../src/shared/fx-settings';
 import { explainResumeFailure } from '../src/shared/library';
 import { simplifyKeyword, normalizeKeyword } from '../src/main/discover/pan-parse';
@@ -20,6 +25,8 @@ const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
 
 export {};
 
+const MODES = ['off', 'cinema2x', 'fps60', 'adaptive'] as const;
+
 const withMode = (smoothMotion: FxSettings['smoothMotion'], extra: Partial<FxSettings> = {}): FxSettings =>
   ({ ...DEFAULT_FX_SETTINGS, smoothMotion, ...extra });
 
@@ -28,97 +35,110 @@ const withMode = (smoothMotion: FxSettings['smoothMotion'], extra: Partial<FxSet
    ============================================================ */
 
 describe('① 4 档补帧 → mpv 属性映射', () => {
-  it('off：audio + interpolation=false（原生直出）', () => {
-    const p = fxToProps(withMode('off'), 24);
+  it('off：vf 清空 + audio + interpolation=false（原生直出）', () => {
+    const p = fxToProps(withMode('off'));
+    expect(p['vf']).toBe('');
     expect(p['video-sync']).toBe('audio');
     expect(p['interpolation']).toBe(false);
-    expect(p['tscale']).toBe('linear');
-    expect(p['tscale-clamp']).toBeUndefined();
   });
 
-  it('light：display-resample + linear（最轻）', () => {
-    const p = fxToProps(withMode('light'), 24);
+  it('cinema2x：vf=minterpolate fps=48，仍由 audio 自己节流', () => {
+    const p = fxToProps(withMode('cinema2x'), 24, 'gpu-mci', 48);
+    expect(String(p['vf'])).toContain('minterpolate');
+    expect(String(p['vf'])).toContain('fps=48');
+    expect(p['video-sync']).toBe('audio');
+    expect(p['interpolation']).toBe(false);
+  });
+
+  it('fps60：vf=minterpolate fps=60（真补帧，不是改刷新率）', () => {
+    const p = fxToProps(withMode('fps60'), 24, 'gpu-mci', 60);
+    expect(String(p['vf'])).toContain('fps=60');
+    expect(p['interpolation']).toBe(false);
+  });
+
+  it('adaptive：不插帧，走 mpv 原生时域重采样', () => {
+    const p = fxToProps(withMode('adaptive'), 24, 'cpu-smooth', 0);
+    expect(p['vf']).toBe('');
     expect(p['video-sync']).toBe('display-resample');
     expect(p['interpolation']).toBe(true);
-    expect(p['tscale']).toBe('linear');
-    expect(p['tscale-clamp']).toBeUndefined();
   });
 
-  it('standard：display-resample + oversample（mpv 官方影院档）', () => {
-    const p = fxToProps(withMode('standard'), 24);
-    expect(p['video-sync']).toBe('display-resample');
-    expect(p['interpolation']).toBe(true);
-    expect(p['tscale']).toBe('oversample');
-    expect(p['tscale-clamp']).toBeUndefined();
+  it('四档目标帧率：0 / 48 / 60 / 0（adaptive 与 off 都不插帧）', () => {
+    expect(MODES.map((m) => targetFpsFor(m, 24))).toEqual([0, 48, 60, 0]);
   });
 
-  it('smooth：display-resample + mitchell + tscale-clamp=0（最强）', () => {
-    const p = fxToProps(withMode('smooth'), 24);
-    expect(p['video-sync']).toBe('display-resample');
-    expect(p['interpolation']).toBe(true);
-    expect(p['tscale']).toBe('mitchell');
-    expect(p['tscale-clamp']).toBe(0);
+  it('60fps 片源走 fps60 档目标仍是 60（不硬拉到 3 倍）', () => {
+    expect(targetFpsFor('fps60', 60)).toBe(60);
+    expect(targetFpsFor('cinema2x', 30)).toBe(60);
   });
 
-  it('4 档的 tscale 互不相同（不是同一套属性的别名）', () => {
-    const scales = (['off', 'light', 'standard', 'smooth'] as const)
-      .map((m) => fxToProps(withMode(m), 24)['tscale']);
-    /** off/light 共用 linear 是设计（关档不参与渲染），但开档三档必须各异 */
-    const onScales = [scales[1], scales[2], scales[3]];
-    expect(new Set(onScales).size).toBe(3);
-  });
-
-  it('interpolation 永远是 boolean（字符串 yes 会让 mpv 静默失效）', () => {
-    for (const m of ['off', 'light', 'standard', 'smooth'] as const) {
-      expect(typeof fxToProps(withMode(m), 24)['interpolation'], m).toBe('boolean');
+  it('只有 gpu-mci / cpu-mci / rife 会拼出 vf', () => {
+    for (const e of ['gpu-mci', 'cpu-mci', 'rife'] as const) {
+      expect(vfFor(e, 48, 1920, 1080), e).toContain('minterpolate');
+    }
+    for (const e of ['off', 'cpu-smooth'] as const) {
+      expect(vfFor(e, 48, 1920, 1080), e).toBeNull();
     }
   });
 
-  it('SMOOTH_MOTION_PROPS / LABELS / HINTS 四档齐全', () => {
-    const modes = ['off', 'light', 'standard', 'smooth'] as const;
-    for (const m of modes) {
-      expect(SMOOTH_MOTION_PROPS[m], m).toBeTruthy();
+  it('4K 片源补帧自动加 search_param=32（省算力）', () => {
+    const p = fxToProps(withMode('fps60'), 24, 'gpu-mci', 60, { width: 3840, height: 2160 });
+    expect(String(p['vf'])).toContain('search_param=32');
+  });
+
+  it('interpolation 永远是 boolean（字符串 yes 会让 mpv 静默失效）', () => {
+    for (const m of MODES) {
+      expect(typeof fxToProps(withMode(m), 24, 'gpu-mci', 60)['interpolation'], m).toBe('boolean');
+    }
+  });
+
+  it('SMOOTH_MOTION_LABELS / HINTS 四档齐全', () => {
+    for (const m of MODES) {
       expect(SMOOTH_MOTION_LABELS[m], m).toBeTruthy();
       expect(SMOOTH_MOTION_HINTS[m].length, m).toBeGreaterThan(4);
     }
     expect(SMOOTH_MOTION_LABELS.off).toBe('关闭');
-    expect(SMOOTH_MOTION_LABELS.light).toBe('柔和');
-    expect(SMOOTH_MOTION_LABELS.standard).toBe('标准');
-    expect(SMOOTH_MOTION_LABELS.smooth).toBe('强力');
+    expect(SMOOTH_MOTION_LABELS.cinema2x).toBe('2× 影院');
+    expect(SMOOTH_MOTION_LABELS.fps60).toBe('60 帧');
+    expect(SMOOTH_MOTION_LABELS.adaptive).toBe('流畅自适应');
   });
 
   it('isSmoothOn：只有 off 是关', () => {
     expect(isSmoothOn('off')).toBe(false);
-    expect(isSmoothOn('light')).toBe(true);
-    expect(isSmoothOn('standard')).toBe(true);
-    expect(isSmoothOn('smooth')).toBe(true);
+    expect(isSmoothOn('cinema2x')).toBe(true);
+    expect(isSmoothOn('fps60')).toBe(true);
+    expect(isSmoothOn('adaptive')).toBe(true);
   });
 });
 
 /* ============================================================
-   ② 旧 'on' 兼容
+   ② 旧档位平滑迁移（不重置用户配置）
    ============================================================ */
 
-describe('② 旧配置 on → light（不破坏用户选择）', () => {
-  it("asSmoothMode('on') === 'light'", () => {
-    expect(asSmoothMode('on')).toBe('light');
+describe('② 旧档位平滑迁移（不重置用户配置）', () => {
+  it("asSmoothMode('on') === 'cinema2x'（旧 on 就是最轻的真补帧）", () => {
+    expect(asSmoothMode('on')).toBe('cinema2x');
   });
 
-  it('4 个合法值原样通过，脏值回落默认', () => {
-    for (const m of ['off', 'light', 'standard', 'smooth'] as const) {
-      expect(asSmoothMode(m)).toBe(m);
-    }
+  it('旧柔和 / 标准 / 强力 映射到新三档', () => {
+    expect(asSmoothMode('light')).toBe('cinema2x');
+    expect(asSmoothMode('standard')).toBe('fps60');
+    expect(asSmoothMode('smooth')).toBe('adaptive');
+  });
+
+  it('4 个新合法值原样通过，脏值回落默认', () => {
+    for (const m of MODES) expect(asSmoothMode(m)).toBe(m);
     expect(asSmoothMode('maybe')).toBe(DEFAULT_FX_SETTINGS.smoothMotion);
     expect(asSmoothMode(42)).toBe(DEFAULT_FX_SETTINGS.smoothMotion);
     expect(asSmoothMode(null)).toBe(DEFAULT_FX_SETTINGS.smoothMotion);
   });
 
-  it("normalizeFx 把盘上的 'on' 迁成 'light'，且不重置其它字段", () => {
+  it('normalizeFx 迁移旧档，且不重置其它字段', () => {
     const s = normalizeFx({
-      smoothMotion: 'on', sharpen: 'strong', scaleQuality: 'cinema',
+      smoothMotion: 'standard', sharpen: 'strong', scaleQuality: 'cinema',
       deband: true, colorStyle: 'vivid', hdrAuto: false,
     });
-    expect(s.smoothMotion).toBe('light');
+    expect(s.smoothMotion).toBe('fps60');
     expect(s.sharpen).toBe('strong');
     expect(s.scaleQuality).toBe('cinema');
     expect(s.deband).toBe(true);
@@ -126,10 +146,9 @@ describe('② 旧配置 on → light（不破坏用户选择）', () => {
     expect(s.hdrAuto).toBe(false);
   });
 
-  it("'on' 映射到的 light 与当年语义等价（linear）", () => {
-    const legacy = fxToProps(normalizeFx({ smoothMotion: 'on' }), 24);
-    expect(legacy['tscale']).toBe('linear');
-    expect(legacy['video-sync']).toBe('display-resample');
+  it('迁移后仍是真补帧（不是被悄悄关掉）', () => {
+    const p = fxToProps(normalizeFx({ smoothMotion: 'on' }), 24, 'gpu-mci', 48);
+    expect(String(p['vf'])).toContain('minterpolate');
   });
 });
 
@@ -138,45 +157,44 @@ describe('② 旧配置 on → light（不破坏用户选择）', () => {
    ============================================================ */
 
 describe('③ 丢帧熔断：智能逐级降档', () => {
-  it('smooth → light（保留补帧，不直接关）', () => {
-    expect(nextSmoothDowngrade('smooth')).toBe('light');
+  it('fps60 → cinema2x（保留真补帧，只降目标帧率）', () => {
+    expect(nextSmoothDowngrade('fps60')).toBe('cinema2x');
   });
 
-  it('standard → off / light → off', () => {
-    expect(nextSmoothDowngrade('standard')).toBe('off');
-    expect(nextSmoothDowngrade('light')).toBe('off');
+  it('cinema2x → adaptive（48 也撑不住，退 +0 帧轻量）', () => {
+    expect(nextSmoothDowngrade('cinema2x')).toBe('adaptive');
   });
 
-  it('off → null（不再降）', () => {
+  it('adaptive → off / off → null', () => {
+    expect(nextSmoothDowngrade('adaptive')).toBe('off');
     expect(nextSmoothDowngrade('off')).toBeNull();
   });
 
   it('降档链是单调递减且必然收敛到 off（不会来回跳）', () => {
     const chain: string[] = [];
-    let cur: FxSettings['smoothMotion'] | null = 'smooth';
+    let cur: FxSettings['smoothMotion'] | null = 'fps60';
     while (cur) { chain.push(cur); cur = nextSmoothDowngrade(cur); }
-    expect(chain).toEqual(['smooth', 'light', 'off']);
+    expect(chain).toEqual(['fps60', 'cinema2x', 'adaptive', 'off']);
   });
 
-  it('ipc 的熔断按档位分叉：smooth 走 light，其余走 off', () => {
+  it('ipc 熔断按档位分级下发，每级都重算 vf 链', () => {
     const ipc = read('src/main/ipc.ts');
     const at = ipc.indexOf('const tripFxBreaker');
-    const body = ipc.slice(at, at + 3200);
+    const body = ipc.slice(at, at + 4200);
     expect(body).toContain('nextSmoothDowngrade(cur.smoothMotion)');
-    expect(body).toContain("fx?.set({ smoothMotion: 'light' })");
-    expect(body).toContain('已自动降为柔和档');
+    expect(body).toContain("smoothMotion: 'cinema2x'");
+    expect(body).toContain("smoothMotion: 'adaptive'");
+    expect(body).toContain('await applyFxProps(');
+    /** 只有降到 off 才走极速通道整条撤掉 */
     expect(body).toContain('fastDisableSmooth()');
   });
 
-  it('降档只写 tscale 相关属性，绝不重发 scaler（否则重建视频链再丢一批）', () => {
+  it('降档给的是人话，不是"已关闭补帧"一刀切', () => {
     const ipc = read('src/main/ipc.ts');
     const at = ipc.indexOf('const tripFxBreaker');
-    const body = ipc.slice(at, at + 3200);
-    const downBlock = body.slice(body.indexOf("smoothMotion: 'light'"), body.indexOf('已自动降为柔和档'));
-    expect(downBlock).not.toContain("'scale'");
-    expect(downBlock).not.toContain("'cscale'");
-    expect(downBlock).not.toContain("'dscale'");
-    expect(downBlock).toContain("tscale: 'linear'");
+    const body = ipc.slice(at, at + 4200);
+    expect(body).toContain('2× 影院');
+    expect(body).toContain('轻量防抖');
   });
 });
 
@@ -184,13 +202,23 @@ describe('③ 丢帧熔断：智能逐级降档', () => {
    ④ 高帧率片源仍然跳过
    ============================================================ */
 
-describe('④ ≥48fps 片源：任何开档都不插帧', () => {
+describe('④ ≥48fps 片源：任何档位都不动视频链', () => {
   it('四档在 60fps 片源上都落到 audio/false', () => {
-    for (const m of ['off', 'light', 'standard', 'smooth'] as const) {
-      const p = fxToProps(withMode(m), 60);
+    for (const m of MODES) {
+      const p = fxToProps(withMode(m), 60, 'gpu-mci', 60);
       expect(p['video-sync'], m).toBe('audio');
       expect(p['interpolation'], m).toBe(false);
+      expect(p['vf'], m).toBe('');
     }
+  });
+
+  it('decideEngine 在高帧率片源上直接返回 off', () => {
+    const d = decideEngine({
+      mode: 'fps60', prefer: 'auto', tier: 'discrete',
+      sourceFps: 60, width: 1920, height: 1080, drops: 0,
+    });
+    expect(d.engine).toBe('off');
+    expect(d.targetFps).toBe(0);
   });
 
   it('界面文案如实说明"已是高帧率，无需补帧"', () => {
@@ -198,6 +226,7 @@ describe('④ ≥48fps 片源：任何开档都不插帧', () => {
     expect(fx).toContain('已是高帧率');
   });
 });
+
 
 /* ============================================================
    ⑤ 续播：fast:true + 精准错误分类

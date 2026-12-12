@@ -186,8 +186,10 @@ export interface IpcMap {
   };
   /** 一键恢复默认（同样立刻热应用） */
   'fx:reset': { args: []; ret: { settings: FxSettings; applied: string[] } };
-  /** 实时帧率/丢帧数据（"片源 24 → 显示 60 · 补帧已开"） */
+  /** 实时帧率/丢帧数据（"原片 24 → 补帧 60 (+36 帧) · 丢帧 0"） */
   'fx:fps': { args: []; ret: FxFpsInfo };
+  /** 硬件检测 + 引擎能力（v3.8.0：有独显/无独显自动分档） */
+  'fx:hardware': { args: []; ret: FxHardwareInfo };
 
   /* ---- 主窗口控制栏（窗口态）---- */
   'ui:pickLocalVideo': { args: []; ret: PickResult };
@@ -449,6 +451,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'fx:set',
   'fx:reset',
   'fx:fps',
+  'fx:hardware',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',
@@ -611,26 +614,63 @@ export interface FxFpsInfo {
   readonly sourceFps: number;
   /** 实际输出帧率（mpv `estimated-vf-fps`）；未知 0 */
   readonly outputFps: number;
-  /** 显示器刷新率（mpv `display-fps`）；未知 0 */
-  readonly displayFps: number;
+  /**
+   * **补帧增量**（v3.8.0）：`outputFps - sourceFps`，相差 < 2 时记 0。
+   * 界面 `+X 帧` 直接用它（轻量重采样不会改变这个值，所以必然是 0）。
+   */
+  readonly deltaFrames?: number;
   /** 累计丢帧 */
   readonly droppedFrames: number;
   /** 解码器丢帧 */
   readonly decoderDropped: number;
+  /** 当前生效引擎 id（v3.8.0） */
+  readonly engine?: string;
+  /** 当前生效引擎中文名；未补帧为 null */
+  readonly engineLabel?: string | null;
   /**
-   * **实际是否在插帧**（v3.5.1）。
+   * **实际是否在真补帧**（v3.8.0）。
    *
    * 与请求值不同：开关在「开」但片源 ≥48fps 时会被自动跳过，
-   * 此时这里为 `false`（界面不该说"补帧已开"）。
+   * 或降级成轻量模式（+0 帧）时也为 `false` —— 界面不该说"补帧已开"。
    */
   readonly smoothMotion: boolean;
+  /** 处于轻量模式（有引擎但 +0 帧，v3.8.0） */
+  readonly lightMode?: boolean;
   /**
    * 开关在「开」但因高帧率片源而被跳过（v3.5.1）。
    * 界面据此显示「已是高帧率，无需补帧」。
    */
   readonly smoothSkippedByHighFps?: boolean;
+  /** 保护降级原因（非空时界面顶部显示白话提示，v3.8.0） */
+  readonly downgradeReason?: string;
   /** 已经排好的白话文案，界面直接显示 */
   readonly text: string;
+  /** 左上角 OSD 用的紧凑文案（如 `24 → 60 fps (+36 · 显卡光流)`） */
+  readonly compact?: string;
+}
+
+/**
+ * **硬件检测 + 引擎能力**（v3.8.0，`fx:hardware`）。
+ *
+ * 增强面板顶部据此渲染一句话：
+ *  · 独显：`检测到独显（NVIDIA ...）· 显卡光流补帧就绪`
+ *  · 核显：`检测到核显模式 · 已自动启用 CPU 光流补帧（无需独显）`
+ */
+export interface FxHardwareInfo {
+  readonly tier: 'discrete' | 'integrated';
+  readonly gpuName: string;
+  readonly cpuCores: number;
+  readonly adapters: readonly { readonly name: string; readonly vendor: string; readonly discrete: boolean }[];
+  /** 当前生效引擎 id */
+  readonly activeEngine: string;
+  readonly activeLabel: string;
+  /** 本机可用的引擎 id 列表（`rife` 只在运行时存在时出现） */
+  readonly availableEngines: readonly string[];
+  readonly availableLabels: readonly string[];
+  /** VapourSynth/RIFE 运行时是否就绪 */
+  readonly hasRife: boolean;
+  /** 白话总结（面板顶部直接显示） */
+  readonly summary: string;
 }
 
 export interface QuarkPlayMeta {
