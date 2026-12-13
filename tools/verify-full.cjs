@@ -650,6 +650,18 @@ const appPids = new Set();
     beginModule(4, '播放稳定性 + 热保活不误杀 + 选集与返回层级');
     const srcA = path.join(ROOT, 'tmp', 'src1080p.mp4');
     const srcB = path.join(ROOT, 'tmp', 'src4k.mp4');
+    /**
+     * **片源缺失时当场自建**（永久门禁必须能重复跑）。
+     * 交付前会清 `tmp/`，下次再跑若直接判红就变成"门禁只能用一次"。
+     * 生成脚本本身是离线合成（ffmpeg lavfi），不碰网络。
+     */
+    if (!fs.existsSync(srcA) || !fs.existsSync(srcB)) {
+      note('测试片源缺失，正在离线合成', 'tools/_make-silent-clips.cjs');
+      try {
+        execFileSync(process.execPath, [path.join(ROOT, 'tools', '_make-silent-clips.cjs')],
+          { cwd: ROOT, stdio: 'ignore', timeout: 900000, windowsHide: true });
+      } catch (e) { note('片源合成失败', (e && e.message) || String(e)); }
+    }
     const haveA = fs.existsSync(srcA);
     const haveB = fs.existsSync(srcB);
     note('测试片源 A（1080P）', haveA ? srcA : '(缺失)');

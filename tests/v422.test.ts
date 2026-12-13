@@ -323,6 +323,13 @@ describe('v4.2.2 ⑤：永久全功能静默回归门禁', () => {
     expect(src).toContain('跨过空闲回收超时后 B 片仍在播');
   });
 
+  it('门禁可重复跑：片源缺失时自建（不依赖上一次留下的 tmp/）', () => {
+    const src = read('tools/verify-full.cjs');
+    expect(src).toContain('_make-silent-clips.cjs');
+    expect(src).toMatch(/if \(!fs\.existsSync\(srcA\) \|\| !fs\.existsSync\(srcB\)\) \{/);
+    expect(src).toContain('测试片源缺失，正在离线合成');
+  });
+
   it('门禁覆盖海报全链路（star:// + 0 裂图 + 滚到底部）', () => {
     const src = read('tools/verify-full.cjs');
     expect(src).toContain('100% 走 star://poster（无裸豆瓣 URL）');
