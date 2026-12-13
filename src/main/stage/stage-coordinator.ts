@@ -24,6 +24,7 @@ import { CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, DOUBLE_CLIC
 import { HudWindow, readHwndFromBuffer } from './hud-window';
 import { MpvEngine } from './mpv-engine';
 import {
+  HIDE_WINDOWS,
   configureVideoWindow,
   findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getOwner, getRoot,
   getExStyle, getStyle, hasExStyle, isWindowVisible, placeWindow, raiseWindowAbove, setOwner, setWindowVisible,
@@ -749,7 +750,7 @@ export class StageCoordinator {
     if (this.mainHwnd) {
       try {
         if (getOwner(h) !== this.mainHwnd) {
-          if (process.env['STARBASE_NO_OWNER'] !== '1') setOwner(h, this.mainHwnd);
+          if (process.env['STARBASE_NO_OWNER'] !== '1' && !HIDE_WINDOWS) setOwner(h, this.mainHwnd);
         }
         ownerOk = getOwner(h) === this.mainHwnd;
       } catch { ownerOk = false; }
@@ -974,7 +975,7 @@ export class StageCoordinator {
          * ⚠ 诊断开关 `STARBASE_NO_OWNER=1`：不绑 owner 链，
          * 用来判定“被主窗压住”这条假设（黑屏排查用）。
          */
-        if (process.env['STARBASE_NO_OWNER'] !== '1' && this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
+        if (process.env['STARBASE_NO_OWNER'] !== '1' && !HIDE_WINDOWS && this.mainHwnd) setOwner(this.mpvHwnd, this.mainHwnd);
 
         /**
          * **窗口刚出现时必须立刻摆位**（`--force-window=no` 的配套）。
@@ -1062,7 +1063,8 @@ export class StageCoordinator {
     this.layoutHud();
 
     // 4) 让主窗口保持在前台层（不是 topmost，只是"激活"）
-    if (!this.fullscreen) {
+    /** v4.2.2：静默模式下绝不动原生窗口层级（会把隐藏窗拽上屏成白板） */
+    if (!this.fullscreen && !HIDE_WINDOWS) {
       try { this.main.moveTop(); } catch { /* */ }
     }
   }
@@ -1251,7 +1253,7 @@ export class StageCoordinator {
       if (process.env['STARBASE_NO_FRAMECHANGE'] !== '1') {
         try { stripResizableFrame(this.mpvHwnd); } catch { /* */ }
       }
-      if (process.env['STARBASE_NO_OWNER'] !== '1' && this.mainHwnd) {
+      if (process.env['STARBASE_NO_OWNER'] !== '1' && !HIDE_WINDOWS && this.mainHwnd) {
         try { setOwner(this.mpvHwnd, this.mainHwnd); } catch { /* */ }
       }
       this.styledHwnd = this.mpvHwnd;
@@ -1639,6 +1641,8 @@ export class StageCoordinator {
         } catch { return null; }
       })(),
       mainWindow: rectOf(this.mainHwnd),
+      /** v4.2.2：静默门禁要断言"桌面上恒无窗口"，必须能读到主窗真实可见性 */
+      mainVisible: !!this.mainHwnd && (() => { try { return isWindowVisible(this.mainHwnd!); } catch { return false; } })(),
       mpv: rectOf(this.mpvHwnd),
       mpvVisible: !!this.mpvHwnd && (() => { try { return isWindowVisible(this.mpvHwnd!); } catch { return false; } })(),
       mpvPid: enginePid,
@@ -1711,7 +1715,18 @@ export class StageCoordinator {
       this.log(`[stage] 全屏 → 关（缓存=${this.fullscreen} 实际=${actual}）`);
     }
 
-    try { this.main.setFullScreen(on); } catch (e) { this.log('[stage] setFullScreen 失败: ' + (e as Error).message); }
+    /**
+     * v4.2.2：**静默模式不调系统 `setFullScreen`**。
+     *
+     * 实测：在 `STARBASE_HIDE_WINDOWS=1` 下（窗口从未 show 过）调它，
+     * 系统会把隐藏主窗强行拽到屏幕上，显示成 1360×860 的纯白空板。
+     * 全屏状态机、离屏几何与 HUD 逻辑照常走，只是不碰那个原生 API。
+     */
+    if (HIDE_WINDOWS) {
+      this.log(`[stage] 静默模式跳过 setFullScreen(${on})`);
+    } else {
+      try { this.main.setFullScreen(on); } catch (e) { this.log('[stage] setFullScreen 失败: ' + (e as Error).message); }
+    }
 
     // 等 Electron 把窗口尺寸真正切过去（全屏是异步的）
     await sleep(on ? 320 : 220);

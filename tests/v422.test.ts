@@ -373,4 +373,89 @@ describe('v4.2.2 ⑥：stage:wakeHud 验收入口', () => {
     expect(coord).toContain("process.env['STARBASE_HIDE_WINDOWS'] === '1'");
     expect(coord).toContain('静默=${silent}');
   });
+
+  it('win32Snapshot 暴露 mainVisible（门禁要读主窗真实可见性）', () => {
+    const coord = codeOnly(read('src/main/stage/stage-coordinator.ts'));
+    expect(coord).toContain('mainVisible: !!this.mainHwnd');
+    const contract = codeOnly(read('src/shared/ipc-contract.ts'));
+    expect(contract).toContain('readonly mainVisible: boolean;');
+  });
+});
+
+/* ============================================================
+   ⑦ 静默模式绝不上屏：4 处原生 API 拦截（真机白框事故）
+   ============================================================ */
+
+describe('v4.2.2 ⑦：HIDE_WINDOWS 下绝不把隐藏窗拽上屏', () => {
+  const coord = codeOnly(read('src/main/stage/stage-coordinator.ts'));
+  const hud = codeOnly(read('src/main/stage/hud-window.ts'));
+  const main = codeOnly(read('src/main/main.ts'));
+
+  it('setFullscreen 不调系统 setFullScreen（会弹 1360×860 纯白空窗）', () => {
+    expect(coord).toContain('if (HIDE_WINDOWS) {');
+    expect(coord).toContain('静默模式跳过 setFullScreen');
+    /** 真正的原生调用必须落在 else 分支里 */
+    const at = coord.indexOf('静默模式跳过 setFullScreen');
+    const tail = coord.slice(at, at + 320);
+    expect(tail).toContain('this.main.setFullScreen(on)');
+  });
+
+  it('moveTop 带 !HIDE_WINDOWS 条件', () => {
+    expect(coord).toContain('if (!this.fullscreen && !HIDE_WINDOWS) {');
+    expect(coord).toContain('this.main.moveTop()');
+  });
+
+  it('HUD 三处 showInactive 全部被 HIDE_WINDOWS 拦掉', () => {
+    expect(hud).toContain('if (!wasEL && !HIDE_WINDOWS) this.win.showInactive();');
+    expect(hud).toContain('if (!HIDE_WINDOWS) this.win.showInactive();');
+    expect(hud).toMatch(/showNoActivate\(\): void \{[\s\S]{0,400}?if \(HIDE_WINDOWS\) \{/);
+    /** 逻辑可见态仍要更新（验收靠它判断状态机） */
+    const at = hud.indexOf('showNoActivate(): void {');
+    const body = hud.slice(at, at + 500);
+    expect(body).toContain('this.visible = true');
+    expect(body).toContain('this.onShown?.()');
+  });
+
+  it('setTypingFocusable 静默下不亮窗也不 focus', () => {
+    const at = hud.indexOf('setTypingFocusable(on: boolean): boolean {');
+    const body = hud.slice(at, at + 900);
+    expect(body).toContain('if (!HIDE_WINDOWS) {');
+    expect(body).toContain('this.win.focus()');
+  });
+
+  it('second-instance 静默下不 restore/show/focus', () => {
+    const at = main.indexOf("app.on('second-instance', () => {");
+    expect(at).toBeGreaterThan(-1);
+    const body = main.slice(at, at + 800);
+    expect(body).toContain('if (HIDE_WINDOWS) {');
+    expect(body).toContain('静默模式：不唤醒窗口、不抢焦点');
+    /** 三个动作都在 HIDE_WINDOWS 之后（即静默分支会提前 return） */
+    const silentAt = body.indexOf('if (HIDE_WINDOWS) {');
+    expect(body.indexOf('w.restore()')).toBeGreaterThan(silentAt);
+    expect(body.indexOf('w.show()')).toBeGreaterThan(silentAt);
+    expect(body.indexOf('w.focus()')).toBeGreaterThan(silentAt);
+  });
+
+  it('门禁进程外枚举可见窗口，主窗/HUD 上屏即 FAIL', () => {
+    const src = read('tools/verify-full.cjs');
+    expect(src).toContain('startDeskWatch');
+    expect(src).toContain('EnumWindows');
+    expect(src).toContain('IsWindowVisible');
+    expect(src).toContain('全程主窗口与 HUD 在桌面上 IsWindowVisible 恒为 false');
+    /** 绝不走 CDP（会抢渲染线程，把被测对象压死造成假红） */
+    const at = src.indexOf('function startDeskWatch()');
+    const body = src.slice(at, at + 2600);
+    expect(body).not.toContain('invoke(');
+    expect(body).toContain('windowsHide: true');
+  });
+
+  it('门禁的画面证据走与上屏无关的通道（mpv 解码帧 / naturalWidth）', () => {
+    const src = read('tools/verify-full.cjs');
+    expect(src).toContain("invoke('mpv:diagScreenshot'");
+    expect(src).toContain('screenshot-to-file');
+    expect(src).toContain('naturalWidth');
+    /** 直播出画：embed-engine 的页面内 `<video>` → canvas 兜底（与合成无关） */
+    expect(src).toContain("invoke('live:embedDiag'");
+    expect(read('src/main/cctv/embed-engine.ts')).toContain('drawImage');
+  });
 });

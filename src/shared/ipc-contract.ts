@@ -495,6 +495,14 @@ export interface StageWin32Snapshot {
   readonly client: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
   /** 主窗口整窗矩形（物理像素） */
   readonly mainWindow: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
+  /**
+   * **主窗口真实可见性**（v4.2.2，Win32 `IsWindowVisible`）。
+   *
+   * 静默验收的铁律是"桌面上绝不出现任何窗口"——实测曾弹出一个
+   * 1360×860 的纯白空框（静默模式下 4 处原生 API 漏判
+   * `STARBASE_HIDE_WINDOWS`）。门禁每轮采样这个字段，恒为 false 才放行。
+   */
+  readonly mainVisible: boolean;
   /** mpv 窗口矩形（物理像素；没起播时 null） */
   readonly mpv: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
   readonly mpvVisible: boolean;

@@ -121,6 +121,8 @@ describe('媒体引擎互斥 + HUD 属主', () => {
    */
   async function loadCoordinator() {
     vi.doMock('../src/main/win32/native-window', () => ({
+      /** v4.2.2：coordinator 与 hud-window 都 import 这个常量（静默门禁开关） */
+      HIDE_WINDOWS: false,
       configureVideoWindow: vi.fn(),
       findWindowByPid: () => 0x1111n,
       getClientBounds: () => ({ x: 0, y: 0, width: 1360, height: 820 }),

@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import type { PhysicalRect } from '../../shared/types';
 import { physicalToPlain } from '../../shared/types';
 import {
+  HIDE_WINDOWS,
   SW_HIDE, SW_SHOWNOACTIVATE,
   configureVideoWindow, findWindowsByPid, isWindowVisible, setNoActivate, setOwner, setWindowVisible, stripDwmChrome,
 } from '../win32/native-window';
@@ -70,7 +71,18 @@ export class HudWindow {
     if (this.win && !this.win.isDestroyed()) return true;
 
     const win = new BrowserWindow({
-      parent,
+      /**
+       * ⚠ **静默验收模式绝不设 parent**（v4.2.2 真机白框根因）。
+       *
+       * `new BrowserWindow({ parent })` 会走 `SetWindowLongPtr(GWLP_HWNDPARENT)`
+       * 建立 owner 链。而 Win32 的语义是：**owner 未显示时，系统会在子窗
+       * 第一次被创建/激活时把 owner 一起亮出来**。静默模式里主窗是
+       * `show:false` 且从未 show 过，于是建 HUD 这一下就把
+       * 1360×860 的纯白主窗拽上了屏（用户实测截图）。
+       *
+       * 静默模式只验逻辑显隐状态机与离屏几何，不需要真实 owner 链。
+       */
+      ...(HIDE_WINDOWS ? {} : { parent }),
       show: false,
       frame: false,
       transparent: true,
@@ -260,7 +272,8 @@ export class HudWindow {
       if (want) {
         try {
           const wasEL = this.win.isVisible();
-          if (!wasEL) this.win.showInactive();
+          /** v4.2.2：静默验收**绝不**调 showInactive（会把隐藏窗硬拽上屏成白板） */
+          if (!wasEL && !HIDE_WINDOWS) this.win.showInactive();
           const elAfter = this.win.isVisible();
           if (this.hwnd) setWindowVisible(this.hwnd, true);
           const winVis = this.hwnd ? isWindowVisible(this.hwnd) : null;
@@ -272,13 +285,19 @@ export class HudWindow {
     this.visible = want;
     try {
       if (want) {
-        // Electron 侧先显示（让 Chromium 开始提交帧），再用 SW_SHOWNOACTIVATE 亮出来
+        /**
+         * Electron 侧先显示（让 Chromium 开始提交帧），再用 SW_SHOWNOACTIVATE 亮出来。
+         *
+         * v4.2.2：**静默模式跳过 `showInactive`**。那个调用会让系统把
+         * `show: false` 创建的隐藏窗真正上屏（用户实测看到 1360×860 纯白空窗）。
+         * 静默验收只验逻辑可见态与离屏布局，不需要真的合成上屏。
+         */
         const wasEL = this.win.isVisible();
-        this.win.showInactive();
+        if (!HIDE_WINDOWS) this.win.showInactive();
         const elAfter = this.win.isVisible();
-        if (this.hwnd) setWindowVisible(this.hwnd, true);
+        if (this.hwnd && !HIDE_WINDOWS) setWindowVisible(this.hwnd, true);
         const winVis = this.hwnd ? isWindowVisible(this.hwnd) : null;
-        this.log(`[hud] setVisible(true) electron ${wasEL}→${elAfter} win32Visible=${winVis}`);
+        this.log(`[hud] setVisible(true) electron ${wasEL}→${elAfter} win32Visible=${winVis} silent=${HIDE_WINDOWS}`);
         /** 亮起来立刻补推最新状态（隐藏期间 `evt:state` 是被丢弃的） */
         try { this.onShown?.(); } catch { /* 补偿失败不影响显示 */ }
         void opts;
@@ -322,6 +341,12 @@ export class HudWindow {
       this.visible = true;
       return;
     }
+    /** v4.2.2：静默模式下只更新逻辑可见态，绝不向屏幕闪出 HUD */
+    if (HIDE_WINDOWS) {
+      this.visible = true;
+      try { this.onShown?.(); } catch { /* */ }
+      return;
+    }
     try {
       if (!this.win.isVisible()) this.win.showInactive();
     } catch { /* */ }
@@ -336,6 +361,11 @@ export class HudWindow {
   /** 把 HUD 的属主绑到 owner（mpv 或主窗口） */
   setOwnerTo(ownerHwnd: bigint): boolean {
     if (!this.hwnd) return false;
+    /**
+     * ⚠ 静默验收跳过（v4.2.2）：Win32 的 owner 链会在 owner 可见时连带
+     * 显示 owner 自身。静默模式主窗从不 show，也不该为验收去建这条链。
+     */
+    if (HIDE_WINDOWS) return true;
     const okSet = setOwner(this.hwnd, ownerHwnd);
     if (!okSet) this.log('[hud] setOwner 失败');
     return okSet;
@@ -366,8 +396,11 @@ export class HudWindow {
          * 键盘（带 NOACTIVATE 的窗口 `SetForegroundWindow` 会被系统拒绝）。
          */
         if (hwnd) { try { setNoActivate(hwnd, false); } catch { /* */ } }
-        if (hwnd) { try { setWindowVisible(hwnd, true); } catch { /* */ } }
-        try { this.win.focus(); } catch { /* */ }
+        /** v4.2.2：静默模式不亮窗、不 focus（会把隐藏窗拽上屏并抢前台） */
+        if (!HIDE_WINDOWS) {
+          if (hwnd) { try { setWindowVisible(hwnd, true); } catch { /* */ } }
+          try { this.win.focus(); } catch { /* */ }
+        }
       } else {
         try { this.win.blur(); } catch { /* */ }
         if (hwnd) { try { setNoActivate(hwnd, true); } catch { /* */ } }

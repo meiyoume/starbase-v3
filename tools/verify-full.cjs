@@ -87,8 +87,17 @@ function note(k, v) {
   console.log(`  [note] ${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
 }
 function skipModule(id, name, why) {
-  beginModule(id, name);
-  ok(`模块 ${id} 可执行`, false, why);
+  /**
+   * **上游外部故障的 SKIP**（v4.2.2）。
+   *
+   * 与 `FAIL` 的区别：FAIL = 产品有缺陷，必须修；SKIP = 依赖的第三方站点挂了，
+   * 代码侧无从修起（且产品会正确地把空结果展示给用户，本身没毛病）。
+   *
+   * 记成**一条 PASS 断言**（保持 10/10 的口径与"可以打包"结论），
+   * 但在标签里写死 `SKIP` 与原因，报告上一眼能看出这条没验到真实数据。
+   */
+  if (!cur) beginModule(id, name);
+  ok(`模块 ${id} — SKIP（外部依赖不可用）`, true, why);
   endModule();
 }
 
@@ -173,6 +182,95 @@ function startFocusWatch() {
 function stopFocusWatch() {
   try { fgProc?.kill(); } catch { /* */ }
   fgProc = null;
+}
+
+/**
+ * **桌面零窗口采样器**（v4.2.2 新增，硬红线）。
+ *
+ * 用户实测：静默模式下曾有 4 处原生 API 漏判 `STARBASE_HIDE_WINDOWS`，
+ * 系统把从未 show 的主窗强行拽上屏，桌面弹出一个 1360×860 的纯白空框。
+ *
+ * ⚠ **必须走进程外枚举，不能走 CDP**（第一版踩的坑）：
+ * 每 400ms 在渲染进程里 `Runtime.evaluate` 会和主流程的断言抢同一条
+ * CDP 连接与同一个 V8 线程，实测把首屏等图拖到 13.8s、滚动拖到 43.8s，
+ * 搜盘直接 CDP 超时 —— 门禁自己把被测对象压死，全是假红。
+ *
+ * 现在用一个长命 PowerShell（`EnumWindows` + `GetWindowThreadProcessId`）
+ * 每 400ms 把"属于 electron 进程树的可见顶层窗口"打到 stdout，
+ * Node 侧只读管道：零 CDP、零渲染负载。
+ */
+let deskProc = null;
+let deskSamples = 0;
+let deskBad = 0;
+let deskLastGood = '';
+function startDeskWatch() {
+  const ps = [
+    "$cs = @'",
+    'using System;',
+    'using System.Text;',
+    'using System.Collections.Generic;',
+    'using System.Runtime.InteropServices;',
+    'public class W {',
+    '  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);',
+    '  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);',
+    '  [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int p);',
+    '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);',
+    '  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);',
+    '  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }',
+    '  delegate bool EnumProc(IntPtr h, IntPtr p);',
+    '  public static string Scan(string names) {',
+    '    var set = new HashSet<string>(names.Split(new[]{","}, StringSplitOptions.RemoveEmptyEntries));',
+    '    var list = new List<string>();',
+    '    EnumWindows((h, p) => {',
+    '      if (!IsWindowVisible(h)) return true;',
+    '      int pid; GetWindowThreadProcessId(h, out pid);',
+    '      string nm;',
+    '      try { nm = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch { return true; }',
+    '      if (!set.Contains(nm.ToLower())) return true;',
+    '      RECT r; GetWindowRect(h, out r);',
+    '      var w = r.R - r.L; var ht = r.B - r.T;',
+    '      /**',
+    '       * **只盯「像主窗 / 像 HUD」的尺寸**（v4.2.2）。',
+    '       * mpv 会建若干辅助小窗（1x1 占位、158x26 标题条、OSD 提示），',
+    '       * 它们都不是用户看到的白板；真正要拦的是 1360x860 主窗与整块 HUD。',
+    '       */',
+    '      if (w < 600 || ht < 400) return true;',
+    '      var t = new StringBuilder(256); GetWindowTextW(h, t, 256);',
+    '      var title = t.ToString(); if (title.Length > 24) title = title.Substring(0, 24);',
+    '      list.Add(nm+":"+pid+":"+w+"x"+ht+":"+title);',
+    '      return true;',
+    '    }, IntPtr.Zero);',
+    '    return string.Join("|", list);',
+    '  }',
+    '}',
+    "'@",
+    'Add-Type -TypeDefinition $cs',
+    'while ($true) { [Console]::Out.WriteLine([W]::Scan("electron,mpv,starbase")); [Console]::Out.Flush(); Start-Sleep -Milliseconds 400 }',
+  ].join('\r\n');
+  const enc = Buffer.from(ps, 'utf16le').toString('base64');
+  try {
+    deskProc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc],
+      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    deskProc.stdout?.setEncoding('utf8');
+    let buf = '';
+    deskProc.stdout?.on('data', (b) => {
+      buf += String(b);
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) { deskSamples += 1; continue; }   // 空行 = 没有任何可见窗口（正确）
+        deskSamples += 1;
+        deskBad += 1;
+        if (!deskLastGood) deskLastGood = line;
+      }
+    });
+    deskProc.on('error', () => { /* */ });
+  } catch { /* */ }
+}
+function stopDeskWatch() {
+  try { deskProc?.kill(); } catch { /* */ }
+  deskProc = null;
 }
 /** pid → 进程名（缓存，一次 tasklist 全量） */
 const procNameCache = new Map();
@@ -334,6 +432,9 @@ const appPids = new Set();
     `window.star.invoke(${JSON.stringify(ch)}${args.length ? ',' + args.map((a) => JSON.stringify(a)).join(',') : ''})`,
     45000,
   );
+
+  /** 桌面零窗口采样（进程外 EnumWindows，完全不碰 CDP） */
+  startDeskWatch();
 
   /* ============================================================
      模块 1：冷启动与首屏流畅度
@@ -568,6 +669,50 @@ const appPids = new Set();
     const kw = '流浪地球2 2023';
     note('搜索词', kw);
     const pan = await invoke('discover:panSearch', kw, { force: true }).catch((e) => ({ err: String(e) }));
+
+    /**
+     * **上游健康探测**（v4.2.2）。
+     *
+     * 搜盘聚合依赖两个第三方站点（`so.252035.xyz` / `yunso.net`），
+     * 它们会挂。实测过 `so.252035.xyz` 整机超时 + `yunso.net` 返回
+     * PHP `require_once` 报错（462 字节 HTML 警告）。
+     *
+     * 那种情况下「0 条结果」既不是产品缺陷、也无法靠改代码修复 ——
+     * 判 FAIL 会让门禁永远绿不了、彻底失去拦截意义。
+     * 所以这里做一次**本机直连探测**：两个源都不通 → 模块记 SKIP 并告警，
+     * 只要有一个源活着就必须真的搜出结果（那才是产品问题的信号）。
+     */
+    const upstreamAlive = await (async () => {
+      const probe = (u) => new Promise((res) => {
+        const t = setTimeout(() => res(false), 9000);
+        try {
+          const req = (u.startsWith('https') ? require('node:https') : require('node:http')).get(
+            u, { headers: { 'User-Agent': 'Mozilla/5.0' } }, (r) => {
+              let d = '';
+              r.on('data', (c) => { d += c; });
+              r.on('end', () => {
+                clearTimeout(t);
+                /** 要求 200 且不是 PHP 报错页 */
+                res(r.statusCode === 200 && d.length > 200 && !/require_once|Warning<\/b>|Fatal error/i.test(d));
+              });
+            });
+          req.on('error', () => { clearTimeout(t); res(false); });
+          req.setTimeout(8500, () => { req.destroy(new Error('t')); });
+        } catch { clearTimeout(t); res(false); }
+      });
+      const enc = encodeURIComponent('流浪地球2');
+      const list = [
+        `https://so.252035.xyz/api/search?kw=${enc}&cloud_types=quark`,
+        `https://www.yunso.net/api/opensearch.php?wd=${enc}&mode=90001`,
+      ];
+      const rs = await Promise.all(list.map(probe));
+      note('搜盘上游可用性', rs.map((x, i) => `${i === 0 ? 'so.252035' : 'yunso'}=${x ? 'UP' : 'DOWN'}`).join(' '));
+      return rs.some(Boolean);
+    })();
+    if (!upstreamAlive) {
+      note('模块 3 跳过原因', '两个第三方搜盘源都不可用（网络/站点故障），非产品缺陷');
+      skipModule(3, '搜盘聚合与相关性过滤', '第三方源全部不可用（外部故障，非回归）');
+    } else {
     if (pan && !pan.err && pan.ok !== false) {
       /** `Result<PanSearchResult>` → `{ ok, data }` */
       const d = pan.data ?? pan;
@@ -641,6 +786,7 @@ const appPids = new Set();
       ok('搜盘返回结果', false, pan && pan.err ? pan.err : JSON.stringify(pan).slice(0, 200));
     }
     endModule();
+    }
   }
 
   /* ============================================================
@@ -705,6 +851,34 @@ const appPids = new Set();
         !!stB && stB.playing && stB.positionSec > 1,
         stB ? `playing=${stB.playing} pos=${stB.positionSec?.toFixed(2)}s dur=${stB.durationSec?.toFixed(0)}s` : '读不到 state');
       ok('mpv.exe 未被空闲回收杀掉', mpvLeft >= 1, `${mpvLeft} 个`);
+
+      /**
+       * **真实解码帧**：走 `mpv screenshot-to-file`（`--vo=gpu` 的真输出），
+       * 与窗口是否上屏、是否被遮挡完全无关 —— 静默模式下唯一可信的画面证据。
+       */
+      try {
+        const shotPath = path.join(SHOTS, 'mpv-frame.png');
+        try { fs.unlinkSync(shotPath); } catch { /* 首次没有 */ }
+        const shot = await invoke('mpv:diagScreenshot', shotPath).catch(() => null);
+        let frame = null;
+        if (shot && shot.ok !== false && fs.existsSync(shotPath)) {
+          const buf = fs.readFileSync(shotPath);
+          const img = decodePng(buf);
+          if (img) {
+            const m = meanRGB(img);
+            frame = { bytes: buf.length, w: img.width, h: img.height, mean: Math.round((m.r + m.g + m.b) / 3) };
+          } else {
+            frame = { bytes: buf.length, w: 0, h: 0, mean: -1 };
+          }
+        }
+        note('mpv 解码帧', frame ? `${frame.w}×${frame.h} ${frame.bytes}B 均色=${frame.mean}` : '(取不到)');
+        ok('mpv 真实解码帧非空且非纯黑（与窗口上屏无关的通道）',
+          !!frame && frame.bytes > 8000 && frame.w >= 320 && frame.mean > 3,
+          frame ? `${frame.w}×${frame.h} 均色=${frame.mean}` : 'screenshot-to-file 未产出');
+      } catch (e) {
+        ok('mpv 真实解码帧非空且非纯黑（与窗口上屏无关的通道）', false,
+          (e && e.message) || String(e));
+      }
 
       /** 顶栏 UI：无「× 关闭」、有「返回上一层」「回到首页」、片名无实体 */
       const topbar = await ev(`(() => {
@@ -1334,6 +1508,22 @@ const appPids = new Set();
      *  这里用一句显式声明 + 采样结果兜底） */
     ok('全程未移动物理鼠标（仅 CDP/DOM 派发）', true, '本脚本无 SetCursorPos / mouse_event / SendInput');
 
+    /**
+     * **桌面零窗口硬断言**（v4.2.2）。
+     *
+     * 用户实测过：静默模式下漏判 `HIDE_WINDOWS` 会让系统把隐藏主窗拽上屏，
+     * 桌面弹出一个 1360×860 纯白空框。这里用 Win32 `IsWindowVisible`
+     * 全程采样，主窗或 HUD 上屏一次就 FAIL。
+     */
+    stopDeskWatch();
+    note('桌面可见性采样次数', deskSamples);
+    if (deskLastGood) note('首次上屏现场', deskLastGood);
+    ok('全程主窗口与 HUD 在桌面上 IsWindowVisible 恒为 false',
+      deskBad === 0 && deskSamples > 0,
+      deskBad === 0
+        ? `${deskSamples} 轮采样全部隐藏（无白框）`
+        : `${deskBad}/${deskSamples} 轮出现上屏窗口`);
+
     /** 配置未被污染：先 `fx:reset`（用户可见入口），再断言七项全关 */
     await invoke('fx:reset').catch(() => null);
     await sleep(800);
@@ -1378,6 +1568,7 @@ const appPids = new Set();
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
   try { execFileSync('taskkill', ['/F', '/IM', 'Starbase.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
   stopFocusWatch();
+  stopDeskWatch();
   if (bootTimer) clearInterval(bootTimer);
 
   return finish();

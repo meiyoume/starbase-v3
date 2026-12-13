@@ -756,6 +756,15 @@ if (!gotSingleInstanceLock) app.quit();
 app.on('second-instance', () => {
   const w = mainWindow;
   if (!w || w.isDestroyed()) return;
+  /**
+   * v4.2.2：静默验收下**绝不** restore/show/focus。
+   * 那三件事都会把从未 show 过的隐藏窗强行上屏（用户实测见到纯白空窗），
+   * 而且 focus 还会抢前台，直接违反"零抢焦点"红线。
+   */
+  if (HIDE_WINDOWS) {
+    rlog('main', '第二实例被拦截（静默模式：不唤醒窗口、不抢焦点）');
+    return;
+  }
   try {
     if (w.isMinimized()) w.restore();
     if (!w.isVisible()) w.show();
