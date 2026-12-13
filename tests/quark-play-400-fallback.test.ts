@@ -228,10 +228,14 @@ describe('400 自动降级：file/download → file/v2/play', () => {
   });
 
   it('分享路径同样建会话（不再按 viaPlayApi 分流）', () => {
-    const at = svc.indexOf('// ---- ④ 直链（失败则无感降级到 file/v2/play）----');
+    /**
+     * v4.1.0：这一段的段号从 ④ 变成 ⑥（前面插入了「切集先 abort 旧上游、
+     * 异步删缓存不阻塞」的热路径优化），锚点跟着换。
+     */
+    const at = svc.indexOf('// ---- ⑥ 销毁旧流会话，建新的 ----');
     expect(at).toBeGreaterThan(-1);
     expect(svc).toMatch(/const dl = await this\.resolveStreamFor\(cloudFid\)/);
-    const body = svc.slice(at, at + 2200);
+    const body = svc.slice(at, at + 2600);
     expect(body).not.toMatch(/if \(dl\.data\.viaPlayApi\)/);
     expect(body).toContain('this.proxy.createSession(');
     expect(body).toMatch(/this\.directUrls\.set\(cloudFid, dl\.data\.link\.url\)/);

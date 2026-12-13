@@ -9,7 +9,8 @@
  */
 import { app, BrowserWindow, protocol, net, shell } from 'electron';
 import { join, normalize } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 import { APP_SCHEME, IS_DEV } from '../shared/app-paths';
@@ -219,6 +220,15 @@ let ctx: IpcContext | null = null;
 let quark: QuarkService | null = null;
 let live: LiveService | null = null;
 /**
+ * **用户此刻是否正在输入框里打字**（v4.0.0）。
+ *
+ * 由渲染层通过 `ui:typingFocus` 上报（DOM 焦点只有渲染进程知道）。
+ * `before-input-event` 读到 `true` 时只放行 Escape，其余按键全交页面 ——
+ * 这样播放中在顶栏搜索框打 `f` / `m` / 空格 / 方向键不会再触发
+ * 全屏 / 静音 / 暂停。
+ */
+let typingInInput = false;
+/**
  * **画面增强 / 丝滑补帧配置**（v3.3.0）。
  *
  * 必须是**模块级**变量：`MpvEngine` 的 `startupProps` 回调在
@@ -248,9 +258,226 @@ let updater: UpdateService | null = null;
     onKey: (input) => { try { stage?.handleKey(input); } catch { /* */ } },
     onToggleFullscreen: () => { try { stage?.actToggleFullscreen(); } catch { /* */ } },
   });
+/**
+ * **VapourSynth + RIFE 运行时目录**（v4.0.1）。
+ *
+ * 打包后 `resources/vs`，开发期 `assets/vs`。VS 的核心 DLL 与便携 Python 都放在
+ * `vs/python/`（CPython 3.8+ 的扩展模块只从"应用目录 + add_dll_directory"
+ * 找依赖，`vapoursynth.pyd` 必须和 `python312.dll`、`libvapoursynth.dll` 同目录），
+ * 所以判据是「根目录或 `python/` 下有 VSScript.dll」。
+ */
+function resolveVsDir(): string | null {
+  const root = app.getAppPath();
+  const cands = [
+    join(process.resourcesPath ?? '', 'vs'),
+    join(root, 'assets', 'vs'),
+    join(root, '..', 'assets', 'vs'),
+  ];
+  const pkg = join('python', 'Lib', 'site-packages', 'vapoursynth');
+  return cands.find((d) => d && (
+    existsSync(join(d, 'VSScript.dll'))
+    || existsSync(join(d, 'python', 'VSScript.dll'))
+    || existsSync(join(d, pkg, 'VSScript.dll'))
+  )) ?? null;
+}
+
+/**
+ * **喂给 mpv 的 VS 环境变量**。
+ *
+ * `VSScript.dll` 靠 PATH 被 `LoadLibrary` 找到；便携版 Python 靠
+ * `PYTHONHOME` / `PYTHONPATH` 找到标准库与 `vapoursynth` 模块。
+ * 缺任何一项，`--vf=vapoursynth=` 都会在起播时静默失效。
+ */
+function vsExtraEnv(): Record<string, string> | undefined {
+  const dir = resolveVsDir();
+  if (!dir) return undefined;
+  const py = join(dir, 'python');
+  /** VSScript.dll 与 libvapoursynth*.dll 就在 vapoursynth 包目录里（见 README） */
+  const pkg = join(py, 'Lib', 'site-packages', 'vapoursynth');
+  const hasPy = existsSync(join(py, 'python312.dll'));
+  const parts = hasPy ? [pkg, py, dir, join(py, 'Scripts')] : [pkg, dir];
+  return {
+    PATH: [...parts, process.env['PATH'] ?? ''].join(';'),
+    ...(hasPy
+      ? {
+        PYTHONHOME: py,
+        PYTHONPATH: [join(py, 'Lib'), join(py, 'Lib', 'site-packages'), join(py, 'DLLs')].join(';'),
+      }
+      : {}),
+  };
+}
+
+/**
+ * **把 `starbase_rife.vpy` 复制到 mpv 的工作目录**（v4.0.1）。
+ *
+ * `fxToProps` 里写的是相对文件名 `starbase_rife.vpy`，而 mpv 的 CWD 是
+ * `userData/mpv` —— 不复制过去就会"找不到 VS 脚本"。相对名也顺便躲开了
+ * mpv 滤镜参数用 `:` 分隔、Windows 盘符 `C:` 会把它切碎的问题。
+ *
+ * ⚠ **目标帧率不能走 mpv 滤镜参数**：自定义 `key=value` 会让 mpv 在解析
+ * 命令行时 `Error parsing option rifeFps (option not found)` 直接退出。
+ * 所以用户选的帧率写在脚本旁边的 `rife-config.json`，脚本自己读。
+ */
+/**
+ * **选对 Vulkan 设备**（v4.0.2 真机实测）：ncnn 的 `gpu_id=-1` 取设备 0，
+ * 双显卡笔记本上那往往是**核显** —— RIFE 建在核显上"能跑但每秒十几帧"，
+ * 1080P 直接 95 帧狂丢。实测本机 device 1 才是 RTX 4060（核显 1.6fps vs 独显 18.7fps）。
+ *
+ * 探活方式：用包内的便携 Python 起一次 `list_gpu=True`，读 ncnn 打印的设备表，
+ * 挑名字像独显（NVIDIA / RTX / Radeon / Arc…）的那一项。结果落到
+ * `rife-config.json` 的 `gpuId`，脚本起播时读走。探测失败就回 -1（交给 ncnn 默认）。
+ */
+const RIFE_GPU_PROBE_SRC = [
+  'import sys',
+  'import vapoursynth as vs',
+  'core = vs.core',
+  'core.std.LoadPlugin(path=sys.argv[1])',
+  'clip = core.std.BlankClip(width=320, height=180, format=vs.RGBS, fpsnum=24, fpsden=1, length=2)',
+  'try:',
+  '    core.rife.RIFE(clip, model=23, factor_num=2, factor_den=1, list_gpu=True)',
+  'except Exception:',
+  '    pass',
+].join('\n');
+
+let rifeGpuId: number | null = null;
+let rifeGpuProbe: Promise<number> | null = null;
+
+/** 从 `[0 Intel(R) UHD Graphics] queueC=…` 设备表里挑独显下标 */
+function pickDiscreteGpuId(text: string): number {
+  const rows: Array<{ id: number; name: string }> = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\[(\d+)\s+([^\]]+)\]/.exec(line.trim());
+    if (m) {
+      const prev = rows[rows.length - 1];
+      if (!prev || prev.id !== Number(m[1])) rows.push({ id: Number(m[1]), name: String(m[2] ?? '') });
+    }
+  }
+  const discrete = rows.filter((r) => /nvidia|geforce|rtx|quadro|radeon|\brx\b|arc\s|iris\s?xe\s?max/i.test(r.name));
+  if (discrete.length) return discrete[0]!.id;
+  const notWeak = rows.filter((r) => !/intel|uhd|hd graphics|basic render|microsoft/i.test(r.name));
+  return notWeak.length ? notWeak[0]!.id : -1;
+}
+
+function detectRifeGpuId(): Promise<number> {
+  if (rifeGpuId !== null) return Promise.resolve(rifeGpuId);
+  if (rifeGpuProbe) return rifeGpuProbe;
+  rifeGpuProbe = new Promise<number>((done) => {
+    const dir = resolveVsDir();
+    const py = dir ? join(dir, 'python', 'python.exe') : '';
+    const dll = dir ? join(dir, 'RIFE.dll') : '';
+    if (!py || !dll || !existsSync(py) || !existsSync(dll)) { done(-1); return; }
+    try {
+      const workDir = join(app.getPath('userData'), 'mpv');
+      mkdirSync(workDir, { recursive: true });
+      const probe = join(workDir, 'rife-gpu-probe.py');
+      writeFileSync(probe, RIFE_GPU_PROBE_SRC, 'utf8');
+      let buf = '';
+      const child = spawn(py, ['-I', probe, dll], {
+        cwd: dir!, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ...(vsExtraEnv() ?? {}) },
+      });
+      const kill = setTimeout(() => { try { child.kill(); } catch { /* */ } }, 20000);
+      child.stdout?.setEncoding('utf8'); child.stdout?.on('data', (c: string) => { buf += c; });
+      child.stderr?.setEncoding('utf8'); child.stderr?.on('data', (c: string) => { buf += c; });
+      child.on('error', () => { clearTimeout(kill); rifeGpuId = -1; done(-1); });
+      child.on('close', () => {
+        clearTimeout(kill);
+        const id = pickDiscreteGpuId(buf);
+        rifeGpuId = id;
+        rlog('main', `RIFE 独显探测 → gpu_id=${id}`);
+        if (id >= 0) writeRifeConfig(0, undefined, id);
+        done(id);
+      });
+    } catch { rifeGpuId = -1; done(-1); }
+  });
+  return rifeGpuProbe;
+}
+
+/** 读现有 rife-config.json，保住 fps/srcFps/gpuId 里不在本次写入范围的那些 */
+function readRifeCfg(workDir: string): { fps?: number; srcFps?: number; gpuId?: number } {
+  try {
+    return JSON.parse(readFileSync(join(workDir, 'rife-config.json'), 'utf8')) as {
+      fps?: number; srcFps?: number; gpuId?: number;
+    };
+  } catch { return {}; }
+}
+
+function prepareRifeScript(workDir: string): void {
+  const dir = resolveVsDir();
+  if (!dir) return;
+  const from = join(dir, 'starbase_rife.vpy');
+  if (!existsSync(from)) return;
+  try {
+    mkdirSync(workDir, { recursive: true });
+    copyFileSync(from, join(workDir, 'starbase_rife.vpy'));
+    /** 常用档位先备好 —— `vf` 用的是带帧率的文件名（见 vfFor 注释） */
+    for (const fps of [48, 50, 60]) copyFileSync(from, join(workDir, `starbase_rife_${fps}.vpy`));
+    /**
+     * **CPU 档的 MVTools 脚本**（v4.0.3）：同样按文件名携带目标帧率。
+     * 插件不在也照抄（脚本自己会报找不到 dll，主进程不会选它）。
+     */
+    const mvFrom = join(dir, 'starbase_mvtools.vpy');
+    if (existsSync(mvFrom)) {
+      copyFileSync(mvFrom, join(workDir, 'starbase_mvtools.vpy'));
+      for (const fps of [48, 50, 60]) copyFileSync(mvFrom, join(workDir, `starbase_mvtools_${fps}.vpy`));
+    }
+    const cfg = join(workDir, 'rife-config.json');
+    if (!existsSync(cfg)) {
+      writeFileSync(cfg, JSON.stringify({ fps: 0, srcFps: 0, gpuId: rifeGpuId ?? -1 }), 'utf8');
+    } else if (rifeGpuId !== null) {
+      const old = readRifeCfg(workDir);
+      if (old.gpuId !== rifeGpuId) {
+        writeFileSync(cfg, JSON.stringify({ fps: old.fps ?? 0, srcFps: old.srcFps ?? 0, gpuId: rifeGpuId }), 'utf8');
+      }
+    }
+  } catch { /* 复制失败只会让 rife 档不可用，不影响其它功能 */ }
+}
+
+/**
+ * **写 RIFE 目标帧率**（v4.0.1）：0 = 自动 2×。
+ * `applyFxDiff` / `syncFxForCurrentMedia` 算出真引擎是 rife 时调它，
+ * 下一次加载脚本就按新帧率跑（脚本在滤镜初始化时读一次）。
+ *
+ * ⚠ 必须**连片源帧率一起写**：mpv 传给 VS 的 `video_in` 没有 fps 元数据
+ * （`clip.fps is None`），脚本自己算不出倍率 —— 真机实测 60 帧档只会跑成 48。
+ */
+function writeRifeConfig(targetFps: number, srcFps?: number, gpuId?: number): void {
+  const vsDir = resolveVsDir();
+  if (!vsDir) return;
+  try {
+    const workDir = join(app.getPath('userData'), 'mpv');
+    mkdirSync(workDir, { recursive: true });
+    const fps = Math.round(targetFps) || 0;
+    /** fps=0（探测阶段只补 gpuId）时不覆盖已有帧率 */
+    const old = readRifeCfg(workDir);
+    const gpu = gpuId ?? rifeGpuId ?? old.gpuId ?? -1;
+    const cfg = {
+      fps: targetFps > 0 ? fps : (old.fps ?? 0),
+      srcFps: Number(srcFps) > 0 ? Number(srcFps) : (old.srcFps ?? 0),
+      gpuId: gpu,
+    };
+    writeFileSync(join(workDir, 'rife-config.json'), JSON.stringify(cfg), 'utf8');
+    /**
+     * `vf` 指向 `starbase_rife_<fps>.vpy`：mpv 只认字符串变化才重建链。
+     * **每次启动都覆盖**（v4.0.3）：旧版是"不存在才拷"，于是升级用户的
+     * 运行时脚本永远是安装第一个版本的，调优后的 vpy 根本进不去。
+     */
+    if (fps > 0) {
+      const named = join(workDir, `starbase_rife_${fps}.vpy`);
+      copyFileSync(join(vsDir, 'starbase_rife.vpy'), named);
+      /** CPU 档同样按帧率命名（v4.0.3） */
+      const mvSrc = join(vsDir, 'starbase_mvtools.vpy');
+      const mvNamed = join(workDir, `starbase_mvtools_${fps}.vpy`);
+      if (existsSync(mvSrc)) copyFileSync(mvSrc, mvNamed);
+    }
+  } catch { /* 写不进去就保持上一次的帧率 */ }
+}
+
 const mpv = new MpvEngine({
   exePath: MPV_EXE,
   workDir: join(app.getPath('userData'), 'mpv'),
+  /** v4.0.1：VS 运行时目录 + 便携 Python 环境（没有运行时则为 undefined） */
+  extraEnv: vsExtraEnv(),
   log: logLine,
   /**
    * **画面增强作为 mpv 启动参数**（v3.3.0）。
@@ -303,7 +530,16 @@ const HIDE_WINDOWS = process.env['STARBASE_HIDE_WINDOWS'] === '1';
 /** 图标解析结果（`undefined` = 用 Electron 内置图标兜底） */
 const appIcon = resolveAppIcon();
 
-async function createMainWindow(): Promise<BrowserWindow> {
+/**
+ * **建主窗口实例**（v4.0.1 拆分，只建壳、不加载页面）。
+ *
+ * 为什么必须拆：旧实现 `createMainWindow()` 里直接 `await loadURL()` ——
+ * 渲染层一加载就发 `mpv:state` / `discover:list`，而 `registerIpc()` 要等
+ * 所有服务构造完（一两百毫秒）才执行，首屏请求撞上"没有 handler" →
+ * 渲染层 catch 后等下一轮轮询，用户看到十几秒空白。
+ * 现在先建壳 → 服务就绪 → `registerIpc` → 再 `loadMainWindow()`。
+ */
+function createMainWindow(): BrowserWindow {
   /**
    * **无边框一体化窗口**（Infuse / IINA 那类观感）。
    *
@@ -340,23 +576,41 @@ async function createMainWindow(): Promise<BrowserWindow> {
       sandbox: true,
       webSecurity: true,
       // 本地视频不需要 webSecurity 放宽
+      /**
+       * **不要因为窗口隐藏/最小化就节流渲染进程**（v4.0.1 首屏）。
+       * 静默验收 `STARBASE_HIDE_WINDOWS=1` 时窗口从不 show，Chromium 会把
+       * 这个 renderer 当后台页降优先级 —— 实测首屏多花 800ms+；
+       * 用户把窗口最小化听声音时也不该被降频。
+       */
+      backgroundThrottling: false,
     },
   });
 
-  if (!HIDE_WINDOWS) win.once('ready-to-show', () => win.show());
+  /**
+   * **不在 `ready-to-show` 就 show**（v4.0.2）。
+   *
+   * 旧实现窗口一 ready-to-show 就亮，可那时 React 还没挂载 —— 用户看到
+   * 一整块纯白（`backgroundColor:#ffffff`）+ 顶部空白，真机报"启动白屏"。
+   * 现在等渲染层首帧画完发 `ui:ready`（1.2 秒兜底）再显示，窗口一出现
+   * 就是完整的发现大厅（`index.html` 里还有同主题的内联骨架兜住极端情况）。
+   */
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
 
+  return win;
+}
+
+/** **加载渲染层**（IPC 已注册完之后才调，v4.0.1） */
+async function loadMainWindow(win: BrowserWindow): Promise<void> {
   const devUrl = process.env.STARBASE_DEV_SERVER;
   if (IS_DEV && devUrl) {
     await win.loadURL(devUrl + '/app/index.html');
   } else {
     await win.loadURL(`${APP_SCHEME}://app/app/index.html`);
   }
-  return win;
 }
 
 /** app:// 协议：把请求映射到 dist/renderer 里的文件，且**限制在目录内**（防穿越） */
@@ -433,8 +687,10 @@ app.whenReady().then(async () => {
   rlog('main', `原生模块：${nativeOk ? 'OK' : '降级(' + (nativeStatus().reason ?? '?') + ')'}`);
 
   registerAppProtocol();
+  /** v4.0.2：`prepareRifeScript` 推迟到首屏之后再跑（见 reveal） */
 
-  mainWindow = await createMainWindow();
+  /** **只建壳**：此时还不加载页面，避免首屏请求撞上未注册的 IPC（v4.0.1） */
+  mainWindow = createMainWindow();
 
   /**
    * **必须先 registerIpc() 再创建 HUD**。
@@ -495,6 +751,14 @@ app.whenReady().then(async () => {
     },
     onHudVisible: (v) => { if (ctx) pushHudVisible(ctx, v); },
     /**
+     * **点视频画面收起了菜单/增强面板**（v4.0.3）→ 通知渲染层收起面板。
+     * 窗口态的「画面增强」面板画在主窗口里，所以关菜单信号必须回到主窗。
+     */
+    onMenuClosedByClick: () => {
+      try { hud.send(evtName('closeMenu'), null); } catch { /* HUD 可能未建 */ }
+      try { mainWindow?.webContents.send('evt:closeMenu'); } catch { /* */ }
+    },
+    /**
      * **窗口态 Esc → 关闭播放**。
      *
      * 全屏态的 Esc 在 `actEscape()` 里已经处理（只退全屏，不关视频）；
@@ -540,9 +804,7 @@ app.whenReady().then(async () => {
       ...testEndpoint(),
       ...testLoginUrl(),
     });
-    void quark.start().catch((e) => {
-      console.error('[main] 夸克服务启动失败: ' + (e instanceof Error ? e.message : String(e)));
-    });
+    /** v4.0.2：`quark.start()` 推迟到首屏之后（见 reveal） */
   } catch (e) {
     console.error('[main] 夸克服务初始化失败: ' + (e instanceof Error ? e.message : String(e)));
   }
@@ -581,7 +843,7 @@ app.whenReady().then(async () => {
         },
         log: logLine,
       });
-      live.start();
+      /** v4.0.2：`live.start()` 推迟到首屏之后（见 reveal） */
     } catch (e) {
       console.error('[main] 直播服务初始化失败: ' + (e instanceof Error ? e.message : String(e)));
     }
@@ -652,6 +914,49 @@ app.whenReady().then(async () => {
     console.error('[main] 发现大厅/记录初始化失败: ' + (e instanceof Error ? e.message : String(e)));
   }
 
+  /**
+   * **首屏就绪 → 亮窗 → 后台服务**（v4.0.2 启动重排）。
+   *
+   * 真机问题：启动期并发跑 `loadMainWindow` + `await hud.create`（两个
+   * renderer + 两套 GPU 上下文），主线程/GPU 抢成一团；`ready-to-show`
+   * 亮窗时 React 还没挂载，用户先看到一块纯白。
+   *
+   * 现在的顺序：
+   *   ① 只建主窗口壳 + 加载页面，HUD **不建**；
+   *   ② 渲染层首帧画完发 `ui:ready`（1.2s 兜底）→ 才 show；
+   *   ③ show 之后 2s 再静默建 HUD；`prepareRifeScript` / 夸克 / 直播
+   *      的启动也全部推迟到这里 —— 绝不和首屏抢时间。
+   */
+  let revealed = false;
+  let uiFallback: NodeJS.Timeout | null = null;
+  let hudCreating: Promise<boolean> | null = null;
+  const ensureHud = (): Promise<boolean> => {
+    if (!mainWindow) return Promise.resolve(false);
+    if (!hudCreating) hudCreating = hud.create(mainWindow);
+    return hudCreating;
+  };
+  const reveal = (why: string): void => {
+    if (revealed) return;
+    revealed = true;
+    rlog('main', `首屏就绪（${why}）→ 显示主窗口 + 延后启动服务`);
+    if (!HIDE_WINDOWS && mainWindow) {
+      try { mainWindow.show(); } catch { /* 已销毁 */ }
+    }
+    /** ② HUD 延迟 2 秒：启动期零 renderer / 零 GPU 开销 */
+    const hudTimer = setTimeout(() => { void ensureHud().catch(() => false); }, 2000);
+    hudTimer.unref?.();
+    /** ③ RIFE 脚本落位 / 夸克流代理 / 直播服务 —— 首屏之后再跑 */
+    try { prepareRifeScript(join(app.getPath('userData'), 'mpv')); } catch { /* */ }
+    /** 独显探测很轻（~0.6s 一次 python 起停），放首屏之后；探到就改写 gpuId */
+    void detectRifeGpuId().catch(() => -1);
+    try {
+      void quark?.start().catch((e) => {
+        rlog('main', '夸克服务启动失败: ' + (e instanceof Error ? e.message : String(e)));
+      });
+    } catch { /* */ }
+    try { live?.start(); } catch { /* */ }
+  };
+
   const ipcCtx: IpcContext = {
     mainWindow,
     mpv,
@@ -668,6 +973,14 @@ app.whenReady().then(async () => {
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,
+    /** 输入框焦点 → 快捷键放行（v4.0.0） */
+    setTypingFocus: (typing: boolean) => { typingInInput = typing; },
+    /** RIFE 目标帧率落盘（v4.0.1，供 VS 脚本读取） */
+    setRifeTargetFps: (fps: number, srcFps?: number) => writeRifeConfig(fps, srcFps),
+    /** 渲染层首帧画完（v4.0.2）：此刻才显示窗口，0ms 纯白屏 */
+    onUiReady: () => { if (uiFallback) clearTimeout(uiFallback); reveal('ui:ready'); },
+    /** 首次进入播放/直播前按需建 HUD（懒创建的第二道保险） */
+    ensureHud: () => ensureHud().catch(() => false),
   };
   ctx = ipcCtx;
 
@@ -682,8 +995,15 @@ app.whenReady().then(async () => {
     return;
   }
 
-  // handler 齐了之后才创建 HUD（它一加载就会 invoke hud:state）
-  await hud.create(mainWindow);
+  /**
+   * **只加载主页面，不建 HUD**（v4.0.2）。
+   * HUD 的建窗/加载推迟到首屏后 2 秒（或首次播放前按需），启动期不再
+   * 和主窗口抢主线程与 GPU。
+   */
+  await loadMainWindow(mainWindow);
+  /** 兜底：渲染层 1.2 秒内没发 `ui:ready`（极端卡顿/异常）也照样亮窗 */
+  uiFallback = setTimeout(() => reveal('1.2s 兜底'), 1200);
+  uiFallback.unref?.();
 
   /**
    * **启动 8 秒后静默检查一次更新**（v3.5.0）。
@@ -738,6 +1058,20 @@ app.whenReady().then(async () => {
       'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
     if (!interesting.includes(norm)) return;
     /**
+     * **用户正在输入框里打字 → 只放行 Escape，其余全交页面**（v4.0.0）。
+     *
+     * 真机缺陷：播放中在顶栏搜索框打 `f` / `m` / 空格 / 左右键，
+     * 会触发全屏 / 静音 / 暂停，根本打不出字。
+     *
+     * 为什么主进程自己判断不了：DOM 焦点在渲染进程里，
+     * `before-input-event` 拿到的 `input` 只有键码，没有焦点信息。
+     * 所以由渲染层上报（`ui:typingFocus`），这里只读一个布尔。
+     *
+     * Escape 仍然放行给播放器：用户想"退出全屏"时不该被输入框卡住，
+     * 而输入框里按 Esc 顶多是失焦，无副作用。
+     */
+    if (typingInInput && norm !== 'Escape') return;
+    /**
      * **必须有"在播放"或"在全屏"才接管**。
      *
      * 主窗口里有粘贴框、搜索框与各种输入控件；`before-input-event` 在
@@ -787,7 +1121,10 @@ app.whenReady().then(async () => {
   logLine(`[main] 主窗口 hwnd=${mainHwnd ? String(mainHwnd) : '(无)'}  mpv=${MPV_EXE}`);
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) void createMainWindow();
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = createMainWindow();
+      void loadMainWindow(mainWindow);
+    }
   });
 });
 
@@ -808,8 +1145,18 @@ app.on('before-quit', () => {
   /** 退出前把日志缓冲刷干净（此时才能接受一次同步写盘） */
   rlog('main', '=== 退出 ===');
   try { flushRuntimeLogSync(); } catch { /* */ }
-  /** 前面同步版已经把进程杀了；这里只是异步兜底（对 embed 引擎有效） */
-  void mpv.dispose();
+  /**
+   * ⚠ **不再调 `mpv.dispose()`**（v4.0.0）。
+   *
+   * `disposeForExitSync()` 已经在上面**同步**把 mpv 进程树杀干净了
+   * （`TerminateProcess` 直调，返回时进程已终止）。再调异步 `dispose()`
+   * 只会重复走一遍 `quit` + `await sleep(600)` + `taskkill` ——
+   * 那 600ms 会把 Electron 的退出硬生生拖长，正是"关窗后进程赖着不走"
+   * 的另一半原因。
+   *
+   * `embed` 引擎（`WebContentsView`）没有独立进程，由 `hudCleanup()`
+   * 与 Chromium 自己的 teardown 处理，不需要这里兜。
+   */
   hunCleanup();
   /**
    * 夸克退出清理：**限时（默认 3 秒）不卡退出**。

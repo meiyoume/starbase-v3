@@ -1,4 +1,4 @@
-﻿/**
+/**
  * **三层窗口栈协调器**。
  *
  * ```
@@ -26,7 +26,7 @@ import { MpvEngine } from './mpv-engine';
 import {
   configureVideoWindow,
   findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getOwner, getRoot,
-  getExStyle, getStyle, isWindowVisible, placeWindow, raiseWindowAbove, setOwner, setWindowVisible,
+  getExStyle, getStyle, hasExStyle, isWindowVisible, placeWindow, raiseWindowAbove, setOwner, setWindowVisible,
   stripResizableFrame, getVisibleBounds, WS_EX_TOPMOST, WS_THICKFRAME, WS_CAPTION, WS_MAXIMIZEBOX,
 } from '../win32/native-window';
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
@@ -73,6 +73,11 @@ export interface StageCoordinatorOptions {
    * 0ms 生效了；这里只是让用户"看得见点中了"。
    */
   readonly onTogglePauseVisual?: () => void;
+  /**
+   * **点视频画面把菜单/增强面板收起了**（v4.0.3）。
+   * `main.ts` 接到后广播 `evt:closeMenu`，渲染层据此收起窗口态的「画面增强」面板。
+   */
+  readonly onMenuClosedByClick?: () => void;
   /** 键位透传（来自内嵌视图的 before-input-event） */
   readonly onKey?: (input: { key: string; type: string }) => void;
   /**
@@ -127,6 +132,11 @@ export class StageCoordinator {
   private readonly onHudVisible?: (v: boolean) => void;
   /** v3.3.0：画面单击的视觉反馈（中央瞬态图标），不参与状态判断 */
   private readonly onTogglePauseVisual?: () => void;
+  /**
+   * **点视频画面把菜单/增强面板收起了**（v4.0.3）。
+   * `ipc.ts` 接到后广播 `evt:closeMenu`，渲染层据此收起窗口态的「画面增强」面板。
+   */
+  private readonly onMenuClosedByClick?: () => void;
   private readonly onRequestClose?: () => void;
 
   /** 当前活跃的媒体引擎（互斥） */
@@ -177,6 +187,15 @@ export class StageCoordinator {
 
   private fullscreen = false;
   private menuOpen = false;
+  /**
+   * **右侧「画面增强」面板是否打开**（v4.0.4）。
+   *
+   * 这个面板是渲染层 state（`rightPanel === 'enhance'`），主进程原本不知道，
+   * 于是窗口态点视频区时：面板还在、但 mpv 照样暂停了 —— 用户只想关面板。
+   * 渲染层在开关变化时同步过来，`actClick()` 就能像处理 HUD 菜单一样
+   * 「先收面板、吞掉本次暂停」。
+   */
+  private sidePanelOpen = false;
 
   /**
    * **菜单开着期间的 z 序守卫**（v3.6.1 真机第二轮根因）。
@@ -1534,6 +1553,26 @@ export class StageCoordinator {
     this.pendingInitialGeometry = null;
   }
 
+  /**
+   * **卸载活跃引擎引用，但不动进程**（v4.1.0 热保活用）。
+   *
+   * `setEngine(null)` 会 `active.stop() + active.dispose()` ——
+   * 当 active 是 mpv 时，`dispose()` 直接 `taskkill` 进程，
+   * 于是"停播保留热待命"这个初衷被它一句话打掉（真机实测：
+   * `mpv:stop` 后 tasklist 里 0 个 mpv.exe）。
+   *
+   * 停播路径只需要协调器"别再把这个引擎当成在做播放"：
+   * 窗口已经 `SW_HIDE`、`forgetMpvWindow()` 已清几何缓存，
+   * 这里再把 `active` 清空即可。进程和 IPC 管道都保留，
+   * 下次 `setEngine('mpv')` 的 `mpv.start()` 走 `isReady()` 直接复用。
+   *
+   * 只有真退出（`disposeForExitSync`）/ 切央视互斥（`reapMpvNow(…, true)`）
+   * 才允许杀进程。
+   */
+  detachActiveEngine(): void {
+    this.active = null;
+  }
+
   win32Snapshot(): import('../../shared/ipc-contract').StageWin32Snapshot {
     /**
      * **自愈：句柄丢了或已经死了就现找一个。**
@@ -1605,6 +1644,16 @@ export class StageCoordinator {
       mpvPid: enginePid,
       hud: rectOf(hudHwnd),
       hudVisible: !!hudHwnd && (() => { try { return isWindowVisible(hudHwnd!); } catch { return false; } })(),
+      /**
+       * **HUD 的逻辑可见态 + 菜单/全屏态**（v4.0.3）。
+       *
+       * `hudVisible` 读的是 Win32 `IsWindowVisible`，静默验收（主窗从不 show）
+       * 下 owned window 天然为 false —— 那时只能看这几个逻辑字段判断代码路径
+       * 有没有真的执行。真机前台跑时两者一致。
+       */
+      hudState: (() => {
+        try { return this.getFullscreenState(); } catch { return null; }
+      })(),
       scaleFactor: Number(d.scaleFactor) || 1,
       fullscreen: this.fullscreen,
       engine: this.active?.kind ?? null,
@@ -1748,8 +1797,8 @@ export class StageCoordinator {
     if (k === 'm' || k === 'M') { this.actToggleMute(); return; }
     if (k === 'ArrowUp') { this.actVolume(5); return; }
     if (k === 'ArrowDown') { this.actVolume(-5); return; }
-    if (k === 'ArrowLeft') { this.actSeek(-5); return; }
-    if (k === 'ArrowRight') { this.actSeek(5); return; }
+    if (k === 'ArrowLeft') { this.actSeek(-10); return; }
+    if (k === 'ArrowRight') { this.actSeek(10); return; }
   }
 
   /* ============================================================
@@ -1829,6 +1878,25 @@ export class StageCoordinator {
     }
     if (this.active?.kind !== 'mpv') {
       /** 内嵌态没有 mpv 的 pause 属性：交给页面自己处理（HUD 已可见） */
+      return;
+    }
+    /**
+     * **点视频 = 先收起打开的菜单，这一下不暂停**（v4.0.3）。
+     *
+     * 窗口态打开「画面增强」面板 / HUD 菜单后，用户点视频区想看画面，
+     * 旧实现会同时执行「关菜单 + 暂停」两件事 —— 用户只想关面板。
+     * 现在：菜单开着时只关菜单（并广播 `evt:closeMenu` 让渲染层收面板），
+     * 吞掉本次暂停；菜单本来就关着才走正常的暂停切换。
+     */
+    if (this.menuOpen || this.sidePanelOpen) {
+      const hadSide = this.sidePanelOpen;
+      this.menuOpen = false;
+      this.sidePanelOpen = false;
+      this.disarmMenuZGuard();
+      if (this.fullscreen) this.armIdleTimer();
+      else this.setHudVisible(false);
+      try { this.onMenuClosedByClick?.(); } catch { /* */ }
+      this.log('[stage] 点视频 → 收起' + (hadSide ? '增强面板' : '菜单') + '并吞掉本次暂停');
       return;
     }
     /**
@@ -1917,9 +1985,13 @@ export class StageCoordinator {
   actMouseMove(): void {
     this.lastMoveAt = Date.now();
     if (!this.fullscreen) return;
+    if (!this.hudWakeAllowed()) return;
     if (!this.hud.isVisible()) {
-      this.hud.showNoActivate();
+      this.presentHudAboveVideo();
       this.onHudVisible?.(true);
+    } else {
+      /** 已经可见也要再抬一次：mpv 重建视频链会把它顶回下面 */
+      this.presentHudAboveVideo();
     }
     this.armIdleTimer();
   }
@@ -1954,12 +2026,36 @@ export class StageCoordinator {
       this.log('[stage] showHud 跳过：当前不在全屏');
       return;
     }
-    this.hud.showNoActivate();
-    this.hud.setVisible(true);
+    this.presentHudAboveVideo();
     this.log(`[stage] showHud → hud.isVisible=${this.hud.isVisible()}`);
     this.onHudVisible?.(true);
     this.armIdleTimer();
     this.startCursorWatch();
+  }
+
+  /**
+   * **把 HUD 摆到视频之上**（v4.0.3 统一入口）。
+   *
+   * 真机问题：「全屏动鼠标不出控制条」—— HUD 明明 show 了，却被 mpv 顶回下面
+   * （mpv 是原生窗口，`SW_SHOWNOACTIVATE` 会重排 z 序）。所有唤醒路径
+   * （`showHud` / `actMouseMove` / `startCursorWatch`）必须走这里：
+   *   ① 属主绑到 mpv（同 owner 兄弟窗，避免被主窗的 z 序拖走）；
+   *   ② 按当前全屏/窗口态重新布局（全屏物理矩形）；
+   *   ③ `showNoActivate` + `setVisible(true)`；
+   *   ④ 显示后立刻 `raiseWindowAbove(hud, mpv)`。
+   * 全程非 topmost：不会压住别的软件。
+   */
+  presentHudAboveVideo(): void {
+    if (this.active?.kind === 'mpv' && this.mpvHwnd) {
+      try { this.hud.setOwnerTo(this.mpvHwnd); } catch { /* 单测替身 */ }
+    }
+    this.layoutHud();
+    this.hud.showNoActivate();
+    this.hud.setVisible(true);
+    const hudHwnd = this.hud.getHwnd();
+    if (hudHwnd && this.mpvHwnd && this.active?.kind === 'mpv') {
+      try { raiseWindowAbove(hudHwnd, this.mpvHwnd); } catch { /* */ }
+    }
   }
 
   /**
@@ -1971,8 +2067,15 @@ export class StageCoordinator {
    * 音轨/字幕」时，必须让**透明的 HUD 层**贴着视频区浮出，菜单画在 HUD 上，
    * 视频在背后继续播 —— 既不隐藏也不变黑。
    */
-  setMenuOpen(open: boolean): void {
-    this.menuOpen = !!open;
+  /**
+   * **右侧「画面增强」面板开合同步**（v4.0.4）。
+   * 渲染层开关变化时调用；`actClick()` 据此决定"先收面板不暂停"。
+   */
+  setSidePanelOpen(open: boolean): void {
+    this.sidePanelOpen = !!open;
+  }
+
+  setMenuOpen(open: boolean): void {    this.menuOpen = !!open;
     if (this.menuOpen) {
       // 菜单开着 → 取消隐藏计时，并且无论窗口态/全屏态都要可见
       this.clearIdleTimer();
@@ -2090,10 +2193,10 @@ export class StageCoordinator {
       this.lastMoveAt = Date.now();
 
       if (!this.fullscreen) return;
-      if (!this.appInForeground()) return;
+      if (!this.hudWakeAllowed()) return;
 
       if (!this.hud.isVisible()) {
-        this.hud.showNoActivate();
+        this.presentHudAboveVideo();
         this.onHudVisible?.(true);
       }
       this.armIdleTimer();
@@ -2120,6 +2223,49 @@ export class StageCoordinator {
     const root = getRoot(fg);
     const ids = [this.mainHwnd, this.mpvHwnd, this.hud.getHwnd()].filter((x): x is bigint => !!x);
     return ids.some((h) => h === fg || h === root);
+  }
+
+  /**
+   * **全屏下允许唤醒 HUD 的判据**（v4.0.3）。
+   *
+   * 旧判据只有 `appInForeground()`：HUD 被 `SW_HIDE` 之后，前台常常已经
+   * 不是我们（用户切了一次别的窗口再切回来），于是鼠标划过全屏画面
+   * 永远叫不出控制条 —— 真机「全屏动鼠标不出现底部菜单和进度条」。
+   *
+   * 放宽到：全屏态 + 光标在当前全屏显示器内 + 没有被别人的**置顶窗口**
+   * 或大面积遮挡窗口压着，就允许唤醒。HUD 仍是 `SW_SHOWNOACTIVATE`（不抢焦点）。
+   */
+  private hudWakeAllowed(): boolean {
+    if (this.appInForeground()) return true;
+    /**
+     * **以我们自己的 `fullscreen` 为准**（v4.0.3 真机+静默双场景）。
+     *
+     * 旧写法还要求 `main.isFullScreen()` —— 但静默验收里主窗口从未 `show()`，
+     * Electron 对隐藏窗不报全屏，判据永远为假，HUD 再也叫不出来。
+     * `this.fullscreen` 只在 `setFullscreen()` 里改，是权威状态。
+     */
+    if (!this.fullscreen) return false;
+    const cur = getCursorPos();
+    const d = this.currentDisplay();
+    const whole = displayPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor });
+    const inside = cur.x >= whole.x && cur.x < whole.x + whole.width
+      && cur.y >= whole.y && cur.y < whole.y + whole.height;
+    if (!inside) return false;
+    const fg = getForegroundWindow();
+    if (!fg) return true;
+    const root = getRoot(fg);
+    const ids = [this.mainHwnd, this.mpvHwnd, this.hud.getHwnd()].filter((x): x is bigint => !!x);
+    if (ids.some((h) => h === fg || h === root)) return true;
+    /** 别人的置顶窗（游戏/直播/录屏）压在全屏上 → 不弹 */
+    if (hasExStyle(fg, WS_EX_TOPMOST)) return false;
+    /** 前台窗口把我们全屏区域遮住一大半 → 也不弹 */
+    const fb = getVisibleBounds(fg);
+    if (fb) {
+      const w = Math.max(0, Math.min(whole.x + whole.width, fb.x + fb.width) - Math.max(whole.x, fb.x));
+      const h = Math.max(0, Math.min(whole.y + whole.height, fb.y + fb.height) - Math.max(whole.y, fb.y));
+      if (w * h > whole.width * whole.height * 0.5) return false;
+    }
+    return true;
   }
 
   /* ============================================================
@@ -2254,6 +2400,21 @@ export class StageCoordinator {
     if (why) this.log(`[stage] 已硬隐藏 HUD（${why}）`);
   }
 
+  /**
+   * **立刻隐藏 mpv 窗口**（v4.0.0）。
+   *
+   * 停播/关播时先调它：`mpv.dispose()` 里有 `await sleep(600)` 让 mpv 优雅退出，
+   * 那 600ms 里窗口仍然可见 —— 任务栏会冒出紫色 mpv 图标。
+   * 在**属主链还活着**的时候 `SW_HIDE`，之后无论等多久都不会有可见窗口。
+   *
+   * 幂等：窗口没建（`mpvHwnd` 为空）或已销毁都直接返回。
+   */
+  hideMpvWindowNow(reason: string): void {
+    if (!this.mpvHwnd) return;
+    try { setWindowVisible(this.mpvHwnd, false); } catch { /* 窗口可能已销毁 */ }
+    this.log(`[stage] 已隐藏 mpv 窗口（${reason}）`);
+  }
+
   /** 诊断：HUD 的 Win32 真实可见性（不走 JS 缓存） */
   isHudReallyVisible(): boolean { return this.isHudVisible(); }
 
@@ -2294,8 +2455,18 @@ export class StageCoordinator {
       try { setWindowVisible(this.mpvHwnd, false); } catch { /* 窗口可能已销毁 */ }
     }
 
-    /** ② 同步强杀进程（`TerminateProcess` 直调，微秒级） */
+    /**
+     * ② 同步强杀进程（`TerminateProcess` 直调，微秒级）。
+     *
+     * ⚠ **不能再只看 `this.active`**（v4.1.0）：热保活后 `mpv:stop` 会
+     * `setEngine(null)`（让协调器忘掉窗口），但 mpv.exe 进程还活着待命。
+     * 若退出时只杀 `active`，那个热进程就永远漏在后台（任务栏紫色图标 +
+     * 显存不释放）。所以直接对两个引擎都发一遍同步强杀 ——
+     * `disposeSync` 对已退出的进程是幂等的。
+     */
     try { this.active?.disposeSync?.(); } catch { /* */ }
+    try { this.mpv.disposeSync?.(); } catch { /* 热待命进程也要杀掉 */ }
+    try { this.embed?.disposeSync?.(); } catch { /* 内嵌视图随主进程 */ }
     this.active = null;
     const tKill = Date.now() - t0;
 

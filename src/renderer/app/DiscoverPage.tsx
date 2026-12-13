@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail, PanResource, PanSearchResult, PanSourceStat } from '../../shared/discover';
 import {
   CATEGORY_LABEL, DISCOVER_CATEGORIES, DISCOVER_SORTS, SORT_LABEL,
-  beautifyMediaTitle, cleanDoubanTitle, searchKeywordCandidates, sortPanResources,
+  beautifyMediaTitle, cleanDoubanTitle, rankPanResources, searchKeywordCandidates,
 } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
 import { formatClock as clock, formatWatchedAt, type HistoryEntry } from '../../shared/library';
@@ -15,9 +15,23 @@ export interface DiscoverPageProps {
   readonly onFindInQuark: (title: string) => void;
   /** 聚焦顶栏命令条并提示粘贴链接（详情面板动作 2） */
   readonly onAskPasteLink: (title: string) => void;
-  /** 外部塞进来的搜索词（顶栏命令条回车时） */
-  readonly searchSeed?: string;
+  /**
+   * **外部塞进来的搜索请求**（顶栏命令条回车时）。
+   *
+   * v4.0.0：从裸字符串改成 `{ kw, seq }` —— 旧写法用户连着搜同一个片名
+   * （或对同一部片点两次「搜夸克片源」）时 `setState('繁花')` 与当前值相同，
+   * React 直接 bail out 不重渲染，搜索压根没再发。带 `seq` 后只比对 `seq`，
+   * 同词也能重搜。
+   */
+  readonly searchSeed?: { kw: string; seq: number };
   readonly onSearchSeedUsed?: () => void;
+  /**
+   * **外部要求打开「搜盘源管理」弹窗**（v4.0.0）。
+   *
+   * 左侧栏「快捷 → 搜盘源管理」推一个递增数字，本组件看到变化就
+   * `setSourcesOpen(true)` —— 用户点一下弹窗直接出来，不再只弹 Toast。
+   */
+  readonly openSourcesSignal?: number;
   /** 收藏状态变化（让"记录"页同步） */
   readonly onFavoritesChanged?: () => void;
   readonly favoriteIds?: readonly string[];
@@ -65,12 +79,28 @@ export interface DiscoverPageProps {
   readonly onSnapshot?: (s: DiscoverPageSnapshot) => void;
 }
 
-/** 发现页需要跨挂载保留的状态（只存可序列化的展示数据） */
+/**
+ * 发现页需要跨挂载保留的状态（只存可序列化的展示数据）。
+ *
+ * **v4.1.0 扩展**：从详情抽屉点「直接播放」进播放页后，用户点
+ * 「← 返回上一层」必须**原封不动**回到刚才那个电影的抽屉 + 搜盘结果，
+ * 可以立刻换另一条源播 —— 不用重新找片、重新搜。所以把
+ * `detail`（详情对象）/ `drawerPan`（抽屉里的搜盘结果）/ `panOpened`
+ * （抽屉里搜盘区是否展开）一起存进来。
+ */
 export interface DiscoverPageSnapshot {
   readonly panKw: string;
   readonly panResult: PanSearchResult | null;
   readonly query: string;
   readonly resultTab: 'pan' | 'douban';
+  /** 当前打开的详情抽屉（null = 没开）；v4.1.0 */
+  readonly detail?: DiscoverSubjectDetail | null;
+  /** 抽屉里的搜盘结果（换源用）；v4.1.0 */
+  readonly drawerPan?: PanSearchResult | null;
+  /** 抽屉内「搜盘」区是否已展开；v4.1.0 */
+  readonly panOpened?: boolean;
+  /** 首页重置标记：为 true 时忽略上面所有状态，回到干净首页；v4.1.0 */
+  readonly reset?: boolean;
 }
 
 /** 发现页发起播盘的请求（App 据此走完整舞台闭环） */
@@ -107,7 +137,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
-  const [detail, setDetail] = useState<DiscoverSubjectDetail | null>(null);
+  const [detail, setDetail] = useState<DiscoverSubjectDetail | null>(props.snapshot?.detail ?? null);
   const [detailLoading, setDetailLoading] = useState(false);
   /** 搜索模式（关键词）——非空时覆盖分类列表 */
   const [query, setQuery] = useState(props.snapshot?.query ?? '');
@@ -134,12 +164,18 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   /** 非 null 表示正在显示搜盘结果视图 */
   const [panResult, setPanResult] = useState<PanSearchResult | null>(props.snapshot?.panResult ?? null);
   const [panLoading, setPanLoading] = useState(false);
+  /** 「继续从其他源搜更多」进行中（v4.0.2） */
+  const [panMoreLoading, setPanMoreLoading] = useState(false);
   const [panError, setPanError] = useState('');
   const [sourcesOpen, setSourcesOpen] = useState(false);
   /** 抽屉内嵌搜盘的状态（与顶部结果页互不干扰） */
-  const [drawerPan, setDrawerPan] = useState<PanSearchResult | null>(null);
+  const [drawerPan, setDrawerPan] = useState<PanSearchResult | null>(props.snapshot?.drawerPan ?? null);
   const [drawerPanLoading, setDrawerPanLoading] = useState(false);
   const [drawerPanError, setDrawerPanError] = useState('');
+  /** 抽屉内「搜盘」区是否展开（v4.1.0：提到本层，返回上一层才能恢复） */
+  const [panOpened, setPanOpened] = useState<boolean>(props.snapshot?.panOpened ?? false);
+  /** 抽屉内的「继续从其他源搜更多」（v4.0.2） */
+  const [drawerPanMoreLoading, setDrawerPanMoreLoading] = useState(false);
   const panSeq = useRef(0);
   const drawerPanSeq = useRef(0);
   /**
@@ -150,15 +186,36 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    */
   const panDead = props.knownDead ?? [];
 
+  /** 已发过请求的海报（同一张不重复要；失败会移除，下次还能再试） */
+  const posterReq = useRef(new Set<string>());
+
+  /**
+   * **分批流式加载海报**（v4.0.1）。
+   *
+   * 旧实现一次把 24 张图全丢给主进程等一个大 Promise —— 首屏必须等最慢的
+   * 那张才一起上屏（真机十几秒）。现在每批 **6 张**（Hero + 首屏第一排），
+   * 拿到就 `setPosters` 立刻渲染，剩下的一批批补 —— 0.5 秒内首屏就有图。
+   */
   const loadPosters = useCallback(async (list: readonly DiscoverItem[]) => {
-    const urls = list.map((x) => x.poster).filter(Boolean);
+    const urls = [...new Set(list.map((x) => x.poster).filter(Boolean))]
+      .filter((u) => !posterReq.current.has(u));
     if (!urls.length) return;
-    try {
-      const map = await bridge().invoke('discover:posters', urls);
-      if (map && typeof map === 'object') {
-        setPosters((prev) => ({ ...prev, ...map }));
+    const BATCH = 6;
+    for (let i = 0; i < urls.length; i += BATCH) {
+      const batch = urls.slice(i, i + BATCH);
+      for (const u of batch) posterReq.current.add(u);
+      try {
+        const map = await bridge().invoke('discover:posters', batch);
+        if (map && typeof map === 'object') {
+          setPosters((prev) => ({ ...prev, ...map }));
+          /** 首屏计时锚点（verify-v401 读 performance marks，不影响渲染） */
+          if (i === 0) performance.mark('sbx:posters6');
+        }
+      } catch {
+        /** 这批拿不到就走降级封面；移除标记，下次还能重试 */
+        for (const u of batch) posterReq.current.delete(u);
       }
-    } catch { /* 海报拿不到就走降级封面，不影响列表 */ }
+    }
   }, []);
 
   const loadList = useCallback(async (opts: { force?: boolean; append?: boolean } = {}) => {
@@ -179,6 +236,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       setItems(merged);
       setNextStart(r.data.nextStart);
       setHasMore(r.data.hasMore);
+      if (!opts.append) performance.mark('sbx:list');
       void loadPosters(r.data.items);
     } catch (e) {
       if (seq === reqSeq.current) setError(formatErrorMessage(e));
@@ -210,19 +268,31 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
 
   /** 首次进入 + 分类/排序变化 */
   useEffect(() => {
+    performance.mark('sbx:mount');
+  }, []);
+
+  useEffect(() => {
     if (query) return;
     void loadList();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cat, sort]);
 
   /**
-   * **挂载时上报快照（v3.1.1）**：切去播放页前由 App 记住这些状态，
-   * 关掉播放回到发现大厅时原样恢复（搜索词 + 结果列表 + 当前 Tab）。
+   * **上报快照**（v3.1.1；v4.1.0 扩到详情抽屉）。
+   *
+   * 切去播放页前由 App 记住这些状态；从详情抽屉点「直接播放」后
+   * 点「← 返回上一层」，要原封不动回到同一个电影的抽屉 + 搜盘列表，
+   * 所以 `detail` / `drawerPan` / `panOpened` 一并上报。
    */
   useEffect(() => {
-    props.onSnapshot?.({ panKw, panResult, query, resultTab });
+    props.onSnapshot?.({
+      panKw, panResult, query, resultTab,
+      detail,
+      drawerPan,
+      panOpened,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panKw, panResult, query, resultTab]);
+  }, [panKw, panResult, query, resultTab, detail, drawerPan, panOpened]);
 
   /**
    * **恢复快照后补拉豆瓣列表**：`panResult` 能原样还原（纯内存数据），
@@ -247,7 +317,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    * 并用 `resultTab` 突出「全网夸克片源」。
    */
   useEffect(() => {
-    const seed = (props.searchSeed ?? '').trim();
+    const seed = (props.searchSeed?.kw ?? '').trim();
     if (!seed) return;
     setQuery(seed);
     void runSearch(seed);
@@ -261,8 +331,24 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     /** 默认落在「夸克片源」Tab —— 用户搜片的第一诉求是"能不能看" */
     setResultTab('pan');
     props.onSearchSeedUsed?.();
+    /**
+     * ⚠ **依赖 `seq` 而不是 `kw`**（v4.0.0）。
+     *
+     * 只依赖字符串时，用户连着搜同一个片名（或对同一部片点两次
+     * 「搜夸克片源」）`searchSeed` 值不变 → effect 不跑 → "同词再搜不生效"。
+     * `seq` 每次请求都递增，所以同词也一定会重新搜。
+     */
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.searchSeed]);
+  }, [props.searchSeed?.seq]);
+
+  /**
+   * **外部要求打开「搜盘源管理」**（v4.0.0）。信号是递增数字，
+   * 任何一次增长都直接弹窗。
+   */
+  useEffect(() => {
+    if (!props.openSourcesSignal) return;
+    setSourcesOpen(true);
+  }, [props.openSourcesSignal]);
 
   const openDetail = useCallback(async (it: DiscoverItem) => {
     setDetailLoading(true);
@@ -325,7 +411,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    * 先发的慢请求绝不能覆盖后发的快请求结果（真机实测过这个竞态）。
    */
   const runPanSearch = useCallback(async (kwRaw: string, force = false) => {
-    const kw = kwRaw.trim();
+    /** 入口统一清洗（v4.0.0）：冒号副标题/年份括号/英文尾巴都不该带进关键词 */
+    const kw = cleanDoubanTitle(kwRaw) || kwRaw.trim();
     if (!kw) return;
     /** 在执行搜索时切到「夸克片源」Tab（否则结果存在却不显示） */
     setResultTab('pan');
@@ -348,6 +435,22 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   }, []);
   /** 让 seed effect（定义在上面）能调到最新实现 */
   runPanSearchRef.current = (kw: string) => { void runPanSearch(kw); };
+
+  /** 继续从其他源搜更多（v4.0.2）：严格串行不变，只打上次没轮到的源 */
+  const searchMorePan = useCallback(async (kwRaw: string) => {
+    const kw = cleanDoubanTitle(kwRaw) || String(kwRaw || '').trim() || panKw;
+    if (!kw || panMoreLoading) return;
+    setPanMoreLoading(true);
+    try {
+      const r = await bridge().invoke('discover:panSearchMore', kw);
+      if (r.ok) setPanResult((prev) => r.data ?? prev);
+      else props.onToast(r.error.message, 'error');
+    } catch (e) {
+      props.onToast(formatErrorMessage(e), 'error');
+    } finally {
+      setPanMoreLoading(false);
+    }
+  }, [panKw, panMoreLoading, props]);
 
   /**
    * **在发现页点「直接播放」= 交给 App 走完整舞台闭环**（v3.1.1 重构点）。
@@ -427,7 +530,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    * 原英文名/完整标题补搜（上游约 12 秒 1 次，必须省着用）。
    */
   const runDrawerPan = useCallback(async (title: string) => {
-    const cands = searchKeywordCandidates(title);
+    /** 最多 2 轮：第 1 轮纯净中文名，不够 3 条才补 1 轮完整标题 */
+    const cands = searchKeywordCandidates(title).slice(0, 2);
     if (!cands.length) return;
     const seq = ++drawerPanSeq.current;
     setDrawerPanLoading(true);
@@ -437,6 +541,20 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     const merged = new Map<string, PanResource>();
     const stats: PanSourceStat[] = [];
     let lastQuery = cands[0]!;
+    let weak = false;
+
+    /** **先到先显**（v4.0.0）：一到货就推给界面，不等整轮跑完；v4.0.3 带相关性重排 */
+    const flush = (): void => {
+      if (seq !== drawerPanSeq.current) return;
+      const ranked = rankPanResources([...merged.values()], [], lastQuery);
+      setDrawerPan({
+        query: lastQuery,
+        items: ranked.items,
+        sources: [...stats],
+        cached: false,
+        ...(weak || ranked.weak ? { weak: true } : {}),
+      });
+    };
 
     try {
       for (let i = 0; i < cands.length; i++) {
@@ -447,6 +565,20 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         if (r.ok) {
           for (const it of r.data.items) if (!merged.has(it.shareId)) merged.set(it.shareId, it);
           stats.push(...r.data.sources);
+          if (r.data.weak) weak = true;
+          /** ≥1 条立刻上屏，用户不用盯着空白等第二轮 */
+          if (merged.size > 0) flush();
+          /**
+           * **源站超时/限流/网络错误就立刻收手**（v4.0.1）。
+           * 真机教训：第一轮超时后再拿带 `(2026)` 的候选词打第二次，
+           * 只是多等一次超时、多烧一次配额。此时界面该说的是"点重试"，
+           * 而不是偷偷换词。只有「200 OK 但真 0 条」才值得换词补搜。
+           */
+          const allFailed = r.data.sources.length > 0 && r.data.sources.every((s) => !s.ok);
+          if (merged.size === 0 && allFailed) {
+            flush();
+            break;
+          }
         } else if (i === 0) {
           /** 第一个候选就失败（限流/网络）→ 直接把原因显示出来 */
           setDrawerPanError(r.error.message);
@@ -456,13 +588,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         /** 已经够 3 条就不补搜，省上游配额 */
         if (merged.size >= 3) break;
       }
-      const items = sortPanResources([...merged.values()]);
-      setDrawerPan({
-        query: lastQuery,
-        items,
-        sources: stats,
-        cached: false,
-      });
+      /** 收尾落一次：0 条也要落，界面才会显示「没找到」而不是一直转圈 */
+      flush();
     } catch (e) {
       if (seq !== drawerPanSeq.current) return;
       setDrawerPanError(formatErrorMessage(e));
@@ -471,6 +598,22 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       if (seq === drawerPanSeq.current) setDrawerPanLoading(false);
     }
   }, []);
+
+  /** 抽屉内「继续从其他源搜更多」（v4.0.2） */
+  const searchMoreDrawer = useCallback(async () => {
+    const kw = drawerPan?.query || '';
+    if (!kw || drawerPanMoreLoading) return;
+    setDrawerPanMoreLoading(true);
+    try {
+      const r = await bridge().invoke('discover:panSearchMore', kw);
+      if (r.ok) setDrawerPan(r.data);
+      else props.onToast(r.error.message, 'error');
+    } catch (e) {
+      props.onToast(formatErrorMessage(e), 'error');
+    } finally {
+      setDrawerPanMoreLoading(false);
+    }
+  }, [drawerPan, drawerPanMoreLoading, props]);
 
   /** 关抽屉时清空抽屉内的搜盘结果（避免下次打开看到上一部片的资源） */
   const closeDetail = useCallback(() => {
@@ -656,6 +799,9 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               onToast={props.onToast}
               deadIds={panDead}
               onRetry={() => void runPanSearch(panKw, true)}
+              onSearchMore={() => void searchMorePan(panKw)}
+              remainingSources={panResult?.remainingSources}
+              searchingMore={panMoreLoading}
             />
           </div>
         </div>
@@ -668,22 +814,6 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
          * 两种都该看到海报墙，绝不显示空白。
          */
         <>
-      {/* 搜索态提示条（分类/排序已在顶部那一层，这里不再重复堆一条横栏） */}
-      {query ? (
-        <div className="flex shrink-0 items-center gap-2 px-6 pt-3">
-          <span className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-            搜索「{query}」· {items.length} 条
-          </span>
-          <button
-            className="rounded-md px-2 py-1 text-[11.5px]"
-            style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
-            onClick={() => { setQuery(''); void loadList(); }}
-          >
-            回到热门
-          </button>
-        </div>
-      ) : null}
-
       {/* ---------------- 海报墙 + Hero（v3.4.0 设计稿） ---------------- */}
       <div className="app-scroll min-h-0 flex-1 overflow-y-auto" data-role="poster-grid">
         <div className="page">
@@ -857,6 +987,9 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
             onSearch: () => void runDrawerPan(detail.title),
             onPlay: (it) => requestPlay(it, drawerPan?.items),
             deadIds: panDead,
+            onSearchMore: () => void searchMoreDrawer(),
+            remainingSources: drawerPan?.remainingSources,
+            searchingMore: drawerPanMoreLoading,
             /**
              * 「切到全宽结果页查看全部 N 条」：把抽屉结果搬到顶部结果视图，
              * 抽屉关掉，用户看到完整列表（不用在 420px 宽里挤）。
@@ -872,6 +1005,9 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               : undefined,
             /** 清洗后的关键词（让用户知道实际搜的是哪个词） */
             cleanKw: cleanDoubanTitle(detail.title),
+            /** v4.1.0：搜盘区展开状态由本层持有（返回上一层要恢复） */
+            opened: panOpened,
+            onOpenChange: setPanOpened,
           }}
           onAskPaste={() => { props.onAskPasteLink(detail.title); setDetail(null); }}
         />
@@ -1271,16 +1407,30 @@ function DetailDrawer(props: {
     readonly onPlay: (item: PanResource) => void;
     /** 点过但没能起播的分享（行上标「已失效」） */
     readonly deadIds: readonly string[];
+    /** 继续从其他源搜更多（v4.0.2） */
+    readonly onSearchMore?: () => void;
+    readonly remainingSources?: number;
+    readonly searchingMore?: boolean;
     /** 「切到全宽结果页查看全部 N 条」 */
     readonly onSeeAll?: () => void;
     /** 清洗后的检索词（让用户知道实际搜的是什么） */
     readonly cleanKw?: string;
+    /** 搜盘区是否已展开（v4.1.0：受控，跨挂载恢复用） */
+    readonly opened?: boolean;
+    readonly onOpenChange?: (v: boolean) => void;
   };
   onAskPaste: () => void;
 }): JSX.Element {
   const d = props.detail;
-  /** 抽屉内搜盘是否已展开（点过「搜夸克片源」才显示列表，避免一打开就发请求） */
-  const [panOpened, setPanOpened] = useState(false);
+  /**
+   * 抽屉内搜盘是否已展开（点过「搜夸克片源」才显示列表，避免一打开就发请求）。
+   *
+   * **v4.1.0：改为受控**。状态提到 `DiscoverPage` 层（`props.pan.opened`），
+   * 才能随快照跨挂载恢复 —— 否则从抽屉起播再「返回上一层」，
+   * 搜盘列表会被重置成收起态，用户得重新点一次搜。
+   */
+  const panOpened = props.pan.opened ?? false;
+  const setPanOpened = props.pan.onOpenChange ?? ((): void => { /* 未受控时降级 */ });
   return (
     /**
      * **浮动圆角抽屉（v3.4.0）**。
@@ -1402,26 +1552,7 @@ function DetailDrawer(props: {
               </button>
             </div>
 
-            {/* 2 列元信息表 */}
-            <dl className="meta-grid">
-              {d.directors && d.directors.length ? (
-                <div><dt>导演</dt><dd title={d.directors.join(' / ')}>{d.directors.join(' / ')}</dd></div>
-              ) : null}
-              <div><dt>地区</dt><dd>{d.region || '—'}</dd></div>
-              {d.actors.length ? (
-                <div style={{ gridColumn: 'span 2' }}><dt>主演</dt><dd title={d.actors.join(' / ')}>{d.actors.join(' / ')}</dd></div>
-              ) : null}
-              <div><dt>类型</dt><dd>{d.genres.join(' / ') || '—'}</dd></div>
-              <div><dt>片长</dt><dd>{d.duration || '—'}</dd></div>
-            </dl>
-
-            {props.loading ? (
-              <div style={{ fontSize: 11.5, color: 'var(--text-3)', marginTop: 12 }}>正在补全详情…</div>
-            ) : null}
-
-            {d.quote ? <p className="syn">{d.quote}</p> : null}
-
-            {/* 夸克片源卡列表 */}
+            {/* 夸克片源卡列表（v4.0.3：紧跟动作键，点完「搜夸克片源」不用滚动就能看到） */}
             {panOpened ? (
               <div data-role="drawer-pan-block" className="pan">
                 <div className="pan-h">
@@ -1456,6 +1587,9 @@ function DetailDrawer(props: {
                     deadIds={props.pan.deadIds}
                     compact
                     onRetry={props.pan.onSearch}
+                    onSearchMore={props.pan.onSearchMore}
+                    remainingSources={props.pan.remainingSources}
+                    searchingMore={props.pan.searchingMore}
                   />
                 </div>
               </div>
@@ -1465,10 +1599,29 @@ function DetailDrawer(props: {
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
                     <circle cx="12" cy="12" r="9.5" /><path d="M12 16v-4M12 8h.01" />
                   </svg>
-                  <span>点「搜夸克片源」会用清洗后的片名并发搜索各个搜盘源，命中率更高；也可以把分享链接粘贴到顶部命令栏，回车即播。</span>
+                  <span>点「搜夸克片源」会按速度逐源搜索可用夸克片源，命中率更高；也可以把分享链接粘贴到顶部命令栏，回车即播。</span>
                 </div>
               </div>
             )}
+
+            {/* 2 列元信息表（v4.0.3：挪到片源卡之后，不挡即时可见性） */}
+            <dl className="meta-grid">
+              {d.directors && d.directors.length ? (
+                <div><dt>导演</dt><dd title={d.directors.join(' / ')}>{d.directors.join(' / ')}</dd></div>
+              ) : null}
+              <div><dt>地区</dt><dd>{d.region || '—'}</dd></div>
+              {d.actors.length ? (
+                <div style={{ gridColumn: 'span 2' }}><dt>主演</dt><dd title={d.actors.join(' / ')}>{d.actors.join(' / ')}</dd></div>
+              ) : null}
+              <div><dt>类型</dt><dd>{d.genres.join(' / ') || '—'}</dd></div>
+              <div><dt>片长</dt><dd>{d.duration || '—'}</dd></div>
+            </dl>
+
+            {props.loading ? (
+              <div style={{ fontSize: 11.5, color: 'var(--text-3)', marginTop: 12 }}>正在补全详情…</div>
+            ) : null}
+
+            {d.quote ? <p className="syn">{d.quote}</p> : null}
           </div>
         </div>
       </aside>

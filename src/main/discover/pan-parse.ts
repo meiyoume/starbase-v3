@@ -124,6 +124,47 @@ function resultsLinksOf(raw: unknown): { url: string; password: string; title: s
 }
 
 /**
+ * **云搜（yunso）聚合接口解析**（v4.0.3）。
+ *
+ * `https://www.yunso.net/api/opensearch.php?wd=<kw>&mode=90001` 返回：
+ * ```json
+ * { "Data": [ { "ScrName": "流浪地球（2019）", "Scrurl": "https://pan.quark.cn/s/xxxx",
+ *              "Scrpass": "", "addtime": "1797089338000", "Scrurlname": "夸克" } ] }
+ * ```
+ * 只保留 `pan.quark.cn/s/<id>`，其余（百度/阿里等）不进来 —— 本应用只播夸克。
+ * 3 个片名真机实测（2026-12-12）：流浪地球 30 条 / 突如其来 31 条 / 逃出布迪秀 31 条，
+ * 0.9~1.9s，免登录、无 Cloudflare。
+ */
+export function parseYunso(raw: unknown, source: string): PanResource[] {
+  const data = (raw as { Data?: unknown })?.Data;
+  if (!Array.isArray(data)) return [];
+  const out: PanResource[] = [];
+  const seen = new Set<string>();
+  for (const row of data) {
+    const o = row as Record<string, unknown>;
+    const url = String(o.Scrurl ?? '').replace(/\\\//g, '/');
+    const shareId = quarkShareId(url);
+    if (!shareId || seen.has(shareId)) continue;
+    seen.add(shareId);
+    const title = cleanTitle(String(o.ScrName ?? ''));
+    const channel = String(o.Scrurlname ?? '').trim().slice(0, 20);
+    const ms = Number(o.addtime ?? 0);
+    /** `addtime` 是毫秒时间戳（个别实例给秒） */
+    const dateMs = Number.isFinite(ms) && ms > 0 ? (ms > 1e12 ? ms : ms * 1000) : 0;
+    out.push({
+      shareId,
+      url: `https://pan.quark.cn/s/${shareId}`,
+      password: (String(o.Scrpass ?? '').trim().toUpperCase() || extractPassword(url)),
+      title: title || shareId,
+      badges: detectBadges(`${title} ${String(o.ScrName ?? '')}`),
+      source: channel && channel !== source ? `${source} · ${channel}` : source,
+      publishedAt: dateMs ? new Date(dateMs).toISOString() : '',
+    });
+  }
+  return out;
+}
+
+/**
  * 把 PanSou 兼容响应解析成统一的 `PanResource[]`。
  *
  * 职责：
@@ -140,7 +181,7 @@ export function parsePansou(raw: unknown, source: string): PanResource[] {
   const out: PanResource[] = [];
   const seen = new Set<string>();
 
-  const push = (url: string, password: string, title: string, date: string): void => {
+  const push = (url: string, password: string, title: string, date: string, label = source): void => {
     const shareId = quarkShareId(url);
     if (!shareId || seen.has(shareId)) return;
     seen.add(shareId);
@@ -153,7 +194,7 @@ export function parsePansou(raw: unknown, source: string): PanResource[] {
       password: pwd,
       title: clean || shareId,
       badges: detectBadges(`${clean} ${title}`),
-      source,
+      source: label,
       publishedAt: String(date || ''),
     });
   };
@@ -161,7 +202,16 @@ export function parsePansou(raw: unknown, source: string): PanResource[] {
   /* 新版：merged_by_type.quark[] */
   for (const it of quarkListOf(raw)) {
     const o = it as Record<string, unknown>;
-    push(String(o.url ?? ''), String(o.password ?? ''), String(o.note ?? o.title ?? ''), String(o.datetime ?? ''));
+    /**
+     * **透出聚合源里的真实渠道名**（v4.0.2）。
+     *
+     * `so.252035.xyz` 的每条记录自带 `source`（`tg:yunpanx` / `plugin:xxx`），
+     * 旧实现把它整片覆盖成"PanSou 公共盘搜"。现在保留源站名，同时拼出
+     * 精简渠道标：`PanSou 公共盘搜 · tg:yunpanx`。
+     */
+    const chan = String(o.source ?? '').trim().slice(0, 40);
+    const label = chan && chan !== source ? `${source} · ${chan}` : source;
+    push(String(o.url ?? ''), String(o.password ?? ''), String(o.note ?? o.title ?? ''), String(o.datetime ?? ''), label);
   }
   /* 旧版：results[].links[] */
   for (const it of resultsLinksOf(raw)) {
@@ -273,6 +323,9 @@ export function simplifyKeyword(raw: string): string {
 
   const strip = (s: string): string => s
     .replace(SPEC_RE, ' ')
+    /** **粘连的中文规格后缀**（v4.0.1）：`流浪地球 国语中字` 里 `国语中字` 是整词，
+     *  SPEC_RE 的词边界匹配不到 —— 不剥掉就会拿长串去搜、必然 0 条。 */
+    .replace(/(?:国语|粤语|中英|中字|双语|简繁|内嵌|外挂|高清|超清|全集)+$/g, ' ')
     .replace(/[·•\-–—_/\\|,，。.、!！?？"'“”‘’()[\]{}【】<>《》]/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();

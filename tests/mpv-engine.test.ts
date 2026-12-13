@@ -165,8 +165,11 @@ describe('引擎启动参数与 dispose（源码级守卫）', () => {
     expect(src).toContain('WHEEL_DOWN script-message');
   });
 
-  it('input.conf 每次启动写一个**新文件**（用户目录里不会残留旧绑定）', () => {
-    expect(src).toMatch(/mpv-input-\$\{randomUUID\(\)\.slice\(0, 8\)\}\.conf/);
+  it('input.conf 用**固定名**并清理历史随机名残留（v4.0.3）', () => {
+    expect(src).toContain("const inputPath = join(workDir, 'mpv-input.conf');");
+    /** 启动时把历史 `mpv-input-xxxxxxxx.conf` 清掉，用户目录不再越堆越多 */
+    expect(src).toMatch(/mpv-input-\[0-9a-f\]\{8\}/);
+    expect(src).toContain('unlinkSync(');
     expect(src).toMatch(/--input-conf=' \+ inputPath/);
   });
 

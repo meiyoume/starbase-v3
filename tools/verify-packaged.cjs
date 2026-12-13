@@ -987,7 +987,7 @@ function readRuntimeLog(tailBytes = 200000) {
       !!(inside && inside.bad === 0), inside ? `按钮=${inside.total} 越界=${inside.bad}` : '(无)');
   }
 
-  /** 真实点击四档补帧：DOM 高亮 + fx:get + mpv 回读 三线一致 */
+  /** 真实点击四档补帧：DOM 高亮 + fx:get + mpv 回读 三线一致（v4 档位键） */
   const clickFx = async (k) => cli.eval(`(async () => {
     const panel = document.querySelector('[data-role="right-panel"][data-panel="enhance"]');
     if (!panel) return { err: 'no panel' };
@@ -997,17 +997,12 @@ function readRuntimeLog(tailBytes = 200000) {
     await new Promise((r) => setTimeout(r, 1100));
     const now = panel.querySelector('[data-role="fx-opt"][data-k="${k}"]');
     const fx = await window.star.invoke('fx:get');
-    const props = await window.star.invoke('mpv:diagProps', ['video-sync', 'interpolation', 'tscale', 'tscale-clamp']);
+    const props = await window.star.invoke('mpv:diagProps', ['video-sync', 'interpolation', 'tscale', 'vf']);
     return { on: now ? now.getAttribute('data-on') : null, smoothMotion: fx.smoothMotion,
-      sync: props['video-sync'], interp: props.interpolation, tscale: props.tscale, clamp: props['tscale-clamp'] };
+      sync: props['video-sync'], interp: props.interpolation, tscale: props.tscale,
+      vf: JSON.stringify(props.vf || '') };
   })()`, true, 30000).catch((e) => ({ err: String(e) }));
 
-  const SMOOTH_EXPECT = {
-    light: { sync: 'display-resample', interp: true, tscale: 'linear' },
-    standard: { sync: 'display-resample', interp: true, tscale: 'oversample' },
-    smooth: { sync: 'display-resample', interp: true, tscale: 'mitchell' },
-    off: { sync: 'audio', interp: false, tscale: 'linear' },
-  };
   /**
    * **mpv 此刻是否可读**（v3.7.1）—— 判据是"能读到播放属性"。
    *
@@ -1023,15 +1018,17 @@ function readRuntimeLog(tailBytes = 200000) {
   console.log(`  [DIAG] 逐档点击时 mpv 可读属性=${mpvAlive ? '是（回读三线）' : '否（又播完了 → 只判 DOM + fx:get 双线）'}`
     + ` · 进程数=${countProc('mpv.exe')}`);
 
-  for (const k of ['light', 'standard', 'smooth', 'off']) {
+  for (const k of ['cinema2x', 'fps60', 'adaptive', 'off']) {
     const r = await clickFx(k);
     note('fxClick_' + k, r);
-    const e = SMOOTH_EXPECT[k];
     const domOk = !!(r && r.on === 'true' && r.smoothMotion === k);
-    const mpvOk = !!(r && r.sync === e.sync && r.interp === e.interp && r.tscale === e.tscale);
+    /** v4：off 必须回到 audio 同步 + 不插值；真补帧档要么 interp、要么挂了 vf 链 */
+    const mpvOk = !!(r && (k === 'off'
+      ? (r.sync === 'audio' && r.interp === false)
+      : (r.interp === true || (r.vf && r.vf !== '""' && r.vf !== 'null'))));
     ok(`成品里真实点击补帧「${k}」→ ${mpvAlive ? 'DOM 高亮 + fx:get + mpv 回读三线一致' : 'DOM 高亮 + fx:get 一致（mpv 已退出，回读跳过）'}`,
       mpvAlive ? (domOk && mpvOk) : domOk,
-      r ? `on=${r.on} fx=${r.smoothMotion} sync=${r.sync} interp=${JSON.stringify(r.interp)} tscale=${r.tscale}`
+      r ? `on=${r.on} fx=${r.smoothMotion} sync=${r.sync} interp=${JSON.stringify(r.interp)} vf=${String(r.vf).slice(0, 80)}`
         + (mpvAlive ? '' : '（mpv 已退出）')
         : '(无)');
   }

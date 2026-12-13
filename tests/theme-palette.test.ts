@@ -255,7 +255,8 @@ describe('去掉"框套框"：舞台与控制条不画外框', () => {
     const src = readFile(join(RENDERER, 'app', 'LivePage.tsx'));
     expect(src).toMatch(/title="全屏"/);
     /** 幽灵按钮：`btn-ghost` + 正方形图标位，绝不是 `btn-primary` 实心块 */
-    expect(src).toMatch(/btn btn-ghost h-8 w-8 px-0" title="全屏"/);
+    /** v4.1.0：补了 `shrink-0`（底栏按钮统一不折行不缩） */
+    expect(src).toMatch(/btn btn-ghost h-8 w-8 shrink-0 px-0" title="全屏"/);
     expect(src).not.toMatch(/btn btn-primary[^"]*"\s*\n\s*title="全屏"/);
   });
 });

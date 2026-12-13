@@ -94,9 +94,11 @@ describe('窗口态「画面增强」原生右侧抽屉（v3.7.1）', () => {
   });
 
   it('增强按钮：窗口态切抽屉、全屏态走 HUD，且不再是无条件 toggleMenu', () => {
-    const at = stage.indexOf('data-role="enhance-btn"');
+    /** v4.0.3：选择器字面量在点外收起的 useEffect 里也出现过，取最后一次（真正的按钮） */
+    const at = stage.lastIndexOf('data-role="enhance-btn"');
     expect(at).toBeGreaterThan(-1);
-    const body = stage.slice(at - 400, at + 600);
+    /** v4.0.3：点击外面收起面板的 useEffect 插在按钮之前，窗口放宽 */
+    const body = stage.slice(at - 400, at + 1600);
     expect(body).toContain('toggleEnhance');
     expect(body).not.toContain("toggleMenu('enhance', e.currentTarget)");
     /** 抽屉打开时按钮高亮 */
@@ -183,10 +185,11 @@ describe('直播页：进页不自动起播（v3.7.1）', () => {
     expect(body).toMatch(/pendingChannel \|\| busy \? 'pointer-events-none absolute inset-0 grid place-items-center'/);
   });
 
-  it('限播状态卡与「一键切到下一可播频道」原样保留', () => {
+  it('限播状态卡与「切换下一台」原样保留', () => {
     expect(live).toMatch(/data-role="live-restricted"/);
     expect(live).toMatch(/data-role="live-restricted-next"/);
-    expect(live).toContain('一键切到下一可播频道');
+    /** v4.1.0：文案从「一键切到下一可播频道」压成白话单行「切换下一台」 */
+    expect(live).toContain('切换下一台');
   });
 
   it('手动点台仍走 play（频道行 onClick）', () => {

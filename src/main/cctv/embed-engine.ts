@@ -143,7 +143,7 @@ export class EmbedEngine implements MediaEngine {
   /** 黑底 CSS 注入过的文档序号（`&&` 语义：同一个文档只注一次） */
   private blackoutDocSeq = -1;
   /**
-   * **黑底护罩 CSS 的 key**（`insertCSS` 的返回值）。
+   * **黑底护罩 CSS key 集合**（`insertCSS` 的返回值）。
    *
    * ⚠⚠ 这是"央视有流（1280×720）却纯黑一片"的**真根因**：
    * 旧代码只 `insertCSS(...)` 没保存返回值，也**从没调过 `removeInsertedCSS`** ——
@@ -155,12 +155,24 @@ export class EmbedEngine implements MediaEngine {
    * 而用户在 CSS 层叠里的优先级**高于页面内联样式** ——
    * 也就是说隔离脚本写的 `video{visibility:visible !important}` **赢不了它**。
    * 所以必须显式移除，光靠隔离脚本覆盖是没用的。
+   *
+   * **为什么要用 Set 而不是单个 key**（v4.0.4）：`insertCSS` 是**异步**的。
+   * `liftBlackout()` 若在 promise 落地前跑完，`blackoutCssKey` 还是 null，
+   * 老的实现直接 `return` 什么都不删；随后 promise resolve 又把这个 key
+   * 写回去 → 护罩永久残留。现在**所有**世代都进 Set，
+   * 异步回调里发现"已撤 / 文档已换代"就自己把自己 remove 掉。
    */
-  private blackoutCssKey: string | null = null;
+  private readonly blackoutKeys = new Set<string>();
   /** 这一代文档的护罩是否已撤（防重复 remove） */
   private blackoutRemoved = false;
   /** 保险丝定时器：等到视频有画面就强制撤护罩 */
   private blackoutFuse: NodeJS.Timeout | null = null;
+  /** 起播时刻（ms）：用来判「10 秒仍无解码帧」（v4.1.0） */
+  private loadedAtMs = 0;
+  /** 上一轮读到的主 video currentTime：判进度是否停滞（v4.1.0 踢活用） */
+  private lastCurTime: number | null = null;
+  /** 已经上报过"无帧不可播"，避免每 1.5s 重复弹卡（v4.1.0） */
+  private noFrameReported = false;
   private disposed = false;
   /**
    * 主世界 Flash 伪装（CDP `addScriptToEvaluateOnNewDocument`）的注册 Promise。
@@ -431,6 +443,10 @@ export class EmbedEngine implements MediaEngine {
 
     this.currentUrl = url;
     this.loaded = false;
+    /** 重置「无帧告警 / 停滞踢活」的计时基线（v4.1.0，换台必须重来） */
+    this.loadedAtMs = 0;
+    this.lastCurTime = null;
+    this.noFrameReported = false;
     /** 重置跳转纠正计数（换台是新的加载，允许重新纠正一次） */
     this.expectedLiveUrl = url;
     this.lastLandedUrl = '';
@@ -444,10 +460,23 @@ export class EmbedEngine implements MediaEngine {
      */
     this.restrictedLatch = '';
     /**
-     * 进 load 之前先打一次黑底（这个文档马上要被换掉，它的 CSS 会丢，
-     * 但如果是 `loadURL` 因故没产生新文档，至少还有它兜住）。
+     * **不再在这里注入黑底**（v4.0.4）。
+     *
+     * 旧实现会 `injectBlackoutCss('before-load')`，但目标文档马上要被
+     * `loadURL` 换掉，这份异步 `insertCSS` 的 key 会悬在**旧文档**上：
+     * resolve 时 `this.view` 没变、`blackoutRemoved` 已被新一轮重置为 false，
+     * 于是被写进 Set —— 变成了删不掉的孤儿护罩（正是"有流却纯黑"的帮凶）。
+     * 统一只在 `did-start-navigation` 注一次即可（Chromium 在文档提交时
+     * 会自动清掉旧文档的 insertCSS）。这里只需把代数重置 + 清空 key 集合。
      */
-    this.injectBlackoutCss('before-load');
+    const oldView = this.view;
+    if (oldView && !oldView.webContents.isDestroyed()) {
+      const stale = [...this.blackoutKeys];
+      this.blackoutKeys.clear();
+      for (const k of stale) {
+        void oldView.webContents.removeInsertedCSS(k).catch(() => { /* 旧文档已卸载 */ });
+      }
+    }
     /**
      * **等主世界 Flash 伪装注册完成再导航**（v3.2.0 关键顺序）。
      * 抢跑一次的代价是：脚本被静默丢弃 → 页面走 Flash 分支 → CCTV 永久黑屏。
@@ -465,7 +494,38 @@ export class EmbedEngine implements MediaEngine {
      */
     try { v.webContents.stop(); } catch { /* 没有在途导航 */ }
     try {
-      await v.webContents.loadURL(url);
+      /**
+       * **不再死等整张门户页**（v4.1.0 切台提速）。
+       *
+       * 旧实现 `await loadURL()` —— 那要等**所有外链广告**都 `did-finish-load`
+       * 才 resolve，央视首页几十个广告位，实测能拖 3~8 秒。用户连点三台时
+       * 每台都要走满这段，体感就是"点了没反应"。
+       *
+       * 现在：`loadURL` 照常发起（不 await），竞速等三种信号任一个：
+       *   · `did-commit-navigation`（文档提交，页面骨架已在）
+       *   · `dom-ready`（DOM 可操作）
+       *   · 1.5 秒兜底超时
+       * 谁先到就立刻返回 `ok`，让 UI 切台并显示缓冲态；隔离脚本、
+       * 黑罩与出画继续在后台事件流里完成（它们本来就不依赖这个返回值）。
+       */
+      const committed = new Promise<void>((resolve) => {
+        const wc2 = v.webContents;
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          /** `did-frame-finish-load` 带 isMainFrame 判定 = 主框架文档已就绪 */
+          try { wc2.off('dom-ready', finish as never); } catch { /* */ }
+          try { wc2.off('did-navigate', finish as never); } catch { /* */ }
+          resolve();
+        };
+        wc2.once('did-navigate', finish);
+        wc2.once('dom-ready', finish);
+        setTimeout(finish, 1500).unref?.();
+      });
+      /** 导航失败要能感知：单独挂一个 error 监听给 loadURL 的 promise */
+      const navPromise = v.webContents.loadURL(url).catch(() => undefined);
+      await Promise.race([committed, navPromise]);
       this.loaded = true;
       this.state = {
         ...this.state, playing: true, ready: true, paused: false,
@@ -830,7 +890,94 @@ export class EmbedEngine implements MediaEngine {
           restricted,
           ...(text ? { restrictionText: text } : {}),
         });
+
+        /**
+         * **卡死踢活 + 无帧告警**（v4.1.0，都在同一个 1.5s tick 里做，
+         * 不额外增加 IPC 往返）。
+         *
+         * ① **踢活**：`videoWidth > 0` 但 `paused === true` 或
+         *    `currentTime` 连续两轮不推进 → 主动 `play()`。
+         *    央视某些频道首帧后会因为自动播放策略/切换画质停在 paused。
+         * ② **无帧告警**：起播超过 10 秒仍 `videoWidth === 0`（解码不出帧，
+         *    通常是要登录的加密流/当段不可播）→ 上报 `restricted` + 白话文案，
+         *    让界面弹状态卡，**绝不让用户干看纯黑框**。
+         */
+        if (!this.loadedAtMs) this.loadedAtMs = Date.now();
+        void (async () => {
+          const v2 = this.view;
+          if (!v2 || v2.webContents.isDestroyed()) return;
+          try {
+            const st2 = await v2.webContents.executeJavaScript(
+              `(function(){
+                try{
+                  var vs=document.querySelectorAll('video');
+                  var e=null;
+                  for(var i=0;i<vs.length;i++){ if(vs[i].videoWidth>0||vs[i].readyState>=2){e=vs[i];break;} }
+                  if(!e) return { has:false, vw:0, paused:false, cur:0 };
+                  return { has:true, vw:e.videoWidth, paused:!!e.paused, cur:e.currentTime };
+                }catch(err){ return { has:false, vw:0, paused:false, cur:0 }; }
+              })()`, true,
+            ) as { has: boolean; vw: number; paused: boolean; cur: number } | null;
+            if (!st2) return;
+            /** ① 踢活 */
+            if (st2.has && st2.vw > 0) {
+              const stuck = st2.paused || (this.lastCurTime !== null && Math.abs(st2.cur - this.lastCurTime) < 0.05);
+              if (stuck) {
+                void v2.webContents.executeJavaScript(
+                  `(function(){try{var vs=document.querySelectorAll('video');`
+                  + `for(var i=0;i<vs.length;i++){var e=vs[i];`
+                  + `if(e.videoWidth>0){var p=e.play();if(p&&p.catch)p.catch(function(){});return true;}}}`
+                  + `catch(err){}return false;})()`, true,
+                ).catch(() => { /* */ });
+                this.log('[embed] 踢活：检测到暂停/进度停滞，已重新 play()');
+              }
+              this.lastCurTime = st2.cur;
+            }
+            /** ② 10 秒仍无帧 → 白话状态卡 */
+            const ms = Date.now() - this.loadedAtMs;
+            if (!st2.has && ms > 10000 && !this.noFrameReported) {
+              this.noFrameReported = true;
+              this.log(`[embed] ${Math.round(ms / 1000)}s 仍无解码帧 → 上报不可播`);
+              this.opts.onReady?.({
+                hasVideo: false,
+                hiddenOverlays: s.hiddenOverlays ?? 0,
+                hiddenSiblings: s.hiddenSiblings ?? 0,
+                softKept: s.softKept ?? 0,
+                restricted: true,
+                restrictionText: '当前频道需要登录央视账号，或这个时段暂不可播',
+              });
+            }
+          } catch { /* 导航中 */ }
+        })();
       }).catch(() => { /* 视图正在销毁 */ });
+      /**
+       * **状态守卫兜底**（v4.0.4）—— 每轮只在需要时才发请求。
+       *
+       * 只要 video 已经有解码数据（`videoWidth > 0 || readyState >= 2`），
+       * 而这一代还没撤干净（`!blackoutRemoved || blackoutKeys.size > 0`），
+       * 立刻强制撤护罩 —— 不依赖隔离脚本上报、不依赖保险丝还在跑。
+       * **护罩已撤时这一轮直接早退，不产生任何 IPC 往返**（v4.1.0 降开销）。
+       */
+      if (!this.blackoutRemoved || this.blackoutKeys.size > 0) {
+        void (async () => {
+          const v1 = this.view;
+          if (!v1 || v1.webContents.isDestroyed()) return;
+          try {
+            const live = await v1.webContents.executeJavaScript(
+              `(function(){try{var vs=document.querySelectorAll('video');`
+              + `for(var i=0;i<vs.length;i++){var e=vs[i];`
+              + `if(e.videoWidth>0||e.readyState>=2)return true;}`
+              + `}catch(err){}return false;})()`,
+              true,
+            ) as boolean;
+            if (live === true) {
+              this.log('[embed] 状态守卫：视频已解码但护罩仍在（removed=' + this.blackoutRemoved
+                + '，keys=' + this.blackoutKeys.size + '）→ 强制撤除');
+              void this.liftBlackout('状态守卫兜底');
+            }
+          } catch { /* 导航中 */ }
+        })();
+      }
     }, 1500);
     this.statsTimer.unref?.();
   }
@@ -856,23 +1003,35 @@ export class EmbedEngine implements MediaEngine {
     const wc = v.webContents;
     this.blackoutDocSeq = this.docSeq;
     this.blackoutRemoved = false;
-    /** 先把上一代的 key 卸掉（导航后它其实已随文档失效，但保险起见） */
-    const old = this.blackoutCssKey;
-    this.blackoutCssKey = null;
-    if (old) {
+    /** 记下本次注入对应的文档世代：异步回调要用它判"是不是已经过期" */
+    const mySeq = this.docSeq;
+    /**
+     * 先把上一代的 key 全部卸掉（导航后它们其实已随文档失效，但保险起见）。
+     * 用副本遍历再清空，避免边遍历边改。
+     */
+    const stale = [...this.blackoutKeys];
+    this.blackoutKeys.clear();
+    for (const old of stale) {
       void wc.removeInsertedCSS(old).catch(() => { /* 旧文档已卸载，忽略 */ });
     }
     void wc.insertCSS(css).then((key) => {
       /**
-       * 竞态：如果 await 期间视图被换掉（切台/离开直播页），
-       * 这个 key 属于已经作废的文档，直接删掉别留着。
+       * **异步回调必须自检**（v4.0.4 治本）：
+       * 1. `this.view !== v` → 视图被换掉（切台/离开直播页）
+       * 2. `this.blackoutRemoved` → 这代文档的护罩已经撤了
+       * 3. `mySeq !== this.docSeq` → 文档已经换代
+       *
+       * 任意一条成立就**自己把这个 key 删掉**，绝不写回 Set ——
+       * 这就是"有流却纯黑"的根因：旧实现只判 `view`，同一视图下
+       * lift 之后再 resolve 会把 key 又写回去，护罩永久残留。
        */
-      if (this.view !== v) {
+      if (this.view !== v || this.blackoutRemoved || mySeq !== this.docSeq) {
         void wc.removeInsertedCSS(key).catch(() => { /* */ });
+        this.log('[embed] 黑底护罩 CSS 迟到已丢弃（' + why + '，doc#' + mySeq + '）');
         return;
       }
-      this.blackoutCssKey = key;
-      this.log('[embed] 黑底护罩 CSS 已注入（' + why + '，doc#' + this.docSeq + '，key=' + key.slice(0, 12) + '…）');
+      this.blackoutKeys.add(key);
+      this.log('[embed] 黑底护罩 CSS 已注入（' + why + '，doc#' + mySeq + '，key=' + key.slice(0, 12) + '…，共 ' + this.blackoutKeys.size + ' 层）');
     }).catch((e: unknown) => {
       this.log('[embed] 黑底 CSS 插入失败：' + (e instanceof Error ? e.message : String(e)));
     });
@@ -893,20 +1052,51 @@ export class EmbedEngine implements MediaEngine {
     if (!v || v.webContents.isDestroyed()) return;
     if (this.blackoutRemoved) return;
     this.blackoutRemoved = true;
-    const key = this.blackoutCssKey;
-    this.blackoutCssKey = null;
-    if (!key) return;
+    /**
+     * **移除所有世代的 key**（v4.0.4）：哪怕某个 insertCSS 还在路上，
+     * 它 resolve 时看到 `blackoutRemoved === true` 会自己删自己
+     * （见 `injectBlackoutCss` 的异步自检），双保险。
+     */
+    const keys = [...this.blackoutKeys];
+    this.blackoutKeys.clear();
     try {
-      await v.webContents.removeInsertedCSS(key);
-      /** 双保险：万一 key 失效（文档已被替换），再用内联样式把画面掰亮 */
+      for (const key of keys) {
+        await v.webContents.removeInsertedCSS(key).catch(() => { /* 单个失败不影响其它 */ });
+      }
+      /**
+       * 双保险：万一某个 key 失效（文档已被替换 / removeInsertedCSS 抛错），
+       * 再用内联样式把 video 及其祖先**强制**掰亮 —— 注意必须写入
+       * `!important`，否则赢不了残留的用户级样式表。
+       *
+       * **祖先要一路走到 `document.documentElement`**（v4.1.0）。
+       * 旧版硬限 `n < 6`，而央视播放器页面的 video 嵌套常达 10~15 层
+       * （`.player-box > .video-wrap > .prism-player > ...`），
+       * 超过 6 层那个 ancestor 仍是 `visibility:hidden` → **有分辨率却纯黑**。
+       * 上限放到 64 只是防死循环（真实 DOM 远不到）。
+       */
       await v.webContents.executeJavaScript(
         'try{'
         + 'var d=document.documentElement,b=document.body;'
         + 'if(d)d.style.setProperty("visibility","visible","important");'
         + 'if(b){b.style.setProperty("visibility","visible","important");b.style.setProperty("background","#000","important");}'
+        + 'var vs=document.querySelectorAll("video");'
+        + 'for(var i=0;i<vs.length;i++){'
+        + 'var e=vs[i];'
+        + 'e.style.setProperty("visibility","visible","important");'
+        + 'e.style.setProperty("opacity","1","important");'
+        + 'e.style.setProperty("display","block","important");'
+        + 'var p=e.parentElement,n=0;'
+        + 'while(p&&n<64){'
+        + 'p.style.setProperty("visibility","visible","important");'
+        + 'p.style.setProperty("opacity","1","important");'
+        + 'var cs=getComputedStyle(p);'
+        + 'if(cs.display==="none")p.style.setProperty("display","block","important");'
+        + 'p=p.parentElement;n++;'
+        + '}'
+        + '}'
         + '}catch(e){}', true,
       ).catch(() => { /* */ });
-      this.log('[embed] 黑底护罩已撤除（' + why + '）');
+      this.log('[embed] 黑底护罩已撤除（' + why + '，移除 ' + keys.length + ' 层）');
     } catch (e) {
       this.log('[embed] 撤除黑底护罩失败：' + (e instanceof Error ? e.message : String(e)));
     }
@@ -920,11 +1110,13 @@ export class EmbedEngine implements MediaEngine {
    * 都不能让用户对着纯黑等 —— **有流就必须出画**是第一优先级。
    *
    * 探针只看两件事：`readyState >= 2`（有当前帧）或 `videoWidth > 0`（解出尺寸）。
-   * 3 秒内每 400ms 查一次；命中即撤，并再清一遍内联样式兜底。
+   * **守护 15 秒**（v4.0.4，原为 3 秒）：真实央视页在弱网/首帧缓冲时
+   * 3 秒内可能还没解出尺寸，旧值会在真正出画前就放弃退出。
    */
   private startBlackoutFuse(): void {
     this.stopBlackoutFuse();
     const started = Date.now();
+    const FUSE_MS = 15000;
     const tick = (): void => {
       this.blackoutFuse = null;
       if (this.disposed || !this.view || this.blackoutRemoved) return;
@@ -944,13 +1136,13 @@ export class EmbedEngine implements MediaEngine {
           void this.liftBlackout('保险丝：检测到视频已出画面');
           return;
         }
-        if (Date.now() - started < 3000) {
+        if (Date.now() - started < FUSE_MS) {
           const t = setTimeout(tick, 400);
           t.unref?.();
           this.blackoutFuse = t;
         }
       }).catch(() => {
-        if (Date.now() - started < 3000) {
+        if (Date.now() - started < FUSE_MS) {
           const t = setTimeout(tick, 400);
           t.unref?.();
           this.blackoutFuse = t;
@@ -1177,6 +1369,57 @@ export class EmbedEngine implements MediaEngine {
     return this.callIsolator('stats');
   }
 
+  /**
+   * **暂停 / 继续播放页面里的主 video**（v4.0.4）。
+   *
+   * 直播底栏的暂停键此前只对 mpv（本地/卫视）生效，点央视时按了没反应 ——
+   * 央视是 `WebContentsView` 里的真实 `<video>`，mpv 那条通道管不到它。
+   *
+   * 返回**切换之后**是否处于暂停态（`true` = 现在暂停了），
+   * 调用方据此更新按钮图标；页面里没有 video 时返回 null。
+   */
+  async togglePause(): Promise<boolean | null> {
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return null;
+    try {
+      const r = await v.webContents.executeJavaScript(
+        `(function(){
+          try{
+            var vs=document.querySelectorAll('video');
+            var e=null;
+            for(var i=0;i<vs.length;i++){ if(vs[i].videoWidth>0||vs[i].readyState>=2){ e=vs[i]; break; } }
+            if(!e) e=vs[0];
+            if(!e) return null;
+            if(e.paused){ var p=e.play(); if(p&&p.catch) p.catch(function(){}); return false; }
+            e.pause(); return true;
+          }catch(err){ return null; }
+        })()`, true,
+      ) as boolean | null;
+      if (r === true || r === false) {
+        this.log('[embed] 暂停键：' + (r ? '已暂停' : '已继续'));
+      }
+      return r ?? null;
+    } catch (e) {
+      this.log('[embed] 切换暂停失败：' + (e instanceof Error ? e.message : String(e)));
+      return null;
+    }
+  }
+
+  /** 当前是否处于暂停态（底栏按钮图标初始化用） */
+  async isPaused(): Promise<boolean | null> {
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return null;
+    try {
+      return await v.webContents.executeJavaScript(
+        `(function(){try{var vs=document.querySelectorAll('video');`
+        + `for(var i=0;i<vs.length;i++){var e=vs[i];`
+        + `if(e.videoWidth>0||e.readyState>=2)return !!e.paused;}`
+        + `var f=vs[0];return f?!!f.paused:null;}catch(err){return null;}})()`,
+        true,
+      ) as boolean | null;
+    } catch { return null; }
+  }
+
   /* ============================================================
      音频
      ============================================================ */
@@ -1269,6 +1512,25 @@ export class EmbedEngine implements MediaEngine {
 
   /** 诊断：隔离脚本是否成功注入（用来排"二维码没清掉"这类问题） */
   isolatorLoaded(): boolean { return this.isolatorSource !== '' && this.injectedDocSeq >= 0; }
+
+  /** 黑底护罩残留层数（验收断言用：正常出画后必须为 0） */
+  blackoutCount(): number { return this.blackoutKeys.size; }
+
+  /**
+   * **打断正在进行的加载**（v4.1.0「最新点击抢占」）。
+   *
+   * 用户连点 A → B → C 时，A 的央视门户页可能还在拉几十个外链广告。
+   * `webContents.stop()` 立刻掐断当前导航，把带宽/渲染资源让给最后点的那台。
+   * 不抛异常（没在加载时调用也是安全的）。
+   */
+  abortPendingLoad(): void {
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return;
+    try {
+      v.webContents.stop();
+      this.log('[embed] 已打断进行中的加载（切台抢占）');
+    } catch { /* 没在加载 */ }
+  }
 
   /** 诊断：实际落点（被重定向后是门户首页的 URL） */
   landedUrl(): string { return this.lastLandedUrl || this.currentPageUrl(); }

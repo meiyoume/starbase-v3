@@ -7,6 +7,11 @@ out/
 
 # ---- 运行时二进制（只存在于构建机，绝不进 git）----
 assets/mpv/
+# VapourSynth 运行时（便携 Python + 插件 DLL + RIFE 模型，59MB）；.vpy 脚本仍入库
+assets/vs/python/
+assets/vs/plugins/
+assets/vs/models/
+assets/vs/RIFE.dll
 # 验收/测试用的 ffmpeg（77MB，从旧工程的 tools/_ff 只读复制而来）
 tools/_ff/
 

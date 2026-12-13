@@ -95,7 +95,8 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
   it('主进程单击 **0ms 立刻翻转**、双击到达即把这一下还原', () => {
     const at = stage.indexOf('actClick(): void {');
     expect(at).toBeGreaterThan(-1);
-    const body = stage.slice(at, at + 900);
+    /** v4.0.3：actClick 前面多了菜单开着先收起并吞暂停的分支，窗口放大 */
+    const body = stage.slice(at, at + 1700);
     /** v3.3.0：不再等 `CLICK_DELAY_MS` 去歧义 —— 立刻 toggle，手感 0 延迟 */
     expect(body).not.toContain('setTimeout(');
     expect(body).toContain('void this.mpv.togglePause()');
@@ -141,7 +142,8 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
 
   it('跨层双击冷却：两层同时上报时只执行一次（真机抵消事故的修复）', () => {
     const at = stage.indexOf('actToggleFullscreen(): void {');
-    const body = stage.slice(at, at + 900);
+    /** v4.0.3：actClick 前面多了菜单开着先收起并吞暂停的分支，窗口放大 */
+    const body = stage.slice(at, at + 1700);
     expect(body).toMatch(/if \(now - this\.lastToggleAt < DOUBLE_CLICK_COOLDOWN_MS\)/);
     expect(body).toContain('this.lastToggleAt = now');
     /** 被忽略时要留痕，不然下次又只能猜 */

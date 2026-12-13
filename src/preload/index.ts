@@ -62,6 +62,7 @@ const CHANNELS: readonly string[] = [
   'ui:openHudMenu',
   'ui:closeMenus',
   'ui:fullscreenState',
+  'ui:typingFocus',
   'hud:attach',
   'hud:state',
   'hud:menuChanged',
@@ -99,6 +100,10 @@ const CHANNELS: readonly string[] = [
   /** v3.3.0：HUD 透明命中层的双击转发（与 mpv MBTN_LEFT_DBL 同一份 actDoubleClick） */
   'stage:doubleClick',
   'live:setVolume',
+  /** v4.0.4：直播暂停（央视走内嵌 video，卫视走 mpv，主进程分派） */
+  'live:togglePause',
+  /** v4.0.4：右侧「画面增强」面板开合上报（主进程 actClick 用） */
+  'stage:sidePanel',
   'cctv:login',
   'cctv:status',
   'cctv:logout',
@@ -118,6 +123,7 @@ const CHANNELS: readonly string[] = [
   'discover:stats',
   /* ---- 发现大厅：公共夸克搜盘（v3.1.0）---- */
   'discover:panSearch',
+  'discover:panSearchMore',
   'discover:panSources',
   'discover:savePanSources',
   /* ---- 观看记录 / 我的收藏（阶段 4）---- */
@@ -141,6 +147,8 @@ const CHANNELS: readonly string[] = [
   /* ---- 诊断（仅自动化验收用）---- */
   'live:captureFrame',
   'live:embedDiag',
+  /* ---- 首屏骨架退场（v4.0.2）---- */
+  'ui:ready',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

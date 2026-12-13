@@ -154,6 +154,10 @@ export interface IpcMap {
    */
   'stage:escape': { args: []; ret: void };
 
+  /* ---- 启动就绪（v4.0.2）---- */
+  /** 渲染层首帧画完（主进程据此显示主窗口，0ms 纯白屏） */
+  'ui:ready': { args: []; ret: { ok: boolean } };
+
   /* ---- mpv 引擎 ---- */
   'mpv:available': { args: []; ret: MpvAvailability };
   'mpv:load': { args: [LoadOptions]; ret: LoadResult };
@@ -205,6 +209,18 @@ export interface IpcMap {
   'ui:openHudMenu': { args: [HudMenuRequest]; ret: void };
   'ui:closeMenus': { args: []; ret: void };
   'ui:fullscreenState': { args: []; ret: FullscreenState };
+  /**
+   * **上报"用户正在输入框里打字"**（v4.0.0）。
+   *
+   * 真机缺陷：播放中在顶栏搜索框打 `f` / `m` / 空格 / 方向键，会触发
+   * 全屏 / 静音 / 暂停 —— `before-input-event` 在页面之前触发，主进程
+   * 抢在输入框之前把按键吞了。主进程无法可靠判断"当前焦点是不是输入框"
+   * （DOM 焦点在渲染层），所以由渲染层主动上报：
+   *  · 任意 `input / textarea / contenteditable` 获焦 → `true`
+   *  · 失焦 → `false`
+   * 主进程在 `typing === true` 时**只放行 Escape**，其余全交页面。
+   */
+  'ui:typingFocus': { args: [boolean]; ret: void };
 
   /* ---- HUD（透明浮层，独立渲染进程）---- */
   'hud:attach': { args: []; ret: HudSnapshot };
@@ -258,6 +274,17 @@ export interface IpcMap {
    * 界面/HUD 不需要知道当前是哪种引擎，少一条分支就少一个"调音量没反应"的坑。
    */
   'live:setVolume': { args: [number]; ret: number };
+  /**
+   * **直播暂停 / 继续**（v4.0.4）：按当前活跃引擎自动分派 ——
+   * 央视走 `EmbedEngine.togglePause()`（页面里的真 `<video>`），
+   * 卫视/自定义源走 mpv。返回切换后是否暂停（null = 没有可操作的播放器）。
+   */
+  'live:togglePause': { args: []; ret: boolean | null };
+  /**
+   * **右侧「画面增强」面板开合上报**（v4.0.4）：渲染层开关时通知主进程，
+   * `StageCoordinator.actClick()` 据此做到「点视频先收面板、不暂停」。
+   */
+  'stage:sidePanel': { args: [boolean]; ret: void };
 
   /* ---- 直播：央视登录 / 画质 ---- */
   'cctv:login': { args: []; ret: Result<CctvAccountStatus> };
@@ -322,6 +349,11 @@ export interface IpcMap {
     args: [string, ({ force?: boolean } | undefined)?];
     ret: Result<PanSearchResult>;
   };
+  /**
+   * **继续从其他源搜更多**（v4.0.2）：只打上次没轮到的启用源，
+   * 结果按 shareId 合并（严格串行不变、已查过的源不重复打）。
+   */
+  'discover:panSearchMore': { args: [string]; ret: Result<PanSearchResult> };
   /** 当前搜盘源配置（含内置与自定义） */
   'discover:panSources': { args: []; ret: readonly PanSourceConfig[] };
   /** 保存搜盘源配置（整体覆盖；只允许 http/https） */
@@ -362,6 +394,12 @@ export interface IpcMap {
   readonly viewBounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
   /** 硬隐藏 / 软保留（看不见但保布局）的节点数 */
   readonly softKept?: number;
+  /**
+   * **黑底护罩残留层数**（v4.0.4，验收断言用）。
+   * 正常出画后必须为 0；>0 就说明 `insertCSS` 的异步 key 没被清干净，
+   * 那层 `body *{visibility:hidden}` 会把已经解码的画面整块按黑。
+   */
+  readonly blackoutCount?: number;
   /**
    * **央视服务端限播**（时段/版权）。
    *
@@ -412,6 +450,12 @@ export interface StageWin32Snapshot {
   /** HUD 窗口矩形与**真实可见性**（`IsWindowVisible`，不是 JS 缓存） */
   readonly hud: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null;
   readonly hudVisible: boolean;
+  /**
+   * **HUD 逻辑态**（v4.0.3）：`hudVisible` 是 Win32 `IsWindowVisible`，
+   * 静默验收里主窗从不 show → owned window 天然不可见；这里给 HUD 自己
+   * 认定的可见性 + 全屏/菜单态，供静默验收判断代码路径是否执行。
+   */
+  readonly hudState?: { readonly fullscreen: boolean; readonly hudVisible: boolean; readonly menuOpen: boolean } | null;
   readonly scaleFactor: number;
   readonly fullscreen: boolean;
   /** 活跃引擎种类 */
@@ -441,6 +485,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'stage:setEngine',
   'stage:layoutSnapshot',
   'stage:win32Snapshot',
+  'ui:ready',
   'mpv:available',
   'mpv:load',
   'mpv:stop',
@@ -466,6 +511,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'ui:openHudMenu',
   'ui:closeMenus',
   'ui:fullscreenState',
+  'ui:typingFocus',
   'hud:attach',
   'hud:state',
   'hud:menuChanged',
@@ -499,6 +545,8 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'stage:doubleClick',
   'stage:escape',
   'live:setVolume',
+  'live:togglePause',
+  'stage:sidePanel',
   'cctv:login',
   'cctv:status',
   'cctv:logout',
@@ -519,6 +567,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'discover:posters',
   'discover:stats',
   'discover:panSearch',
+  'discover:panSearchMore',
   'discover:panSources',
   'discover:savePanSources',
   /* ---- 观看记录 / 我的收藏（阶段 4）---- */
@@ -632,8 +681,20 @@ export interface FullscreenState {
 export interface FxFpsInfo {
   /** 片源声明帧率（mpv `container-fps`）；未知 0 */
   readonly sourceFps: number;
-  /** 实际输出帧率（mpv `estimated-vf-fps`）；未知 0 */
+  /** 实际输出帧率（mpv `estimated-vf-fps` 标称值）；未知 0 */
   readonly outputFps: number;
+  /**
+   * **实时有效帧率**（v4.0.2）：`max(0, 标称输出帧率 − 每秒丢帧)`，
+   * 500ms 采样一次。卡顿时读数会真的掉下来（不再永远是 60.0）；
+   * 暂停时为 0（界面显示「暂停」）。
+   */
+  readonly realFps?: number;
+  /** 每秒丢帧速率（500ms 窗口，v4.0.2） */
+  readonly dropsPerSec?: number;
+  /** 当前是否暂停（v4.0.2，帧率读数显示「暂停」） */
+  readonly paused?: boolean;
+  /** 以实时帧率算的补帧增量（卡顿时变小，v4.0.2） */
+  readonly realDeltaFrames?: number;
   /**
    * **补帧增量**（v3.8.0）：`outputFps - sourceFps`，相差 < 2 时记 0。
    * 界面 `+X 帧` 直接用它（轻量重采样不会改变这个值，所以必然是 0）。

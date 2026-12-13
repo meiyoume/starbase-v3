@@ -1,6 +1,6 @@
 {
   "name": "starbase-v3",
-  "version": "3.8.2",
+  "version": "4.1.0",
   "private": true,
   "description": "星幕影院 V3 — 干净架构重建",
   "main": "dist/main/main.js",
@@ -32,7 +32,10 @@
     "verify:v331": "node tools/verify-v331.cjs",
     "verify:no-flash": "node tools/verify-no-flash.cjs",
     "verify:updater": "node tools/verify-updater-live.cjs",
-    "verify:silent": "node tools/verify-silent.cjs"
+    "verify:silent": "node tools/verify-silent.cjs",
+    "verify:v400": "node tools/verify-v400.cjs",
+    "verify:v401": "node tools/verify-v401.cjs",
+    "verify:rife": "node tools/verify-rife-cli.cjs && node tools/verify-rife-app.cjs"
   },
   "dependencies": {
     "koffi": "^3.4.1"
@@ -91,6 +94,14 @@
       {
         "from": "assets/icon.png",
         "to": "icon.png"
+      },
+      {
+        "from": "assets/vs",
+        "to": "vs",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**"
+        ]
       }
     ],
     "win": {
@@ -126,4 +137,3 @@
     }
   }
 }
-

@@ -4,8 +4,59 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>星幕影院 V3</title>
+    <!--
+      **启动骨架（v4.0.2）**：主窗口等渲染层首帧画完才 show（`ui:ready`），
+      但 1.2s 兜底可能提前亮窗 —— 这里用**同主题**内联骨架兜住，绝无纯白屏。
+      主题必须最先落到 `<html data-theme>`，否则深色用户会闪白。
+    -->
+    <script>
+      (function () {
+        try {
+          var t = window.localStorage.getItem('starbase.theme');
+          document.documentElement.dataset.theme = t === 'dark' ? 'dark' : 'light';
+        } catch (e) {
+          document.documentElement.dataset.theme = 'light';
+        }
+      })();
+    </script>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      html[data-theme='dark'] { background: #0b0d12; color: #e6ebf5; }
+      html[data-theme='light'] { background: #ffffff; color: #1b2130; }
+      #boot-splash {
+        position: fixed; inset: 0; z-index: 9999;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 18px; font: 600 15px/1.4 system-ui, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+        transition: opacity .18s ease;
+      }
+      #boot-splash[data-gone='true'] { opacity: 0; pointer-events: none; }
+      html[data-theme='dark'] #boot-splash { background: #0b0d12; }
+      html[data-theme='light'] #boot-splash { background: #ffffff; }
+      .bs-mark { display: flex; align-items: center; gap: 10px; letter-spacing: .5px; }
+      .bs-dot { width: 22px; height: 22px; border-radius: 7px;
+        background: linear-gradient(140deg, #5b9cff, #7c5cff); }
+      .bs-cards { display: flex; gap: 12px; margin-top: 6px; }
+      .bs-card { width: 74px; height: 108px; border-radius: 10px; overflow: hidden; position: relative; }
+      html[data-theme='dark'] .bs-card { background: #171b24; }
+      html[data-theme='light'] .bs-card { background: #eef1f6; }
+      .bs-card::after {
+        content: ''; position: absolute; inset: 0;
+        background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.14) 50%, transparent 70%);
+        animation: bs-shimmer 1.1s linear infinite;
+      }
+      html[data-theme='light'] .bs-card::after {
+        background: linear-gradient(100deg, transparent 30%, rgba(0,0,0,.045) 50%, transparent 70%);
+      }
+      @keyframes bs-shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+      .bs-tip { font-weight: 400; font-size: 12.5px; opacity: .55; }
+    </style>
   </head>
   <body>
+    <div id="boot-splash" data-gone="false">
+      <div class="bs-mark"><span class="bs-dot"></span>星幕影院</div>
+      <div class="bs-cards"><div class="bs-card"></div><div class="bs-card"></div><div class="bs-card"></div></div>
+      <div class="bs-tip">正在准备发现大厅…</div>
+    </div>
     <div id="root"></div>
     <script type="module" src="./main.tsx"></script>
   </body>

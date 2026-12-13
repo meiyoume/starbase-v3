@@ -38,6 +38,14 @@ export interface PlayerStageProps {
    */
   readonly onBack?: () => void;
   /**
+   * **回到首页**（v4.1.0 新增，与 `onBack` 语义分离）。
+   *
+   * `onBack` = 回到起播前的**精确位置**（含详情抽屉 + 抽屉里的搜盘列表），
+   * 用户可以直接换另一条源接着播。
+   * `onGoHome` = 停播 + 清空搜索/关闭抽屉，直接落**发现大厅主页面**。
+   */
+  readonly onGoHome?: () => void;
+  /**
    * **关闭播放**（顶部「× 关闭」/ Esc）。
    * 与 `onBack` 是同一条闭环：停播 → 清缓存 → 硬藏 HUD → 回网盘目录浏览。
    */
@@ -63,6 +71,8 @@ export interface PlayerStageProps {
   readonly episodes?: readonly ShareEpisode[];
   readonly epIndex?: number;
   readonly onSelectEpisode?: (i: number) => void;
+  /** 正在切换的集下标（v4.0.2）：0ms 高亮 + 行内转圈，不再干等 5~8 秒 */
+  readonly epPending?: number | null;
   /**
    * **解析中**（已切到舞台、还没拿到可播放地址）。
    *
@@ -123,13 +133,16 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * 顶部返回按钮的文案/提示：按来源页区分（v3.1.1）。
    * 用户在发现大厅找到片子，点进去看，回来当然回发现大厅 —— 不是"网盘"。
    */
-  const backLabel = props.origin === 'discover' ? '返回发现'
-    : props.origin === 'library' ? '返回记录'
-      : props.local ? '返回'
-        : '返回网盘';
-  const backTitle = props.origin === 'discover' ? '返回发现大厅（保留刚才的搜索与结果）'
-    : props.origin === 'library' ? '返回观看记录'
-      : '返回网盘（保留刚才浏览的位置）';
+  /**
+   * **「← 返回上一层」的落点说明**（v4.1.0：按钮文案已固定，这里只做 title）。
+   *
+   * 用户在发现大厅从详情抽屉起播，回来必须回到**那个抽屉**（连带搜盘列表），
+   * 才能直接换一条源接着播 —— 所以标题要写清"我的片源列表还在"。
+   */
+  const backTitle = props.origin === 'discover'
+    ? '返回上一个位置（保留刚才的电影详情与搜盘片源）'
+    : props.origin === 'library' ? '返回观看记录（保留刚才浏览的位置）'
+      : '返回网盘（保留刚才浏览的目录与位置）';
 
   /* ============================================================
      v3.3.0：画质档位（真能切、看得见、有反馈）
@@ -307,32 +320,61 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * 用一个 document 级 pointerdown 捕获阶段监听：菜单开着时，
    * 任何不是"菜单按钮本身"的点击都立刻关。HUD 那层的透明背景由
    * `hud:menuChanged(false)` + `ui:closeMenus` 那一路负责（见 Hud.tsx）。
+   *
+   * v4.0.3：**窗口态的「画面增强」面板同样点外即收** ——
+   * 点面板内部或「增强」按钮本身不算"点外"，点视频区/底栏/侧栏都收。
    */
   useEffect(() => {
-    if (!activeMenu) return;
+    const enhanceOpen = panel === 'enhance';
+    if (!activeMenu && !enhanceOpen) return;
     const onDown = (e: PointerEvent): void => {
       const t = e.target as HTMLElement | null;
       if (t && t.closest('[data-menu-btn]')) return;
+      if (enhanceOpen) {
+        if (t && (t.closest('[data-role="right-panel"]') || t.closest('[data-role="enhance-btn"]'))) return;
+        props.onSetRightPanel('none');
+      }
       setActiveMenu(null);
       void bridge().invoke('ui:closeMenus');
     };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [activeMenu]);
+  }, [activeMenu, panel, props.onSetRightPanel]);
 
-  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白）→ 主窗口的高亮态也要落下 */
+  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白 / 点视频画面）→ 窗口态高亮与增强面板一起落下 */
   useEffect(() => {
-    const off = bridge().on('evt:closeMenu', () => setActiveMenu(null));
+    const off = bridge().on('evt:closeMenu', () => {
+      setActiveMenu(null);
+      props.onSetRightPanel('none');
+    });
     return () => { try { off(); } catch { /* */ } };
-  }, []);
+  }, [props.onSetRightPanel]);
+
+  /**
+   * **把「画面增强」面板开合同步给主进程**（v4.0.4）。
+   *
+   * 面板状态原本只在渲染层，主进程两眼一抹黑 → 窗口态点视频区时
+   * `actClick()` 不知道面板还开着，会顺手把 mpv 暂停掉。同步过去之后
+   * 它就能"先收面板、吞掉本次暂停"。
+   */
+  useEffect(() => {
+    void bridge().invoke('stage:sidePanel', panel === 'enhance').catch(() => { /* */ });
+  }, [panel]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* ================= 顶部操作栏（44px：与底栏同一套深邃影院暗色材质） ================= */}
       <div className="pbar-top shrink-0" data-role="stage-topbar">
-        {/* 左：清晰的「← 返回网盘 / 返回发现 / 返回记录」按钮 + 加粗片名 */}
+        {/*
+          左：两个**语义清晰、各司其职**的小按钮（v4.1.0）。
+          旧版只有一个「← 返回网盘」，用户根本分不出"回上一层"和"回首页"，
+          从详情抽屉起播后想换条源播也无路可走。
+            · 「← 返回上一层」→ 回到起播前那个精确位置（含详情抽屉 + 搜盘列表）
+            · 「⌂ 回到首页」  → 停播 + 清搜索/抽屉，直接落发现大厅主页面
+        */}
         <button
           className="pt-btn"
+          data-role="stage-back-prev"
           title={backTitle}
           onClick={() => props.onBack?.()}
         >
@@ -340,7 +382,19 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
             <path d="M15 6l-6 6 6 6" />
           </svg>
-          {backLabel}
+          返回上一层
+        </button>
+        <button
+          className="pt-btn"
+          data-role="stage-back-home"
+          title="停止播放并回到发现大厅首页"
+          onClick={() => props.onGoHome?.()}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M4 10.5L12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" />
+          </svg>
+          回到首页
         </button>
 
         <div
@@ -481,7 +535,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           <aside
             data-role="right-panel"
             data-panel="episodes"
-            className="app-chrome cinema-drawer flex w-[260px] shrink-0 flex-col"
+            className="app-chrome cinema-drawer flex shrink-0 flex-col"
+            /**
+             * **宽度统一 `--rail-w`（340）= `CHROME_DIP.railW`**（v4.0.2）。
+             * 旧实现写死 `w-[260px]`，主进程按 340 裁 mpv → 视频与抽屉之间
+             * 永远留一条 80px 黑缝。两处同宽后 `mpv.right === 抽屉.left`。
+             */
+            style={{ width: 'var(--rail-w)' }}
             /**
              * **强制影院暗色**（v3.7.2）：吃 `--surface` 会在白天模式下变纯白，
              * 跟左边的黑舞台拼成两个软件。`.cinema-drawer` 把底色/文字/悬停
@@ -505,16 +565,21 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                 /*
                  * 用 `<button>` 而不是 `<div>`：键盘可聚焦、语义正确，
                  * 也和直播页的频道卡片保持一致（同一个 `.ch-card` 视觉）。
+                 * v4.0.2：点击立刻高亮目标集 + 行内转圈（`epPending`），
+                 * 不再等 5~8 秒解析完才动。
                  */
                 <button
                   key={e.fid}
                   type="button"
                   className="ch-card"
-                  data-active={i === (props.epIndex ?? 0)}
+                  data-active={i === (props.epIndex ?? 0) || props.epPending === i}
+                  data-pending={props.epPending === i ? 'true' : undefined}
                   title={e.name}
                   onClick={() => props.onSelectEpisode?.(i)}
                 >
-                  <span className="ch-index">{i + 1}</span>
+                  <span className="ch-index">
+                    {props.epPending === i ? <span className="ch-spin" aria-hidden /> : i + 1}
+                  </span>
                   <span className="min-w-0 flex-1 truncate text-left text-[12px]">{e.name}</span>
                   {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
                 </button>

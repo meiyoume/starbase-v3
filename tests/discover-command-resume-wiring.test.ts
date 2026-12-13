@@ -40,7 +40,8 @@ describe('顶栏命令条双模分流', () => {
   it('普通关键词 → 切到发现大厅搜索（不再盲目搜网盘）', () => {
     const at = app.indexOf('const runCommand = useCallback');
     const body = app.slice(at, at + 2200);
-    expect(body).toContain('setDiscoverSearchSeed(raw)');
+    /** v4.0.0：seed 换成 { kw, seq } 对象，统一走 pushDiscoverSearch */
+    expect(body).toContain('pushDiscoverSearch(raw)');
     expect(body).toContain("setNav('discover')");
     /** 旧行为（关键词 → 直接 setQuarkSearchSeed）必须消失 */
     expect(body).not.toContain('setQuarkSearchSeed(raw)');
@@ -228,7 +229,8 @@ describe('发现大厅与记录页接线', () => {
     /** 请求入口在 DiscoverPage 的 runDrawerPan，走 panSearch 通道 */
     const at = discover.indexOf('const runDrawerPan');
     expect(at).toBeGreaterThan(-1);
-    const body = discover.slice(at, at + 700);
+    /** v4.0.0 加了"先到先显"的 flush 助手，切片要放宽到函数末尾 */
+    const body = discover.slice(at, discover.indexOf('const closeDetail', at));
     expect(body).toContain("invoke('discover:panSearch'");
     /** 抽屉一打开不应该就发请求：panOpened 初值 false */
     expect(discover).toContain('useState(false)');

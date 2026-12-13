@@ -392,10 +392,14 @@ export class UpdateService {
         clearTimeout(timer);
       }
       if (!res.ok) {
+        /**
+         * 404 两种成因说清楚（v4.0.0）：私有仓匿名访问**永远**是 404，
+         * 用户看到"GitHub 返回 404"只会以为软件坏了。
+         */
         const msg = res.status === 404
           ? (token
-            ? '仓库还没有发布任何版本。'
-            : '查不到发布版本（仓库不是公开的，需要配置 GitHub 令牌）。')
+            ? '这个仓库还没有发布过任何版本（GitHub 返回 404）。发布 Release 后就能在这里检查到。'
+            : '这个仓库是私有的，匿名访问一律返回 404。请到「设置 → 更新」填入有仓库读取权限的 GitHub 令牌；或者手动下载新安装包覆盖安装。')
           : `GitHub 返回 ${res.status}，暂时查不到更新。`;
         return this.failCheck(msg, opts.silent);
       }

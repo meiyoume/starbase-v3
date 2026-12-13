@@ -2,8 +2,8 @@
  * **多源聚合搜盘服务**（主进程）。
  *
  * 设计要点：
- *  ① **并发聚合 + 单源隔离**：`Promise.allSettled` 并发，单源 6 秒超时；
- *     任一源挂掉/超时/风控**静默跳过**，绝不拖慢其它源、绝不整体失败。
+ *  ① **严格串行 + 单源隔离**（v4.0.0）：一次只打 1 个源，单源 7.5 秒超时，
+ *     拿到 ≥6 条立刻收工；任一源挂掉/超时/风控**静默跳过**，绝不整体失败。
  *  ② **5 分钟内存缓存**：同一关键词短时间重复搜不重复打外网（搜盘源都很脆，
  *     限流一次就可能黑名单），`force: true` 强刷。
  *  ③ **源配置持久化**到 `userData/pan-sources.json`，支持开关/改域名/新增/恢复默认。
@@ -22,56 +22,31 @@ import { join } from 'node:path';
 import type {
   PanResource, PanSearchResult, PanSourceConfig, PanSourceStat,
 } from '../../shared/discover';
-import { buildSearchUrl, normalizeKeyword, normalizePanSource, parsePansou, simplifyKeyword, sortPanResources, summarizeSources } from './pan-parse';
+import { buildSearchUrl, normalizeKeyword, normalizePanSource, parsePansou, parseYunso, simplifyKeyword, sortPanResources, summarizeSources } from './pan-parse';
+import { rankPanResources } from '../../shared/discover';
 
 /**
  * 单源超时（ms）。
  *
- * **v3.8.2 从 12 秒放宽到 14 秒**。2026-12-12 多轮真实 HTTP 实测（同一份进程）：
- * ```
- * 流浪地球   GET ?cloud_types=quark  95 条  10948ms / 40 条 12600ms / 40 条 15700ms
- * 可能的爱   GET ?cloud_types=quark  502 289ms  /  28 条 8500ms
- * 繁花       GET ?cloud_types=quark  81 条 5731ms / 861 条 4471ms / 超时 >18s
- * ```
- * 最慢成功 15.7 秒、常态 5~12 秒。
- *
- * 为什么不取 18 秒：单源最坏路径是「首发超时 + 3s 退避 + 补打超时」，
- * 18+3+18 = 39 秒，正好把 40 秒整轮预算吃干 —— 补打刚发出就被预算掐断，
- * 等于白等。14+3+14 = 31 秒才留得住补打。
- * 而 14 秒仍覆盖实测最慢的 15.7 秒之下的绝大多数情况，超出那一档靠补打兜。
+ * **v4.0.1 回到 16000**：唯一可用源 `so.252035.xyz` 常态 5~13 秒，
+ * v4.0.0 的 7.5 秒把常态成功全掐断（真机 3 个词全 0 条）。
+ * 16000 覆盖 5~13 秒常态区间，同时仍是硬上限 —— 超了就停，不再原地补打。
  */
-export const PAN_SOURCE_TIMEOUT_MS = 14000;
+export const PAN_SOURCE_TIMEOUT_MS = 16000;
+/** **未知速度的源**默认按这个毫秒数排（排在已知快的源之后） */
+const DEFAULT_SPEED_MS = 6000;
 /**
  * **单源最多发几次请求**（v3.2.0）。
- *
- * 真机实测（同日同机连续 4 次搜「流浪地球」，用真实 `PanSearchService`）：
- * ```
- * ① 5939ms → 40 条
- * ② 7912ms → 35 条
- * ③ 12016ms → 超时（12000ms）
- * ④ 12016ms → 超时（12000ms）      ← 紧接着换个词也一样超时
- * ```
- * 上游边缘节点会**成段**变慢（不是单次抖动）。只打一次的话，
- * 用户在那几秒里搜索就会看到"0 条"，而几十秒后自己就好了 ——
- * 所以要给一次带退避的补打：首发超时/5xx → 退避 1.5s → 再打一次。
- * 403/429 仍然**绝不重试**（那会加重频控，见 `http-client.ts` 的同类教训）。
+ * v4.0.0：只有「HTTP 400 / 5xx」（秒回、可重试）才用掉第 2 次；**超时直接放弃换源**。
  */
 const MAX_TRIES = 2;
 /**
- * **超时只打 1 次，5xx 才重试**（v3.7.1）。
- *
- * 旧口径：超时也重试一次 → 单源最坏 `12s + 1.5s + 12s = 25.5s`，
- * 正好把 `PAN_ROUND_BUDGET_MS=25s` 吃干，**连精简词补搜的机会都没有**。
- * 真机实测上游 `so.252035.xyz` 会成段变慢（同一分钟连续几个词全超时），
- * 于是用户看到的是"三个词全 0 条"，其实只要让出时间换个词就能搜到
- * （同一轮里「肖申克的救赎」第二次 13s 就拿到 40 条）。
- *
- * 超时是"源站此刻太慢"，立刻重打同一个词大概率还是超时；而 5xx 是瞬时故障，
- * 隔 1.5 秒再试是有效的。所以：超时 → 立刻让位给降级补搜；5xx → 仍然重试。
+ * 5xx 补打的退避（ms）；HTTP 400 用 3000ms（站点的瞬时连打保护窗口更长）。
+ * 超时一律不补打（v4.0.0）。
  */
 const RETRY_BACKOFF_MS = 1500;
-/** 聚合结果缓存时长（ms） */
-export const PAN_CACHE_TTL_MS = 5 * 60 * 1000;
+/** **成功结果的本地磁盘缓存时长**（v4.0.1：5 分钟 → 30 分钟，重启后秒出） */
+export const PAN_CACHE_TTL_MS = 30 * 60 * 1000;
 /**
  * **明确限流后的冷却时长**（ms，v3.7.0）。
  *
@@ -94,24 +69,30 @@ export const PAN_COOLDOWN_MS = 60 * 1000;
  */
 export const PAN_MIN_INTERVAL_MS = 4000;
 /**
- * **单次搜索的整轮时间预算**（ms，v3.7.0）。
+ * **整轮时间预算（ms）**。
  *
- * 上游会有成段的慢窗口（同一个词 2s 也可能 25s）。没有预算上限时，
- * 主源两次超时（24s）+ 备援再一次超时（12s）+ 节流等待会把一次搜索拖到 44 秒
- * （真机实测「繁花」）。超过预算就用现有结果收工 —— 0 条也照实说明
- * "有源没响应"，用户点重试即可（失败不进缓存）。
- *
- * **v3.8.2 调到 45 秒**：现在只有一个源（同域的重复源已删），
- * 预算要覆盖「首发 14s 超时 + 3s 退避 + 补打 14s = 31s」这条最坏路径，
- * 再给精简词补搜留 14s 空间。40 秒时补搜刚好被掐断（实测「繁花」37.5s 后
- * 报超时、0 条），45 秒才能让两条兜底路径都跑完。
- * 正常情况 5~12 秒就返回，用户不会等满。
+ * **v4.0.1 回到 24000**：单源 16 秒 + 200-OK-0 条时的精简词补搜要装得下，
+ * 但仍是硬上限 —— 超时/限流立刻结束，不在这里傻等。
  */
-export const PAN_ROUND_BUDGET_MS = 45000;
+export const PAN_ROUND_BUDGET_MS = 24000;
+/** **任一源拿到这么多条就立刻结束本轮**（后面的源不再请求，省配额防封 IP） */
+export const PAN_ENOUGH_ITEMS = 6;
 /** 单源最多保留多少条（防止某个源刷几百条把界面拖死） */
 const MAX_PER_SOURCE = 40;
 /** 聚合后最多返回多少条 */
 const MAX_TOTAL = 60;
+/**
+ * **首轮最少查几个源**（v4.0.3）。
+ *
+ * 有 ≥2 个不同域名的启用源时，即使第一个源已经给了很多条，也继续按
+ * 速度顺序查第二个 —— 用户点一次「搜夸克片源」应该看到**多个源站**的结果
+ * （每条带源名 + 渠道名），而不是被单个源的上游索引饿死。
+ * 仍严格串行（并发 = 1，防封 IP），预算不够就自然停下。
+ */
+export const PAN_MULTI_SOURCE_TARGET = 2;
+
+/** 云搜（yunso）接口的解析分派判据 */
+const isYunsoEndpoint = (endpoint: string): boolean => /opensearch\.php|\/yunso\b/i.test(endpoint);
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -161,6 +142,25 @@ export const DEFAULT_PAN_SOURCES: readonly PanSourceConfig[] = [
     kind: 'builtin',
   },
   /**
+   * **云搜聚合（v4.0.3 真机探活后新增的第二条真源）**。
+   *
+   * 3 个片名实测（2026-12-12，免登录、无 Cloudflare）：
+   * ```
+   * 流浪地球    200 / 32 行 / 30 条夸克  1.9s
+   * 突如其来    200 / 32 行 / 31 条夸克  0.9s
+   * 逃出布迪秀  200 / 31 行 / 31 条夸克  1.7s
+   * ```
+   * 换词结果真的变、返回真实 `pan.quark.cn/s/<id>`，接口是
+   * `api/opensearch.php?wd={kw}&mode=90001`（JSON `Data[]`，见 `parseYunso`）。
+   */
+  {
+    id: 'yunso',
+    name: '云搜聚合',
+    endpoint: 'https://www.yunso.net/api/opensearch.php?wd={kw}&mode=90001',
+    enabled: true,
+    kind: 'builtin',
+  },
+  /**
    * ⚠ **v3.8.2 删掉了同站的第二条"全类型备援"源**（原来叫 `so-252035-all`，
    * 打的是 `.../api/search?kw={kw}`）。
    *
@@ -202,6 +202,8 @@ export class PanSearchService {
   private readonly doFetch: typeof fetch;
   private sources: PanSourceConfig[] = [...DEFAULT_PAN_SOURCES];
   private readonly cache = new Map<string, CacheEntry>();
+  /** 每个关键词**已经查过**的源 id（v4.0.2「继续从其他源搜更多」用） */
+  private readonly queriedByQuery = new Map<string, Set<string>>();
   /** 并发去重：同一关键词在飞的请求只发一份 */
   private readonly inflight = new Map<string, Promise<PanSearchResult>>();
   /**
@@ -218,8 +220,15 @@ export class PanSearchService {
    * 越点越被拒（每次重开都先把额度打满）。落盘之后重启也尊重站点冷却。
    */
   private readonly cooldownUntilByHost = new Map<string, number>();
+  /**
+   * **每个源的历史响应速度**（v4.0.0，EWMA 毫秒，key = 源 id）。
+   * 严格串行时用它决定"先打谁"：快的先打，先到先显。
+   */
+  private readonly speedEwmaById = new Map<string, number>();
   /** 冷却落盘文件（与源配置同目录） */
   private readonly cooldownFile: string;
+  /** **成功结果的磁盘缓存**（v4.0.1：`userData/discover-cache/pan-cache.json`） */
+  private readonly cacheFile: string;
 
   constructor(opts: PanSearchOptions) {
     this.log = opts.log ?? (() => { /* 静默 */ });
@@ -227,8 +236,44 @@ export class PanSearchService {
     /** `userData/pan-sources.json`：和 discover-cache 平级，不污染其它目录 */
     this.file = join(opts.userDataDir, 'pan-sources.json');
     this.cooldownFile = join(opts.userDataDir, 'pan-cooldown.json');
+    this.cacheFile = join(opts.userDataDir, 'discover-cache', 'pan-cache.json');
     this.load();
     this.loadCooldown();
+    this.loadCache();
+  }
+
+  /** 读磁盘缓存（只留未过期的「有结果」项；坏文件一律当空） */
+  private loadCache(): void {
+    try {
+      if (!existsSync(this.cacheFile)) return;
+      const raw = JSON.parse(readFileSync(this.cacheFile, 'utf8')) as Record<string, { at?: number; value?: PanSearchResult }>;
+      const now = Date.now();
+      for (const [kw, e] of Object.entries(raw ?? {})) {
+        const at = Number(e?.at);
+        const v = e?.value;
+        if (!v || !Number.isFinite(at) || now - at >= PAN_CACHE_TTL_MS) continue;
+        if (!Array.isArray(v.items) || !v.items.length) continue;
+        this.cache.set(kw, { at, value: { ...v, cached: false } });
+      }
+      if (this.cache.size) this.log(`[pan] 恢复 ${this.cache.size} 条磁盘搜盘缓存（重启秒出）`);
+    } catch { /* 坏文件 = 无缓存 */ }
+  }
+
+  /** 落盘：只写有结果的、未过期的，最多 200 条（同步写几十 KB，可忽略） */
+  private saveCache(): void {
+    try {
+      if (!this.cache.size) return;
+      const now = Date.now();
+      const entries = [...this.cache.entries()]
+        .filter(([, e]) => e.value.items.length > 0 && now - e.at < PAN_CACHE_TTL_MS)
+        .sort((a, b) => b[1].at - a[1].at)
+        .slice(0, 200);
+      if (!entries.length) return;
+      mkdirSync(this.cacheFile.replace(/[^\\/]+$/, ''), { recursive: true });
+      const obj: Record<string, { at: number; value: PanSearchResult }> = {};
+      for (const [kw, e] of entries) obj[kw] = e;
+      writeFileSync(this.cacheFile, JSON.stringify(obj), 'utf8');
+    } catch { /* 写不进去不影响搜索 */ }
   }
 
   /** 读冷却（过期项直接丢；文件坏了一律当空，绝不因坏文件锁死搜索） */
@@ -256,6 +301,15 @@ export class PanSearchService {
       for (const [host, t] of this.cooldownUntilByHost) if (t > now) obj[host] = t;
       writeFileSync(this.cooldownFile, JSON.stringify(obj), 'utf8');
     } catch { /* 写不进去不影响搜索 */ }
+  }
+
+  /** 清空内存 + 磁盘缓存（源配置变了，旧结果不再可信） */
+  private clearCache(): void {
+    this.cache.clear();
+    this.queriedByQuery.clear();
+    try {
+      if (existsSync(this.cacheFile)) writeFileSync(this.cacheFile, '{}', 'utf8');
+    } catch { /* 删不掉也不影响搜索 */ }
   }
 
   /** 取 URL 的 host（节流/冷却的分桶键；解析失败用 endpoint 原文兜底） */
@@ -332,7 +386,7 @@ export class PanSearchService {
     }
     this.sources = next;
     this.save();
-    this.cache.clear();
+    this.clearCache();
     return this.listSources();
   }
 
@@ -340,7 +394,7 @@ export class PanSearchService {
   resetSources(): PanSourceConfig[] {
     this.sources = DEFAULT_PAN_SOURCES.map((s) => ({ ...s }));
     this.save();
-    this.cache.clear();
+    this.clearCache();
     return this.listSources();
   }
 
@@ -398,6 +452,7 @@ export class PanSearchService {
        */
       if (r.items.length || (r.sources.length > 0 && r.sources.every((s) => s.ok))) {
         this.cache.set(q, { at: Date.now(), value: r });
+        this.saveCache();
       } else {
         this.log(`[pan] 0 条且有源失败 → 不写缓存（${q}）`);
       }
@@ -447,152 +502,179 @@ export class PanSearchService {
     }
 
     /**
-     * **首轮：全部源并发**（`Promise.allSettled`：任一源抛错都被吃掉）。
-     * 每源自己的节流等待在 `searchOne` 里做，不再有全局 8 秒锁。
+     * **严格串行逐源**（v4.0.0）：一次只有 1 个请求在飞。
+     * 轮与轮（首轮 / 精简词补搜）共用同一个绝对截止时间，总耗时不超过预算。
      */
-    const t0 = Date.now();
-    let r = await this.runAll(active, q);
+    const deadline = Date.now() + PAN_ROUND_BUDGET_MS;
+    /** 记录**真正发出过请求**的源：没轮到的留给「继续从其他源搜更多」 */
+    const attempted = new Set<string>();
+    let r = await this.runAll(active, q, deadline, attempted);
 
     /**
-     * **自动关键词降级补搜**（v3.7.0，v3.7.1 放宽触发条件）。
+     * **自动关键词降级补搜**（v3.7.0 起）。
      *
-     * 冷门片 / 外文片 / 中英混排标题常被整串关键词搜空，而精简核心词往往能命中。
+     * ⚠ **v4.0.1 收紧判据：只有「源站 200 OK 且真的 0 条」才补搜。**
      *
-     * v3.7.1：**超时也允许补搜**。旧判据要求"至少一个源 `ok`"，而上游成段变慢时
-     * 所有源都是「超时」(ok=false) —— 正好是最该换个词再试的时候，却被判据挡住。
-     * 现在只要**没有源处于限流冷却**就补搜：限流时换什么词都会被 403，
-     * 而超时/5xx 属于"这个请求没成"，换词有意义。
-     *
-     * ⚠ **v3.8.2：预算不足就别补搜**。现在只有一个源、超时 18 秒，
-     * 首轮最坏 18s + 补打 18s = 36s，再补搜 18s 就是 54s —— 预算 40s 会把它砍掉，
-     * 结果是**又慢又没结果**。所以这里先看剩余预算，装不下就跳过，
-     * 把 `retryAfterMs`/错误如实返回，用户点重试比傻等 54 秒好。
+     * 真机教训：超时/403/429/网络错误之后再拿带 `(2026)` 的候选词打第二次，
+     * 除了多等 16 秒、多烧一次配额、把 IP 推到限流边缘，什么也换不来。
+     * 这种失败要**立刻结束并让用户点重试**，而不是偷偷换词。
      */
-    const rateLimited = r.sources.some((s) => (s.retryAfterMs ?? 0) > 0);
-    const elapsedMs = Date.now() - t0;
-    const budgetLeftMs = PAN_ROUND_BUDGET_MS - elapsedMs;
-    if (!r.items.length && !rateLimited) {
+    const budgetLeftMs = deadline - Date.now();
+    const allSourcesOk = r.sources.length > 0 && r.sources.every((s) => s.ok);
+    if (!r.items.length && allSourcesOk) {
       const alt = simplifyKeyword(q);
       if (alt && alt !== q) {
-        if (budgetLeftMs < PAN_SOURCE_TIMEOUT_MS) {
-          /** 剩下的时间连一次完整请求都不够，别让用户干等 */
-          this.log(`[pan] 「${q}」0 条，但只剩 ${Math.round(budgetLeftMs / 1000)}s 预算（<${Math.round(PAN_SOURCE_TIMEOUT_MS / 1000)}s）→ 跳过精简词补搜，直接如实报错`);
+        if (budgetLeftMs < 2000) {
+          this.log(`[pan] 「${q}」0 条，只剩 ${Math.round(budgetLeftMs / 1000)}s 预算 → 跳过精简词补搜`);
         } else {
-          this.log(`[pan] 「${q}」0 条 → 用精简词「${alt}」补搜一次（剩余 ${Math.round(budgetLeftMs / 1000)}s）`);
-          const r2 = await this.runAll(active, alt);
+          this.log(`[pan] 「${q}」0 条（源站 200 OK）→ 用精简词「${alt}」补搜一次（剩余 ${Math.round(budgetLeftMs / 1000)}s）`);
+          const r2 = await this.runAll(active, alt, deadline, attempted);
           if (r2.items.length) {
             this.log(`[pan] 精简词补搜成功：${alt} → ${r2.items.length} 条`);
-            return { ...r2, query: q, usedQuery: alt };
+            return this.withRemaining({ ...r2, query: q, usedQuery: alt }, q, active, attempted);
           }
           this.log(`[pan] 精简词补搜也 0 条：${alt}`);
         }
       }
+    } else if (!r.items.length) {
+      this.log(`[pan] 「${q}」0 条且有源失败（超时/限流/网络）→ 不再补搜，直接如实报错`);
     }
-    return r;
+    return this.withRemaining(r, q, active, attempted);
   }
 
-  /** 一轮并发聚合（供首轮与降级补搜复用） */
-  private async runAll(active: readonly PanSourceConfig[], q: string): Promise<PanSearchResult> {
-    /**
-     * **同域源先主后备**（v3.7.0 真机修正）。
-     *
-     * 内置两条源是同一站点的两个查询路径。上一版让它们**每轮都并发打**，
-     * 实测代价是请求量翻倍 → 连搜 3 个词就被 403 限流，然后同域一起进冷却，
-     * 用户看到"后两个词全 0 条"。
-     *
-     * 现在的口径：**同域只打第一个（主源）**；它 0 条或失败才用备援补一次。
-     * 这样既保留"两个查询路径互补"的收益，又不把频控额度烧成两倍。
-     */
-    const byHost = new Map<string, PanSourceConfig[]>();
-    for (const s of active) {
-      const host = PanSearchService.hostOf(s.endpoint);
-      const list = byHost.get(host) ?? [];
-      list.push(s);
-      byHost.set(host, list);
+  /** 把"还有几个源没查"写进结果，并登记本次已查过的源（v4.0.2） */
+  private withRemaining(
+    r: PanSearchResult,
+    q: string,
+    active: readonly PanSourceConfig[],
+    attempted: ReadonlySet<string>,
+  ): PanSearchResult {
+    const done = this.queriedByQuery.get(q) ?? new Set<string>();
+    for (const id of attempted) done.add(id);
+    this.queriedByQuery.set(q, done);
+    const remaining = active.filter((s) => !done.has(s.id)).length;
+    return { ...r, remainingSources: remaining };
+  }
+
+  /**
+   * **继续从其他源搜更多**（v4.0.2）：只打上次没轮到的启用源，
+   * 结果按 `shareId` 合并进缓存，不再重复请求已查过的源。
+   * 用户显式点一次才跑 —— 平时仍保持"够 6 条就停"的省配额形态。
+   */
+  async searchMore(qRaw: string): Promise<PanSearchResult> {
+    const q = String(qRaw || '').trim();
+    if (!q) return { query: q, items: [], sources: [], cached: false, remainingSources: 0 };
+    const active = this.sources.filter((s) => s.enabled);
+    const done = this.queriedByQuery.get(q) ?? new Set<string>();
+    const rest = active.filter((s) => !done.has(s.id));
+    const prev = this.cache.get(q)?.value;
+    if (!rest.length) {
+      return { ...(prev ?? { query: q, items: [], sources: [], cached: false }), remainingSources: 0, cached: !!prev };
     }
-    const roundStart = Date.now();
-    /**
-     * **任源先成功就停掉超时重试**（v3.7.0 真机 25 秒的根因）。
-     *
-     * 真机账单：`流浪地球` 首搜 25.5 秒 —— 全类型那条偶发 >12s（超时）+ 1.5s
-     * 退避 + 再打一次；而同一时刻 quark 过滤那条 2.6 秒就返回了 40 条。
-     * 已经有结果了，再为一个慢源白等 25 秒毫无意义。
-     */
-    const state = { gotResults: false };
+    this.log(`[pan] 「${q}」继续搜更多 → 还有 ${rest.length} 个源：${rest.map((s) => s.name).join(' / ')}`);
+    const deadline = Date.now() + PAN_ROUND_BUDGET_MS;
+    const attempted = new Set<string>();
+    const r = await this.runAll(rest, q, deadline, attempted);
+    const mergedSeen = new Set<string>();
+    const merged: PanResource[] = [];
+    for (const it of [...(prev?.items ?? []), ...r.items]) {
+      if (mergedSeen.has(it.shareId)) continue;
+      mergedSeen.add(it.shareId);
+      merged.push(it);
+    }
+    const value: PanSearchResult = {
+      query: q,
+      items: rankPanResources(merged, [], q).items,
+      sources: [...(prev?.sources ?? []), ...r.sources],
+      cached: false,
+      ...(rankPanResources(merged, [], q).weak ? { weak: true } : {}),
+    };
+    const withRest = this.withRemaining(value, q, active, attempted);
+    this.cache.set(q, { at: Date.now(), value: withRest });
+    this.saveCache();
+    return withRest;
+  }
 
-    /** 每个域的主源并发打一轮 */
-    const primaries = [...byHost.values()].map((list) => list[0]!);
-    const primaryRes = await Promise.allSettled(primaries.map((s) => this.searchOne(s, q, { state })));
+  /** 按历史速度排源：快的在前；冷却中的排到最后（本轮只登记状态，不打请求） */
+  private orderBySpeed(list: readonly PanSourceConfig[]): PanSourceConfig[] {
+    const now = Date.now();
+    const score = (s: PanSourceConfig): number => {
+      const cool = this.cooldownUntilByHost.get(PanSearchService.hostOf(s.endpoint)) ?? 0;
+      if (cool > now) return Number.MAX_SAFE_INTEGER;
+      return this.speedEwmaById.get(s.id) ?? DEFAULT_SPEED_MS;
+    };
+    return [...list].sort((a, b) => score(a) - score(b));
+  }
 
+  /** 记录一次成功样本的 EWMA 速度（失败样本不写，避免一次限流把它永久钉在队尾） */
+  private recordSpeed(id: string, stat: PanSourceStat): void {
+    if (!stat.ok) return;
+    const prev = this.speedEwmaById.get(id);
+    this.speedEwmaById.set(id, prev === undefined ? stat.ms : prev * 0.6 + stat.ms * 0.4);
+  }
+
+  /**
+   * **一轮严格串行聚合**（v4.0.0，供首轮与降级补搜复用）。
+   *
+   * 全网在飞请求硬上限 = **1**：`for ... await` 逐个打，拿到 ≥6 条立刻收工。
+   * 这样站点永远只看到一条单线请求流，是我们自己最不容易被 403 的形态。
+   */
+  private async runAll(
+    active: readonly PanSourceConfig[],
+    q: string,
+    deadline: number,
+    /** 真正发出过请求的源 id（`searchMore` 靠它跳过已查过的源） */
+    attempted?: Set<string>,
+  ): Promise<PanSearchResult> {
     const stats: PanSourceStat[] = [];
-    const perSource: PanResource[][] = [];
-    const backups: { src: PanSourceConfig; hostResOk: boolean }[] = [];
-
-    primaryRes.forEach((r, i) => {
-      const src = primaries[i]!;
-      if (r.status === 'fulfilled') {
-        stats.push(r.value.stat);
-        perSource.push(r.value.items);
-        if (!r.value.items.length) {
-          /** 主源没结果 → 该域的备援值得试一次 */
-          const list = byHost.get(PanSearchService.hostOf(src.endpoint)) ?? [];
-          for (const b of list.slice(1)) backups.push({ src: b, hostResOk: r.value.stat.ok });
-        }
-      } else {
-        stats.push({ id: src.id, name: src.name, ok: false, count: 0, error: String(r.reason), ms: 0 });
-        perSource.push([]);
-        const list = byHost.get(PanSearchService.hostOf(src.endpoint)) ?? [];
-        for (const b of list.slice(1)) backups.push({ src: b, hostResOk: false });
-      }
-    });
-
-    /**
-     * **备援补一轮**：只在该域主源 0 条/失败时才打，**且整轮还有时间预算**。
-     *
-     * 真机账单：`繁花` 一次搜索 44 秒 —— 主源两次 12s 超时（24s）+ 备援 12s 超时
-     * + 节流等待。上游会有成段的慢窗口，这时候"每个兜底路径都试一遍"只会
-     * 把用户按在一个转圈界面上。整轮预算 25 秒，超了就用现有结果收工
-     * （0 条也已如实说明"有源没响应"，用户点重试即可）。
-     */
-    const elapsed = Date.now() - roundStart;
-    const budgetLeft = PAN_ROUND_BUDGET_MS - elapsed;
-    if (backups.length && budgetLeft > 2000) {
-      this.log(`[pan] 主源没搜到（${q}）→ 用 ${backups.length} 个备援路径补一次（剩余预算 ${Math.round(budgetLeft / 1000)}s）`);
-      const backupRes = await Promise.allSettled(
-        backups.map((b) => this.searchOne(b.src, q, { state, skipThrottle: true })),
-      );
-      backupRes.forEach((r, i) => {
-        const src = backups[i]!.src;
-        if (r.status === 'fulfilled') {
-          stats.push(r.value.stat);
-          perSource.push(r.value.items);
-        } else {
-          stats.push({ id: src.id, name: src.name, ok: false, count: 0, error: String(r.reason), ms: 0 });
-          perSource.push([]);
-        }
-      });
-    } else if (backups.length) {
-      this.log(`[pan] 整轮已用 ${Math.round(elapsed / 1000)}s，跳过备援补搜（预算 ${Math.round(PAN_ROUND_BUDGET_MS / 1000)}s）`);
-      for (const b of backups) {
-        stats.push({
-          id: b.src.id, name: b.src.name, ok: false, count: 0,
-          error: '本轮已超时，未尝试（可点重试）', ms: 0,
-        });
-        perSource.push([]);
-      }
-    }
-
-    /** 跨源去重（按 shareId），保持源顺序 + 每源内部排序 */
-    const seen = new Set<string>();
     const items: PanResource[] = [];
-    for (const list of perSource) {
-      for (const it of list) {
+    const seen = new Set<string>();
+    const state = { gotResults: false };
+    /** 首轮至少查这么多个源（有第二个源时不再"够 6 条就停"） */
+    const sourceTarget = Math.min(active.length, PAN_MULTI_SOURCE_TARGET);
+    let okRuns = 0;
+
+    for (const src of this.orderBySpeed(active)) {
+      const host = PanSearchService.hostOf(src.endpoint);
+      const cool = this.cooldownUntilByHost.get(host) ?? 0;
+      if (cool > Date.now()) {
+        const left = cool - Date.now();
+        stats.push({
+          id: src.id, name: src.name, ok: false, count: 0,
+          error: `源站限流（${Math.ceil(left / 1000)} 秒后可重试）`, ms: 0, retryAfterMs: left,
+        });
+        continue;
+      }
+      const left = deadline - Date.now();
+      if (left <= 800) {
+        stats.push({ id: src.id, name: src.name, ok: false, count: 0, error: '本轮预算用尽，未尝试（可点重试）', ms: 0 });
+        continue;
+      }
+      /** ← 这里就是"单飞"：await 完一个源才轮到下一个 */
+      attempted?.add(src.id);
+      const one = await this.searchOne(src, q, { state, deadline });
+      stats.push(one.stat);
+      if (one.stat.ok) okRuns += 1;
+      this.recordSpeed(src.id, one.stat);
+      for (const it of one.items) {
         if (seen.has(it.shareId)) continue;
         seen.add(it.shareId);
         items.push(it);
         if (items.length >= MAX_TOTAL) break;
       }
-      if (items.length >= MAX_TOTAL) break;
+      /**
+       * 收工判据（v4.0.3）：
+       *  · 有 ≥2 个启用源 → 查满前 2 个可用源（合并去重展示多源结果）；
+       *  · 只有一个源 → 保留旧的"够 6 条就停"，省配额。
+       */
+      if (okRuns >= sourceTarget) {
+        if (sourceTarget >= 2) {
+          this.log(`[pan] 「${q}」已按速度查满 ${okRuns} 个源（共 ${items.length} 条）→ 本轮停止`);
+        } else if (items.length >= PAN_ENOUGH_ITEMS) {
+          this.log(`[pan] 「${q}」已拿到 ${items.length} 条（≥${PAN_ENOUGH_ITEMS}）→ 本轮停止，后续源不再请求`);
+        }
+        break;
+      }
     }
 
     /** 整轮冷却：所有源都明确限流时，取最长剩余时间给界面 */
@@ -603,8 +685,11 @@ export class PanSearchService {
 
     this.log(`[pan] 搜索「${q}」→ ${items.length} 条（${summarizeSources(stats)}）`
       + (retryAfterMs ? ` · 全部限流，${Math.ceil(retryAfterMs / 1000)}s 后可重试` : ''));
+    /** 相关性排序 + Tier 0 垃圾过滤（v4.0.3） */
+    const ranked = rankPanResources(items, [], q);
     return {
-      query: q, items, sources: stats, cached: false,
+      query: q, items: ranked.items, sources: stats, cached: false,
+      ...(ranked.weak ? { weak: true } : {}),
       ...(retryAfterMs ? { retryAfterMs } : {}),
     };
   }
@@ -613,30 +698,32 @@ export class PanSearchService {
    * 单个源的抓取 + 解析。
    *
    * **永不抛错**：所有失败都折算成 `stat.ok=false`，
-   * 这样上层 `allSettled` 的结果里不会出现意外 reject。
+   * 这样串行轮里一个源出错不会打断后面的源。
    */
   private async searchOne(
     src: PanSourceConfig,
     q: string,
-    opts: { skipThrottle?: boolean; state?: { gotResults: boolean } } = {},
+    opts: { state?: { gotResults: boolean }; deadline?: number } = {},
   ): Promise<{ items: PanResource[]; stat: PanSourceStat }> {
     const t0 = Date.now();
     const url = buildSearchUrl(src.endpoint, q);
     const host = PanSearchService.hostOf(src.endpoint);
+    /** 剩余预算：超时与退避都不能越过整轮的绝对截止时间 */
+    const remaining = (): number => (opts.deadline ?? Number.POSITIVE_INFINITY) - Date.now();
 
-    /**
-     * **按源域名独立节流**（v3.7.0）。
-     *
-     * 旧实现是全局 8 秒阻塞锁：A 源刚打完，B 源（完全不同的域名）也得干等 8 秒，
-     * 多源时总耗时线性叠加。真机实测上游 12 秒内连打会被频控 —— 但那只是
-     * **同一个源**的频控，跟别的源毫无关系。
-     */
+    /** **按源域名独立节流**：同源最小间隔 `PAN_MIN_INTERVAL_MS`，不占用整轮以外的额外等待 */
     const last = this.lastHitByHost.get(host) ?? 0;
     const since = Date.now() - last;
-    if (!opts.skipThrottle && last > 0 && since < PAN_MIN_INTERVAL_MS) {
-      const wait = PAN_MIN_INTERVAL_MS - since;
+    if (last > 0 && since < PAN_MIN_INTERVAL_MS) {
+      const wait = Math.min(PAN_MIN_INTERVAL_MS - since, Math.max(0, remaining()));
       this.log(`[pan] ${host} 距上次请求 ${since}ms，等 ${wait}ms（该源独立节流）`);
-      await new Promise((r) => setTimeout(r, wait));
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
+    if (remaining() <= 0) {
+      return {
+        items: [],
+        stat: { id: src.id, name: src.name, ok: false, count: 0, error: '本轮预算用尽，未尝试（可点重试）', ms: Date.now() - t0 },
+      };
     }
     /** 冷却期内直接拒绝（403/429 后 60 秒） */
     const cool = this.cooldownUntilByHost.get(host) ?? 0;
@@ -666,8 +753,10 @@ export class PanSearchService {
      * 复用它会让第二次请求一发出就被取消（这是最初写成单次的隐患）。
      */
     for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+      /** 单次超时不能越过整轮截止时间 */
+      const budget = Math.min(PAN_SOURCE_TIMEOUT_MS, Math.max(1000, remaining()));
       const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), PAN_SOURCE_TIMEOUT_MS);
+      const timer = setTimeout(() => ac.abort(), budget);
       try {
         const res = await this.doFetch(url, { method: 'GET', headers: HEADERS, signal: ac.signal });
         if (!res.ok) {
@@ -726,8 +815,10 @@ export class PanSearchService {
               stat: { id: src.id, name: src.name, ok: false, count: 0, error: '返回的不是 JSON（可能被风控）', ms: Date.now() - t0 },
             };
           }
-          const all = parsePansou(json, src.name);
-          const items = sortPanResources(all).slice(0, MAX_PER_SOURCE);
+          const all = isYunsoEndpoint(src.endpoint)
+            ? parseYunso(json, src.name)
+            : parsePansou(json, src.name);
+          const items = sortPanResources(all, [], q).slice(0, MAX_PER_SOURCE);
           if (items.length && opts.state) opts.state.gotResults = true;
           return {
             items,
@@ -736,44 +827,31 @@ export class PanSearchService {
         }
       } catch (e) {
         const aborted = e instanceof Error && (e.name === 'AbortError' || /abort/i.test(e.message));
-        lastErr = aborted ? `超时（${PAN_SOURCE_TIMEOUT_MS}ms）` : (e instanceof Error ? e.message : String(e));
+        lastErr = aborted ? `超时（${budget}ms）` : (e instanceof Error ? e.message : String(e));
         this.log(`[pan] 请求失败（第 ${attempt}/${MAX_TRIES} 次）：${lastErr}`);
         /**
-         * **超时也要补打一次**（v3.8.2 改）。
+         * **超时不再补打同一个源**（v4.0.0）。
          *
-         * v3.7.1 是"超时立刻收工，不补打"，理由是补打要多花 `1.5s + 12s`
-         * 而整轮预算只有 25 秒。那个策略成立的**前提是有多个源**：
-         * 让位给"精简词补搜"，换个词往往能中。
-         *
-         * 但 v3.8.2 只有一个源（同域重复源已删），超时之后**没有任何别的
-         * 路径能救** —— 直接 break 等于静默放弃，用户看到的就是
-         * 「这次没搜到（有源没响应）」。上游边缘节点是**成段**变慢的
-         * （实测同一分钟连续 4 次：5.9s / 7.9s / 超时 / 超时），
-         * 补打一次刚好跨过那个窗口。整轮预算已放宽到 40 秒，装得下。
+         * 串行之后"换个源/换个词"比"原地再等一遍"有价值得多：
+         * 7.5 秒都没回，再打一次只会把整轮预算吃光，用户看到的是转圈更久、结果更少。
          */
-        if (aborted && attempt >= MAX_TRIES) break;
+        if (aborted) break;
       } finally {
         clearTimeout(timer);
       }
       if (attempt < MAX_TRIES) {
-        /**
-         * **已经有别的源拿到结果 → 不再为这个慢源补打**（v3.7.0）。
-         * 用户要的是"有结果"，不是"每个源都成功"。
-         */
+        /** 已经有源拿到结果 → 不为这个慢源补打 */
         if (opts.state && opts.state.gotResults) {
-          this.log(`[pan] ${src.name} 超时，但已有别的源出结果 → 放弃补打`);
+          this.log(`[pan] ${src.name} 未返回，但已有源出结果 → 放弃补打`);
           break;
         }
-        /**
-         * **重试退避按失败类型区分**（v3.8.2）。
-         *
-         * HTTP 400 是站点的**瞬时连打保护**（实测连打后 0.6~0.8 秒即拒），
-         * 它的窗口比网络抖动长一些，1.5 秒退避往往还在窗口内 ——
-         * 退 3 秒命中率高得多。超时/5xx 仍用 1.5 秒（那是纯网络问题，
-         * 退太久只是白等）。
-         */
+        /** 剩余预算装不下"退避 + 一次请求"就别补打了 */
         const isInstantReject = /HTTP 400/.test(lastErr);
         const backoff = isInstantReject ? 3000 : RETRY_BACKOFF_MS;
+        if (remaining() < backoff + 1000) {
+          this.log(`[pan] ${src.name} 剩余预算不足（${Math.max(0, Math.round(remaining()))}ms）→ 放弃补打`);
+          break;
+        }
         this.log(`[pan] ${src.name} 退避 ${backoff}ms 后补打（原因：${lastErr}）`);
         await new Promise((r) => setTimeout(r, backoff));
       }

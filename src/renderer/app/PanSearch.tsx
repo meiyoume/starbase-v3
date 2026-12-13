@@ -112,6 +112,13 @@ export interface PanResultListProps {
    * 标记后行上直接写「已失效」，并自动降权到列表末尾之外的行为由用户选择。
    */
   readonly deadIds?: readonly string[];
+  /**
+   * **继续从其他源搜更多**（v4.0.2）。
+   * 只有存在"首轮没轮到的启用源"时才显示；点一次按同一套严格串行补搜。
+   */
+  readonly onSearchMore?: () => void;
+  readonly remainingSources?: number;
+  readonly searchingMore?: boolean;
 }
 
 /** 复制到剪贴板（带提取码，用户粘到别处也能用） */
@@ -140,7 +147,7 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
   if (loading && (!result || !result.items.length)) {
     return (
       <div className="flex flex-1 items-center justify-center p-8 text-[12.5px]" style={{ color: 'var(--ink-mute)' }}>
-        正在并发搜索各盘搜源…
+        正在按速度逐源搜索（先出结果先显示）…
       </div>
     );
   }
@@ -174,6 +181,8 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
     const retryMs = result?.retryAfterMs ?? 0;
     const limited = retryMs > 0;
     const anyFail = !!result && result.sources.some((s) => !s.ok);
+    /** **超时要单独说清楚**（v4.0.1）：源站此刻慢，不是"这部片没有" */
+    const anyTimeout = !!result && result.sources.some((s) => /超时/.test(s.error || ''));
     return (
       /**
        * ⚠ **底部必须留足内边距**（v3.8.2 真机）。
@@ -190,14 +199,19 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
         data-role="pan-empty"
       >
         <div className="text-[13px]" style={{ color: 'var(--ink)' }}>
-          {limited ? '搜盘源正在限流' : anyFail ? '这次没搜到（有源没响应）' : '没搜到可用的夸克资源'}
+          {limited ? '搜盘源正在限流'
+            : anyTimeout ? '源站响应超时，点击重试'
+              : anyFail ? '这次没搜到（有源没响应）'
+                : '没搜到可用的夸克资源'}
         </div>
         <div className="text-[12px] text-center" style={{ color: 'var(--ink-mute)' }}>
           {limited
             ? `源站限流，${Math.ceil(retryMs / 1000)} 秒后可重试`
-            : anyFail
-              ? '超时/故障的结果不会被缓存，现在点重试就会真的重新搜一次'
-              : '换个片名试试，或者只留「片名」两个字'}
+            : anyTimeout
+              ? '上游此刻太慢（已按 16 秒上限切断），不会再自动换词浪费配额'
+              : anyFail
+                ? '超时/故障的结果不会被缓存，现在点重试就会真的重新搜一次'
+                : '换个片名试试，或者只留「片名」两个字'}
         </div>
         {result?.usedQuery ? (
           <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
@@ -254,10 +268,20 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
    * 公共源按发布时间倒序返回，同一批被取消的分享常连着排在最前面
    * （真机实测「伟大的长征」前 5 条有 4 条死链）。不排的话用户每次都从死链开始点。
    */
-  const ordered = sortPanResources(result.items, dead);
+  const ordered = sortPanResources(result.items, dead, result.query);
 
   return (
     <div className={`flex flex-col ${gap} ${props.compact ? 'p-0.5' : 'p-3'}`} data-role="pan-result-list">
+      {/* v4.0.3：全是模糊命中时如实标注，不假装精确 */}
+      {result.weak ? (
+        <div
+          data-role="pan-weak-hint"
+          className="rounded-lg px-2.5 py-1.5 text-[11px]"
+          style={{ background: 'var(--surface-2)', color: 'var(--ink-mute)', border: '1px dashed var(--line)' }}
+        >
+          以下为模糊关联结果，可能非本片
+        </div>
+      ) : null}
       {ordered.map((it) => {
         const isDead = dead.includes(it.shareId);
         return (
@@ -322,6 +346,19 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
         </div>
         );
       })}
+      {props.remainingSources && props.remainingSources > 0 ? (
+        <div className="flex justify-center pt-1">
+          <button
+            data-role="pan-search-more"
+            className="rounded-lg px-3 py-1.5 text-[11.5px]"
+            style={{ background: 'var(--surface)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
+            disabled={!!props.searchingMore}
+            onClick={() => props.onSearchMore?.()}
+          >{props.searchingMore
+            ? '正在从其他源补搜…'
+            : `继续从其他源搜更多（还有 ${props.remainingSources} 个源）`}</button>
+        </div>
+      ) : null}
     </div>
   );
 }

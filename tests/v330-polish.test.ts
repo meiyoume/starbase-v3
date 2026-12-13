@@ -251,7 +251,7 @@ describe('画面增强：档位 → mpv 属性', () => {
      */
     expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
     expect(DEFAULT_FX_SETTINGS.scaleQuality).toBe('eco');
-    expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(true);
+    expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(false);
     expect(DEFAULT_FX_SETTINGS.sharpen).toBe('off');
     expect(DEFAULT_FX_SETTINGS.deband).toBe(false);
     expect(DEFAULT_FX_SETTINGS.colorStyle).toBe('natural');
@@ -287,7 +287,7 @@ describe('画面增强：配置规整与持久化', () => {
      */
     const legacy = {
       smoothMotion: 'light', sharpen: 'off', scaleQuality: 'cinema',
-      deband: false, colorStyle: 'natural', hdrAuto: true,
+      deband: false, colorStyle: 'natural', hdrAuto: false,
     };
     const m = migrateFxFromDisk(legacy);
     expect(m.migrated).toBe(true);

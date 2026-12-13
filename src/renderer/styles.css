@@ -1634,6 +1634,17 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
 .cinema-drawer .ch-card[data-active='true'] { background: #3b6cf6; color: #fff; }
 .cinema-drawer .ch-index { color: #7d8798; }
 .cinema-drawer .ch-card[data-active='true'] .ch-index { color: rgba(255, 255, 255, .75); }
+/* 切集进行中：行内小转圈（v4.0.2），替代干等 5~8 秒 */
+.cinema-drawer .ch-card[data-pending='true'] { opacity: .92; }
+.ch-spin {
+  display: inline-block;
+  width: 11px; height: 11px;
+  border: 2px solid rgba(255, 255, 255, .35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: ch-spin .7s linear infinite;
+}
+@keyframes ch-spin { to { transform: rotate(360deg); } }
 .cinema-drawer .tag {
   background: rgba(255, 255, 255, .12);
   border: 0;

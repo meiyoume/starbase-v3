@@ -186,6 +186,16 @@ export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number;
  * 它现在只意味着"用 bt.2446a 做稳定的 HDR→SDR 映射，
  * **不**计算动态峰值、**不**要求系统切 HDR 交换链"。
  */
+/**
+ * **出厂默认：画面增强一律全关**（v4.0.1）。
+ *
+ * 真机手测结论：v4.0.0 还留着 `hdrAuto: true`，用户看到的是"一开播画面就被改过"。
+ * 现在打开就是原片，任何增强都必须自己点开。
+ *
+ * ⚠ `hdrAuto: false` **不等于关掉 HDR 保护**：`fxToProps` 在 false 分支仍下发
+ * `tone-mapping=spline` / `hdr-compute-peak=no` / `target-colorspace-hint=no`，
+ * 4K DV 片源不会黑屏，只是不做 bt.2446a 映射。
+ */
 export const DEFAULT_FX_SETTINGS: FxSettings = {
   smoothMotion: 'off',
   engine: 'auto',
@@ -193,9 +203,9 @@ export const DEFAULT_FX_SETTINGS: FxSettings = {
   scaleQuality: 'eco',
   deband: false,
   colorStyle: 'natural',
-  hdrAuto: true,
+  hdrAuto: false,
   fpsOsd: false,
-  schemaVersion: 3,
+  schemaVersion: 4,
 };
 
 
@@ -207,7 +217,7 @@ export const DEFAULT_FX_SETTINGS: FxSettings = {
  * 打爆显卡（实测丢 2839 帧，且卡到关不掉）。升版本号让旧文件整份重置回
  * 默认流畅态（`smoothMotion:'off'`），用户主动再开才会生效。
  */
-export const FX_SCHEMA_VERSION = 3;
+export const FX_SCHEMA_VERSION = 4;
 
 /* ============================================================
    构造器（唯一合法的生产入口）

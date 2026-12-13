@@ -17,7 +17,7 @@
  *    mpv 作为客户端拿不到写权限，直接连不上，表现为"mpv 起了但 IPC 超时"。
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -37,6 +37,15 @@ export interface MpvEngineOptions {
   readonly exePath: string;
   /** 工作目录（放 input.conf / 日志），默认 exe 同级 */
   readonly workDir?: string;
+  /**
+   * **额外环境变量**（v4.0.1，给 VapourSynth 运行时用）。
+   *
+   * `VSScript.dll` 是 mpv 用 `LoadLibrary` 动态加载的 —— 它在 mpv 进程的
+   * PATH 里找；VS 的 Python 又需要 `PYTHONHOME` / `PYTHONPATH` 指到便携版。
+   * 所以 spawn 时必须显式带上这三项，否则「显卡 AI」一开就报
+   * `VapourSynth not found`。
+   */
+  readonly extraEnv?: Readonly<Record<string, string>>;
   /** 轮询/命令超时 */
   readonly commandTimeoutMs?: number;
   readonly log?: (msg: string) => void;
@@ -331,8 +340,8 @@ export class MpvEngine {
       'SPACE script-message sb-toggle-pause',
       'MBTN_LEFT script-message sb-click',
       'm script-message sb-toggle-mute',
-      'LEFT script-message sb-seek -5',
-      'RIGHT script-message sb-seek 5',
+      'LEFT script-message sb-seek -10',
+      'RIGHT script-message sb-seek 10',
       'UP script-message sb-vol 5',
       'DOWN script-message sb-vol -5',
       'WHEEL_UP script-message sb-vol 5',
@@ -340,11 +349,21 @@ export class MpvEngine {
       'MOUSE_MOVE script-message sb-mouse-move',
     ].join('\n');
     /**
-     * 文件名带随机后缀：`--no-config` 只禁用户配置目录，
-     * 同名文件在多实例/测试之间仍可能互相踩，带后缀彻底隔离。
+     * **固定文件名 `mpv-input.conf`**（v4.0.3）。
+     *
+     * 旧实现每次起播生成 `mpv-input-<随机8位>.conf`，从不清 ——
+     * 真机 `userData/mpv` 里堆了几百个 .conf。现在固定一份，
+     * 启动时顺手清掉历史随机名残留。
      */
-    const inputPath = join(workDir, `mpv-input-${randomUUID().slice(0, 8)}.conf`);
-    try { writeFileSync(inputPath, inputConf, 'utf8'); } catch { /* 只读目录也别炸 */ }
+    const inputPath = join(workDir, 'mpv-input.conf');
+    try {
+      writeFileSync(inputPath, inputConf, 'utf8');
+      for (const f of readdirSync(workDir)) {
+        if (/^mpv-input-[0-9a-f]{8}\.conf$/i.test(f)) {
+          try { unlinkSync(join(workDir, f)); } catch { /* 被占用就下次再清 */ }
+        }
+      }
+    } catch { /* 只读目录也别炸 */ }
 
     // ---- 命名管道 ----
     /**
@@ -543,6 +562,8 @@ export class MpvEngine {
       cwd: workDir,
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: false,
+      /** v4.0.1：把 VS 运行时目录塞进 PATH（VSScript.dll 靠它被找到） */
+      ...(this.opts.extraEnv ? { env: { ...process.env, ...this.opts.extraEnv } } : {}),
     });
     this.proc = proc;
     this.disposed = false;
@@ -1150,6 +1171,18 @@ export class MpvEngine {
   async stop(): Promise<void> {
     this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0 };
     try { await this.command(['stop']); } catch { /* 已停 */ }
+  }
+
+  /**
+   * **释放补帧滤镜链占用的内存/显存**（v4.1.0 热保活配套）。
+   *
+   * 热保活时 mpv 进程留着（省掉 2 秒冷启动），但 RIFE/MVTools 那套
+   * `vapoursynth` 链会一直占着几百 MB 显存和 VS 线程池 —— 关播后没理由
+   * 继续占。把 `vf` 清空即可让 mpv 释放整条链；下次 `loadfile` 会按
+   * `fxToProps` 重新挂上。
+   */
+  async releaseFilters(): Promise<void> {
+    try { await this.setProp('vf', ''); } catch { /* 没滤镜 */ }
   }
 
   async setPaused(paused: boolean): Promise<void> {

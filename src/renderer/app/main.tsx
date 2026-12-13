@@ -22,3 +22,26 @@ createRoot(el).render(
     <App />
   </React.StrictMode>,
 );
+
+/**
+ * **首帧就绪 → 撤骨架 → 通知主进程显示窗口**（v4.0.2）。
+ *
+ * 双 `requestAnimationFrame`：第一帧用于 React 提交 DOM，第二帧确保
+ * 浏览器已经把它画到屏幕上。撤掉启动骨架后，窗口才被 show —— 用户
+ * 看到的永远是完整的发现大厅。
+ */
+const splash = document.getElementById('boot-splash');
+requestAnimationFrame(() => {
+  requestAnimationFrame(() => {
+    /** 验收探针（`performance.getEntriesByName('sbx:firstframe')`） */
+    try { performance.mark('sbx:firstframe'); } catch { /* */ }
+    if (splash) {
+      splash.dataset.gone = 'true';
+      setTimeout(() => { try { splash.remove(); } catch { /* */ } }, 220);
+    }
+    try {
+      performance.mark('sbx:uiready');
+      void window.star?.invoke?.('ui:ready');
+    } catch { /* 主进程没起来时静默（1.2s 兜底会亮窗） */ }
+  });
+});

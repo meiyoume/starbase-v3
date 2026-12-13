@@ -77,7 +77,14 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
     expect(app).toContain('onClose={() => void exitPlaybackToOrigin()}');
     expect(app).toContain('origin={playOrigin}');
     expect(stage).toContain('props.origin === \'discover\'');
-    expect(stage).toContain('返回发现');
+    /**
+     * v4.1.0：顶栏不再按来源拼文案（「返回发现」那类），改成两个固定按钮：
+     * 「← 返回上一层」（回精确位置）/「⌂ 回到首页」（清空回大厅）。
+     * 来源判断仍在（决定 onBack 的落点），只是不再出现在按钮文案里。
+     */
+    expect(stage).toContain('返回上一层');
+    expect(stage).toContain('回到首页');
+    expect(stage).not.toContain('返回发现');
   });
 
   it('Esc / evt:closePlayback 也回来源页（不是恒回网盘）', () => {
@@ -105,7 +112,14 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
      */
     expect(discover).toContain('props.snapshot?.panKw');
     expect(discover).toContain('props.snapshot?.panResult');
-    expect(discover).toContain('props.onSnapshot?.({ panKw, panResult, query, resultTab })');
+    /** v4.1.0：快照多了 detail / drawerPan / panOpened（返回上一层要精确复原） */
+    const snapAt = discover.indexOf('props.onSnapshot?.({');
+    expect(snapAt).toBeGreaterThan(-1);
+    const snapBody = discover.slice(snapAt, snapAt + 320);
+    expect(snapBody).toContain('panKw, panResult, query, resultTab');
+    expect(snapBody).toContain('detail,');
+    expect(snapBody).toContain('drawerPan,');
+    expect(snapBody).toContain('panOpened,');
     const propsAt = app.indexOf('snapshot={discoverSnap}');
     expect(propsAt).toBeGreaterThan(-1);
     expect(app.slice(propsAt, propsAt + 120)).toContain('onSnapshot={(s) => setDiscoverSnap(s)}');

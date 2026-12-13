@@ -286,8 +286,26 @@ export class QuarkService {
      启动 / 关闭
      ============================================================ */
 
+  /**
+   * **启动单飞**（v4.0.3）。
+   *
+   * v4.0.2 把 `quark.start()` 推迟到首屏之后 → 用户把「网盘」设为默认首页、
+   * 或秒进网盘时，`status/list` 可能先到：旧实现这时流代理还没起、凭证还没加载，
+   * 界面直接报"未登录/端口 0"。现在所有入口先 `await this.ensureStarted()`。
+   */
+  private readyPromise: Promise<void> | null = null;
+  private ensureStarted(): Promise<void> {
+    return this.start();
+  }
+
   /** 启动：加载凭证（含分区兜底）+ 清扫本地残留 + 静默清理云端残留 + 起流代理 */
   async start(): Promise<void> {
+    if (this.readyPromise) return this.readyPromise;
+    this.readyPromise = this.doStart();
+    return this.readyPromise;
+  }
+
+  private async doStart(): Promise<void> {
     /**
      * **凭证恢复的完整顺序（这就是"退出重开还能记住登录"的落实）**：
      *   ① 读加密凭证文件（`userData/quark-credentials.enc`）；
@@ -350,6 +368,7 @@ export class QuarkService {
   }
 
   async status(): Promise<QuarkAccountStatus> {
+    await this.ensureStarted();
     const s = this.auth.current();
     if (!s) {
       // 没凭证也返回结构化状态（界面据此显示"扫码登录"引导）
@@ -404,6 +423,7 @@ export class QuarkService {
      ============================================================ */
 
   async list(fid: string, opts: { force?: boolean } = {}): Promise<Result<QuarkListing>> {
+    await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
     const key = fid || '0';
     /** 30 秒内复用（「刷新」按钮传 force 跳过） */
@@ -432,6 +452,7 @@ export class QuarkService {
   }
 
   async search(kw: string): Promise<Result<QuarkEntry[]>> {
+    await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
     return this.api.search(kw);
   }
@@ -500,6 +521,7 @@ export class QuarkService {
    * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
    */
   async playShare(rawText: string, opts: { fast?: boolean } = {}): Promise<Result<SharePlayResult>> {
+    await this.ensureStarted();
     /**
      * **历史记录里的裸 `shareId` 也要能播**（v3.3.1）。
      *
@@ -531,6 +553,7 @@ export class QuarkService {
   }
   /** 播放自己网盘里的一个文件（不涉及分享/转存） */
   async playOwnFile(fid: string): Promise<Result<SharePlayResult>> {
+    await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
     const got = await this.resolveStreamFor(fid);
     if (!got.ok) return got;
@@ -682,9 +705,8 @@ export class QuarkService {
     const ep = res.episodes[i];
     if (!ep) return fail(appError('BAD_INPUT', '选集下标越界'));
 
-    const lr = this.lastResolution;
-    if (!lr) return fail(appError('BAD_INPUT', '解析结果丢失，请重新粘贴分享'));
-    const originKey = `${res.shareId}:${ep.fid}`;
+    let lr: NonNullable<typeof this.lastResolution> = this.lastResolution!;
+    if (!lr) return fail(appError('BAD_INPUT', '解析结果丢失，请重新粘贴分享'));    const originKey = `${res.shareId}:${ep.fid}`;
 
     /**
      * 领一个序号，并在每个 await 之后核对"我还是最新的吗"。
@@ -704,7 +726,7 @@ export class QuarkService {
 
     if (!cloudFid) {
       // ---- ② 只转存**这一集** ----
-      const pick = pickFidsToSave(res, i);
+      let pick = pickFidsToSave(res, i);
       if (!pick.fids.length) return fail(appError('BAD_INPUT', pick.reason));
       this.log(`[quark] ${pick.reason}`);
 
@@ -724,17 +746,35 @@ export class QuarkService {
         const full = await this.resolve(this.lastRawShare.raw);
         if (full.ok) {
           /**
-           * 完整解析后如果**仍然没有 token**，说明这条分享本身就不给
-           * （夸克对某些资源不回 `share_fid_token`，转存必然 404）。
-           * 这时换一个**有 token 的集**去转存 —— 比让用户看到"起播失败"有用。
+           * **按目标集的 `fid` 精确回查**（v4.0.2 治本）。
+           *
+           * 旧实现写的是 `episodes.findIndex((e) => 有 token)` —— 返回值是
+           * **第一个**有 token 的集，于是用户点第 4 集、完整解析后又被"改播第 1 集"
+           * 覆盖回去（真机复现：点 4 播 1）。现在先按 `fid` 找用户点的那一集：
+           * 它只要有 token 就**原地继续**；只有它确实没有 token 才回退。
            */
           const lr2 = this.lastResolution;
-          const usable = full.data.episodes.findIndex((e) => lr2?.fidTokens.get(e.fid));
-          if (usable >= 0) {
-            if (usable !== i) this.log(`[quark] 第 ${i + 1} 集缺 token，改播第 ${usable + 1} 集（可转存）`);
-            return this.playResolved(full.data, usable);
+          if (stale()) return STALE();
+          const chosen = chooseEpisodeAfterFullResolve(
+            full.data.episodes, ep.fid, (f) => lr2?.fidTokens.get(f),
+          );
+          const idx2 = chosen.index;
+          if (idx2 >= 0 && chosen.exact) {
+            this.log(`[quark] 完整解析后第 ${idx2 + 1} 集已有 token → 继续转存这一集（不回跳）`);
+            res = full.data;
+            if (lr2) lr = lr2;
+            pick = pickFidsToSave(res, idx2);
+          } else if (idx2 >= 0) {
+            /**
+             * **目标集本身确实没有 token**（夸克对某些资源不回
+             * `share_fid_token`，转存必然 404）→ 才退到最近的可转存集，
+             * 并在日志里明确写清"是哪一集缺、退到哪一集"。
+             */
+            this.log(`[quark] 第 ${i + 1} 集确实缺 token，改播第 ${idx2 + 1} 集（可转存）`);
+            return this.playResolved(full.data, idx2);
+          } else {
+            this.log('[quark] 完整解析后仍没有可转存的集（源未提供 share_fid_token）');
           }
-          this.log('[quark] 完整解析后仍没有可转存的集（源未提供 share_fid_token）');
         } else {
           this.log('[quark] 完整解析也失败：' + full.error.message);
         }
@@ -825,7 +865,20 @@ export class QuarkService {
     const prev = this.current;
     this.current = null;
     if (prev) {
-      try { await this.proxy.destroySession(prev.streamToken); } catch { /* */ }
+      /**
+       * **同步摘引用 + 异步销毁**（v4.1.0 切集提速）。
+       *
+       * 旧实现 `await destroySession(prev.streamToken)`：它内部要
+       * abort 上游连接、再**递归删整个滚动缓存目录** —— Windows 上
+       * 几百毫秒到 1 秒，而这段时间新一集的 `createSession` 还没开始，
+       * 用户点了下一集就干等，体感就是"切集要愣一下"。
+       *
+       * 现在：`current` 已经置 null（旧的在飞请求立刻拿不到会话，不会再
+       * 命中旧 fid），销毁本身**不 await** —— abort 与删盘在后台跑，
+       * 新会话立刻建立。`destroySession` 内部对拿到新 token 的路径是
+       * 按 token 隔离的，不会误删新会话的缓存目录。
+       */
+      void this.proxy.destroySession(prev.streamToken).catch(() => { /* 后台清理失败不影响起播 */ });
     }
     const fileName = ep.name || dl.data.link.fileName || 'video.mp4';
     /**
@@ -1342,6 +1395,28 @@ export class QuarkService {
 function clampCache(n: number): number {
   if (!Number.isFinite(n)) return LOCAL_CACHE_DEFAULT_MAX_BYTES;
   return Math.max(LOCAL_CACHE_MIN_BYTES, Math.min(LOCAL_CACHE_MAX_BYTES, Math.trunc(n)));
+}
+
+/**
+ * **完整解析后该继续播哪一集**（v4.0.2，纯函数便于离线单测）。
+ *
+ * 旧实现用 `episodes.findIndex((e) => 有 token)`，返回的是**第一个**可转存集：
+ * 用户点第 4 集、完整解析回来又被"改播第 1 集"覆盖（真机：点 4 播 1）。
+ *
+ * 规则：
+ *   · 目标集（按 `fid` 精确匹配）**有 token** → 原地继续，`exact: true`
+ *   · 目标集确实没 token → 才退到第一个可转存集（`exact: false`）
+ *   · 一个可转存的都没有 → `index: -1`
+ */
+export function chooseEpisodeAfterFullResolve(
+  episodes: readonly { readonly fid: string }[],
+  targetFid: string,
+  tokenOf: (fid: string) => string | undefined,
+): { index: number; exact: boolean } {
+  const idx = episodes.findIndex((e) => e.fid === targetFid);
+  if (idx >= 0 && tokenOf(episodes[idx]!.fid)) return { index: idx, exact: true };
+  const usable = episodes.findIndex((e) => tokenOf(e.fid));
+  return { index: usable, exact: false };
 }
 
 /** 统一画质档位：**第一档永远是「原画（会员直链）」** */

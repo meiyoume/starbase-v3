@@ -125,23 +125,32 @@ describe('播放器退出闭环：× 关闭 / ← 返回 / Esc', () => {
     expect(css).toMatch(/\.pt-btn--danger:hover\s*\{[^}]*rgba\(255, 92, 92/);
   });
 
-  it('「← 返回…」有边框与悬停底色（不是淡灰文字）', () => {
-    /** v3.1.1：文案由 backLabel 决定（返回网盘 / 返回发现 / 返回记录 / 返回） */
-    const at = player.indexOf('{backLabel}');
+  it('「← 返回上一层」有边框与悬停底色（不是淡灰文字）', () => {
+    /**
+     * v4.1.0：`backLabel` 三条分支被**两个固定文案的按钮**取代
+     * （「← 返回上一层」回精确位置 /「⌂ 回到首页」清空回大厅）。
+     */
+    const at = player.indexOf('返回上一层');
     expect(at).toBeGreaterThan(-1);
-    /** v3.6.0：边框与悬停底色统一在 `.pt-btn`（styles.css） */
-    const block = player.slice(Math.max(0, at - 900), at);
-    expect(block).toContain('pt-btn');
+    /**
+     * v3.6.0：边框与悬停底色统一在 `.pt-btn`（styles.css）。
+     * 直接断言按钮 JSX 原文相邻三行（className → data-role → title）。
+     */
+    expect(player).toContain('className="pt-btn"\n          data-role="stage-back-prev"');
     const css = read('src/renderer/styles.css');
     expect(css).toMatch(/\.pbar-top \.pt-btn\s*\{[^}]*border: 1px solid rgba\(255, 255, 255, \.1\)/);
     expect(css).toMatch(/\.pbar-top \.pt-btn:hover\s*\{[^}]*background: rgba\(255, 255, 255, \.1\)/);
   });
 
-  it('顶部按钮文案随来源切换（v3.1.1：网盘/发现/记录/本地各不相同）', () => {
-    expect(player).toMatch(/props\.local \? '返回'/);
-    expect(player).toMatch(/props\.origin === 'discover' \? '返回发现'/);
-    expect(player).toMatch(/props\.origin === 'library' \? '返回记录'/);
-    expect(player).toMatch(/'返回网盘'/);
+  it('顶部两个按钮文案固定，且各自绑定独立回调（v4.1.0 分离语义）', () => {
+    /** 旧版按来源切文案（返回网盘/发现/记录/本地）已被废弃 */
+    expect(player).not.toContain('backLabel');
+    expect(player).toContain('返回上一层');
+    expect(player).toContain('回到首页');
+    expect(player).toContain('props.onBack?.()');
+    expect(player).toContain('props.onGoHome?.()');
+    /** 标题里明确「保留刚才的电影详情与搜盘片源」——这是两个按钮的区别所在 */
+    expect(player).toContain('保留刚才的电影详情与搜盘片源');
   });
 
   it('App 把 onClose 和 onBack 都接到 exitPlaybackToOrigin（回来源页的同一条闭环）', () => {

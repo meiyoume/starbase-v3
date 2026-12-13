@@ -305,7 +305,10 @@ describe('⑤ 高丢帧自动熔断', () => {
      * 而是 `vf` 里有 minterpolate。判据改成两者任一存在。
      */
     expect(body).toMatch(/vf|interpolation/);
-    expect(body).toMatch(/if \(!on\) \{ fxDropBase = null; return; \}/);
+    /** v4.0.2：`interpolation` / `vf` 都关时才停采样（RIFE 走 vf，不吃 interpolation） */
+    expect(body).toMatch(/if \(!interpOn && !vfOn\) \{/);
+    /** v4.0.2：滤镜链刚建的前 8 秒只重置基线，不判熔断（init 丢帧不算负载） */
+    expect(body).toContain('now - fxDropArmAt < 8000');
   });
 
   it('熔断动作：60 帧先降 2× 影院，再退轻量，最后才落盘 off', () => {
@@ -323,7 +326,8 @@ describe('⑤ 高丢帧自动熔断', () => {
   });
 
   it('起播与用户切换补帧两处都挂监视（任何非 off 档）', () => {
-    expect(ipc).toMatch(/armFxDropWatch\(cur\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
+    /** v4.0.0：起播那一路搬进了 syncFxForCurrentMedia，变量名 cur0 */
+    expect(ipc).toMatch(/armFxDropWatch\(cur0\.smoothMotion !== 'off' && !isHighFrameSource\(sFps\)\)/);
     /** v3.8.1：开关监视搬到 worker 里（`job.settings`），语义不变 */
     expect(ipc).toMatch(/armFxDropWatch\(job\.settings\.smoothMotion !== 'off' && !isHighFrameSource\(srcFps\)\)/);
   });
@@ -341,10 +345,10 @@ describe('⑤ 高丢帧自动熔断', () => {
    ============================================================ */
 
 describe('⑥ 旧配置安全重置', () => {
-  it('FX_SCHEMA_VERSION 已是 3，默认 smoothMotion 是 off', () => {
-    expect(FX_SCHEMA_VERSION).toBe(3);
+  it('FX_SCHEMA_VERSION 已是 4，默认 smoothMotion 是 off', () => {
+    expect(FX_SCHEMA_VERSION).toBe(4);
     expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(3);
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(4);
   });
 
   it('读到 v2（可能卡在 smoothMotion:on）→ 整份重置为默认流畅态', () => {
@@ -360,7 +364,7 @@ describe('⑥ 旧配置安全重置', () => {
     const m = migrateFxFromDisk(old);
     expect(m.migrated).toBe(true);
     expect(m.settings.smoothMotion).toBe('off');
-    expect(m.settings.schemaVersion).toBe(3);
+    expect(m.settings.schemaVersion).toBe(4);
     /** 不保留旧的高负载选项 */
     expect(m.settings.scaleQuality).toBe(DEFAULT_FX_SETTINGS.scaleQuality);
     expect(m.settings.sharpen).toBe(DEFAULT_FX_SETTINGS.sharpen);
@@ -368,7 +372,7 @@ describe('⑥ 旧配置安全重置', () => {
 
   it('读到 v3 且合法 → 原样保留（不重复重置）', () => {
     /** v3.8.0：用新档位名（旧名会被 asSmoothMode 正常迁移，但这里测的是"不重置"） */
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' as const, schemaVersion: 3 };
+    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' as const, schemaVersion: 4 };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
     expect(m.settings.smoothMotion).toBe('fps60');
@@ -376,7 +380,7 @@ describe('⑥ 旧配置安全重置', () => {
 
   it('**旧档位名在同一 schemaVersion 下也被平滑迁移**（v3.8.0 不重置用户配置）', () => {
     /** 盘上是 `light`（v3.7.x）但版本号相同 → 不该整份重置，只换名 */
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'light', sharpen: 'strong', schemaVersion: 3 };
+    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'light', sharpen: 'strong', schemaVersion: 4 };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
     expect(m.settings.smoothMotion).toBe('cinema2x');

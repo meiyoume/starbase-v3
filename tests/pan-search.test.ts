@@ -330,7 +330,7 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'pan-test-')); });
 afterEach(() => { /* 临时目录交给系统回收，测试不删用户数据 */ });
 
 describe('PanSearchService 聚合', () => {
-  it('并发抓多源并按 shareId 跨源去重', async () => {
+  it('串行抓多源并按 shareId 跨源去重', async () => {
     const { impl } = mockFetch({
       'a.test': {
         body: { data: { merged_by_type: { quark: [
@@ -379,13 +379,8 @@ describe('PanSearchService 聚合', () => {
     /**
      * 慢源 60s 必须被 `PAN_SOURCE_TIMEOUT_MS` 切断，整体不能等它。
      *
-     * **v3.7.0 起不再补打**：正常源已经拿到结果，就不为一个慢源再白等一轮
-     * （真机就是 25 秒"搜不动"的来源）。
-     *
-     * ⚠ **v3.8.2：超时从 12s 放宽到 18s**（实测最慢 10.9s，12s 只剩 1.1s 余量）。
-     * 上限相应改成 18s 超时 + 2s 机器抖动余量 = 20s。
-     * 仍然**必须**远小于「12s 超时 + 1.5s 退避 + 12s 补打」的 25.5s ——
-     * 这条断言钉的就是"有结果就放弃补打"。
+     * **v4.0.0：单源 7.5s 超时 + 超时不补打**，四个源严格串行跑完
+     * 最坏 ≈ 7.5s（慢源）+ 秒回的其余三个，远小于旧的 25.5s 并发+补打。
      */
     expect(cost).toBeLessThan(20000);
     expect(cost).toBeLessThan(25000);
@@ -399,7 +394,7 @@ describe('PanSearchService 聚合', () => {
     expect(byName.get('慢源')!.error).toContain('超时');
   }, 60000);
 
-  it('5 分钟缓存：第二次搜索不重复请求（force 会重打）', async () => {
+  it('30 分钟缓存：第二次搜索不重复请求（force 会重打）', async () => {
     const { impl, calls } = mockFetch({
       'c.test': { body: { data: { merged_by_type: { quark: [{ url: 'https://pan.quark.cn/s/cache0123456', note: '缓存片' }] } } } },
     });
@@ -415,7 +410,7 @@ describe('PanSearchService 聚合', () => {
 
     await svc.search('同一词', { force: true });
     expect(calls.length).toBe(n1 + 1);
-    expect(PAN_CACHE_TTL_MS).toBe(5 * 60 * 1000);
+    expect(PAN_CACHE_TTL_MS).toBe(30 * 60 * 1000);
   }, 20000);
 
   it('空关键词不打外网', async () => {

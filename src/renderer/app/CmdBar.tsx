@@ -111,7 +111,9 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
   const [focus, setFocus] = useState(false);
   const [hits, setHits] = useState<readonly DiscoverItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [hl, setHl] = useState(0);
+  /** **默认不选中任何联想项**（v4.0.0）：用户打的字必须原样提交，只有按 ↑↓ 才算"选了一条" */
+  const [hl, setHl] = useState(-1);
+  const [pasteHint, setPasteHint] = useState('');
   const [recent, setRecent] = useState<string[]>(() => readRecent());
   const timer = useRef<number | null>(null);
   /**
@@ -173,16 +175,41 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
     if (!v) return;
     pushRecent(v);
     setRecent(readRecent());
-    props.onChange(v);
     props.onSubmit(v);
+    /** **提交后清空输入**（v4.0.0）：上次的词不该挂在那儿，下次 Ctrl+K 应该是干净的 */
+    props.onChange('');
+    setPasteHint('');
     setFocus(false);
     ref.current?.blur();
   }, [props, ref]);
 
   const pickRecent = useCallback((v: string) => {
-    props.onChange(v);
     submit(v);
-  }, [props, submit]);
+  }, [submit]);
+
+  /**
+   * **从剪贴板直接开播**（v4.0.0）。
+   *
+   * 原来这里是个假按钮：点一下 `submit('打开网盘')` 把「打开网盘」当关键词搜去了。
+   * 现在真的读剪贴板：有夸克分享链接 → 填进输入框立刻开播；
+   * 没有 → 聚焦输入框并提示按 Ctrl+V（浏览器剪贴板权限被拒也走这条路）。
+   */
+  const pasteFromClipboard = useCallback((): void => {
+    void (async () => {
+      let text = '';
+      try { text = await navigator.clipboard.readText(); } catch { text = ''; }
+      const m = text.match(/https?:\/\/pan\.quark\.cn\/s\/[^\s"'，。<>()【】]+/);
+      if (m) {
+        props.onChange(m[0]);
+        setPasteHint('');
+        setFocus(false);
+        window.setTimeout(() => submit(m[0]), 0);
+        return;
+      }
+      setPasteHint('剪贴板里没有夸克分享链接 · 按 Ctrl+V 粘贴到输入框');
+      ref.current?.focus();
+    })();
+  }, [props, ref, submit]);
 
   const showPop = focus && (isLink || q.length > 0 || true);
 
@@ -199,14 +226,15 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
           value={props.value}
           autoComplete="off"
           spellCheck={false}
-          onChange={(e) => { props.onChange(e.target.value); setHl(0); }}
+          onChange={(e) => { props.onChange(e.target.value); setHl(-1); setPasteHint(''); }}
           onFocus={() => setFocus(true)}
           onBlur={() => { window.setTimeout(() => setFocus(false), 140); }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-              if (rows.length > 0 && hl >= 0 && !isLink) {
+              /** **只有明确选了联想项才用联想项**，否则一律提交用户自己打的字 */
+              if (rows.length > 0 && hl >= 0 && hl < rows.length && !isLink) {
                 const hit = rows[hl];
-                if (hit) { props.onSearch(hit.title); setFocus(false); return; }
+                if (hit) { props.onSearch(hit.title); props.onChange(''); setFocus(false); e.currentTarget.blur(); return; }
               }
               submit(props.value);
               return;
@@ -216,7 +244,7 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
               e.preventDefault(); setHl((i) => Math.min(rows.length - 1, i + 1));
             }
             if (e.key === 'ArrowUp' && rows.length) {
-              e.preventDefault(); setHl((i) => Math.max(0, i - 1));
+              e.preventDefault(); setHl((i) => Math.max(-1, i - 1));
             }
           }}
           onPaste={(e) => {
@@ -267,7 +295,7 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
                 <div className="pop-label">最近搜索</div>
                 <div className="chips">
                   {recent.map((r) => (
-                    <button key={r} type="button" className="chip" data-role="recent-chip" onClick={() => pickRecent(r)}>
+                    <button key={r} type="button" className="chip" data-role="recent-chip" onMouseDown={(e) => e.preventDefault()} onClick={() => pickRecent(r)}>
                       {r}
                     </button>
                   ))}
@@ -275,20 +303,24 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
               </>
             ) : null}
             <div className="pop-label">快速操作</div>
-            <button type="button" className="pop-item" onClick={() => { props.onSearch(''); setFocus(false); }}>
+            <button type="button" className="pop-item" onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { props.onSearch(''); props.onChange(''); setFocus(false); }}>
               <span className="pi-ic"><IcSparkle /></span>
               <span style={{ minWidth: 0 }}>
                 <span className="pi-t" style={{ display: 'block' }}>打开发现大厅</span>
                 <span className="pi-s" style={{ display: 'block' }}>豆瓣热门 · 海报墙</span>
               </span>
             </button>
-            <button type="button" className="pop-item" onClick={() => submit('打开网盘')}>
+            <button type="button" className="pop-item" data-role="paste-clipboard" onClick={pasteFromClipboard}>
               <span className="pi-ic"><IcLink /></span>
               <span style={{ minWidth: 0 }}>
                 <span className="pi-t" style={{ display: 'block' }}>粘贴夸克分享链接</span>
-                <span className="pi-s" style={{ display: 'block' }}>直接粘到上面这行即可开播</span>
+                <span className="pi-s" style={{ display: 'block' }}>读取剪贴板 · 有链接直接开播</span>
               </span>
             </button>
+            {pasteHint ? (
+              <div className="pop-label" data-role="paste-hint">{pasteHint}</div>
+            ) : null}
           </>
         ) : null}
 
@@ -307,7 +339,8 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
                     data-hl={i === hl}
                     data-role="cmd-hit"
                     onMouseEnter={() => setHl(i)}
-                    onClick={() => { props.onSearch(r.title); setFocus(false); }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => { props.onSearch(r.title); props.onChange(''); setFocus(false); }}
                   >
                     <span className="pi-ic" style={{ width: 30, height: 44, borderRadius: 6, padding: 0, overflow: 'hidden' }}>
                       {r.poster ? (
@@ -333,7 +366,8 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
             ) : (!loading ? (
               <div className="pop-label">豆瓣没有匹配结果，直接去搜夸克片源 ↓</div>
             ) : null)}
-            <button type="button" className="pop-item" data-role="pan-direct" onClick={() => { props.onPanDirect(q); setFocus(false); }}>
+            <button type="button" className="pop-item" data-role="pan-direct" onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { props.onPanDirect(q); setFocus(false); }}>
               <span className="pi-ic" style={{ background: 'var(--accent)', color: '#fff' }}><IcSparkle /></span>
               <span style={{ minWidth: 0, flex: 1 }}>
                 <span className="pi-t" style={{ display: 'block' }}>一键直搜夸克片源「{q}」</span>

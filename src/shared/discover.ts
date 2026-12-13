@@ -124,6 +124,21 @@ export interface PanSearchResult {
    * 界面可提示「改成"流浪地球"搜到了」。
    */
   readonly usedQuery?: string;
+  /**
+   * **全部结果都只是"模糊关联"**（v4.0.3）。
+   *
+   * 没有任何一条标题真正包含片名（Tier 0/1），例如冷门片只被聚合站
+   * 按分词糊出来一堆不相干资源。此时界面显示灰标
+   * 「以下为模糊关联结果，可能非本片」，不假装是精确命中。
+   */
+  readonly weak?: boolean;
+  /**
+   * **还没查过的启用源数量**（v4.0.2）。
+   *
+   * > 0 时结果列表底部显示「继续从其他源搜更多」。默认只有一个内置源，
+   * 所以这个按钮只在用户加了自定义源、或首轮预算没轮到后面的源时出现。
+   */
+  readonly remainingSources?: number;
 }
 
 export interface PanSourceStat {
@@ -172,25 +187,110 @@ export type PanBadgeLabel = (typeof PAN_BADGE_RULES)[number]['label'];
 
 /** 中日韩统一表意文字（含扩展 A 与兼容区） */
 const CJK_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+
+/* ============================================================
+   搜盘结果相关性（v4.0.3）
+   ============================================================ */
+
 /**
- * **结果排序**（v3.1.1：有效/高清/较新优先，失效沉底）。
+ * 相关性档位：
+ *  3 = 标题**完整包含**片名（忽略大小写/标点/年份/规格词）
+ *  2 = 含片名核心词（去掉季集数字的片名，≥2 字）或英文原名
+ *  1 = 仅模糊命中部分字（片名里的连续 2 字 / 一半字符）
+ *  0 = 标题里根本没有片名的关键词（搜《突如其来》返回《攀登梅鲁峰》）
+ */
+export type PanTier = 0 | 1 | 2 | 3;
+
+/** 规格/年份噪声：相关性判断前先剔掉，否则 "4K"、"2024" 会被误当片名 */
+const PAN_TITLE_NOISE = /(?:19|20)\d{2}|2160p|1080p|720p|480p|4k|uhd|hdr|hevc|avc|x26[45]|h\.?26[45]|web-?dl|webrip|blu-?ray|bdrip|remux|aac|dts|ddp?|atmos|国语|粤语|中字|简中|繁中|双语|内封|内嵌|全集|合集|未删减|高清|超清|蓝光|原盘/gi;
+
+function stripNoise(s: string): string {
+  return String(s || '').replace(PAN_TITLE_NOISE, ' ');
+}
+
+/** 归一：小写 + 去标点/空白（中英混排都能对齐） */
+export function normalizePanText(s: string): string {
+  return stripNoise(s)
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/** 片名核心词：去尾部季/集数字，取最长的那一段 */
+export function panCoreWord(query: string): string {
+  const norm = normalizePanText(query);
+  if (!norm) return '';
+  const noSeason = norm.replace(/\d+$/u, '');
+  const base = noSeason.length >= 2 ? noSeason : norm;
+  if (base.length <= 8) return base;
+  return base.slice(0, 8);
+}
+
+/** 英文原名（query 里拉丁字母的那一段） */
+function panLatin(query: string): string {
+  const m = String(query || '').match(/[a-z][a-z0-9'’:.\-\s]+/i);
+  const s = m ? normalizePanText(m[0]) : '';
+  return s.length >= 3 ? s : '';
+}
+
+/** 最长公共子串长度（短串，直接 DP） */
+function longestCommon(a: string, b: string): number {
+  if (!a || !b) return 0;
+  let best = 0;
+  let prev = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = new Array<number>(b.length + 1).fill(0);
+    for (let j = 1; j <= b.length; j++) {
+      if (a[i - 1] === b[j - 1]) {
+        cur[j] = (prev[j - 1] ?? 0) + 1;
+        if (cur[j]! > best) best = cur[j]!;
+      }
+    }
+    prev = cur;
+  }
+  return best;
+}
+
+/** 判断 title 里是否出现 query 的任意连续 n 字片段 */
+function hasRun(title: string, query: string, n: number): boolean {
+  if (query.length < n) return false;
+  for (let i = 0; i + n <= query.length; i++) {
+    if (title.includes(query.slice(i, i + n))) return true;
+  }
+  return false;
+}
+
+/** 单条结果的相关性档位 */
+export function panRelevance(title: string, query: string): PanTier {
+  const t = normalizePanText(title);
+  const q = normalizePanText(query);
+  if (!t || !q) return 0;
+  if (t.includes(q)) return 3;
+  const core = panCoreWord(query);
+  if (core && core !== q && t.includes(core)) return 2;
+  const latin = panLatin(query);
+  if (latin && t.includes(latin)) return 2;
+  /** 片名里连续 2 字出现，或命中一半以上字符 → 模糊关联 */
+  if (hasRun(t, q, 2)) return 1;
+  if (longestCommon(t, q) >= Math.max(2, Math.ceil(q.length / 2))) return 1;
+  return 0;
+}
+
+/**
+ * **按相关性 + 清晰度 + 新鲜度排序**（v4.0.3）。
  *
- * 排序键（依次比较）：
- *  ① 已失效（点过且确认打不开）沉底；
- *  ② 清晰度档位：原盘 > 4K > 蓝光 > 1080P > 720P > 无标注；
- *  ③ 发布时间倒序；
- *  ④ 源顺序（稳定排序）。
- *
- * 为什么必须显式排失效：公共源按发布时间倒序返回，同一批被取消的分享
- * 经常连着排在最前面（真机实测「伟大的长征」前 5 条有 4 条死链）。
+ * 相关性是第一权重：搜《突如其来》时，《攀登梅鲁峰》《金刚狼》这种
+ * 标题里完全没有片名词的结果必须沉到最底（并在有真匹配时直接过滤掉）。
  */
 export function sortPanResources(
   items: readonly PanResource[],
   deadIds: readonly string[] = [],
+  query = '',
 ): PanResource[] {
   const idx = new Map<string, number>();
   items.forEach((it, i) => idx.set(it.shareId, i));
   const dead = new Set(deadIds);
+  const queries = String(query || '').trim();
+  const tierOf = (it: PanResource): PanTier => (queries ? panRelevance(`${it.title} ${it.badges.join(' ')}`, queries) : 3);
   const qualityRank = (it: PanResource): number => {
     const b = it.badges;
     if (b.includes('原盘')) return 5;
@@ -201,6 +301,9 @@ export function sortPanResources(
     return 0;
   };
   return [...items].sort((a, b) => {
+    const ra = tierOf(a);
+    const rb = tierOf(b);
+    if (ra !== rb) return rb - ra;
     const da = dead.has(a.shareId) ? 1 : 0;
     const db = dead.has(b.shareId) ? 1 : 0;
     if (da !== db) return da - db;
@@ -215,6 +318,29 @@ export function sortPanResources(
     return (idx.get(a.shareId) ?? 0) - (idx.get(b.shareId) ?? 0);
   });
 }
+
+/**
+ * **排序 + 垃圾过滤**（v4.0.3）。
+ *
+ * 存在 Tier ≥ 2 的真匹配时，Tier 0（标题毫无片名关键词）直接丢掉；
+ * 全部都是 Tier 0（片名太冷门/源站只给了模糊结果）时不丢，但 `weak=true`，
+ * 界面用灰标说明「以下为模糊关联结果，可能非本片」——不假装是精确命中。
+ */
+export function rankPanResources(
+  items: readonly PanResource[],
+  deadIds: readonly string[] = [],
+  query = '',
+): { items: PanResource[]; weak: boolean } {
+  const sorted = sortPanResources(items, deadIds, query);
+  const q = String(query || '').trim();
+  if (!q) return { items: sorted, weak: false };
+  const tiers = sorted.map((it) => panRelevance(`${it.title} ${it.badges.join(' ')}`, q));
+  const hasGood = tiers.some((t) => t >= 2);
+  if (!hasGood) return { items: sorted, weak: sorted.length > 0 };
+  const kept = sorted.filter((_, i) => (tiers[i] ?? 0) >= 1);
+  return { items: kept.length ? kept : sorted, weak: false };
+}
+
 
 /**
  * **这一条错误是否代表"分享真的失效了"**（v3.1.1，防误标「已失效」）。
@@ -279,6 +405,15 @@ export function cleanDoubanTitle(raw: string): string {
     const tail = s.match(/^(.*?[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])\s+[A-Za-z\u00C0-\u024F].*$/);
     if (tail && tail[1]) s = tail[1];
   }
+  /**
+   * **冒号副标题只留主名**（v4.0.0）。
+   *
+   * `蚊子杯：最后一役 The Mosquito Bowl` → `蚊子杯`；`沙丘：第二部` → `沙丘`。
+   * 副标题（无论中英文冒号）在盘搜里会把关键词拉长成整串，命中率反而暴跌。
+   * ⚠ 只切"冒号前有中文"的标题：`Mission: Impossible` 这类纯外文名保持完整。
+   */
+  const colon = s.match(/^(.*?[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])\s*[:：]\s*.+$/);
+  if (colon && colon[1] && colon[1].trim().length >= 2) s = colon[1];
   s = s.replace(/^[\s:：·\-—–_]+/g, '').replace(/[\s:：·\-—–_]+$/g, '');
   return s.replace(/\s{2,}/g, ' ').trim();
 }

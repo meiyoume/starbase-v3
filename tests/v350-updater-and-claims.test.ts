@@ -78,7 +78,13 @@ describe('① mpv 不再脱管成独立大窗', () => {
     const at = ipc.indexOf("handle('mpv:stop'");
     const body = ipc.slice(at, ipc.indexOf("handle('mpv:setPaused'"));
     expect(body).toContain('stage.forgetMpvWindow()');
-    expect(body).toContain('await stage.setEngine(null)');
+    /**
+     * v4.1.0：`setEngine(null)` 会 `active.stop() + active.dispose()`，
+     * 停播路径用它等于把热待命的 mpv 进程杀掉。改用只清引用的
+     * `detachActiveEngine()` —— 引擎引用归零、进程保留。
+     */
+    expect(body).toContain('stage.detachActiveEngine()');
+    expect(body).not.toContain('await stage.setEngine(null)');
   });
 
   it('applyLayerOrder 的首帧摆位用裁剪后的目标矩形', () => {

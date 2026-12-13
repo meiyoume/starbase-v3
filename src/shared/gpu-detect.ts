@@ -325,11 +325,19 @@ export function pickEngine(
   width: number,
   prefer: 'auto' | FxEngineId = 'auto',
   hasRife = false,
+  /**
+   * **MVTools 运行时可用**（v4.0.4）。
+   *
+   * 1920 宽度上限是给**单线程 FFmpeg `minterpolate`** 定的：4K 上它必卡死。
+   * `starbase_mvtools.vpy` 支持多线程 + 4K 降到 1280 宽算流场，吞吐足够，
+   * 所以运行时在的时候这个上限不再适用 —— 否则 4K 用户永远开不了 CPU 补帧。
+   */
+  hasVs = false,
 ): FxEngineId {
   if (Number.isFinite(sourceFps) && sourceFps >= 48) return 'off';
   /** 只看宽度判"高分辨率"（height 常常还没读到，不能拿 0 当"未知所以放行"） */
   const w = Number.isFinite(width) ? width : 0;
-  const cpuOk = w <= 0 || w <= 1920;
+  const cpuOk = hasVs || w <= 0 || w <= 1920;
   if (prefer === 'cpu-mci') return cpuOk ? 'cpu-mci' : 'gpu-smooth';
   if (prefer === 'gpu-smooth' || prefer === 'off') return prefer;
   if (prefer === 'rife') return hasRife ? 'rife' : (cpuOk ? 'cpu-mci' : 'gpu-smooth');

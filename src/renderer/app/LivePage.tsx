@@ -87,6 +87,22 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const [srcName, setSrcName] = useState('');
   const [qualityOpen, setQualityOpen] = useState(false);
   /**
+   * **直播页弹层点外即收**（v4.0.3）。三个下拉（画质 / 源列表 / 添加源）
+   * 共用一条 document 捕获监听：点在 `[data-live-menu]` 之外就全收起。
+   */
+  useEffect(() => {
+    if (!qualityOpen && !srcMenuOpen && !addOpen) return;
+    const onDown = (e: PointerEvent): void => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest('[data-live-menu]')) return;
+      setQualityOpen(false);
+      setSrcMenuOpen(false);
+      setAddOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [qualityOpen, srcMenuOpen, addOpen]);
+  /**
    * **服务端限播状态卡**（v3.2.0）。
    *
    * 真机实锤：CCTV-1 在当前时段确实被央视服务端限制
@@ -96,6 +112,12 @@ export function LivePage(props: LivePageProps): JSX.Element {
    * 渲染一张清晰的中文状态卡，并给「一键切到下一可播频道」按钮。
    */
   const [restrictedCh, setRestrictedCh] = useState<{ id: string; name: string; text: string } | null>(null);
+  /**
+   * **直播暂停态**（v4.0.4）：`null` = 未知/跟随 mpv，`true/false` = 央视
+   * 内嵌 `<video>` 的实时状态。切台时重置成 null，避免上一个台的暂停态
+   * 串到新台按钮图标上。
+   */
+  const [embedPaused, setEmbedPaused] = useState<boolean | null>(null);
   const pollRef = useRef<number | null>(null);
 
   const active = props.liveMeta;
@@ -158,6 +180,8 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const play = useCallback(async (ch: LiveChannel) => {
     if (!ch.available) { props.onToast('这个频道当前不可用', 'error'); return; }
     setPendingChannel(ch.id);
+    /** 切台清掉上一个台的暂停态（v4.0.4） */
+    setEmbedPaused(null);
     setBusy(`正在连接 ${ch.name}…`);
     try {
       /**
@@ -519,10 +543,9 @@ export function LivePage(props: LivePageProps): JSX.Element {
                 <div className="mb-2 text-[15px] font-semibold" style={{ color: 'var(--ink)' }}>
                   {restrictedCh.name} 当前不可播
                 </div>
+                {/* v4.1.0：第一句必须是白话结论，不让用户看术语 */}
                 <div className="mb-1 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-                  {/DRM|解密|登录央视/i.test(restrictedCh.text)
-                    ? '这个频道是央视加密（DRM）流，需要登录央视账号才能解密出画。'
-                    : '央视官网这一时段下发了限制，不是软件故障。'}
+                  当前频道需要登录央视账号，或这个时段暂不可播。
                 </div>
                 {restrictedCh.text ? (
                   <div className="mb-3 rounded-lg px-2.5 py-1.5 text-[11.5px]"
@@ -531,18 +554,16 @@ export function LivePage(props: LivePageProps): JSX.Element {
                   </div>
                 ) : <div className="mb-3" />}
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  {/DRM|解密|登录央视/i.test(restrictedCh.text) ? (
-                    <button
-                      data-role="live-restricted-login"
-                      className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
-                      style={{ background: 'var(--accent)', color: '#fff' }}
-                      onClick={() => { setRestrictedCh(null); void doLogin(); }}
-                    >登录央视解锁</button>
-                  ) : null}
+                  <button
+                    data-role="live-restricted-login"
+                    className="shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
+                    style={{ background: 'var(--accent)', color: '#fff' }}
+                    onClick={() => { setRestrictedCh(null); void doLogin(); }}
+                  >立即登录</button>
                   <button
                     data-role="live-restricted-next"
-                    className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
-                    style={{ background: 'var(--accent)', color: '#fff' }}
+                    className="shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
+                    style={{ background: 'var(--surface-2)', color: 'var(--ink)', border: '1px solid var(--line)' }}
                     onClick={() => {
                       const list = catalog.filter((c) => c.available);
                       const idx = list.findIndex((c) => c.id === restrictedCh.id);
@@ -550,9 +571,9 @@ export function LivePage(props: LivePageProps): JSX.Element {
                       setRestrictedCh(null);
                       if (next) void play(next);
                     }}
-                  >一键切到下一可播频道</button>
+                  >切换下一台</button>
                   <button
-                    className="rounded-lg px-3 py-1.5 text-[12.5px]"
+                    className="shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12.5px]"
                     style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
                     onClick={() => setRestrictedCh(null)}
                   >知道了</button>
@@ -569,20 +590,36 @@ export function LivePage(props: LivePageProps): JSX.Element {
           style={{ height: 'var(--bottombar-h)' }}
         >
           {/* 左组：播放/暂停 + 上下台 */}
-          <button className="btn btn-ghost h-9 w-9 px-0" title={props.playback?.paused ? '播放' : '暂停'}
-            onClick={() => void bridge().invoke('mpv:togglePause')}>
+          {/*
+            v4.0.4：改走 `live:togglePause`（主进程按活跃引擎分派）。
+            旧版直接 `mpv:togglePause` —— 央视播的是 WebContentsView 里的真实
+            `<video>`，mpv 通道管不到它，点央视时按键完全没反应。
+          */}
+          <button
+            className="btn btn-ghost h-9 w-9 shrink-0 px-0"
+            title={embedPaused ? '播放' : '暂停'}
+            data-role="live-pause-btn"
+            onClick={() => {
+              void (async () => {
+                const r = await bridge().invoke('live:togglePause').catch(() => null);
+                if (typeof r === 'boolean') setEmbedPaused(r);
+              })();
+            }}
+          >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-              {props.playback?.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
+              {(embedPaused ?? !!props.playback?.paused)
+                ? <path d="M8 5l11 7-11 7z" />
+                : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
             </svg>
           </button>
-          <button className="btn btn-ghost h-8 w-8 px-0" title="上一个频道" onClick={() => void step(-1)}>
+          <button className="btn btn-ghost h-8 w-8 shrink-0 px-0" title="上一个频道" onClick={() => void step(-1)}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M18.5 6.5v11L9.5 12z" />
               <path d="M5.5 6v12" />
             </svg>
           </button>
-          <button className="btn btn-ghost h-8 w-8 px-0" title="下一个频道" onClick={() => void step(1)}>
+          <button className="btn btn-ghost h-8 w-8 shrink-0 px-0" title="下一个频道" onClick={() => void step(1)}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M5.5 6.5v11L14.5 12z" />
@@ -594,16 +631,34 @@ export function LivePage(props: LivePageProps): JSX.Element {
           <div className="mx-2 h-4 w-px shrink-0" style={{ background: 'var(--line)' }} />
 
           {/* 直播红点 + 台名 + 真实分辨率 */}
-          <div className="flex min-w-0 items-center gap-2">
-            {active || pendingChannel ? <span className="live-dot" /> : null}
-            <span className="min-w-0 truncate text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+          {/*
+            v4.0.4：`min-w-[140px]` + `flex-1` 撑住左组。
+            旧版是 `min-w-0` 加一个纯占位弹性 div，右组音量滑条先把宽度
+            吃光，台名被压到只剩「C..」。
+
+            实测（684px 窄窗）：左组 140px 里名称只分到 55px（文字需要 79px）。
+            两处根因：
+              · 右组 `shrink-0` 先占满 391px，左组 `flex-1` 拿不到多余空间；
+              · 分辨率徽标和台名挤在同一条 flex，徽标还 `shrink-0` 抢宽度。
+            修法：左组 `min-w-[180px]` + `basis-0`（先保住台名），
+            右组改 `min-w-0 shrink`（允许被压缩），徽标 `lg:` 才显示。
+          */}
+          <div className="flex min-w-[180px] flex-1 basis-0 items-center gap-2">
+            {active || pendingChannel ? <span className="live-dot shrink-0" /> : null}
+            <span
+              className="min-w-0 flex-1 truncate text-[13px] font-semibold"
+              style={{ color: 'var(--ink)' }}
+              title={pendingChannel
+                ? `正在连接 ${(catalog.find((c) => c.id === pendingChannel)?.name) ?? '频道'}…`
+                : active ? active.channelName : '未选择频道'}
+            >
               {pendingChannel
                 ? `正在连接 ${(catalog.find((c) => c.id === pendingChannel)?.name) ?? '频道'}…`
                 : active ? active.channelName : '未选择频道'}
             </span>
             {active && active.videoWidth > 0 ? (
               <span
-                className="hidden shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums sm:inline-block"
+                className="hidden shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums lg:inline-block"
                 style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)' }}
               >
                 {active.videoWidth}×{active.videoHeight}
@@ -611,13 +666,12 @@ export function LivePage(props: LivePageProps): JSX.Element {
             ) : null}
           </div>
 
-          <div className="flex-1" />
-
-          {/* 右组：音量、登录胶囊、画质、频道栏、全屏 —— 全部去边框 */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          {/* 右组：音量、登录胶囊、画质、频道栏、全屏 —— 全部去边框
+              v4.0.4：`min-w-0` + 允许收缩，窄窗时让出宽度给台名 */}
+          <div className="flex min-w-0 items-center gap-1.5">
             {/* 音量 */}
             <button
-              className="btn btn-ghost h-8 w-8 px-0"
+              className="btn btn-ghost h-8 w-8 shrink-0 px-0"
               title={(active?.volume ?? 100) === 0 ? '恢复音量' : '静音'}
               onClick={() => {
                 const cur = active?.volume ?? 100;
@@ -641,16 +695,24 @@ export function LivePage(props: LivePageProps): JSX.Element {
             <input
               type="range" min={0} max={100} step={1}
               value={active?.volume ?? 100}
-              className="w-[76px] accent-[var(--accent)]"
+              /* v4.0.4：76px 滑条在 684px 窄窗里太奢侈 —— 中屏以下收起，
+                 静音用左边喇叭按钮一键切换，宽屏才露出滑条 */
+              className="hidden w-[76px] shrink-0 accent-[var(--accent)] xl:block"
               aria-label="音量"
               onChange={(e) => void bridge().invoke('live:setVolume', Number(e.target.value))}
             />
 
-            {/* 央视登录胶囊：未登录是浅蓝描边，已登录是浅绿点 + 昵称 */}
-            {active?.kind === 'cctv' ? (
+            {/*
+              央视登录胶囊（v4.1.0：**只在频道栏折叠时才出现**）。
+              频道栏展开时右侧大横幅（`railOpen ? …` 那段）已经写着
+              「登录央视可解锁 1080P」，底栏再塞一个超长胶囊纯属重复，
+              还会把台名和分辨率挤烂。
+              所有按钮统一 `whitespace-nowrap shrink-0`，杜绝文字折行冲出边框。
+            */}
+            {active?.kind === 'cctv' && !railOpen ? (
               cctv?.loggedIn ? (
                 <button
-                  className="flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors"
+                  className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[12px] font-medium transition-colors"
                   style={{
                     background: 'var(--ok-soft)',
                     borderColor: 'color-mix(in srgb, var(--ok) 26%, transparent)',
@@ -664,7 +726,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
                 </button>
               ) : (
                 <button
-                  className="flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors"
+                  className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[12px] font-medium transition-colors"
                   style={{
                     background: 'var(--accent-soft)',
                     borderColor: 'var(--accent-line)',
@@ -679,7 +741,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
                     stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M12 4l1.5 3.8L17.3 9.3l-3.8 1.5L12 14.6l-1.5-3.8L6.7 9.3l3.8-1.5z" />
                   </svg>
-                  <span>登录解锁 1080P</span>
+                  <span className="hidden md:inline">登录 1080P</span>
                 </button>
               )
             ) : null}
@@ -687,17 +749,17 @@ export function LivePage(props: LivePageProps): JSX.Element {
             {active?.kind === 'cctv' ? (
               <div className="relative">
                 <button
-                  className="btn btn-ghost flex h-8 items-center gap-1 px-2 text-[12px] font-medium"
+                  className="btn btn-ghost flex h-8 shrink-0 items-center gap-1 whitespace-nowrap px-2 text-[12px] font-medium"
                   onClick={() => setQualityOpen((v) => !v)}
                 >
-                  <span>{curQuality ? curQuality.label : '画质'}</span>
+                  <span className="shrink-0">{curQuality ? curQuality.label : '画质'}</span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
-                    className="opacity-70" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                    className="shrink-0 opacity-70" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
                     <path d="M6 9l6 6 6-6" />
                   </svg>
                 </button>
                 {qualityOpen ? (
-                  <div className="card absolute bottom-full right-0 z-30 mb-2 w-56 p-1.5"
+                  <div data-live-menu className="card absolute bottom-full right-0 z-30 mb-2 w-48 p-1.5"
                     style={{ boxShadow: 'var(--shadow-pop)', background: 'var(--bg)' }}>
                     {active.qualities.length === 0 ? (
                       <div className="muted px-2 py-1.5 text-[12px]">播放器还没给出清晰度列表</div>
@@ -733,7 +795,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
             ) : null}
 
             {/* 折叠/展开频道栏 */}
-            <button className="btn btn-ghost h-8 w-8 px-0"
+            <button className="btn btn-ghost h-8 w-8 shrink-0 px-0"
               title={railOpen ? '收起频道列表' : '展开频道列表'}
               onClick={() => setRailOpen((v) => !v)}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
@@ -744,7 +806,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
               </svg>
             </button>
             {/* 全屏：克制的图标按钮，不再是刺眼的实心蓝块 */}
-            <button className="btn btn-ghost h-8 w-8 px-0" title="全屏" onClick={props.onRequestFullscreen}>
+            <button className="btn btn-ghost h-8 w-8 shrink-0 px-0" title="全屏" onClick={props.onRequestFullscreen}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
                 stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
@@ -777,7 +839,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
           {/* 源选择下拉 + 加号（设计稿：h-8 圆角描边白底） */}
           <div className="flex items-center gap-2 px-3 pb-2 pt-3">
-            <div className="relative min-w-0 flex-1">
+            <div className="relative min-w-0 flex-1" data-live-menu>
               <button
                 className="flex h-8 w-full items-center gap-1 rounded-lg border pl-3 pr-7 text-left text-[12px] font-medium transition-colors"
                 style={{
@@ -812,7 +874,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
           {/* 源列表下拉 */}
           {srcMenuOpen ? (
-            <div className="mx-3 mt-1 rounded-xl p-1.5"
+            <div data-live-menu className="mx-3 mt-1 rounded-xl p-1.5"
               style={{ background: 'var(--surface-2)' }}>
               {sources.length === 0 ? (
                 <div className="muted px-2 py-1.5 text-[11.5px]">还没添加自定义源</div>
@@ -830,7 +892,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
           {/* 添加源表单 */}
           {addOpen ? (
-            <div className="mx-3 mt-1 rounded-xl p-2.5" style={{ background: 'var(--surface-2)' }}>
+            <div data-live-menu className="mx-3 mt-1 rounded-xl p-2.5" style={{ background: 'var(--surface-2)' }}>
               <input
                 className="input mb-1.5 h-8 w-full text-[11.5px]"
                 placeholder="http(s)://…/iptv.m3u"

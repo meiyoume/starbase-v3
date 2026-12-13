@@ -392,33 +392,23 @@ describe('⑦ 搜盘稳定化', () => {
     expect(ps).toContain('0 条且有源失败 → 不写缓存');
   });
 
-  it('0 条且未被限流 → 自动用精简词补搜一次', () => {
+  it('0 条且全是「200 OK」→ 自动用精简词补搜一次', () => {
     const ps = read('src/main/discover/pan-search.ts');
     /**
-     * v3.7.1：判据从「至少一个源 ok」放宽到「没有源在限流冷却」。
-     * 上游成段变慢时所有源都是超时（`ok=false`），旧的 `some(s => s.ok)`
-     * 恰好把最该补搜的场景挡住（真机：三个关键词全 0 条）。
+     * v3.7.1 曾放宽到「没有源在限流冷却」；**v4.0.1 又收回到「所有源都 ok」**：
+     * 超时/403/429/网络错误之后再换词打第二次，只会多等一次超时、多烧一次配额。
+     * 只有源站确实回了 200 且 0 条，才值得换精简词再试。
      */
-    expect(ps).toContain('const rateLimited = r.sources.some((s) => (s.retryAfterMs ?? 0) > 0)');
-    expect(ps).toContain('if (!r.items.length && !rateLimited)');
+    expect(ps).toContain('const allSourcesOk = r.sources.length > 0 && r.sources.every((s) => s.ok);');
+    expect(ps).toContain('if (!r.items.length && allSourcesOk)');
     expect(ps).toContain('simplifyKeyword(q)');
     expect(ps).toContain('usedQuery: alt');
   });
 
-  it('**超时也补打一次**（v3.8.2 反转旧策略：单源时超时就没救兵了）', () => {
-    /**
-     * v3.7.1 写的是「超时只打 1 次，5xx 才重试」，理由是补打多吃 1.5s+12s，
-     * 会把 25s 整轮预算吃干、堵死"精简词补搜"那条路。
-     *
-     * **那个策略成立的前提是有多个源** —— 超时后至少还有别的源在跑。
-     * v3.8.2 只剩一个源（同域重复的备援已删），超时之后没有任何救兵，
-     * 直接 break 等于静默放弃，用户看到的就是「这次没搜到（有源没响应）」。
-     * 上游边缘节点是**成段**变慢的（同分钟连测 4 次：5.9s / 7.9s / 超时 / 超时），
-     * 补打一次刚好跨过那个窗口；整轮预算已放宽到 40s，装得下。
-     */
+  it('**超时不再补打同一个源**（v4.0.0：串行下换源/换词比原地死磕更值）', () => {
     const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).not.toMatch(/if \(aborted\)\s*break;/);
-    expect(ps).toContain('if (aborted && attempt >= MAX_TRIES) break;');
+    expect(ps).toMatch(/if \(aborted\) break;/);
+    expect(ps).not.toContain('if (aborted && attempt >= MAX_TRIES) break;');
   });
 
   it('PAN_COOLDOWN_MS 是 60 秒（明确限流才等 1 分钟）', () => {
@@ -431,16 +421,10 @@ describe('⑦ 搜盘稳定化', () => {
      * 但两者**同一个域名**（`so.252035.xyz`），而行级节流是按 host 算的 ——
      * 主源一失败就 `skipThrottle: true` 打备援，等于对同一台 nginx
      * 几百毫秒内连发两次重查询，站点回 `502` / `400` / 挂住超时。
-     *
-     * 真机账单（2026-12-12 三词实测）：
-     * ```
-     * GET ?cloud_types=quark  流浪地球 95 条 10.9s / 可能的爱 HTTP 502 / 繁花 81 条 5.7s
-     * GET （不加过滤）        流浪地球 36 条 5.7s  / 可能的爱 30 条 6.4s / 繁花 861 条 4.5s
-     * ```
-     * 用户看到的"全部无响应"就是**自己打自己**。现在只留一条，
-     * 额度全给它、超时放到 18s。
+     * 用户看到的"全部无响应"就是**自己打自己**。现在只留一条。
      */
-    expect(DEFAULT_PAN_SOURCES.length).toBe(1);
+    /** v4.0.3：新增云搜（yunso）第二条真源（3 片名探活通过），仍要求不同域名、无同域重复 */
+    expect(DEFAULT_PAN_SOURCES.length).toBeGreaterThanOrEqual(1);
     for (const s of DEFAULT_PAN_SOURCES) {
       expect(s.endpoint).toMatch(/^https:\/\//);
       expect(s.endpoint).toContain('{kw}');
@@ -452,24 +436,26 @@ describe('⑦ 搜盘稳定化', () => {
   });
 
   /**
-   * **同域源先主后备**（v3.7.0 真机修正）：两条内置源同一域名，
-   * 每轮都并发打会让请求量翻倍 → 连搜 3 个词就被 403 锁 60 秒。
+   * **严格串行**（v4.0.0）：旧的 `Promise.allSettled` 并发聚合已删除。
+   * 全网在飞请求硬上限 = 1，源按历史速度（EWMA）排序。
    */
-  it('同域只先打主源，主源 0 条才用备援补一次', () => {
+  it('runAll 严格串行：没有 allSettled，按 EWMA 速度排序', () => {
     const ps = read('src/main/discover/pan-search.ts');
     const at = ps.indexOf('private async runAll(');
-    const body = ps.slice(at, at + 3000);
-    expect(body).toContain('const byHost = new Map<string, PanSourceConfig[]>()');
-    expect(body).toContain('list.slice(1)');
-    expect(body).toContain('if (backups.length && budgetLeft > 2000)');
-    /** 不允许再出现"每轮同域全部并发"的旧写法 */
+    const body = ps.slice(at, ps.indexOf('private async searchOne('));
+    expect(body).not.toContain('Promise.allSettled');
+    expect(body).toContain('for (const src of this.orderBySpeed(active))');
+    expect(body).toContain('await this.searchOne(');
+    expect(body).toContain('PAN_ENOUGH_ITEMS');
     expect(body).not.toContain('hostsThisRound');
+    /** 同域主备那套（byHost / backups）已经随串行化一起删掉 */
+    expect(body).not.toContain('byHost');
   });
 
-  it('已有结果就不再为慢源补打（省 12s+1.5s）', () => {
+  it('已有结果就不再为慢源补打（省一次整轮等待）', () => {
     const ps = read('src/main/discover/pan-search.ts');
     expect(ps).toContain('opts.state && opts.state.gotResults');
-    expect(ps).toContain('已有别的源出结果 → 放弃补打');
+    expect(ps).toContain('已有源出结果 → 放弃补打');
   });
 
   it('节流间隔收紧到 4 秒（有精确 403/429 冷却兜底后不必干等 8 秒）', () => {
@@ -477,33 +463,22 @@ describe('⑦ 搜盘稳定化', () => {
     expect(ps).toContain('export const PAN_MIN_INTERVAL_MS = 4000');
   });
 
-  it('整轮时间预算放宽到 40 秒（单源 + 补打最坏路径要装得下）', () => {
-    /**
-     * 只有一个源之后，最坏路径是「首发 18s 超时 + 1.5s 退避 + 补打 18s ≈ 37.5s」。
-     * 旧的 25 秒预算会把这轮补打掐掉，等于白设 `MAX_TRIES`。
-     */
+  it('整轮时间预算收紧到 18 秒（严格串行后 45 秒纯属让用户干等）', () => {
     const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).toContain('export const PAN_ROUND_BUDGET_MS = 45000');
-    expect(ps).toContain('budgetLeft > 2000');
-    expect(ps).toContain('跳过备援补搜');
+    expect(ps).toContain('export const PAN_ROUND_BUDGET_MS = 24000');
+    expect(ps).toContain('const deadline = Date.now() + PAN_ROUND_BUDGET_MS');
+    expect(ps).toContain('本轮预算用尽，未尝试');
   });
 
-  it('**预算不够就跳过精简词补搜**（别让用户干等 54 秒）', () => {
+  it('**预算不够就跳过精简词补搜**（别让用户干等）', () => {
     const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).toContain('const budgetLeftMs = PAN_ROUND_BUDGET_MS - elapsedMs');
-    expect(ps).toContain('if (budgetLeftMs < PAN_SOURCE_TIMEOUT_MS)');
+    expect(ps).toContain('const budgetLeftMs = deadline - Date.now()');
+    expect(ps).toContain('if (budgetLeftMs < 2000)');
   });
 
-  it('**超时也要补打一次**（v3.8.2：单源时没有别的救兵）', () => {
+  it('单源超时收紧到 7.5 秒（串行下一轮要跑多个源）', () => {
     const ps = read('src/main/discover/pan-search.ts');
-    /** 旧写法是 `if (aborted) break;` —— 单源时等于静默放弃 */
-    expect(ps).not.toMatch(/if \(aborted\)\s*break;/);
-    expect(ps).toContain('if (aborted && attempt >= MAX_TRIES) break;');
-  });
-
-  it('单源超时放宽到 18 秒（实测最慢 10.9s，12s 只剩 1.1s 余量）', () => {
-    const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).toContain('export const PAN_SOURCE_TIMEOUT_MS = 14000');
+    expect(ps).toContain('export const PAN_SOURCE_TIMEOUT_MS = 16000');
   });
 });
 

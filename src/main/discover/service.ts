@@ -29,7 +29,12 @@ import {
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const DOUBAN_REFERER = 'https://movie.douban.com/';
 const SEARCH_LIMIT = 24;
-const POSTER_CONCURRENCY = 4;
+/**
+ * **每批海报数**（v4.0.1：4 → 8）。
+ * 渲染层按 6 张一批拿（Hero + 首屏一排），服务端一次多备一点也不亏 ——
+ * 图床按 `img*.doubanio.com` 分域名，4 路并发是安全的。
+ */
+const POSTER_CONCURRENCY = 8;
 /**
  * 海报磁盘缓存版本号。
  *
@@ -93,6 +98,15 @@ interface DiskCache {
 
 export class DiscoverService {
   private readonly http: RateLimitedHttpClient;
+  /**
+   * **光图床专用客户端**（v4.0.1）。
+   *
+   * 图床和豆瓣 JSON 接口是两套频控：
+   * `img*.doubanio.com` 是纯 CDN（一张图几十 KB，4 路并发 + 80ms 间隔完全安全），
+   * 而 `movie.douban.com` 的 JSON 接口 320ms/2 路都不能松。
+   * 共用一条队列时，24 张海报会把 JSON 请求挤在后面 —— 这就是"打开首页等十几秒"。
+   */
+  private readonly imgHttp: RateLimitedHttpClient;
   private readonly now: () => number;
   private readonly cacheDir: string | null;
   private readonly log: (line: string) => void;
@@ -100,6 +114,8 @@ export class DiscoverService {
   private readonly detailMem = new Map<string, CacheEntry<DiscoverSubjectDetail>>();
   /** 海报 data: URL 缓存（同一张图不重复取） */
   private readonly posterMem = new Map<string, CacheEntry<string>>();
+  /** 正在后台刷新的 key（同一 key 不重复打） */
+  private readonly refreshing = new Set<string>();
 
   constructor(opts: DiscoverServiceOptions = {}) {
     this.now = opts.now ?? (() => Date.now());
@@ -108,6 +124,11 @@ export class DiscoverService {
     this.http = opts.http ?? new RateLimitedHttpClient({
       gapSameHostMs: 320,
       maxConcurrencyPerHost: 2,
+      fetchImpl: opts.fetchImpl,
+    });
+    this.imgHttp = opts.http ?? new RateLimitedHttpClient({
+      gapSameHostMs: 80,
+      maxConcurrencyPerHost: 4,
       fetchImpl: opts.fetchImpl,
     });
     if (this.cacheDir) {
@@ -128,11 +149,17 @@ export class DiscoverService {
     if (!opts.force && cacheFresh(cached, this.now())) {
       return ok({ items: cached!.value, hasMore: cached!.value.length >= SEARCH_LIMIT, nextStart: start + cached!.value.length, cached: true });
     }
-    /** 翻页时优先用磁盘缓存（重启后仍生效） */
+    /** 翻页 / 重启都用磁盘缓存 —— **SWR：有旧缓存就 10ms 内先给，别让用户看骨架屏** */
     if (!opts.force) {
       const disk = this.readDisk(key);
-      if (disk && cacheFresh(disk, this.now())) {
+      if (disk && disk.value.length) {
         this.mem.set(key, disk);
+        const fresh = cacheFresh(disk, this.now());
+        if (!fresh) {
+          /** 过期了就在后台静默拉一次写盘：这次先显示旧的，下次进来就是新的 */
+          this.log(`[discover] ${key} 缓存过期 → 先返回旧列表，后台刷新`);
+          void this.refreshInBackground(key, cat, sort, start);
+        }
         return ok({ items: disk.value, hasMore: disk.value.length >= SEARCH_LIMIT, nextStart: start + disk.value.length, cached: true });
       }
     }
@@ -143,6 +170,26 @@ export class DiscoverService {
     this.mem.set(key, { at: this.now(), value: fetched.data });
     this.writeDisk(key, fetched.data);
     return ok({ items: fetched.data, hasMore: fetched.data.length >= SEARCH_LIMIT, nextStart: start + fetched.data.length, cached: false });
+  }
+
+  /** **后台静默刷新**（SWR 的第二半）：不 await，失败完全静默 */
+  private async refreshInBackground(
+    key: string,
+    cat: DiscoverCategory,
+    sort: DiscoverSort,
+    start: number,
+  ): Promise<void> {
+    if (this.refreshing.has(key)) return;
+    this.refreshing.add(key);
+    try {
+      const fetched = cat === 'top' ? await this.fetchChart(cat, sort) : await this.fetchSearch(cat, sort, start);
+      if (!fetched.ok || !fetched.data.length) return;
+      this.mem.set(key, { at: this.now(), value: fetched.data });
+      this.writeDisk(key, fetched.data);
+      this.log(`[discover] 后台刷新完成 ${key} → ${fetched.data.length} 条`);
+    } catch { /* 静默：旧列表照用 */ } finally {
+      this.refreshing.delete(key);
+    }
   }
 
   private async fetchSearch(cat: DiscoverCategory, sort: DiscoverSort, start: number): Promise<Result<readonly DiscoverItem[]>> {
@@ -274,7 +321,8 @@ export class DiscoverService {
       } catch { /* 坏了就重取 */ }
     }
 
-    const r = await this.http.request(u, { headers: { Referer: DOUBAN_REFERER, Accept: 'image/*' } });
+    /** 内存/磁盘都没命中才进图床队列（缓存命中 0ms，不占并发） */
+    const r = await this.imgHttp.request(u, { headers: { Referer: DOUBAN_REFERER, Accept: 'image/*' } });
     if (!r.ok) return fail(r.error);
     if (r.data.status !== 200) {
       return fail(appError('NETWORK', `豆瓣图床返回 ${r.data.status}（海报取不到）。`));

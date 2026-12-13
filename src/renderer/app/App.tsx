@@ -113,6 +113,10 @@ export function App(): JSX.Element {
   /** 当前播放的夸克剧集列表（本地视频时为空） */
   const [episodes, setEpisodes] = useState<readonly ShareEpisode[]>([]);
   const [epIndex, setEpIndex] = useState(0);
+  /** 正在切换的集下标（v4.0.2）：0ms 高亮 + 行内转圈；失败回退 */
+  const [epPending, setEpPending] = useState<number | null>(null);
+  /** 切集点击序号：连点时只让最后一次的结果落地（旧的失败不覆盖新的高亮） */
+  const epSwitchSeq = useRef(0);
   /** 当前直播（央视/卫视/自定义）；点播时 null */
   const [liveMeta, setLiveMeta] = useState<LivePlayMeta | null>(null);
   /** 顶部全局粘贴框（任意页面可用） */
@@ -129,8 +133,34 @@ export function App(): JSX.Element {
   /** 当前 nav 的最新值（给异步回调读，避免闭包读到旧值） */
   const navRef = useRef<NavKey>(nav);
   navRef.current = nav;
-  /** 发现页的搜索词（顶栏命令条输入普通片名时塞进来） */
-  const [discoverSearchSeed, setDiscoverSearchSeed] = useState('');
+  /**
+   * **发现页的搜索请求**（v4.0.0：从裸字符串改成 `{ kw, seq }`）。
+   *
+   * 为什么必须带 `seq`：旧实现是 `useState('')`，DiscoverPage 靠
+   * 「seed 非空且与上次不同」触发搜索。用户连着搜同一个片名（或对同一部片
+   * 点两次「搜夸克片源」）时，`setDiscoverSearchSeed('繁花')` 与当前值相同，
+   * **React 直接 bail out 不重渲染** —— 搜索压根没再发。真机表现就是
+   * 「同词再搜不生效」。
+   *
+   * 现在每次请求都递增 `seq`，DiscoverPage 只比对 `seq`，同一片名也能重搜。
+   */
+  const [discoverSearchSeed, setDiscoverSearchSeed] = useState<{ kw: string; seq: number }>({ kw: '', seq: 0 });
+  const seedSeqRef = useRef(0);
+  /** 统一的入队函数：即使同一个词也保证 `seq` 变化 */
+  const pushDiscoverSearch = useCallback((kw: string): void => {
+    const k = String(kw || '').trim();
+    if (!k) return;
+    seedSeqRef.current += 1;
+    setDiscoverSearchSeed({ kw: k, seq: seedSeqRef.current });
+  }, []);
+  /**
+   * **从左侧栏「快捷 → 搜盘源管理」直接打开源管理弹窗**（v4.0.0）。
+   *
+   * 旧实现只 `setNav('discover')` + 弹一句 Toast「在发现页右侧的
+   * 『搜盘源管理』里配置片源」—— 用户点了以为坏掉了。现在用递增信号
+   * 让 DiscoverPage 自己把 `sourcesOpen` 置 `true`。
+   */
+  const [openSourcesSignal, setOpenSourcesSignal] = useState(0);
   /**
    * **进入播放前的来源页**（v3.1.1）。
    *
@@ -160,6 +190,13 @@ export function App(): JSX.Element {
    * 所以由 App 存一份，重新挂载时传回去。
    */
   const [discoverSnap, setDiscoverSnap] = useState<DiscoverPageSnapshot | null>(null);
+  /**
+   * **播放会话号**（v4.1.0）：每次「退出播放 / 回首页」递增。
+   *
+   * 退出时停播/清缓存全部扔后台异步跑；万一用户立刻点了下一部，
+   * 旧任务回来看到序号变了就**不敢再动新会话的 mpv / 缓存**。
+   */
+  const playSessionSeqRef = useRef(0);
   const markPanDead = useCallback((ids: readonly string[]) => {
     if (!ids.length) return;
     const next = [...new Set([...panDeadRef.current, ...ids])];
@@ -393,6 +430,46 @@ export function App(): JSX.Element {
   }, [reportVideoRect, nav, playing, fullscreen, rightPanel, showingStage, railOccupies]);
 
   /* ---------------- 热键（主窗口焦点下） ---------------- */
+  /**
+   * **把「用户正在输入框里打字」上报给主进程**（v4.0.0）。
+   *
+   * 为什么必须上报：`before-input-event` 在**页面之前**执行，
+   * 主进程那边只看得到键码、看不到 DOM 焦点。旧实现里它在播放中
+   * 无条件吞掉 `f / m / 空格 / 方向键`——用户在顶栏搜索框打 `f`
+   * 就切了全屏、打 `m` 就静音、按空格就暂停，字一个也打不进去。
+   *
+   * 这里用 `focusin / focusout` 捕获阶段监听（能拿到 contenteditable），
+   * 任何输入类元素获焦就 `true`、失焦就 `false`。
+   */
+  useEffect(() => {
+    const isEditable = (t: EventTarget | null): boolean => {
+      const el = t as HTMLElement | null;
+      if (!el || !el.tagName) return false;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      /** contenteditable（含 `contenteditable="true"` / 空串两种写法） */
+      return el.isContentEditable === true;
+    };
+    let last = false;
+    const report = (typing: boolean): void => {
+      if (typing === last) return;
+      last = typing;
+      void bridge().invoke('ui:typingFocus', typing).catch(() => { /* 通道断了不影响输入 */ });
+    };
+    const onIn = (e: FocusEvent): void => report(isEditable(e.target));
+    const onOut = (e: FocusEvent): void => {
+      /** 焦点移到另一个输入框时不该先报 false（会闪一下） */
+      const next = e.relatedTarget;
+      report(isEditable(next));
+    };
+    document.addEventListener('focusin', onIn, true);
+    document.addEventListener('focusout', onOut, true);
+    return () => {
+      document.removeEventListener('focusin', onIn, true);
+      document.removeEventListener('focusout', onOut, true);
+    };
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -438,8 +515,15 @@ export function App(): JSX.Element {
         void b.invoke('mpv:setMuted', !cur);
         return;
       }
-      if (k === 'ArrowLeft') { e.preventDefault(); void seekBy(-5); return; }
-      if (k === 'ArrowRight') { e.preventDefault(); void seekBy(5); return; }
+      /**
+       * **v4.0.4：快进/快退统一 ±10s**。
+       *
+       * 这里原本还是 ±5s，和 mpv 侧 `sb-seek ±10`、HUD ±10 不一致 ——
+       * 同一台机器上「键盘左右」和「底栏快进」跳不同距离，用户会觉得是 bug。
+       * 直接走 `mpv:seekBy`（主进程按活跃引擎分派），四层输入彻底归一。
+       */
+      if (k === 'ArrowLeft') { e.preventDefault(); void b.invoke('mpv:seekBy', -10); return; }
+      if (k === 'ArrowRight') { e.preventDefault(); void b.invoke('mpv:seekBy', 10); return; }
       if (k === 'ArrowUp') { e.preventDefault(); void nudgeVolume(5); return; }
       if (k === 'ArrowDown') { e.preventDefault(); void nudgeVolume(-5); return; }
     };
@@ -549,7 +633,7 @@ export function App(): JSX.Element {
     }
   }, [pushToast]);
 
-  const playLocal = useCallback(async (filePath: string, name: string) => {
+  const playLocal = useCallback(async (filePath: string, name: string, startSec = 0) => {
     try {
       setPlayOrigin('quark');
       setNav('quark');
@@ -560,7 +644,14 @@ export function App(): JSX.Element {
       setLiveMeta(null);
       // 文件路径要转成 file:// URL（mpv 认 file 协议）
       const url = filePath.startsWith('file://') ? filePath : 'file:///' + filePath.replace(/\\/g, '/');
-      const r = await bridge().invoke('mpv:load', { url });
+      /**
+       * **续播位置直接交给 mpv**（v4.0.0）。
+       *
+       * 旧实现在起播后 `setTimeout(900ms)` 再 `mpv:seek` —— 900ms 是拍脑袋的：
+       * 首帧没出来时 seek 会被丢掉，出来晚于 900ms 又会跳帧闪一下。
+       * `startSec` 由 `load()` 内部的 `seekAfterLoaded` 在 loadfile 完成时精确落位。
+       */
+      const r = await bridge().invoke('mpv:load', startSec > 0 ? { url, startSec } : { url });
       if (!r.ok) throw new Error(r.error ?? '播放失败');
       // 起播后重报一次视频区（mpv 窗口刚出现，尺寸要贴合）
       setTimeout(() => { void reportVideoRect(); }, 260);
@@ -642,6 +733,7 @@ export function App(): JSX.Element {
     setTitle(title);
     setEpisodes([]);
     setEpIndex(0);
+    setEpPending(null);
     setLiveMeta(null);
     setTimeout(() => { void reportVideoRect(); }, 120);
   }, [reportVideoRect]);
@@ -652,25 +744,45 @@ export function App(): JSX.Element {
     setPlaying(false);
     setEpisodes([]);
     setEpIndex(0);
+    setEpPending(null);
   }, []);
 
   /** 解析成功：加载层收起，画面接管 */
   const settleStagePending = useCallback(() => { setParsing(false); }, []);
 
-  /** 切集（选集栏点击） */
+  /** 切集（选集栏点击）：0ms 响应，失败回退 */
   const selectEpisode = useCallback(async (i: number) => {
+    const mySeq = ++epSwitchSeq.current;
+    const prev = epIndex;
+    /**
+     * **点击那一刻就动**（v4.0.2）：高亮目标集 + 行内转圈 + 白话提示。
+     * 旧实现要等 `quark:selectEpisode` 走完转存/直链（5~8 秒）才 setEpIndex，
+     * 用户看到的是"点了没反应 / 点第 4 集还播第 1 集"。
+     */
+    setEpIndex(i);
+    setEpPending(i);
+    pushToast(`正在切换至第 ${i + 1} 集…`);
     try {
       const r = await bridge().invoke('quark:selectEpisode', i);
-      if (!r.ok) { pushToast(r.error.message, 'error'); return; }
+      if (mySeq !== epSwitchSeq.current) return;
+      if (!r.ok) {
+        setEpIndex(prev);
+        pushToast(r.error.message, 'error');
+        return;
+      }
       setEpIndex(r.data.index);
       setTitle(r.data.title);
       setEpisodes(r.data.episodes);
-      pushToast(`第 ${r.data.index + 1} 集`);
+      pushToast(`已切到第 ${r.data.index + 1} 集`);
       setTimeout(() => { void reportVideoRect(); }, 300);
     } catch (e) {
+      if (mySeq !== epSwitchSeq.current) return;
+      setEpIndex(prev);
       pushError(e);
+    } finally {
+      if (mySeq === epSwitchSeq.current) setEpPending(null);
     }
-  }, [pushToast, reportVideoRect]);
+  }, [epIndex, pushToast, pushError, reportVideoRect]);
 
   /**
    * **返回网盘**（影院壳子的 `← 返回网盘`）。
@@ -790,10 +902,10 @@ export function App(): JSX.Element {
     /** ② 普通关键词 → 发现大厅搜索 */
     clearToasts();
     setGlobalPaste('');
-    setDiscoverSearchSeed(raw);
+    pushDiscoverSearch(raw);
     setNav('discover');
     pushToast(`正在豆瓣搜索「${raw}」`);
-  }, [clearToasts, onQuarkPlayed, pushToast, pushError, reportVideoRect]);
+  }, [clearToasts, onQuarkPlayed, pushDiscoverSearch, pushToast, pushError, reportVideoRect]);
 
   /** 让剪贴板 effect 调到最新的 `runCommand` */
   runCommandRef.current = (t: string) => { void runCommand(t); };
@@ -895,33 +1007,74 @@ export function App(): JSX.Element {
   }, [clearToasts, markPanDead, pushToast, reportVideoRect]);
 
   /**
-   * **退出播放并回到来源页**（顶部「← 返回…」/「× 关闭」/ Esc 共用）。
+   * **退出播放并回到来源页**（顶部「← 返回上一层」/「× 关闭」/ Esc 共用）。
    *
-   * 与 `backToQuark` 的差别只有落点：这里按 `playOrigin` 决定回 discover 还是 quark，
-   * 停播/清缓存/硬藏 HUD/退全屏四件事完全一致。
+   * **0ms 界面响应**（v4.1.0）：旧实现 `await mpv:stop`（含 `dispose` 600ms
+   * 优雅退出）→ `await quark:cleanLocal`（删磁盘缓存）→ 才 `setPlaying(false)`，
+   * 用户点返回后要等 1~2 秒界面才切。现在顺序反过来：
+   *
+   *   ① 同步 `stage:hideHud`（零成本止血）
+   *   ② **立刻** `setPlaying(false)` + 切路由 → 这一帧就完成，用户看不到延迟
+   *   ③ 停播 / 清缓存 / 退全屏全部扔后台，带 `playSessionSeq` 序号：
+   *      用户若立刻点了下一部，新片起播时序号已递增，旧的后台任务
+   *      **绝不敢再动新会话的 mpv / 缓存**。
    */
   const exitPlaybackToOrigin = useCallback(async () => {
     const origin = playOriginRef.current;
     const b = bridge();
-    /** 先同步硬藏 HUD（零成本止血），再停播 */
+    /** ① 同步硬藏 HUD（零成本止血） */
     void b.invoke('stage:hideHud').catch(() => { /* */ });
-    try { await b.invoke('mpv:stop'); } catch { /* */ }
-    try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
-    try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
+    /** ② 界面立刻切走 —— 这一行之前不能有任何 await */
     setPlaying(false);
     setParsing(false);
     setEpIndex(0);
-    /** 落点：发现页要保留它的搜索词与结果 —— DiscoverPage 的 state 随卸载丢失，
-     *  所以把搜索词通过 seed 传回去（结果会在它自动重搜时回来）。 */
     if (origin === 'discover') {
       setNav('discover');
     } else if (origin === 'library') {
       setNav('library');
-      setLibrarySeed((n) => n + 1);
     } else {
       setNav('quark');
     }
     setLibrarySeed((n) => n + 1);
+    /**
+     * ③ 后台收尾（不 await）。`playSeq` 是本次退出的会话号：
+     * 主进程侧 `mpv:stop` 自带"新会话优先"保护（见 ipc.ts 的 stopSeq），
+     * 这里再包一层只为把三件事并发发出去，缩短短尾时间。
+     */
+    const seq = ++playSessionSeqRef.current;
+    void (async () => {
+      try { await b.invoke('mpv:stop'); } catch { /* */ }
+      if (seq !== playSessionSeqRef.current) return; /* 用户已点新片 → 别清它的缓存 */
+      try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
+      try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
+    })();
+  }, []);
+
+  /**
+   * **回到首页**（播放页顶栏「⌂ 回到首页」，v4.1.0）。
+   *
+   * 与「返回上一层」的区别：这里**不保留任何上下文** ——
+   * 停播、清空搜索词、关闭详情抽屉，直接落到发现大厅主页面。
+   */
+  const goHomeFromPlayback = useCallback(() => {
+    const b = bridge();
+    void b.invoke('stage:hideHud').catch(() => { /* */ });
+    setPlaying(false);
+    setParsing(false);
+    setEpIndex(0);
+    /**
+     * 清搜索/抽屉上下文，落到干净首页：
+     * 把快照重置成"空"再切 nav，DiscoverPage 重新挂载时读到的就是空白态。
+     */
+    setDiscoverSnap(null);
+    setNav('discover');
+    const seq = ++playSessionSeqRef.current;
+    void (async () => {
+      try { await b.invoke('mpv:stop'); } catch { /* */ }
+      if (seq !== playSessionSeqRef.current) return;
+      try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
+      try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
+    })();
   }, []);
 
   /** 让键盘 Esc /「× 关闭」/ evt:closePlayback 都回到**来源页**（v3.1.1） */
@@ -965,12 +1118,10 @@ export function App(): JSX.Element {
     const at = want.action === 'resume' ? want.atSec : 0;
     try {
       if (h.sourceType === 'local' && h.filePath) {
-        await playLocal(h.filePath, h.title);
+        /** 续播位置走 `mpv:load({ startSec })`（v4.0.0：删掉 900ms 拍脑袋 seek） */
+        await playLocal(h.filePath, h.title, at);
         if (at > 0) {
-          window.setTimeout(() => {
-            void bridge().invoke('mpv:seek', at).catch(() => { /* */ });
-            pushToast(`已从 ${formatClock(at)} 继续播放`, 'info', { label: '从头播放', kind: 'resume-restart' });
-          }, 900);
+          pushToast(`已从 ${formatClock(at)} 继续播放`, 'info', { label: '从头播放', kind: 'resume-restart' });
         }
         pushToast(`正在播放 ${h.title}`);
         return;
@@ -1200,7 +1351,18 @@ export function App(): JSX.Element {
         theme={theme}
         onTheme={(t) => setTheme(t)}
         onOpenLocal={() => void openLocalVideo()}
-        onPanManage={() => { setNav('discover'); pushToast('在发现页右侧的「搜盘源管理」里配置片源'); }}
+        onPanManage={() => {
+          /**
+           * **直接打开「搜盘源管理」弹窗**（v4.0.0）。
+           *
+           * 旧实现只 `setNav('discover')` + 一句 Toast「在发现页右侧的
+           * 『搜盘源管理』里配置片源」—— 用户点了以为按钮坏了。
+           * 现在切到发现页并推一个递增信号，DiscoverPage 收到就把
+           * `sourcesOpen` 置 `true`（弹窗自己弹出来）。
+           */
+          setNav('discover');
+          setOpenSourcesSignal((n) => n + 1);
+        }}
         /**
          * **实时上报侧栏宽度**（v3.4.0 几何护栏铁律）。
          * 主进程的 `safeVideoDip()` / `clampEmbedRect` 都读这个值；
@@ -1244,8 +1406,8 @@ export function App(): JSX.Element {
             value={globalPaste}
             onChange={setGlobalPaste}
             onSubmit={(t) => void runCommand(t)}
-            onSearch={(q) => { setDiscoverSearchSeed(q); setNav('discover'); }}
-            onPanDirect={(q) => { setDiscoverSearchSeed(q); setNav('discover'); pushToast(`正在全网搜「${q}」的夸克片源`); }}
+            onSearch={(q) => { pushDiscoverSearch(q); setNav('discover'); }}
+            onPanDirect={(q) => { pushDiscoverSearch(q); setNav('discover'); pushToast(`正在全网搜「${q}」的夸克片源`); }}
             inputRef={cmdInputRef}
           />
 
@@ -1288,11 +1450,14 @@ export function App(): JSX.Element {
                    * 从网盘进来的维持原行为。
                    */
                   onBack={() => void exitPlaybackToOrigin()}
+                  /** v4.1.0：「⌂ 回到首页」= 停播 + 清上下文，直接落发现大厅 */
+                  onGoHome={goHomeFromPlayback}
                   onClose={() => void exitPlaybackToOrigin()}
                   origin={playOrigin}
                   local={episodes.length === 0}
                   episodes={episodes}
                   epIndex={epIndex}
+                  epPending={epPending}
                   onSelectEpisode={(i) => void selectEpisode(i)}
                   parsing={parsing}
                 />
@@ -1316,7 +1481,8 @@ export function App(): JSX.Element {
                 onFindInQuark={findInQuark}
                 onAskPasteLink={askPasteLink}
                 searchSeed={discoverSearchSeed}
-                onSearchSeedUsed={() => setDiscoverSearchSeed('')}
+                openSourcesSignal={openSourcesSignal}
+                onSearchSeedUsed={() => setDiscoverSearchSeed({ kw: '', seq: seedSeqRef.current })}
                 favoriteIds={favoriteIds}
                 onFavoritesChanged={() => {
                   setLibrarySeed((n) => n + 1);

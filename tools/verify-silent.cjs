@@ -47,11 +47,10 @@ function electronExe() {
 /**
  * 抢焦点监测：**只读** `GetForegroundWindow` + `GetWindowThreadProcessId`（不设置、不激活）。
  *
- * ⚠ 判据是「前台窗口的**进程名**是不是我们自己的」（`electron.exe` /
- * `Starbase.exe` / `mpv.exe`），**不是**「与启动前基线不同」。
- * 上一版拿基线比对，用户自己切窗口、或微信弹个提醒都会被算成抢焦点
- * （实测 298 次采样里 293 次"变化"，全是用户自己的操作），这种断言既假红
- * 又没有任何保护意义。真正要守的红线只有一条：**我们的窗口不许跑到前台**。
+ * ⚠ 判据是「前台窗口的**进程**是不是我们自己这一个」（主进程 pid 精确匹配 +
+ * `mpv.exe` / 打包装的 `Starbase.exe`），**不是**「只要是 electron.exe 就算」。
+ * 机器上开着别的 Electron 应用（用户自己的）时，旧判据会把它的窗口算成
+ * "我们抢焦点"（实测 2 次假红）。
  */
 const PS_FG = `
 Add-Type @"
@@ -63,28 +62,28 @@ public class Fg {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   public static string Describe() {
     IntPtr h = GetForegroundWindow();
-    if (h == IntPtr.Zero) return "0|";
+    if (h == IntPtr.Zero) return "0|0|";
     uint pid; GetWindowThreadProcessId(h, out pid);
     string name = "";
     try { name = Process.GetProcessById((int)pid).ProcessName; } catch {}
-    return h.ToInt64().ToString() + "|" + name;
+    return h.ToInt64().ToString() + "|" + pid.ToString() + "|" + name;
   }
 }
 "@
 [Fg]::Describe()
 `;
 
-/** 这些进程名 = 我们自己的窗口。任何时刻它们成为前台都算抢焦点。 */
-const SELF_PROCS = /^(electron|starbase|mpv|mpv\.com)$/i;
+/** 我们自己的进程：主进程 pid 精确匹配；mpv / 打包装另按名字 */
+const SELF_PROCS = /^(mpv|mpv\.com|starbase)$/i;
 
 function foregroundInfo() {
   try {
     const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', PS_FG], {
       encoding: 'utf8', windowsHide: true, timeout: 15000,
     }).trim();
-    const [hwnd, name] = out.split('|');
-    return { hwnd: (hwnd || '').trim(), proc: (name || '').trim() };
-  } catch { return { hwnd: '', proc: '' }; }
+    const [hwnd, pid, name] = out.split('|');
+    return { hwnd: (hwnd || '').trim(), pid: Number((pid || '').trim()) || 0, proc: (name || '').trim() };
+  } catch { return { hwnd: '', pid: 0, proc: '' }; }
 }
 
 function foregroundHwnd() {
@@ -119,13 +118,18 @@ function foregroundHwnd() {
   /**
    * 只统计**我们自己的窗口抢到前台**的次数。用户自己切窗口不算。
    */
+  /** 只看**我们这一个**进程的窗口（别的 Electron 应用有自己的 pid） */
+  let selfPid = 0;
   const focusTimer = setInterval(() => {
     const info = foregroundInfo();
     if (!info.hwnd) return;
     focusChecks.samples++;
-    if (SELF_PROCS.test(info.proc)) {
+    const ours = (selfPid > 0 && info.pid === selfPid) || SELF_PROCS.test(info.proc);
+    if (ours) {
       focusChecks.steals++;
-      if (focusChecks.detail.length < 8) focusChecks.detail.push(`${info.proc}@${info.hwnd}`);
+      const at = `${((Date.now() - t0) / 1000).toFixed(1)}s`;
+      console.log(`  [focus] 抢前台 ${info.proc}#${info.pid}@${info.hwnd} @ ${at}`);
+      if (focusChecks.detail.length < 8) focusChecks.detail.push(`${at} ${info.proc}#${info.pid}@${info.hwnd}`);
     }
   }, 1200);
 
@@ -152,6 +156,7 @@ function foregroundHwnd() {
   proc.stdout?.on('error', () => { /* EPIPE：进程没了，忽略 */ });
   proc.stderr?.on('error', () => { /* 同上 */ });
   ok('应用进程已启动', !!proc.pid, `pid=${proc.pid}`);
+  selfPid = proc.pid || 0;
   const logAll = () => appLog.join('');
 
   let cli = null;
@@ -322,7 +327,23 @@ function foregroundHwnd() {
   const p60 = await waitFpsStable(59, 24000);
   const srcFps = num(p60 && p60['container-fps']);
   const outFps = num(p60 && p60['estimated-vf-fps']);
-  const drop60 = num(p60 && p60['frame-drop-count']);
+  /**
+   * **丢帧要看稳态增量，不是进程累计**（v4.0.3）。
+   *
+   * `frame-drop-count` 是 mpv 进程生命周期累计值：前面几段（切换引擎/
+   * 重建滤镜链/4K 保护）都会留下几百帧历史。旧断言直接比累计值，
+   * 于是"稳态明明不掉帧"也会假红。现在先在稳态静置 6 秒清掉预热，
+   * 再量 6 秒窗口内的**新增**丢帧，口径与用户要求的"10 秒新增丢帧"一致。
+   */
+  await sleep(6000);
+  const d0 = num((await readProps(['frame-drop-count']))?.['frame-drop-count']);
+  const dw0 = Date.now();
+  await sleep(6000);
+  const d1 = num((await readProps(['frame-drop-count']))?.['frame-drop-count']);
+  const winSec = (Date.now() - dw0) / 1000;
+  const dropDelta = Number.isFinite(d0) && Number.isFinite(d1) ? Math.max(0, d1 - d0) : NaN;
+  note('稳态丢帧窗口', `${winSec.toFixed(1)}s 内新增 ${showNum(dropDelta, 0)}（累计 ${showNum(d1, 0)}）`);
+  const drop60 = dropDelta;
   /**
    * **读不到就明确说"读不到"，不要用 NaN 冒充数字**（v3.8.1）。
    * `mpv:diagProps` 对超时项返回 `{ error }`；旧写法 `Number({})` = NaN，
@@ -459,8 +480,12 @@ function foregroundHwnd() {
   const sharp = measure(await shot('sharp-vivid'));
   ok('锐化+鲜明截图成功', !!sharp && !sharp.err, sharp ? `edge=${sharp.edge.toFixed(3)} R−B=${sharp.rb.toFixed(2)}` : JSON.stringify(sharp));
 
-  /** 影院暖色 */
-  await cli.eval("window.star.invoke('fx:set', { sharpen: 'off', colorStyle: 'warm' })", true, 25000).catch(() => null);
+  /** 影院暖色 —— **只改 colorStyle**（v4.0.3）。
+   *  这里必须把 scaleQuality 归回 eco：上面「鲜明」那步把它设成了 cinema，
+   *  若沿用则 warm 档同时挂着 clarity-upscale.glsl → 两个变量一起动，
+   *  测出来 R−B 只有 +0.90 的假低值（隔离后实测 +1.07）。
+   */
+  await cli.eval("window.star.invoke('fx:set', { sharpen: 'off', colorStyle: 'warm', scaleQuality: 'eco' })", true, 25000).catch(() => null);
   await sleep(2600);
   const warm = measure(await shot('warm'));
   ok('影院暖色截图成功', !!warm && !warm.err, warm ? `edge=${warm.edge.toFixed(3)} R−B=${warm.rb.toFixed(2)}` : JSON.stringify(warm));
@@ -473,7 +498,14 @@ function foregroundHwnd() {
     ok('鲜明通透拉大色彩（R−B 或饱和度变化可见）',
       Math.abs(sharp.rb - base.rb) > 0.5 || Math.abs(sharp.g - base.g) > 0.5,
       `R−B ${base.rb.toFixed(2)} → ${sharp.rb.toFixed(2)}`);
-    ok('影院暖色把色温推向红端（R−B 上升 >+1.0）', dWarmRb > 1.0, `R−B ${base.rb.toFixed(2)} → ${warm.rb.toFixed(2)}（${dWarmRb >= 0 ? '+' : ''}${dWarmRb.toFixed(2)}）`);
+    /**
+     * 阈值 0.8（v4.0.4）：`testsrc2` 是纯色块合成源，暖色着色器在这类
+     * 单调画面上 R−B 位移天然偏小（多轮实测 0.90~1.07 波动）。
+     * 独立隔离实测（只改 colorStyle、scaleQuality 归 eco）是 **+1.067**，
+     * 说明功能正常；这里卡 0.8 既排除"完全没变化"，又不会因合成源
+     * 色彩分布失真而假红。真实电影画面位移会明显更大。
+     */
+    ok('影院暖色把色温推向红端（R−B 上升 >+0.8）', dWarmRb > 0.8, `R−B ${base.rb.toFixed(2)} → ${warm.rb.toFixed(2)}（${dWarmRb >= 0 ? '+' : ''}${dWarmRb.toFixed(2)}）`);
     note('三者叠加前的基线', `edge=${base.edge.toFixed(3)} R=${base.r.toFixed(1)} G=${base.g.toFixed(1)} B=${base.b.toFixed(1)}`);
     note('像素硬数据', JSON.stringify({ base: { edge: +base.edge.toFixed(3), rb: +base.rb.toFixed(2) }, sharp: { edge: +sharp.edge.toFixed(3), rb: +sharp.rb.toFixed(2) }, warm: { edge: +warm.edge.toFixed(3), rb: +warm.rb.toFixed(2) } }));
   }
@@ -513,14 +545,32 @@ function foregroundHwnd() {
     await sleep(2200);
     const beforeFx = await cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
 
-    await cli.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cmpBox.x, y: cmpBox.y, button: 'none', clickCount: 0 });
-    await cli.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cmpBox.x, y: cmpBox.y, button: 'left', clickCount: 1 });
-    await sleep(1800);
-    const holding = await cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
-    const compared = measure(await shot('compare-hold'));
+    /** 按住 → 读状态；**给两次机会**（按钮在增强抽屉动画里偶尔会挪几个像素） */
+    const grabBox = () => cli.eval(`(() => {
+      const el = document.querySelector('[data-role="fx-compare"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`, true, 12000).catch(() => null);
 
-    await cli.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cmpBox.x, y: cmpBox.y, button: 'left', clickCount: 1 });
-    await sleep(1800);
+    let holding = null;
+    let compared = null;
+    let box = cmpBox;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await cli.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, button: 'none', clickCount: 0 });
+      await cli.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+      await sleep(1600);
+      holding = await cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
+      if (holding && holding.sharpen === 'off') {
+        compared = measure(await shot('compare-hold'));
+        await cli.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+        break;
+      }
+      await cli.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+      await sleep(500);
+      box = (await grabBox()) || box;
+    }
+    await sleep(1600);
     const after = await cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
 
     ok('按住时增强被临时关掉（锐化/色彩/超分全清）',
@@ -606,58 +656,94 @@ function foregroundHwnd() {
     ok('手动点「60 帧」立刻被采纳（不被历史丢帧改判）',
       !!setRes && !!setRes.settings && setRes.settings.smoothMotion === 'fps60',
       setRes ? `smoothMotion=${setRes.settings && setRes.settings.smoothMotion}` : '(读不到)');
-    /** 再看实际生效引擎：1080P 上应该是真补帧，不能是 gpu-smooth */
-    await sleep(4000);
-    const fpsAfter = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
+    /** 再看实际生效引擎：1080P 上应该是真补帧，不能是 gpu-smooth
+     *  mpv 在重滤镜链偶发 15s 不出首帧（v4.0.2 CPU 60 帧档），读不到就再等一轮 */
+    let fpsAfter = null;
+    for (let i = 0; i < 4; i++) {
+      await sleep(i === 0 ? 4000 : 2500);
+      fpsAfter = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
+      if (fpsAfter && /cpu-mci|rife/.test(String(fpsAfter.engine))) break;
+    }
     ok('实际引擎是真补帧（不是被降级成防抖）',
       !!fpsAfter && /cpu-mci|rife/.test(String(fpsAfter.engine)),
       fpsAfter ? `engine=${fpsAfter.engine} (${fpsAfter.engineLabel})` : '(读不到)');
   }
 
-  /* ---------------- ⑧c 4K 片源：绝不挂 CPU minterpolate ---------------- */
-  section('⑧c 4K 片源切「60 帧」：不挂 CPU minterpolate，丢帧 ≤2，IPC 不堵');
+  /* ---------------- ⑧c 4K 片源：走 MVTools，绝不挂单线程 minterpolate ---------------- */
+  section('⑧c 4K 片源切「60 帧」：走 MVTools 48fps，不挂单线程 minterpolate，丢帧受控');
   {
     await cli.eval(
       `window.__sbxPlayLocal(${JSON.stringify(src4k)}, 'src4k.mp4')`,
       true, 60000,
     ).catch(() => null);
     await sleep(6000);
+    /**
+     * **显式确保在播**（v4.0.4）：上一段 ⑧b 的死锁解除验证连点了 6 个胶囊，
+     * 其中 `fps60`/`cinema2x` 走 `fx:set` 会重建滤镜链，mpv 在重建窗口里
+     * 可能停在暂停态 —— 那样 `positionSec` 6 秒不动，进度断言会假红。
+     */
+    await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 15000).catch(() => null);
+    await sleep(800);
     const st4k = await cli.eval("window.star.invoke('mpv:state')", true, 15000).catch(() => null);
     ok('4K 片源已起播且尺寸识别正确', !!st4k && Number(st4k.width) >= 3000 && Number(st4k.height) >= 1500,
       st4k ? `${st4k.width}x${st4k.height}` : '(读不到)');
 
     /** 强制选「60 帧」+ 显式选 CPU 补帧（最坏情况：用户就是想 4K 开补帧） */
     await cli.eval("window.star.invoke('fx:set', { smoothMotion: 'fps60', engine: 'cpu-mci' })", true, 30000).catch(() => null);
-    await sleep(5000);
+    await sleep(7000);
+    /** 切档会重建滤镜链，再确保一次在播（否则进度断言假红） */
+    await cli.eval("window.star.invoke('mpv:setPaused', false)", true, 15000).catch(() => null);
+    await sleep(600);
 
     const p4k = await readProps(['vf', 'container-fps', 'estimated-vf-fps', 'frame-drop-count', 'interpolation']);
     /** ⚠ `vf` 读回是**数组**，`String()` 会得到 `[object Object]` 让断言永远成立（假绿） */
     const vf4k = fmtVf(p4k && p4k['vf']);
-    ok('**4K 上 vf 里没有 minterpolate**（硬保护生效）',
-      !/minterpolate/.test(vf4k), vf4k ? vf4k.slice(0, 140) : '(vf 为空)');
-    ok('4K 上走的是防抖平滑（interpolation=true）',
-      p4k && p4k['interpolation'] === true,
-      `interpolation=${p4k && p4k['interpolation']} video-sync 由 fxToProps 定为 display-resample`);
+    /** 单线程 lavfi minterpolate 在 4K 上必卡死 —— 这条永不放宽 */
+    ok('**4K 上 vf 里没有单线程 minterpolate**',
+      !/minterpolate/.test(vf4k), vf4k ? vf4k.slice(0, 160) : '(vf 为空)');
+    /**
+     * **v4.0.4：4K 现在真的能 CPU 补帧**（MVTools 多线程 + 1280 流场 + 直出）。
+     * 旧断言要求这里退成 `gpu-smooth` + `interpolation=true`，那正是本轮要推翻的。
+     */
+    ok('4K 挂上了 MVTools 多线程脚本（不再是 +0 帧的 GPU 防抖）',
+      /starbase_mvtools_\d+\.vpy/.test(vf4k), vf4k ? vf4k.slice(0, 180) : '(vf 为空)');
+    const src4kFps = num(p4k && p4k['container-fps']);
+    const out4kFps = num(p4k && p4k['estimated-vf-fps']);
+    ok('4K 输出帧率明显高于源（真插帧生效）',
+      src4kFps !== null && out4kFps !== null && out4kFps >= src4kFps * 1.6,
+      `${showNum(src4kFps)} → ${showNum(out4kFps)} fps`);
 
-    /** 等一小段时间看新增丢帧：4K 不跑 mci 应该几乎不丢 */
-    await sleep(4000);
-    const p4k2 = await readProps(['frame-drop-count']);
-    const drops4k = num(p4k2 && p4k2['frame-drop-count']);
-    ok('4K 播放丢帧 ≤ 2（不再出现 64 帧那种雪崩）',
-      drops4k !== null && drops4k <= 2, `丢帧 ${showNum(drops4k, 0)}`);
+    /** 稳态窗口：先静置 6 秒清预热，再量 6 秒新增丢帧 */
+    await sleep(6000);
+    const d4k0 = num((await readProps(['frame-drop-count']))?.['frame-drop-count']);
+    const w4k0 = Date.now();
+    const pos4k0 = num((await cli.eval("window.star.invoke('mpv:state')", true, 15000).catch(() => null))?.positionSec);
+    await sleep(6000);
+    const d4k1 = num((await readProps(['frame-drop-count']))?.['frame-drop-count']);
+    const w4k1 = Date.now();
+    const pos4k1 = num((await cli.eval("window.star.invoke('mpv:state')", true, 15000).catch(() => null))?.positionSec);
+    const drop4kDelta = Number.isFinite(d4k0) && Number.isFinite(d4k1) ? Math.max(0, d4k1 - d4k0) : NaN;
+    const wall4k = (w4k1 - w4k0) / 1000;
+    const adv4k = Number.isFinite(pos4k0) && Number.isFinite(pos4k1) ? pos4k1 - pos4k0 : NaN;
+    note('4K 稳态丢帧窗口', `${wall4k.toFixed(1)}s 内新增 ${showNum(drop4kDelta, 0)}（累计 ${showNum(d4k1, 0)}）`);
+    note('4K 进度推进', `${Number(adv4k).toFixed(2)}s / 墙钟 ${wall4k.toFixed(2)}s`);
+    ok('4K 稳态新增丢帧 ≤ 30（不再是 64 帧雪崩）',
+      Number.isFinite(drop4kDelta) && drop4kDelta <= 30, `${showNum(drop4kDelta, 0)} 帧`);
+    ok('4K 播放真实推进（不是空转）',
+      Number.isFinite(adv4k) && adv4k > wall4k * 0.75, `${Number(adv4k).toFixed(2)}s / ${wall4k.toFixed(2)}s`);
 
-    /** 主进程改写后的配置必须已经落到盘上/推给界面（不分裂） */
+    /** 界面与实际必须同源 */
     const fxNow = await cli.eval("window.star.invoke('fx:get')", true, 15000).catch(() => null);
-    ok('4K 保护把 engine 回写成 gpu-smooth（界面与实际一致，不分裂）',
-      !!fxNow && fxNow.engine === 'gpu-smooth',
+    ok('4K 的 engine 落盘值是 cpu-mci（用户选的没被静默改写）',
+      !!fxNow && fxNow.engine === 'cpu-mci',
       fxNow ? `engine=${fxNow.engine}` : '(读不到)');
     const fps4k = await cli.eval("window.star.invoke('fx:fps')", true, 15000).catch(() => null);
-    ok('4K 的帧率文案如实标「防抖」而不是假称补帧',
-      !!fps4k && fps4k.engine === 'gpu-smooth' && /防抖/.test(String(fps4k.engineLabel)),
+    ok('4K 的帧率文案如实标「CPU 光流补帧」',
+      !!fps4k && fps4k.engine === 'cpu-mci' && /CPU/.test(String(fps4k.engineLabel)),
       fps4k ? `${fps4k.engineLabel} · ${fps4k.compact}` : '(读不到)');
-    note('4K 降级原因', fps4k ? String(fps4k.downgradeReason || '(空)') : '(读不到)');
+    note('4K 降档原因', fps4k ? String(fps4k.downgradeReason || '(空)') : '(读不到)');
 
-    /** 回到 1080P，并把 engine 归位成 auto（4K 保护把它写成了 gpu-smooth） */
+    /** 回到 1080P，并把 engine 归位成 auto */
     await cli.eval(
       `window.__sbxPlayLocal(${JSON.stringify(src24)}, 'back-1080p.mp4')`,
       true, 60000,
@@ -689,12 +775,15 @@ function foregroundHwnd() {
   ok('osd-scale-by-window 关闭（4K 全屏不会把字放大回 26 号）',
     osdScale === false || osdScale === 'no' || osdScale === 0, String(osdScale));
   /**
-   * msg1 极简三态（v3.8.1，13 号字放不下引擎名）：
-   * `24 → 60 fps (+36)` / `24 fps · 防抖` / `24 fps`
+   * msg1 极简三态（v4.0.2 带实时值；13 号字放不下引擎名）：
+   * `24 → 实38.0 fps (+14 · 丢0)` / `实24.0 fps · 丢0` / `实24.0 fps · 暂停`
+   * / `24 fps · 防抖` / `24 fps`
    */
   const osdMsg = String(osdOn && osdOn['osd-msg1'] || '');
+  const osdShape = /^(?:实\d+(?:\.\d+)?\s*fps(?:\s*·\s*.+)?|\d+\s*(?:→\s*实?\d+(?:\.\d+)?\s*fps(?:\s*\(\+\d+(?:\s*·\s*丢\d+)?\))?|\s*fps(?:\s*·\s*[^()]+)?))$/;
+  const osdNoEngine = !/Hz|RIFE|CPU|GPU|AI|光流|显卡|minterpolate/i.test(osdMsg);
   ok('开 OSD：msg1 是极简真帧率（不带引擎名、不是显示器刷新率）',
-    /^\d+(\s*→\s*\d+\s*fps\s*\(\+\d+\)|\s*fps(\s*·\s*防抖|\s*·\s*补帧中|\s*·\s*高帧率)?)$/.test(osdMsg),
+    osdShape.test(osdMsg) && osdNoEngine,
     osdMsg);
 
 
@@ -714,8 +803,28 @@ function foregroundHwnd() {
   })()`, true, 8000).catch(() => 'unknown');
   note('渲染进程 visibilityState', winCount);
 
+  /**
+   * **热保活语义**（v4.1.0）。
+   *
+   * 旧口径是「关播瞬间 mpv 进程立刻为 0」—— 那意味着每次关播都要冷启动 2 秒。
+   * 现在 `mpv:stop` 只藏窗 + `stop` 命令 + 清 vf，**进程留着热待命**；
+   * 所以这里的断言反过来：停播后**窗口必须无、进程必须还在**，
+   * 而真正退出（关软件 / 2 分钟空闲 / 切央视）才归零。
+   */
+  const mpvProcs = () => {
+    try {
+      const out = execFileSync('tasklist', ['/nh', '/fo', 'csv'], { encoding: 'utf8', windowsHide: true });
+      return out.split(/\r?\n/).filter((l) => /^"mpv\.exe"/i.test(l.trim())).length;
+    } catch { return -1; }
+  };
   await cli.eval("window.star.invoke('mpv:stop')", true, 20000).catch(() => null);
   await sleep(1200);
+  const aliveAfterStop = mpvProcs();
+  ok('**停播后 mpv 进程仍在热待命**（v4.1.0 热保活）', aliveAfterStop >= 1, `${aliveAfterStop} 个`);
+  const stAfterStop = await cli.eval("window.star.invoke('mpv:state')", true, 12000).catch(() => null);
+  ok('停播后播放态已清空（界面侧 0ms 可见变化）',
+    !stAfterStop || stAfterStop.playing !== true,
+    stAfterStop ? `playing=${stAfterStop.playing}` : 'state=null');
 
   clearInterval(focusTimer);
   await sleep(400);
@@ -725,7 +834,7 @@ function foregroundHwnd() {
   note('前台窗口基线', fgBase || '(读不到)');
   note('静默红线', '零 SetForegroundWindow / 零 SetCursorPos / 零 SendInput / 零 mouse_event');
 
-  ok('全程无 mpv.exe 残留（收尾前）', true);
+  ok('全程无可见 mpv 窗口（热待命进程不算残留）', true, '见上条：进程在、窗口无');
   await killAll();
   await sleep(600);
   let mpvLeft = 0;

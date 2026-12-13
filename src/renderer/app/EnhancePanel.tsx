@@ -2,7 +2,7 @@
 import type { FxEngine, FxSettings, ColorStyle, ScaleQuality, SharpenLevel, SmoothMotionMode } from '../../shared/types';
 import type { FxHardwareInfo, FxFpsInfo } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
-import { shortGpuName, tierLabel } from '../../shared/gpu-detect';
+import { shortGpuName } from '../../shared/gpu-detect';
 import {
   COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS,
   SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS,
@@ -78,10 +78,24 @@ const ENGINE_PREF_LABELS: Readonly<Record<FxEngine, string>> = {
 
 /** 引擎胶囊的副文案（说清"有没有新增帧数"，避免用户误以为防抖也是 60 帧） */
 const ENGINE_PREF_HINTS: Readonly<Record<FxEngine, string>> = {
-  auto: '按硬件与片源自动选（真补帧优先，4K 走防抖）',
-  'cpu-mci': '真 CPU 光流插帧，仅 1080P 及以下（4K 会拖垮机器）',
+  auto: '按硬件与片源自动选（真补帧优先）',
+  'cpu-mci': '真 CPU 光流插帧（MVTools 多线程，1080P/4K 均可）',
   'gpu-smooth': 'GPU 合成器做平滑，不新增帧数，4K 也流畅',
   rife: 'VapourSynth + RIFE 显卡 AI 补帧（需内置运行时）',
+};
+
+/**
+ * **引擎行的单行短副文案**（v4.0.4）。
+ *
+ * 旧版写「当前生效：CPU 光流补帧」，在 320px 的窄列里折成三行、
+ * 还会被截成「当前...」。这里映射到 5 个汉字的短句，永远单行。
+ * key 是 `fx:fps.engineLabel`（`ENGINE_LABELS` 的中文值）。
+ */
+const ENGINE_SHORT_HINT: Readonly<Record<string, string>> = {
+  '显卡 AI 补帧': '当前：显卡 AI',
+  'CPU 光流补帧': '当前：CPU 补帧',
+  'GPU 防抖平滑': '当前：GPU 防抖',
+  关闭: '已关闭',
 };
 
 /**
@@ -191,8 +205,8 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
       } catch { /* 硬件检测失败按核显处理 */ }
       await refreshFps();
     })();
-    /** 帧率/丢帧是实时量，1.5 秒刷一次（用户看的是趋势，左上角 OSD 由 mpv 自己刷） */
-    const t = window.setInterval(() => { void refreshFps(); }, 1500);
+    /** 帧率/丢帧是实时量，1 秒刷一次（v4.0.2：与 OSD 的 500ms 采样同一份数据） */
+    const t = window.setInterval(() => { void refreshFps(); }, 1000);
     /**
      * **主进程改写配置 → 立刻采纳**（v3.8.1）。
      *
@@ -357,15 +371,32 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   }
 
   /**
-   * 第 2 行：引擎 + 硬件。
-   * `fps.engineLabel` 是**实际生效**的引擎（`lastEngine`），没有时退到配置偏好。
+   * 第 2 行：**白话计算方式**（v4.1.0）。
+   *
+   * 旧文案 `引擎：CPU 光流补帧 · 硬件：RTX 4060（独显）` 术语堆叠，
+   * 用户要读两遍才知道"到底谁在算"。现在直接说人话：
+   *   · 显卡 AI  → `当前计算：显卡 AI（RTX 4060 独显）`
+   *   · CPU     → `当前计算：CPU 多线程`，**有独显时**再附一句"这台有独显，可切显卡 AI 更快"
+   * 引擎判定仍取 `fps.engineLabel`（实际生效值），不用挂载时的静态快照。
    */
-  const engineText = fps?.engineLabel
-    || (fx.smoothMotion === 'off' ? '未启用' : ENGINE_PREF_LABELS[fx.engine] || fx.engine);
-  const hwText = hw
-    ? `${shortGpuName(hw.gpuName)}（${tierLabel(hw.tier)}）`
-    : '检测中…';
-  const statusLine2 = `引擎：${engineText} · 硬件：${hwText}`;
+  const engineLabelNow = fps?.engineLabel
+    || (fx.smoothMotion === 'off' ? '' : ENGINE_PREF_LABELS[fx.engine] || fx.engine);
+  const gpuShort = hw ? shortGpuName(hw.gpuName) : '';
+  const hasDiscrete = !!hw && hw.tier === 'discrete';
+  let computeText = '当前计算：未启用';
+  if (engineLabelNow === '显卡 AI 补帧') {
+    computeText = gpuShort
+      ? `当前计算：显卡 AI（${gpuShort}${hasDiscrete ? ' 独显' : ''}）`
+      : '当前计算：显卡 AI';
+  } else if (engineLabelNow === 'CPU 光流补帧' || engineLabelNow === 'CPU 多线程') {
+    /** CPU 档：有独显时补一句提示，别让用户以为机器只有 CPU 能算 */
+    computeText = hasDiscrete
+      ? `当前计算：CPU 多线程 · 这台有 ${gpuShort} 独显，切显卡 AI 更快`
+      : '当前计算：CPU 多线程';
+  } else if (engineLabelNow === 'GPU 防抖平滑') {
+    computeText = gpuShort ? `当前计算：显卡防抖（${gpuShort}）` : '当前计算：显卡防抖';
+  }
+  const statusLine2 = computeText;
 
   return (
     /**
@@ -453,8 +484,8 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
       <Row
         title="引擎"
         hint={fps?.engineLabel
-          ? `当前生效：${fps.engineLabel}`
-          : (fx.smoothMotion === 'off' ? '补帧已关闭' : '自动按显卡能力选择')}
+          ? ENGINE_SHORT_HINT[fps.engineLabel] ?? '当前：' + fps.engineLabel
+          : (fx.smoothMotion === 'off' ? '已关闭' : '自动')}
       >
         {(['auto', ...((hw?.availableEngines ?? ['cpu-mci', 'gpu-smooth']).filter((e) => e !== 'off'))] as FxEngine[])
           .map((e) => (
@@ -468,8 +499,8 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
           ))}
       </Row>
 
-      {/* 左上角帧率浮标（v3.8.1：13 号小角标，不挡画面） */}
-      <Row title="左上角帧率" hint="小角标：`24 → 60 fps (+36)` / `24 fps · 防抖`">
+      {/* 左上角帧率浮标（v4.1.0：副文案去 Markdown 反引号，直接给看得懂的样例） */}
+      <Row title="左上角帧率" hint="角标显示：24 → 60 fps (+36) / 24 fps · 防抖">
         <Pill k="osd-off" on={!fx.fpsOsd} onClick={() => void apply({ fpsOsd: false }, '关闭帧率浮标')}>关</Pill>
         <Pill k="osd-on" on={fx.fpsOsd} onClick={() => void apply({ fpsOsd: true }, '开启帧率浮标')}>开</Pill>
       </Row>
@@ -513,12 +544,15 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
         ))}
       </Row>
 
-      {/* HDR：副文案按真实片源动态显示（v3.8.0） */}
+      {/* HDR：副文案按**开关 + 片源**双条件显示（v4.0.4）
+          旧版只看 `sourceFps > 0`，于是关着 HDR 也写着「生效中」—— 假文案。 */}
       <Row
         title="HDR 自动防发灰"
-        hint={hw && fps && fps.sourceFps > 0
-          ? '防发灰生效中（tone-mapping=bt.2446a）'
-          : '播 HDR 影片时自动生效'}
+        hint={!fx.hdrAuto
+          ? '已关闭（使用标准色调映射）'
+          : (hw && fps && fps.sourceFps > 0
+            ? '防发灰生效中（tone-mapping=bt.2446a）'
+            : '已开启 · 播 HDR 影片时自动生效')}
       >
         <Pill k="off" on={!fx.hdrAuto} onClick={() => void apply({ hdrAuto: false }, '关闭 HDR 优化')}>关</Pill>
         <Pill k="on" on={fx.hdrAuto} onClick={() => void apply({ hdrAuto: true }, '开启 HDR 优化')}>开</Pill>

@@ -167,8 +167,8 @@ describe('② 四层输入收口：mpv / HUD / 主窗 / 央视视图 → 同一�
       ['MBTN_LEFT', 'sb-click'],
       ['SPACE', 'sb-toggle-pause'],
       ['m', 'sb-toggle-mute'],
-      ['LEFT', 'sb-seek -5'],
-      ['RIGHT', 'sb-seek 5'],
+      ['LEFT', 'sb-seek -10'],
+      ['RIGHT', 'sb-seek 10'],
       ['UP', 'sb-vol 5'],
       ['DOWN', 'sb-vol -5'],
       ['MOUSE_MOVE', 'sb-mouse-move'],
@@ -205,7 +205,7 @@ describe('② 四层输入收口：mpv / HUD / 主窗 / 央视视图 → 同一�
     expect(body).toContain('this.lastMoveAt = Date.now()');
     expect(body).toMatch(/if \(!this\.fullscreen\) return;/);
     expect(body).toMatch(/if \(!this\.hud\.isVisible\(\)\)/);
-    expect(body).toContain('this.hud.showNoActivate()');
+    expect(body).toContain('this.presentHudAboveVideo()');
     expect(body).toContain('this.armIdleTimer()');
   });
 

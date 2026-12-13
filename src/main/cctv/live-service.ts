@@ -13,7 +13,7 @@
 import type { BrowserWindow } from 'electron';
 import type {
   CctvAccountStatus, LiveChannel, LiveEmbedDiag, LivePlayMeta, LiveQuality, LiveQualitySwitchResult,
-  AddLiveSourceInput, LiveSourceRecord,
+  AddLiveSourceInput, LiveSourceRecord, LiveSourceKind,
 } from '../../shared/ipc-contract';
 import type { Result } from '../../shared/types';
 import { appError, fail, ok, volume } from '../../shared/types';
@@ -86,8 +86,25 @@ export class LiveService {
     }
   }
 
+  /**
+   * **幂等启动**（v4.0.4）。
+   *
+   * `main.ts` 把 `live.start()` 推迟到首屏之后（v4.0.2 启动重排）。
+   * 用户若开机就直连直播页、或把「直播」设为首页，`catalog()` /
+   * `playChannel()` 会先于 `start()` 跑到 —— 那时自定义源还没 rehydrate、
+   * 网络拦截还没装，表现是"刚开机进直播频道列表少一半"。
+   * 用 `started` 标志保证：重复调用无副作用，但调用方一定能拿到已启动状态。
+   */
+  private started = false;
+
+  private ensureStarted(): void {
+    if (this.started) return;
+    this.start();
+  }
+
   /** 启动：重解析本地文件源（用户可能改过文件）+ 装上网络层拦截 */
   start(): void {
+    this.started = true;
     try { this.store.rehydrate(); } catch (e) {
       this.log('[live] 重解析本地源失败：' + (e instanceof Error ? e.message : String(e)));
     }
@@ -123,6 +140,7 @@ export class LiveService {
    * 央视排第二（它是默认首选，界面默认选中 CCTV-1）。
    */
   catalog(): LiveChannel[] {
+    this.ensureStarted();
     const custom = this.store.allChannels();
     const cctv = cctvChannels();
     const sat = satelliteChannels();
@@ -394,6 +412,39 @@ export class LiveService {
   }
 
   /**
+   * **按 id 查频道类型**（v4.1.0）：`live:playChannel` 需要在起播前就知道
+   * 目标是不是央视 —— 是的话必须先把热待命的 mpv 真退掉（互斥，避免抢音频）。
+   * 查不到返回 `null`（走默认路径）。
+   */
+  channelKindOf(id: string): LiveSourceKind | null {
+    this.ensureStarted();
+    const ch = this.catalog().find((c) => c.id === id);
+    return ch ? ch.kind : null;
+  }
+
+  /**
+   * **打断正在进行的切台加载**（v4.1.0）。
+   *
+   * 用户连点 A → B → C 时，A 的门户页可能还在拉外链广告。
+   * 这里 `webContents.stop()` 立刻掐断，把带宽和渲染留给最后点的那台。
+   */
+  abortPendingLoad(): void {
+    try { this.opts.embed.abortPendingLoad(); } catch { /* 没在加载 */ }
+  }
+
+  /**
+   * **央视内嵌播放器暂停 / 继续**（v4.0.4）。
+   *
+   * 只有当前台是央视时才操作内嵌 `<video>`；其它（卫视/自定义）返回 null
+   * 让上层落到 mpv 通道。返回切换后是否暂停。
+   */
+  async toggleEmbedPause(): Promise<boolean | null> {
+    const cur = this.current;
+    if (!cur || cur.channel.kind !== 'cctv') return null;
+    return this.opts.embed.togglePause();
+  }
+
+  /**
    * 切清晰度。
    *
    * **需要登录却未登录时直接给白话错误**，不去点（点了也没用，还容易把播放器搞黑）。
@@ -424,7 +475,7 @@ export class LiveService {
      自定义源
      ============================================================ */
 
-  sources(): LiveSourceRecord[] { return this.store.list(); }
+  sources(): LiveSourceRecord[] { this.ensureStarted(); return this.store.list(); }
 
   /**
    * 添加源。
@@ -543,6 +594,7 @@ export class LiveService {
     const e = this.opts.embed as unknown as {
       isViewVisible?(): boolean;
       viewBounds?(): { x: number; y: number; width: number; height: number } | null;
+      blackoutCount?(): number;
     };
     const bounds = e.viewBounds?.() ?? null;
     return {
@@ -557,6 +609,8 @@ export class LiveService {
       viewVisible: e.isViewVisible?.() ?? false,
       ...(bounds ? { viewBounds: bounds } : {}),
       softKept: this.lastIsolateStats.softKept ?? 0,
+      /** 黑底护罩残留层数（v4.0.4，正常出画后必须 0） */
+      blackoutCount: e.blackoutCount?.() ?? 0,
       restricted: !!this.lastIsolateStats.restricted,
       ...(this.lastIsolateStats.restrictionText && this.lastIsolateStats.restricted
         ? { restrictionText: this.lastIsolateStats.restrictionText } : {}),

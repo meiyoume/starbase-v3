@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
-import type { FullscreenState, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
-import type { FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
+import type {
+  FullscreenState, FxFpsInfo, FxHardwareInfo, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality,
+} from '../../shared/ipc-contract';
+import type { FxEngine, FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import {
   COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS,
   SMOOTH_MOTION_HINTS, SMOOTH_MOTION_LABELS, describeFps,
 } from '../../shared/fx-settings';
+import { shortGpuName, tierLabel } from '../../shared/gpu-detect';
 import { HUD_HIT_LAYER_BG, DOUBLE_CLICK_WINDOW_MS, DOUBLE_CLICK_COOLDOWN_MS } from '../../shared/constants';
 import { menuLeftFor, MENU_FALLBACK_RIGHT } from '../../shared/hud-menu-anchor';
 
@@ -152,7 +155,8 @@ function HudFxRow(props: {
               key={o.k}
               data-role="fx-opt"
               data-k={o.k}
-              data-on={on}
+              /** ⚠ 显式字符串：React 对 `data-*={false}` 会整条省略（验收读回 null 误判） */
+              data-on={on ? 'true' : 'false'}
               onClick={() => props.onPick(o.k)}
               style={{
                 fontSize: 11, padding: '3px 8px', borderRadius: 7, cursor: 'pointer',
@@ -168,8 +172,18 @@ function HudFxRow(props: {
   );
 }
 
-/* HUD preload 注入的桥（最小权限） */interface HudBridge {
-  snapshot(): Promise<HudSnapshot>;
+/**
+ * **引擎偏好中文名**（v4.0.0，与窗口态 `EnhancePanel` 完全一致）。
+ * 没有"显卡光流"这种假档：`rife` 只有在运行时存在时才会出现。
+ */
+const HUD_ENGINE_LABELS: Readonly<Record<FxEngine, string>> = {
+  auto: '自动选择',
+  'cpu-mci': 'CPU 补帧',
+  'gpu-smooth': 'GPU 防抖',
+  rife: '显卡 AI',
+};
+
+/* HUD preload 注入的桥（最小权限） */interface HudBridge {  snapshot(): Promise<HudSnapshot>;
   fullscreen(): Promise<FullscreenState>;
   setPaused(p: boolean): Promise<void>;
   togglePause(): Promise<boolean>;
@@ -196,6 +210,8 @@ function HudFxRow(props: {
   }>;
   fxReset(): Promise<{ settings: FxSettings; applied: string[] }>;
   fxFps(): Promise<import('../../shared/ipc-contract').FxFpsInfo>;
+  /** 硬件检测 + 引擎能力（v4.0.0：全屏面板要显示显卡与可用引擎） */
+  fxHardware(): Promise<import('../../shared/ipc-contract').FxHardwareInfo>;
   exitFullscreen(): Promise<FullscreenState>;
   /** Esc：交给主进程 `actEscape()`（菜单 → 全屏 → 关闭播放） */
   escape(): Promise<void>;
@@ -315,6 +331,14 @@ function useHitLayerClicks(enabled: boolean): {
 
 export function Hud(): JSX.Element {
   const [snap, setSnap] = useState<HudSnapshot | null>(null);
+  /**
+   * **全屏态兜底**（v4.0.3）。
+   *
+   * 旧实现把全屏状态只合进 `snap`：`snap === null`（HUD 刚建、快照还没回来）
+   * 时收到 `fullscreen: true` 会被直接丢掉 —— 用户进全屏后 HUD 一直以为
+   * 自己在窗口态，只画菜单、不画控制条。现在独立存一份，永不丢信号。
+   */
+  const [fsState, setFsState] = useState<{ fullscreen: boolean; menuOpen: boolean } | null>(null);
   const [state, setState] = useState<PlaybackState | null>(null);
   const [tracks, setTracks] = useState<readonly MediaTrack[]>([]);
   const [menu, setMenu] = useState<MenuKind | null>(null);
@@ -325,6 +349,15 @@ export function Hud(): JSX.Element {
   const [fxState, setFxState] = useState<FxSettings | null>(null);
   /** v3.3.0：实时帧率白话文案（"片源 24 → 显示 60（补帧已开）· 丢帧 0"） */
   const [fxFps, setFxFps] = useState('');
+  /** v4.0.0：帧率全量信息（状态卡要读原片/输出/+X 帧/实际引擎） */
+  const [fxInfo, setFxInfo] = useState<FxFpsInfo | null>(null);
+  /** v4.0.0：硬件与可用引擎（引擎切换行） */
+  const [fxHw, setFxHw] = useState<FxHardwareInfo | null>(null);
+  /** v4.0.0：正在应用的项（底部提示） */
+  const [fxBusy, setFxBusy] = useState('');
+  /** v4.0.0：按住对比原画 */
+  const [fxComparing, setFxComparing] = useState(false);
+  const fxSavedRef = useRef<Partial<FxSettings> | null>(null);
   /** v3.6.1：增强设置的失败提示（不再静默吞异常） */
   const [fxError, setFxError] = useState('');
   /**
@@ -385,19 +418,22 @@ export function Hud(): JSX.Element {
         /** 本地刚改过就别拿远端旧值覆盖（3 秒新鲜期） */
         const fresh = Date.now() - fxLocalEditAt.current < 3000;
         if (s && !fresh) setFxState(s);
-        if (f) setFxFps(f.text);
+        if (f) { setFxFps(f.text); setFxInfo(f); }
       } catch { /* */ }
     };
     void tick();
-    /** 帧率/丢帧是实时量；2 秒一次足够看清趋势，也不打扰播放 */
-    const t = window.setInterval(() => { void tick(); }, 2000);
+    /** 硬件/可用引擎是静态信息，挂载取一次就够 */
+    void window.hud.fxHardware().then((h) => { if (alive) setFxHw(h); }).catch(() => { /* 检测失败按核显处理 */ });
+    /** 帧率/丢帧是实时量；v4.0.3 与窗口态增强面板统一 1000ms 节奏 */
+    const t = window.setInterval(() => { void tick(); }, 1000);
     return () => { alive = false; window.clearInterval(t); };
   }, []);
 
   /** 增强项热应用：0ms 本地翻转（乐观）+ IPC 后台跑 */
-  const applyFx = (patch: Partial<FxSettings>): void => {
+  const applyFx = (patch: Partial<FxSettings>, label = ''): void => {
     /** 打上"刚改过"的时间戳，挡住轮询回写（保持 3 秒窗口，见下方 tick） */
     fxLocalEditAt.current = Date.now();
+    setFxBusy(label);
     setFxState((old) => (old ? { ...old, ...patch } : old));
     void window.hud.fxSet(patch).then((r) => {
       if (r && r.settings) {
@@ -433,7 +469,37 @@ export function Hud(): JSX.Element {
       const msg = e instanceof Error ? e.message : String(e);
       setFxError(`设置没送出去：${msg}`);
       console.warn('[hud] fxSet 失败：', msg);
-    });
+    }).finally(() => { setFxBusy(''); });
+  };
+
+  /** **按住对比原画**（v4.0.0：与窗口态面板同一套行为，原值现取主进程） */
+  const startCompare = (): void => {
+    if (fxComparing) return;
+    void (async () => {
+      let base = fxState;
+      try { base = await window.hud.fxGet(); } catch { /* 取不到就用本地态 */ }
+      if (!base) return;
+      fxSavedRef.current = {
+        sharpen: base.sharpen, colorStyle: base.colorStyle, scaleQuality: base.scaleQuality,
+        deband: base.deband, smoothMotion: base.smoothMotion,
+      };
+      setFxComparing(true);
+      try {
+        await window.hud.fxSet({
+          sharpen: 'off', colorStyle: 'natural', scaleQuality: 'eco',
+          deband: false, smoothMotion: 'off',
+        });
+      } catch { /* 对比失败就当没按 */ }
+    })();
+  };
+
+  const endCompare = (): void => {
+    if (!fxComparing) return;
+    setFxComparing(false);
+    const saved = fxSavedRef.current;
+    fxSavedRef.current = null;
+    if (!saved) return;
+    void window.hud.fxSet(saved).catch(() => { /* 恢复失败由轮询兜底 */ });
   };
 
   /* ---------------- 事件 ---------------- */
@@ -441,7 +507,22 @@ export function Hud(): JSX.Element {
     const offState = window.hud.onState((s) => setState(s));
     const offFs = window.hud.onFullscreen((f) => {
       setVisible(f.hudVisible);
+      /** 独立兜底：snap 还没回来也不能丢全屏信号（v4.0.3） */
+      setFsState({ fullscreen: f.fullscreen, menuOpen: f.menuOpen });
       setSnap((old) => (old ? { ...old, fullscreen: f.fullscreen, menuOpen: f.menuOpen } : old));
+      /**
+       * 收到全屏信号但还没有快照 → 立刻补拉一次。否则轨道/片名/画质档
+       * 会一直空着，全屏控制条看起来"少了一半信息"。
+       */
+      if (f.fullscreen && !snap) {
+        void window.hud.snapshot().then((s) => {
+          if (!s) return;
+          setSnap(s);
+          setState(s.state);
+          setTracks(s.tracks);
+          setLive(s.live ?? null);
+        }).catch(() => { /* 主进程还没就绪 */ });
+      }
     });
     const offVis = window.hud.onHudVisible((v) => setVisible(v));
     // 主窗口控制条点了菜单按钮 → 这里弹菜单
@@ -539,7 +620,7 @@ export function Hud(): JSX.Element {
    * 窗口态的底部控制条在主窗口里；HUD 在窗口态浮出来**只为承载菜单**，
    * 所以此时顶部片名条和底部控制条都不显示（否则会有一条压在视频上）。
    */
-  const isFullscreen = snap?.fullscreen ?? false;
+  const isFullscreen = snap?.fullscreen ?? fsState?.fullscreen ?? false;
 
   /**
    * **点画面 → 暂停/播放**（v3.3.0）。
@@ -588,8 +669,8 @@ export function Hud(): JSX.Element {
       /** `f` 是**切换**，不是"退出" */
       if (k === 'f' || k === 'F') { e.preventDefault(); window.sbxToggleFullscreen?.(); return; }
       if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.setMuted(!(state?.muted ?? false)); return; }
-      if (k === 'ArrowLeft') { e.preventDefault(); void window.hud.seekBy(-5); return; }
-      if (k === 'ArrowRight') { e.preventDefault(); void window.hud.seekBy(5); return; }
+      if (k === 'ArrowLeft') { e.preventDefault(); void window.hud.seekBy(-10); return; }
+      if (k === 'ArrowRight') { e.preventDefault(); void window.hud.seekBy(10); return; }
       if (k === 'ArrowUp') { e.preventDefault(); void nudge(5); return; }
       if (k === 'ArrowDown') { e.preventDefault(); void nudge(-5); return; }
     };
@@ -903,6 +984,35 @@ export function Hud(): JSX.Element {
     );
   }
 
+  /* ---- 画面增强状态卡（v4.0.0：与窗口态 EnhancePanel 同一口径） ---- */
+  const fSrc = fxInfo?.sourceFps ?? 0;
+  const fOut = fxInfo?.outputFps ?? 0;
+  const fDlt = fxInfo?.deltaFrames ?? 0;
+  const fDrp = fxInfo?.droppedFrames ?? 0;
+  const fxRealSmooth = !!fxInfo && fxInfo.smoothMotion && fDlt >= 2;
+  const fxLightMode = !!fxState && fxState.smoothMotion !== 'off' && !fxRealSmooth;
+  let fxDot = '#7b848f';
+  let fxLine1 = fSrc > 0
+    ? `未开启 · 原片 ${fSrc.toFixed(1)} fps · 丢帧 ${Math.round(fDrp)}`
+    : '未开启 · 起播后显示实时帧率';
+  if (fxInfo?.downgradeReason) {
+    fxDot = '#ffc45e';
+    fxLine1 = `已保护降级 · ${fxInfo.downgradeReason}`;
+  } else if (fxRealSmooth) {
+    fxDot = '#3ddc84';
+    fxLine1 = `真补帧生效 · ${fSrc.toFixed(1)} → ${fOut.toFixed(1)} fps (+${Math.round(fDlt)}) · 丢帧 ${Math.round(fDrp)}`;
+  } else if (fxLightMode) {
+    fxDot = '#5b9cff';
+    fxLine1 = fSrc > 0
+      ? `GPU 防抖平滑 · 原片 ${fSrc.toFixed(1)} fps（不新增帧数）· 丢帧 ${Math.round(fDrp)}`
+      : 'GPU 防抖平滑（不新增帧数）· 起播后显示帧率';
+  }
+  const fxEngineText = fxInfo?.engineLabel
+    || (fxState && fxState.smoothMotion !== 'off'
+      ? (HUD_ENGINE_LABELS[fxState.engine] ?? fxState.engine)
+      : '未启用');
+  const fxHwText = fxHw ? `${shortGpuName(fxHw.gpuName)}（${tierLabel(fxHw.tier)}）` : '检测中…';
+
   return (
     <div
       style={{ position: 'absolute', inset: 0, background: HIT_BG }}
@@ -1176,74 +1286,111 @@ export function Hud(): JSX.Element {
                 }}
               >
                 <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>画面增强</div>
+                {/* ===== 统一状态卡两行（v4.0.0，与窗口态面板同一口径） ===== */}
                 <div
-                  data-role="fx-fps"
+                  data-role="fx-status-card"
+                  data-state={fxDot === '#3ddc84' ? 'ok' : fxDot === '#5b9cff' ? 'light' : fxDot === '#ffc45e' ? 'warn' : 'off'}
                   style={{
-                    fontSize: 11, opacity: .78, marginBottom: 8,
-                    fontVariantNumeric: 'tabular-nums',
+                    background: 'rgba(255,255,255,.06)',
+                    border: '1px solid ' + (fxDot === '#7b848f' ? 'rgba(255,255,255,.12)' : fxDot + '55'),
+                    borderRadius: 8, padding: '6px 9px', marginBottom: 8,
+                    fontSize: 11.5, lineHeight: 1.5,
                   }}
                 >
-                  {fxFps || '（起播后显示实时帧率）'}
+                  <div data-role="fx-status-line1" style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+                    <span
+                      data-role="fx-status-dot"
+                      aria-hidden="true"
+                      style={{
+                        flex: '0 0 auto', width: 7, height: 7, borderRadius: 999,
+                        marginTop: 5, background: fxDot,
+                      }}
+                    />
+                    <span
+                      data-role="fx-status-summary"
+                      style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                    >{fxLine1}</span>
+                  </div>
+                  <div
+                    data-role="fx-status-line2"
+                    style={{ marginTop: 2, opacity: .78, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                  >{`引擎：${fxEngineText} · 硬件：${fxHwText}`}</div>
                 </div>
                 {/*
-                  ⚠ 兜底值必须是 `'off'`（v3.5.1）。
-                  旧值 `'on'` 意味着"状态还没读到时默认显示开启"——
-                  用户一点就以为自己在"关"，实际是先开了一下再关，
-                  在 4K 60fps 片源上那一下就够把显卡打爆。
-                  配置真实默认值本身就是 `'off'`，兜底跟着它走。
+                  **不再重复显示帧率行**（v4.0.4）：`fxLine1`（fx-status-line1）
+                  里已经完整给了「原片 → 实 X fps（+N 帧 · 引擎）· 丢 N」，
+                  这里再挂一行 `data-role="fx-fps"` 纯属重复。
                 */}
                 {/*
                   **4 档真补帧**（v3.8.0：目标帧率档）。
-                  副文案随档位变化 —— 用户选档唯一关心的就是"换来什么、付出什么"。
+                  兜底值必须是 `'off'`：状态没读到时默认显示"关"，
+                  免得用户一点反而先开了一下（4K 上那一下就够把显卡打爆）。
                 */}
                 <HudFxRow
                   title="真补帧"
                   hint={SMOOTH_MOTION_HINTS[fxState?.smoothMotion ?? 'off']}
                   options={(['off', 'cinema2x', 'fps60', 'adaptive'] as const).map((k) => ({ k, label: SMOOTH_MOTION_LABELS[k] }))}
                   cur={fxState?.smoothMotion ?? 'off'}
-                  onPick={(k) => applyFx({ smoothMotion: k as never })}
+                  onPick={(k) => applyFx({ smoothMotion: k as never }, `补帧·${SMOOTH_MOTION_LABELS[k as 'off']}`)}
+                />
+                {/* 引擎偏好（v4.0.0）：只列真实可用的引擎；「当前生效」读 fx:fps 的实时值 */}
+                <HudFxRow
+                  title="引擎"
+                  hint={fxInfo?.engineLabel
+                    ? `当前生效：${fxInfo.engineLabel}`
+                    : (fxState?.smoothMotion === 'off' ? '补帧已关闭' : '自动按显卡能力选择')}
+                  options={(['auto', ...((fxHw?.availableEngines ?? ['cpu-mci', 'gpu-smooth']).filter((e) => e !== 'off'))] as FxEngine[])
+                    .map((e) => ({ k: e, label: HUD_ENGINE_LABELS[e] ?? e }))}
+                  cur={fxState?.engine ?? 'auto'}
+                  onPick={(k) => applyFx({ engine: k as never }, `引擎·${HUD_ENGINE_LABELS[k as FxEngine] ?? k}`)}
                 />
                 {/* 左上角帧率浮标（v3.8.0） */}
                 <HudFxRow
                   title="左上角帧率"
-                  hint="视频左上角显示 24 → 60 fps (+36)"
+                  hint="小角标：`24 → 60 fps (+36)` / `24 fps · 防抖`"
                   options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }] as const}
                   cur={fxState?.fpsOsd ? 'on' : 'off'}
-                  onPick={(k) => applyFx({ fpsOsd: k === 'on' })}
+                  onPick={(k) => applyFx({ fpsOsd: k === 'on' }, k === 'on' ? '开启帧率浮标' : '关闭帧率浮标')}
                 />
                 <HudFxRow
                   title="清晰度锐化"
-                  hint="流畅档去糊最明显"
+                  hint="CAS 着色器，毛发/文字/轮廓清晰度立竿见影"
                   options={(['off', 'light', 'standard', 'strong'] as const).map((k) => ({ k, label: SHARPEN_LABELS[k] }))}
                   cur={fxState?.sharpen ?? 'off'}
-                  onPick={(k) => applyFx({ sharpen: k as never })}
+                  onPick={(k) => applyFx({ sharpen: k as never }, `锐化·${SHARPEN_LABELS[k as 'off']}`)}
                 />
                 <HudFxRow
                   title="画质超分"
                   hint={fxState ? SCALE_HINTS[fxState.scaleQuality] : ''}
                   options={(['eco', 'cinema', 'extreme'] as const).map((k) => ({ k, label: SCALE_LABELS[k] }))}
                   cur={fxState?.scaleQuality ?? 'eco'}
-                  onPick={(k) => applyFx({ scaleQuality: k as never })}
+                  onPick={(k) => applyFx({ scaleQuality: k as never }, SCALE_LABELS[k as 'eco'])}
                 />
                 <HudFxRow
                   title="暗部去色带"
-                  hint="消除暗场块状噪点"
+                  hint="消除暗场渐变里的块状噪点"
                   options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
                   cur={fxState?.deband ? 'on' : 'off'}
-                  onPick={(k) => applyFx({ deband: k === 'on' })}
+                  onPick={(k) => applyFx({ deband: k === 'on' }, k === 'on' ? '开启去色带' : '关闭去色带')}
                 />
                 <HudFxRow
                   title="色彩风格"
+                  hint={fxState?.colorStyle === 'warm' ? '色温矩阵 + 高光暖化（R−B 明显上升）' : undefined}
                   options={(['natural', 'vivid', 'warm'] as const).map((k) => ({ k, label: COLOR_LABELS[k] }))}
                   cur={fxState?.colorStyle ?? 'natural'}
-                  onPick={(k) => applyFx({ colorStyle: k as never })}
+                  onPick={(k) => applyFx({ colorStyle: k as never }, COLOR_LABELS[k as 'natural'])}
                 />
                 <HudFxRow
-                  title="HDR 防发灰"
-                  hint="SDR 屏看 HDR/DV 不泛白"
+                  title="HDR 自动防发灰"
+                  /* v4.0.4：必须看 hdrAuto 本身，否则关着也显示「生效中」 */
+                  hint={!fxState?.hdrAuto
+                    ? '已关闭（使用标准色调映射）'
+                    : (fxInfo && fxInfo.sourceFps > 0
+                      ? '防发灰生效中（tone-mapping=bt.2446a）'
+                      : '已开启 · 播 HDR 影片时自动生效')}
                   options={[{ k: 'off', label: '关' }, { k: 'on', label: '开' }]}
                   cur={fxState?.hdrAuto ? 'on' : 'off'}
-                  onPick={(k) => applyFx({ hdrAuto: k === 'on' })}
+                  onPick={(k) => applyFx({ hdrAuto: k === 'on' }, k === 'on' ? '开启 HDR 优化' : '关闭 HDR 优化')}
                 />
                 {/*
                   **失败提示**（v3.6.1）：`applyFx` 不再静默吞异常，
@@ -1255,32 +1402,47 @@ export function Hud(): JSX.Element {
                     style={{ fontSize: 11, color: '#ffb4a2', marginTop: 4, lineHeight: 1.4 }}
                   >⚠ {fxError}</div>
                 ) : null}
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
-                  <button
-                    className="hud-btn"
-                    data-role="fx-reset"
-                    onClick={() => {
-                      /**
-                       * ⚠ **恢复默认也要打防覆盖锁**（v3.6.1）。
-                       *
-                       * 只 `setFxState(r.settings)` 的话，紧接着那一次 2 秒轮询
-                       * 可能带回"恢复之前"的旧值，把刚归零的开关又弹回去 ——
-                       * 用户看到的是一次"恢复了但没完全恢复"。
-                       */
-                      fxLocalEditAt.current = Date.now();
-                      void window.hud.fxReset().then((r) => {
-                        if (r && r.settings) {
-                          fxLocalEditAt.current = 0;
-                          setFxState(r.settings);
-                          setFxError('');
-                        }
-                      }).catch((e) => {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        setFxError(`恢复默认失败：${msg}`);
-                        console.warn('[hud] fxReset 失败：', msg);
-                      });
-                    }}
-                  >恢复默认</button>
+                <div
+                  style={{
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                    gap: 8, marginTop: 6, paddingTop: 6,
+                    borderTop: '1px solid rgba(255,255,255,.08)',
+                  }}
+                >
+                  <span style={{ fontSize: 10.5, opacity: .55, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {fxBusy ? `正在应用「${fxBusy}」…` : (fxComparing ? '原画对比中（松手恢复）' : '改动立刻生效，不用重新起播')}
+                  </span>
+                  <span style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                    <button
+                      className="hud-btn"
+                      data-role="fx-compare"
+                      style={fxComparing ? { borderColor: '#5b9cff', color: '#5b9cff' } : undefined}
+                      onPointerDown={startCompare}
+                      onPointerUp={endCompare}
+                      onPointerLeave={endCompare}
+                      onPointerCancel={endCompare}
+                    >按住对比原画</button>
+                    <button
+                      className="hud-btn"
+                      data-role="fx-reset"
+                      onClick={() => {
+                        /** 恢复默认也要打防覆盖锁，免得 2 秒轮询把刚归零的开关弹回去 */
+                        fxLocalEditAt.current = Date.now();
+                        setFxBusy('恢复默认');
+                        void window.hud.fxReset().then((r) => {
+                          if (r && r.settings) {
+                            fxLocalEditAt.current = 0;
+                            setFxState(r.settings);
+                            setFxError('');
+                          }
+                        }).catch((e) => {
+                          const msg = e instanceof Error ? e.message : String(e);
+                          setFxError(`恢复默认失败：${msg}`);
+                          console.warn('[hud] fxReset 失败：', msg);
+                        }).finally(() => { setFxBusy(''); });
+                      }}
+                    >恢复默认</button>
+                  </span>
                 </div>
               </div>
             )

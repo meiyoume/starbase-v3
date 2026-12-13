@@ -315,13 +315,16 @@ describe('双轨补帧引擎自动路由（v3.8.1 诚实版）', () => {
     }
   });
 
-  it('decideEngine：4K + 有 RIFE 运行时 → 走 rife（真 GPU 计算，不受 CPU 限制）', () => {
+  it('decideEngine：4K + 有 RIFE 运行时 → 走 rife，但**锁 2× 48fps**（v4.0.2）', () => {
     const d = decideEngine({
       mode: 'fps60', prefer: 'auto', tier: 'discrete',
       sourceFps: 24, width: 3840, height: 2072, drops: 0, hasRife: true,
     });
     expect(d.engine).toBe('rife');
-    expect(d.targetFps).toBe(60);
+    /** 4K 跑 60 帧负载过高：只给 48fps（并强制 uhd 半分辨率流场），降档原因要说明 */
+    expect(d.targetFps).toBe(48);
+    expect(d.downgraded).toBe(true);
+    expect(String(d.reason)).toContain('1080P');
   });
 
   it('decideEngine：1080P + cpu-mci 正常真补帧 60', () => {
@@ -769,29 +772,27 @@ describe('主进程接线（v3.8.0）', () => {
     expect(ipc).toContain('lastEngine = engine');
   });
 
-  it('**mpv:load 后必须补齐增强链**（换片/二次起播才不会丢设置，v3.8.1 治本）', () => {
+  it('**起播后必须补齐增强链**（v4.0.0：统一走 syncFxForCurrentMedia）', () => {
     /**
      * `startupProps` 只在 mpv 进程第一次 spawn 时读一次；mpv 是 `--idle=yes`
      * 常驻的，之后每次 loadfile 都沿用老参数 —— 不补发就会出现
      * "配置在盘上、界面显示已开启，换一部片就变回原样"。
-     * v3.8.0 只补 `vf`；v3.8.1 补**整条链**（锐化/超分/色彩也会丢）。
+     * v4.0.0 把这段整块提成 `syncFxForCurrentMedia()`，三条路径共用。
      */
-    const at = ipc.indexOf("handle('mpv:load'");
+    const loadAt = ipc.indexOf("handle('mpv:load'");
+    expect(loadAt).toBeGreaterThan(-1);
+    const loadBody = ipc.slice(loadAt, loadAt + 4000);
+    expect(loadBody).toContain('void syncFxForCurrentMedia()');
+    /** fire-and-forget：绝不能 await（出首帧前读属性会挂住） */
+    expect(loadBody).not.toContain('await syncFxForCurrentMedia()');
+
+    const at = ipc.indexOf('const syncFxForCurrentMedia = async (');
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, at + 7000);
+    const body = ipc.slice(at, ipc.indexOf('\n  };\n', at));
     /** 按当前片源重算整条属性 */
     expect(body).toContain('fxToProps(cur0, sFps, dec.engine, dec.targetFps');
     expect(body).toContain("'container-fps', 'width', 'height'");
     expect(body).toContain('decideEngine({');
-    /**
-     * **必须是 fire-and-forget 异步**（v3.8.1 治本）：
-     * 这段要读几十个 `get_property`，而 mpv 出首帧之前这些读会挂住 ——
-     * 真机实测直接导致「窗口认领守卫超时 15s（mpv 迟迟不出首帧）」。
-     */
-    expect(body).toContain('void (async () => {');
-    expect(body).toContain('})();');
-    /** 内部整段包在 try/catch 里，绝不让补发失败影响起播 */
-    expect(body).toContain('} catch { /* 补发失败不影响起播 */ }');
     /** 只下发与 mpv 当前值不同的项（避免无谓重建链） */
     expect(body).toContain('const patch: Record<string, unknown> = {}');
     expect(body).toContain("if (mismatch) patch['vf'] = want['vf']");
@@ -865,10 +866,14 @@ describe('主进程接线（v3.8.0）', () => {
     expect(panel).toContain('GPU 防抖平滑 ·');
     expect(panel).toContain('未开启 ·');
     expect(panel).toContain('已保护降级 ·');
-    /** 第 2 行必须是「引擎 + 硬件」且显卡名走简写 */
-    expect(panel).toContain('引擎：${engineText} · 硬件：${hwText}');
+    /**
+     * 第 2 行必须是「谁在算」的白话结论（v4.1.0 从术语串改成
+     * `当前计算：显卡 AI（RTX 4060 独显）` / `当前计算：CPU 多线程`）。
+     * 显卡名仍走简写，不再拼 `tierLabel` 的括号后缀。
+     */
+    expect(panel).toContain('当前计算：');
     expect(panel).toContain('shortGpuName(hw.gpuName)');
-    expect(panel).toContain('tierLabel(hw.tier)');
+    expect(panel).toContain('独显');
     /** 旧的截断横幅已删除 */
     expect(panel).not.toContain('data-role="fx-hw"');
     expect(panel).not.toContain('textOverflow: \'ellipsis\'');
@@ -940,10 +945,11 @@ describe('主进程接线（v3.8.0）', () => {
     expect(src).toContain("if (downgradedToSmooth && 'vf' in nextProps) diff['vf'] = nextProps['vf'];");
   });
 
-  it('mpv:load 换片后要等新首帧的尺寸再决定引擎', () => {
+  it('起播后要等新首帧的尺寸再决定引擎（v4.0.0：在 syncFxForCurrentMedia 里）', () => {
     const src = ipc;
-    const at = src.indexOf("handle('mpv:load'");
-    const body = src.slice(at, at + 8000);
+    const at = src.indexOf('const syncFxForCurrentMedia = async (');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, src.indexOf('\n  };\n', at));
     /** 轮询等尺寸（最多 6 秒），不能一 loadfile 就立刻读 */
     expect(body).toContain('const readSize = async');
     expect(body).toContain('await readSize();');

@@ -124,9 +124,17 @@ export function decideEngine(opts: {
   readonly drops: number;
   /** `assets/vs`（VapourSynth + RIFE）运行时是否真的可用 */
   readonly hasRife?: boolean;
+  /**
+   * **MVTools 运行时可用**（v4.0.4）：`plugins/libmvtools.dll` 在位。
+   *
+   * 有它时 4K 也能跑 `cpu-mci`（脚本内部把流场降到 1280 宽、直出 1280 让
+   * GPU 放大上屏），不再被单线程 `minterpolate` 时代的 4K 死禁令打回 +0 帧。
+   */
+  readonly hasVs?: boolean;
 }): EngineDecision {
   const { mode, prefer, tier, sourceFps, width, height, drops } = opts;
   const hasRife = opts.hasRife === true;
+  const hasVs = opts.hasVs === true;
 
   if (mode === 'off') {
     return { engine: 'off', targetFps: 0, downgraded: false, reason: '关闭' };
@@ -139,40 +147,61 @@ export function decideEngine(opts: {
   /**
    * **4K / 1440p 硬保护**：任何"想真插帧"的档位都退 `gpu-smooth`。
    *
-   * 只有 RIFE 例外（它是真 GPU Vulkan 计算，不是 CPU 光流）。
+   * 放行条件（v4.0.1）：
+   *  · 有运行时 **且**（独显 **或** 用户明确把引擎选成「显卡 AI」）。
+   *
+   * 为什么加后半句：Chromium 的 `getGPUInfo` 在**双显卡笔记本**上常常只报核显
+   * （真机：i7 + RTX 4060 Laptop，它只报 Intel UHD），自动路由就会把 4K 判成核显。
+   * 用户手动指定「显卡 AI」= 他知道自己有独显，这时不该再被自动判据拦住。
+   * 自动档（`prefer: 'auto'`）仍然只在真独显上选 RIFE —— 无独显的机器照旧 4K 防抖。
    */
   const uhd = needsUhdDownscale(width, height);
-  if (uhd && !hasRife) {
+  const rifeOk = hasRife && (tier === 'discrete' || prefer === 'rife');
+  /**
+   * **4K 硬保护只对单线程 FFmpeg 生效**（v4.0.4 修正）。
+   *
+   * 旧逻辑：`uhd && !rifeOk` 一律打回 `gpu-smooth`（+0 帧）。
+   * 但 MVTools 运行时在位时 4K 有解：`starbase_mvtools.vpy` 把流场降到
+   * 1280 宽算、直接输出 1280 让 GPU 上屏，CPU 不再做 4K 反向放大，
+   * 无独显机器也能稳跑 48fps。所以只有 **没有 MVTools** 时才拦。
+   */
+  const cpu4kOk = hasVs && (tier !== 'discrete' || prefer === 'cpu-mci');
+  if (uhd && !rifeOk && !cpu4kOk) {
     const wantReal = mode !== 'adaptive';
     return {
       engine: 'gpu-smooth',
       targetFps: 0,
       downgraded: wantReal,
-      reason: '4K 片源不跑 CPU 软补帧（切 1080P 画质档可开启真 60 帧）',
+      reason: '4K 片源不跑 CPU 补帧（MVTools 运行时缺失，等 1080P 画质档可开启 60 帧）',
     };
   }
 
   /** `adaptive`：按硬件挑，但 4K 已在上面拦掉 */
   if (mode === 'adaptive') {
-    const base = pickEngine(tier, sourceFps, width, prefer, hasRife);
+    const base = pickEngine(tier, sourceFps, width, prefer, hasRife, hasVs);
     if (!isRealInterpolation(base)) {
       return { engine: base === 'off' ? 'gpu-smooth' : base, targetFps: 0, downgraded: false, reason: '自适应 · 平滑' };
     }
-    const fps = targetFpsFor(tier === 'discrete' ? 'fps60' : 'cinema2x', sourceFps);
-    return { engine: base, targetFps: fps, downgraded: false, reason: '自适应' };
+    const raw = targetFpsFor(tier === 'discrete' ? 'fps60' : 'cinema2x', sourceFps);
+    /** 4K 锁 2×（v4.0.2）：4K 强跑 5/2 分数倍（60fps）在 v4.6 上必卡 */
+    const fps = uhd && raw > 48 ? 48 : raw;
+    return {
+      engine: base, targetFps: fps, downgraded: fps !== raw,
+      reason: fps !== raw ? UHD_LOCK_REASON : '自适应',
+    };
   }
 
   /** `cinema2x` / `fps60` */
-  let engine = pickEngine(tier, sourceFps, width, prefer, hasRife);
-  /** 用户偏好落到了不可用引擎上 → 如实退到能用的那个 */
+  let engine = pickEngine(tier, sourceFps, width, prefer, hasRife, hasVs);
+  /** 用户偏好落到了不可用引擎时 → 如实退到能用的那个 */
   if (!isRealInterpolation(engine)) {
     return {
       engine: 'gpu-smooth',
       targetFps: 0,
       downgraded: true,
-      reason: allowsCpuMci(width, height)
-        ? '当前硬件无可用真补帧引擎，已切 GPU 防抖平滑（不新增帧数）'
-        : '4K 片源不跑 CPU 软补帧（切 1080P 画质档可开启真 60 帧）',
+      reason: allowsCpuMci(width, height) || hasVs
+        ? '当前硬件无可用的真补帧引擎，已切 GPU 防抖平滑（不新增帧数）'
+        : '4K 片源不跑 CPU 补帧（MVTools 运行时缺失，等 1080P 画质档可开启 60 帧）',
     };
   }
 
@@ -184,6 +213,18 @@ export function decideEngine(opts: {
     mode2 = 'cinema2x';
     downgraded = true;
     reason = '核显跑 60 帧吃力，已降为 2× 影院档（48fps）保流畅';
+  }
+  /**
+   * **4K 片源一律锁 2×（48fps）**（v4.0.2 真机）。
+   *
+   * 4K 强跑 5/2 分数倍（60fps）在 rife-v4.6 上是"能出数但稳不住"：
+   * 真机 4K60 曲线冲到 60 后持续掉帧。48fps + `uhd=True` 半分辨率流场
+   * 才是 RTX 4060 的稳态；要 60 帧请切 1080P 画质档。
+   */
+  const finalRaw = targetFpsFor(mode2, sourceFps);
+  if (uhd && finalRaw > 48 && isRealInterpolation(engine)) {
+    downgraded = true;
+    reason = UHD_LOCK_REASON;
   }
   /**
    * **熔断**：只按"本次开关后的新增丢帧"判，且不改变用户的持久化选择
@@ -198,8 +239,11 @@ export function decideEngine(opts: {
     };
   }
 
-  return { engine, targetFps: targetFpsFor(mode2, sourceFps), downgraded, reason };
+  return { engine, targetFps: uhd && finalRaw > 48 ? 48 : finalRaw, downgraded, reason };
 }
+
+/** 4K 锁 2× 的白话原因（界面状态卡与日志共用） */
+const UHD_LOCK_REASON = '4K 片源锁定 2× 影院档（48fps）：4K 跑 60 帧负载过高，切 1080P 画质可开 60 帧';
 
 /**
  * **拼装 `vf` 属性**（v3.8.1 关键函数）。
@@ -220,15 +264,56 @@ export function vfFor(
   targetFps: number,
   width: number,
   height: number,
+  /** 运行时能力（v4.0.3）：VS + libmvtools 可用时 CPU 档走多线程 MVTools */
+  opts: { readonly hasVs?: boolean } = {},
 ): string | null {
   if (!isRealInterpolation(engine)) return null;
   if (!Number.isFinite(targetFps) || targetFps < 24) return null;
-  /** ⚠ 4K / 1440p 的硬闸：CPU 光流一律不许（防止绕过 decideEngine 的调用方） */
-  if (engine === 'cpu-mci' && !allowsCpuMci(width, height)) return null;
+  /** ⚠ 4K / 1440p 的硬闸：**只在没有 MVTools 运行时**才拦（防绕过 decideEngine 的调用方）*/
+  if (engine === 'cpu-mci' && !opts.hasVs && !allowsCpuMci(width, height)) return null;
   if (engine === 'rife') {
-    /** 真 GPU AI 补帧：VS 脚本 + rife-ncnn-vulkan 模型，4K 走 uhd 半分辨率流场 */
-    const uhd = needsUhdDownscale(width, height);
-    return `vapoursynth=starbase_rife.vpy:rifeFps=${Math.round(targetFps)}:uhd=${uhd ? 1 : 0}`;
+    /**
+     * **⚠ 绝不能把参数拼进 mpv 滤镜串**（v4.0.1 真机）。
+     *
+     * mpv 的 `vapoursynth` 滤镜只认它自己定义的几个选项
+     * （`buffered-frames` / `concurrent-frames` …），任何自定义 `key=value`
+     * 都会让 mpv 在**解析命令行时**直接 fatal 退出：
+     * ```
+     * Error parsing option rifeFps (option not found)
+     * Exiting... (Fatal error)
+     * ```
+     * 所以目标帧率与 uhd 走脚本旁边的 `rife-config.json`（主进程写），
+     * 这里只给脚本名。
+     */
+    /**
+     * **文件名里带目标帧率**（v4.0.1 真机第二修）。
+     *
+     * mpv 只在 `vf` **字符串变化时**才重建滤镜链：只改 `rife-config.json`
+     * 时 `vf` 还是同一个 `starbase_rife.vpy`，mpv 认为"没变"，
+     * 60 帧档会一直跑上一次的 2× 链 —— 真机表现就是"选 60 帧，读数永远 48"。
+     * 把帧率写进脚本名（`starbase_rife_60.vpy`）→ vf 变了 → 立刻重建。
+     *
+     * **并发管线（v4.0.2）**：`buffered-frames` / `concurrent-frames` 是
+     * `vapoursynth` 滤镜**自己的**选项（不是自定义 key），默认 4/2 太保守，
+     * VS 单线程串行喂帧堵死 RTX 4060。8/4 让 ncnn Vulkan 队列一直有活干。
+     */
+    return `vapoursynth=starbase_rife_${Math.round(targetFps)}.vpy:buffered-frames=8:concurrent-frames=4`;
+  }
+  /**
+   * **CPU 档优先走 VapourSynth MVTools 多线程**（v4.0.3）。
+   *
+   * 单线程 `lavfi=[minterpolate]` 在 1080P 只有十几帧，用户看到"开了比不开还卡"。
+   * `starbase_mvtools_<fps>.vpy` 用 `mv.Super` + `mv.Analyse` + `mv.FlowFPS`，
+   * 由 VS 自己按帧并行（`buffered-frames=8:concurrent-frames=4`）→ 1080P 2× 流畅。
+   * 运行时（`plugins/libmvtools.dll`）不在时才回退 lavfi，绝不让 CPU 档直接失效。
+   */
+  if (opts.hasVs) {
+    /**
+     * **8/4 并发管线**（v4.1.0）：与 RIFE 那条口径一致。
+     * 旧值 4/2 在 1080P 上 VS 喂帧节奏赶不上 mpv 出帧，`concurrent-frames=2`
+     * 时 BlockFPS 的双向流场搜索只能排两条，实测稳态丢帧明显高于 8/4。
+     */
+    return `vapoursynth=starbase_mvtools_${Math.round(targetFps)}.vpy:buffered-frames=8:concurrent-frames=4`;
   }
   return mciFilter(targetFps);
 }
@@ -279,6 +364,8 @@ export function fxToProps(
   targetFps = 0,
   size: { width: number; height: number } = { width: 0, height: 0 },
   shaderDir: string | null = null,
+  /** 运行时能力（v4.0.3）：有 VS + libmvtools 时 CPU 档走多线程 MVTools */
+  runtime: { readonly hasVs?: boolean } = {},
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
 
@@ -291,7 +378,7 @@ export function fxToProps(
      * `--video-sync=display-resample` 与 minterpolate 同时存在会让 mpv
      * 起不来 / 大量丢帧（4K blend 档丢 169 帧），所以这里**两条都不设**。
      */
-    const vf = vfFor(engine, targetFps, size.width, size.height);
+    const vf = vfFor(engine, targetFps, size.width, size.height, runtime);
     if (vf) {
       out['vf'] = vf;
       out['video-sync'] = 'audio';
@@ -402,7 +489,8 @@ export function fxToProps(
     out['osd-border-size'] = 1.0;
     out['osd-border-color'] = '#99000000';
     out['osd-margin-x'] = 12;
-    out['osd-margin-y'] = 10;
+    /** v4.0.4：46 让开全屏左上角片名/HUD 顶栏（原来 10 会和它们重影） */
+    out['osd-margin-y'] = 46;
   } else {
     /**
      * **关掉时必须把 `osd-msg1` 也写空**（v3.8.1 真机复现）。
@@ -605,10 +693,28 @@ export function describeFps(
   };
   const src = num(props['container-fps']);
   const outFps = num(props['estimated-vf-fps']);
-  const drops = num(props['frame-drop-count']);
+  /**
+   * **丢帧口径统一取"本次新增"**（v4.1.0）。
+   *
+   * `frame-drop-count` 是 mpv **整个进程生命周期**的累计值：一次 4K 补帧跑崩过，
+   * 之后每一部片、每一次切档都一直挂着那个历史数字（实测面板上长期显示 149）。
+   * 主进程 `readFpsInfo` 会算好增量并用 `droppedFrames` 字段一起塞进 props，
+   * 所以这里优先读它；只有拿不到时才回落累计值（单测/旧调用方不受影响）。
+   */
+  const dropsRaw = props['droppedFrames'];
+  const drops = num(dropsRaw !== undefined ? dropsRaw : props['frame-drop-count']);
+  /**
+   * **实时有效帧率**（v4.0.2）：主进程按 500ms 丢帧速率算出来塞进
+   * `real-fps`。有它就用它（卡顿立刻掉数），没有就退回标称值
+   * （单测/旧调用方不受影响）。
+   */
+  const realRaw = num(props['real-fps']);
+  const hasReal = Number.isFinite(realRaw) && realRaw > 0;
+  const paused = props['pause'] === true || String(props['pause']) === 'true';
+  const effFps = hasReal ? realRaw : outFps;
 
   const hasSrc = Number.isFinite(src) && src > 0;
-  const hasOut = Number.isFinite(outFps) && outFps > 0;
+  const hasOut = Number.isFinite(effFps) && effFps > 0;
   /**
    * **帧率采样缺失 ≠ 没补帧**（v3.8.0 真机）。
    *
@@ -631,12 +737,20 @@ export function describeFps(
    * ```
    */
   if (layout === 'compact') {
+    if (paused && hasSrc) return `实${(hasReal ? realRaw : src).toFixed(1)} fps · 暂停`;
     if (!hasSrc) return '';
     const s = src.toFixed(0);
+    /** 有实时值时统一口径：`原24 → 实59.6 fps (+36 · 丢0)` / `实24.0 fps · 丢0` */
+    if (hasReal) {
+      const d = effFps - src;
+      const dropTxt = Number.isFinite(drops) ? ` · 丢${Math.round(drops)}` : '';
+      if (d >= 2) return `${s} → 实${effFps.toFixed(1)} fps (+${d.toFixed(0)}${dropTxt})`;
+      return `实${effFps.toFixed(1)} fps${dropTxt}`;
+    }
     if (highFps) return `${s} fps · 高帧率`;
-    if (hasOut && Math.abs(outFps - src) >= 2) {
-      const d = outFps - src;
-      return `${s} → ${outFps.toFixed(0)} fps (+${d.toFixed(0)})`;
+    if (hasOut && Math.abs(effFps - src) >= 2) {
+      const d = effFps - src;
+      return `${s} → ${effFps.toFixed(0)} fps (+${d.toFixed(0)})`;
     }
     /** 真插帧引擎但这一刻量不到输出帧率 → 只说"补帧中"，不编数字 */
     if (realEngine) return `${s} fps · 补帧中`;
@@ -646,12 +760,18 @@ export function describeFps(
 
   /** ---- full：面板状态行 ---- */
   const parts: string[] = [];
+  if (paused && hasSrc) {
+    return `原片 ${src.toFixed(1)} fps · 已暂停`;
+  }
   if (hasSrc) parts.push(`原片 ${src.toFixed(1)} fps`);
   if (highFps) {
     parts.push('（已是高帧率，无需补帧）');
-  } else if (hasOut && Math.abs(outFps - src) >= 2) {
-    const d = outFps - src;
-    parts.push(`→ 补帧 ${outFps.toFixed(1)} fps（+${d.toFixed(1)} 帧${engineLabel ? ' · ' + engineLabel : ''}）`);
+  } else if (hasOut && Math.abs(effFps - src) >= 2) {
+    const d = effFps - src;
+    const label = hasReal ? '实' : '补帧';
+    parts.push(`→ ${label} ${effFps.toFixed(1)} fps（+${d.toFixed(1)} 帧${engineLabel ? ' · ' + engineLabel : ''}）`);
+  } else if (hasReal) {
+    parts.push(`→ 实 ${effFps.toFixed(1)} fps（+0 帧${engineLabel ? ' · ' + engineLabel : ''}）`);
   } else if (realEngine) {
     /** 真插帧引擎但这一刻量不到输出帧率：如实说"在补帧，帧率待采样" */
     parts.push(`→ 补帧中（帧率待采样${engineLabel ? ' · ' + engineLabel : ''}）`);
@@ -659,7 +779,7 @@ export function describeFps(
     /** 有引擎但确认 +0 帧 → 平滑模式，如实说（不新增帧数） */
     parts.push(`→ 防抖平滑（+0 帧 · ${engineLabel}）`);
   } else if (hasOut) {
-    parts.push(`→ 输出 ${outFps.toFixed(1)} fps（+0 帧 · 未补帧）`);
+    parts.push(`→ 输出 ${effFps.toFixed(1)} fps（+0 帧 · 未补帧）`);
   }
   if (Number.isFinite(drops) && drops >= 0) parts.push(`丢帧 ${Math.round(drops)}`);
 

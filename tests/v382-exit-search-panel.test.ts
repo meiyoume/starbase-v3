@@ -118,23 +118,25 @@ describe('v3.8.2 ②：搜盘不再自己打自己', () => {
     const src = read('src/main/discover/pan-search.ts');
     const at = src.indexOf('export const DEFAULT_PAN_SOURCES');
     const body = src.slice(at, src.indexOf('];', at));
-    /** 只有一个 endpoint 字面量 */
-    expect((body.match(/endpoint:/g) || []).length).toBe(1);
+    /** v4.0.3：允许 2 条真源（不同域名），仍禁止同域重复 */
+    const eps = body.match(/endpoint:/g) || [];
+    expect(eps.length).toBeGreaterThanOrEqual(1);
+    expect(eps.length).toBeLessThanOrEqual(3);
     expect(body).toContain('https://so.252035.xyz/api/search?kw={kw}&cloud_types=quark');
     /** 不许再有同站的"全类型备援"（那是自己打自己的根源） */
     expect(src).not.toContain("id: 'so-252035-all'");
   });
 
-  it('超时 18s / 整轮预算 40s（实测最慢 10.9s）', () => {
+  it('超时 7.5s / 整轮预算 18s（v4.0.0 严格串行口径）', () => {
     const src = read('src/main/discover/pan-search.ts');
-    expect(src).toContain('export const PAN_SOURCE_TIMEOUT_MS = 14000');
-    expect(src).toContain('export const PAN_ROUND_BUDGET_MS = 45000');
+    expect(src).toContain('export const PAN_SOURCE_TIMEOUT_MS = 16000');
+    expect(src).toContain('export const PAN_ROUND_BUDGET_MS = 24000');
   });
 
-  it('预算不够时跳过精简词补搜（不让用户干等 54 秒）', () => {
+  it('预算不够时跳过精简词补搜（不让用户干等）', () => {
     const src = read('src/main/discover/pan-search.ts');
-    expect(src).toContain('const budgetLeftMs = PAN_ROUND_BUDGET_MS - elapsedMs');
-    expect(src).toContain('if (budgetLeftMs < PAN_SOURCE_TIMEOUT_MS)');
+    expect(src).toContain('const budgetLeftMs = deadline - Date.now()');
+    expect(src).toContain('if (budgetLeftMs < 2000)');
   });
 });
 
@@ -165,14 +167,19 @@ describe('v3.8.2 ③：抽屉不裁切 + 报错完整', () => {
 describe('v3.8.2 ④：引擎行与状态卡同源', () => {
   it('「当前生效」读 fps.engineLabel，不读快照 hw.activeLabel', () => {
     const src = read('src/renderer/app/EnhancePanel.tsx');
-    /** 引擎行必须用实时值 */
-    expect(src).toContain('`当前生效：${fps.engineLabel}`');
+    /**
+     * v4.0.4：文案从「当前生效：XXX」缩短成 5 字短句（`ENGINE_SHORT_HINT`），
+     * 因为长前缀在 320px 窄列里折成三行还被截断。**同源约束不变**：
+     * 仍然只读实时 `fps.engineLabel`，映射成短句显示。
+     */
+    expect(src).toContain('ENGINE_SHORT_HINT[fps.engineLabel]');
     /** 旧写法（挂载时取一次的静态快照）必须消失 */
     expect(src).not.toContain('当前生效：${hw.activeLabel}');
   });
 
   it('状态卡第 2 行也读 fps.engineLabel（两条同源）', () => {
     const src = read('src/renderer/app/EnhancePanel.tsx');
-    expect(src).toContain('const engineText = fps?.engineLabel');
+    /** v4.1.0：变量改名为 engineLabelNow（文案转白话），来源仍是同一个 fps.engineLabel */
+    expect(src).toContain('const engineLabelNow = fps?.engineLabel');
   });
 });

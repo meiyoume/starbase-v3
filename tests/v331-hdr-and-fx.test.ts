@@ -132,8 +132,8 @@ describe('④ 出厂默认：流畅优先', () => {
     expect(DEFAULT_FX_SETTINGS.colorStyle).toBe('natural');
   });
 
-  it('hdrAuto 仍是 true —— 但语义只剩 tone-mapping 曲线', () => {
-    expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(true);
+  it('hdrAuto 默认 false —— 仍下发 spline/peak=no 保住 DV 不黑屏', () => {
+    expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(false);
     const on = fxToProps({ ...DEFAULT_FX_SETTINGS, hdrAuto: true });
     expect(on['tone-mapping']).toBe('bt.2446a');
     /** 不开峰值、不要求系统切 HDR */
@@ -153,7 +153,7 @@ describe('④ 出厂默认：流畅优先', () => {
   it('带当前 schemaVersion', () => {
     expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(FX_SCHEMA_VERSION);
     /** v3.5.1 起升到 3：让可能卡在 smoothMotion:'on' 的 v3.5.0 旧配置安全重置 */
-    expect(FX_SCHEMA_VERSION).toBeGreaterThanOrEqual(3);
+    expect(FX_SCHEMA_VERSION).toBeGreaterThanOrEqual(4);
   });
 });
 
@@ -161,7 +161,7 @@ describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
   it('无版本号的旧配置 → 整份重置为轻载并标记 migrated', () => {
     const legacy = {
       smoothMotion: 'light', sharpen: 'off', scaleQuality: 'cinema',
-      deband: false, colorStyle: 'natural', hdrAuto: true,
+      deband: false, colorStyle: 'natural', hdrAuto: false,
     };
     const m = migrateFxFromDisk(legacy);
     expect(m.migrated).toBe(true);

@@ -25,16 +25,23 @@ const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
 describe('护罩 CSS 必须能被撤掉（「有流却纯黑」根因①）', () => {
   const src = read('src/main/cctv/embed-engine.ts');
 
-  it('保存 insertCSS 的返回值（blackoutCssKey）', () => {
-    expect(src).toMatch(/blackoutCssKey/);
+  it('保存 insertCSS 的返回值（v4.0.4 起是 blackoutKeys 集合）', () => {
+    /**
+     * v4.0.4：单个 `blackoutCssKey` 换成 `blackoutKeys: Set<string>`。
+     * 原因是 `insertCSS` 异步：`liftBlackout` 若在 promise 落地前跑完，
+     * 单 key 版本会把迟到 resolve 的 key 又写回去 → 护罩永久残留。
+     */
+    expect(src).toMatch(/blackoutKeys = new Set<string>\(\)/);
     expect(src).toMatch(/insertCSS\(css\)\.then\(\(key\)\s*=>/);
-    expect(src).toMatch(/this\.blackoutCssKey = key/);
+    expect(src).toMatch(/this\.blackoutKeys\.add\(key\)/);
   });
 
   it('liftBlackout 真的调 removeInsertedCSS（不是"再盖一层样式"）', () => {
     const at = src.indexOf('private async liftBlackout');
     expect(at).toBeGreaterThan(-1);
-    const body = src.slice(at, at + 1400);
+    const body = src.slice(at, at + 2200);
+    /** v4.0.4：遍历整个 Set 逐个移除 */
+    expect(body).toMatch(/for \(const key of keys\)/);
     expect(body).toMatch(/removeInsertedCSS\(key\)/);
     // 幂等：同一代文档只真正 remove 一次
     expect(body).toMatch(/if \(this\.blackoutRemoved\) return;/);
@@ -76,10 +83,11 @@ describe('3 秒防卡黑保险丝（「有流却纯黑」根因②）', () => {
     expect(body).toMatch(/videoWidth\s*>\s*0/);
   });
 
-  it('3 秒窗口 / 400ms 轮询（不是永久轮询，也不拖太久）', () => {
+  it('15 秒窗口 / 400ms 轮询（v4.0.4：弱势网络首帧可能要 10s+）', () => {
     const at = src.indexOf('private startBlackoutFuse');
-    const body = src.slice(at, at + 2000);
-    expect(body).toMatch(/3000/);
+    const body = src.slice(at, at + 2200);
+    /** 旧值 3 秒在真实央视页上经常在出画前就放弃退出 */
+    expect(body).toMatch(/FUSE_MS = 15000/);
     expect(body).toMatch(/400/);
   });
 
