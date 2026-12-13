@@ -468,7 +468,13 @@ async function tryEval(cdp, expr, { tries = 3, timeoutMs = 30000, awaitPromise =
    ============================================================ */
 let pass = 0; let fail = 0; const failures = [];
 const data = {};   // 真实测量数据（交付汇报要用）
-
+/**
+ * **用户增强配置守卫**（v4.2.1，铁律红线第 2 条）。
+ * 本轮 `fx:set` 会真的写盘；结束（含异常）时无条件还原。
+ */
+const __fxGuard = require('./_fx-settings-guard.cjs').begin({
+  log: (line) => console.log('  ' + line),
+});
 function section(t) { console.log('\n' + '-'.repeat(66) + '\n  ' + t + '\n' + '-'.repeat(66)); }
 /**
  * ⚠ 标记必须是 **ASCII**：Windows 控制台按 GBK 解码 UTF-8 输出，
@@ -3854,9 +3860,16 @@ Write-Output '{"ok":true}'
   fs.writeFileSync(path.join(OUT, 'measurements.json'), JSON.stringify(data, null, 2), 'utf8');
   console.log(`\n  真实测量数据：${path.join(OUT, 'measurements.json')}`);
 
+  /**
+   * **无条件还原用户 `fx-settings.json`**（v4.2.1，铁律红线第 2 条）。
+   * 本轮会反复 `fx:set` 打开锐化/补帧；绝不能把测试开的档位留给用户。
+   */
+  try { __fxGuard.restore(); } catch { /* 已尽力 */ }
+
   process.exit(fail ? 1 : 0);
 })().catch(async (e) => {
   console.error('验收异常：', e && e.stack || e);
   try { execFileSync('taskkill', ['/F', '/IM', 'mpv.exe'], { stdio: 'ignore', windowsHide: true }); } catch { /* */ }
+  try { __fxGuard.restore(); } catch { /* 已尽力 */ }
   process.exit(1);
 });

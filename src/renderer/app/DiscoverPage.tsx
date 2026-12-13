@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail, PanResource, PanSearchResult, PanSourceStat } from '../../shared/discover';
 import {
   CATEGORY_LABEL, DISCOVER_CATEGORIES, DISCOVER_SORTS, SORT_LABEL,
@@ -8,6 +8,7 @@ import { formatErrorMessage } from '../../shared/format-error';
 import { formatClock as clock, formatWatchedAt, type HistoryEntry } from '../../shared/library';
 import { bridge } from './bridge';
 import { PanResultList, PanSourcesDialog } from './PanSearch';
+import { posterSrc } from './poster-src';
 
 export interface DiscoverPageProps {
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
@@ -122,7 +123,9 @@ export interface PlayPanRequest {
  *     `Referer: https://movie.douban.com/` → 200；空 Referer → 418；
  *     错误 Referer → 403。所以 `<img src="https://img3.doubanio.com/...">`
  *     从 `star://app` 里加载一定裂图，`referrerPolicy="no-referrer"`
- *     只会让它变成 418。这里先 `discover:posters` 批量拿 `data:` URL。
+ *     只会让它变成 418。
+ *     v4.2.1 起 `<img>` 直接指 `star://poster?u=…`（主进程二进制直出），
+ *     不再经 `discover:posters` 搬 base64 字符串。
  *  ② **失败必须有优雅降级封面**：拿不到图时画一块渐变 + 片名首字，
  *     绝不留破图图标。
  *  ③ 数据懒加载：进页面才请求，空态/错误态给白话提示 + 重试按钮。
@@ -131,7 +134,6 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const [cat, setCat] = useState<DiscoverCategory>('movie');
   const [sort, setSort] = useState<DiscoverSort>('hot');
   const [items, setItems] = useState<readonly DiscoverItem[]>([]);
-  const [posters, setPosters] = useState<Record<string, string>>({});
   const [nextStart, setNextStart] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -186,37 +188,18 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    */
   const panDead = props.knownDead ?? [];
 
-  /** 已发过请求的海报（同一张不重复要；失败会移除，下次还能再试） */
-  const posterReq = useRef(new Set<string>());
-
   /**
-   * **分批流式加载海报**（v4.0.1）。
+   * **海报不再走 IPC**（v4.2.1）。
    *
-   * 旧实现一次把 24 张图全丢给主进程等一个大 Promise —— 首屏必须等最慢的
-   * 那张才一起上屏（真机十几秒）。现在每批 **6 张**（Hero + 首屏第一排），
-   * 拿到就 `setPosters` 立刻渲染，剩下的一批批补 —— 0.5 秒内首屏就有图。
+   * 旧实现：`discover:posters` 拿 `data:image/...;base64,...` → `setPosters`
+   * → React 重渲染整面海报墙；同一批图 `<img>` 又已经指向 `star://poster`，
+   * 于是**每张海报送两遍**（一遍 base64 字符串、一遍二进制流），主线程被
+   * `setPosters` 反复触发重渲染，真机表现就是「刚打开卡一下」。
+   *
+   * 现在统一只走 `star://poster`：`<img src>` 直接指自定义协议，
+   * Chromium 自己请求、自己缓存，主进程命中内存/磁盘直接吐字节，
+   * 渲染层一个字节都不收、一次重渲染都不多。
    */
-  const loadPosters = useCallback(async (list: readonly DiscoverItem[]) => {
-    const urls = [...new Set(list.map((x) => x.poster).filter(Boolean))]
-      .filter((u) => !posterReq.current.has(u));
-    if (!urls.length) return;
-    const BATCH = 6;
-    for (let i = 0; i < urls.length; i += BATCH) {
-      const batch = urls.slice(i, i + BATCH);
-      for (const u of batch) posterReq.current.add(u);
-      try {
-        const map = await bridge().invoke('discover:posters', batch);
-        if (map && typeof map === 'object') {
-          setPosters((prev) => ({ ...prev, ...map }));
-          /** 首屏计时锚点（verify-v401 读 performance marks，不影响渲染） */
-          if (i === 0) performance.mark('sbx:posters6');
-        }
-      } catch {
-        /** 这批拿不到就走降级封面；移除标记，下次还能重试 */
-        for (const u of batch) posterReq.current.delete(u);
-      }
-    }
-  }, []);
 
   const loadList = useCallback(async (opts: { force?: boolean; append?: boolean } = {}) => {
     const seq = ++reqSeq.current;
@@ -237,13 +220,12 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       setNextStart(r.data.nextStart);
       setHasMore(r.data.hasMore);
       if (!opts.append) performance.mark('sbx:list');
-      void loadPosters(r.data.items);
     } catch (e) {
       if (seq === reqSeq.current) setError(formatErrorMessage(e));
     } finally {
       if (seq === reqSeq.current) { setLoading(false); setLoadingMore(false); }
     }
-  }, [cat, sort, nextStart, items, loadPosters]);
+  }, [cat, sort, nextStart, items]);
 
   const runSearch = useCallback(async (q: string) => {
     const kw = q.trim();
@@ -258,13 +240,12 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       setItems(r.data);
       setHasMore(false);
       setNextStart(r.data.length);
-      void loadPosters(r.data);
     } catch (e) {
       if (seq === reqSeq.current) setError(formatErrorMessage(e));
     } finally {
       if (seq === reqSeq.current) setLoading(false);
     }
-  }, [loadPosters]);
+  }, []);
 
   /** 首次进入 + 分类/排序变化 */
   useEffect(() => {
@@ -363,12 +344,10 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       const r = await bridge().invoke('discover:detail', it.id, it.poster);
       if (r.ok) {
         setDetail({ ...r.data, poster: r.data.poster || it.poster });
-        /** 详情海报也走代理 */
-        if (r.data.poster) void loadPosters([{ ...it, poster: r.data.poster }]);
       }
     } catch { /* 详情拿不到就展示列表里已有的字段 */ }
     finally { setDetailLoading(false); }
-  }, [loadPosters]);
+  }, []);
 
   const favIds = useMemo(() => new Set(props.favoriteIds ?? []), [props.favoriteIds]);
   const isFav = useCallback((it: DiscoverItem) => favIds.has(`douban|${it.id}`), [favIds]);
@@ -392,7 +371,14 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     }
   }, [props]);
 
-  const posterOf = (it: DiscoverItem): string => posters[it.poster] ?? '';
+  /**
+   * 海报地址（v4.2.1）：**唯一走 `star://poster` 二进制直出**。
+   *
+   * 渲染层不再持有任何 base64 海报（`discover:posters` 运行时调用已删）。
+   * 已经是 `data:`/`blob:`/`file:` 的原值由 `posterSrc` 直通，
+   * 兼容历史记录与离线注入。
+   */
+  const posterOf = (it: DiscoverItem): string => posterSrc(it.poster);
 
   /**
    * **继续观看的行数据**（v3.4.0）：优先用 App 传下来的完整记录列表；
@@ -833,7 +819,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
                   <ResumeCard
                     key={h.id}
                     entry={h}
-                    poster={posters[h.poster] ?? ''}
+                    poster={posterSrc(h.poster)}
                     onResume={() => props.onResumeEntry?.(h)}
                     onDismiss={() => props.onRemoveResumeEntry?.(h)}
                   />
@@ -912,7 +898,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
                   list={heroList}
                   idx={heroIdx}
                   paused={heroPaused}
-                  posterOf={(it) => posters[it.poster] ?? ''}
+                  posterOf={posterOf}
                   onIdx={(i) => setHeroIdx(i)}
                   onPause={(p) => setHeroPaused(p)}
                   onPlayPan={(it) => heroSearchPan(it)}
@@ -970,7 +956,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
         <DetailDrawer
           detail={detail}
           loading={detailLoading}
-          src={posters[detail.poster] ?? ''}
+                  src={posterSrc(detail.poster)}
           favorited={favIds.has(`douban|${detail.id}`)}
           onClose={closeDetail}
           onToggleFav={() => void toggleFav({
@@ -1270,7 +1256,7 @@ function HeroBanner(props: {
               title={it.title}
               onClick={() => { if (k === 0) props.onDetail(it); else props.onIdx(fi); }}
             >
-              {src ? <img src={src} alt={it.title} /> : (
+              {src ? <img src={src} alt={it.title} loading="lazy" decoding="async" /> : (
                 <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: tint(c2, 0.5), fontSize: 28, fontWeight: 700, color: '#fff' }}>
                   {it.title.slice(0, 1)}
                 </div>
@@ -1294,7 +1280,15 @@ function HeroBanner(props: {
    海报卡片
    ============================================================ */
 
-function PosterCard(props: {
+/**
+ * **海报卡**（v4.2.0：`memo`）。
+ *
+ * 发现页一屏 40~50 张，父级只要有任何一个 state 变了（搜索词、tab、
+ * 抽屉开关……）就会把全部卡片重算一遍 props 并 diff DOM。
+ * `memo` 之后只有 `item` / `src` / `favorited` 真的变了的那一张才重渲染 ——
+ * 依赖父级把 `onClick` / `onToggleFav` 这些回调 `useCallback` 稳定化（已做）。
+ */
+const PosterCard = memo(function PosterCard(props: {
   item: DiscoverItem;
   src: string;
   favorited: boolean;
@@ -1333,6 +1327,8 @@ function PosterCard(props: {
           <img
             src={src}
             alt={item.title}
+            loading="lazy"
+            decoding="async"
             onError={() => setBroken(true)}
           />
         )}
@@ -1384,7 +1380,7 @@ function PosterCard(props: {
       </div>
     </div>
   );
-}
+});
 
 /* ============================================================
    详情抽屉

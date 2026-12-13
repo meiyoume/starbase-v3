@@ -356,17 +356,24 @@ describe('⑥ 发现页：Hero 轮播 + 继续观看横排 + 海报墙 + 抽屉'
   });
 
   /**
-   * 回归护栏：海报**不许**用 `loading="lazy"`。
+   * **v4.2.0：海报加载策略已翻转**。
    *
-   * 海报是主进程代理回来的 data URI，字节已在内存里，懒加载省不掉任何请求；
-   * 真机表现是视口外的图要等滚动才开始解码，往下滑一格闪一下。
-   * `verify:packaged` 里那 4 张"解码失败"就是这么来的（top=2141 全在视口外）。
+   * v3.4.0 的规则是「不许 lazy」—— 因为那时海报是主进程代理回来的 data URI，
+   * 字节已经在内存里，懒加载省不掉任何请求，只会让视口外的图等滚动才开始解码。
+   *
+   * v4.2.0 起海报改走 `app://poster?u=...` **二进制流协议**（真实的
+   * HTTP 响应 + `Cache-Control: immutable`），懒加载从此真的有收益：
+   * 视口外的图一个字节都不取，滚动到才发请求。所以现在**必须**有两个属性。
    */
-  it('海报 img 不用 loading="lazy"（data URI 懒加载只会造成滚动闪烁）', () => {
-    /** 先去掉 JSX 注释，避免注释里提到这个属性名就误判 */
+  it('海报 img 用 app://poster + loading="lazy" + decoding="async"（v4.2.0 协议化后）', () => {
     const strip = (s: string): string => s.replace(/\{\/\*[\s\S]*?\*\/\}/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
-    expect(strip(disc)).not.toMatch(/loading=["']lazy["']/);
-    expect(strip(read('src/renderer/app/HistoryPage.tsx'))).not.toMatch(/loading=["']lazy["']/);
+    for (const src of [strip(disc), strip(read('src/renderer/app/HistoryPage.tsx'))]) {
+      expect(src).toMatch(/loading=["']lazy["']/);
+      expect(src).toMatch(/decoding=["']async["']/);
+    }
+    /** 渲染层必须经 posterSrc() 走协议，而不是自己拼 data URI */
+    expect(strip(disc)).toContain('posterSrc(');
+    expect(strip(read('src/renderer/app/HistoryPage.tsx'))).toContain('posterSrc(');
   });
 });
 

@@ -3,6 +3,7 @@ import type { FavoriteEntry, HistoryEntry } from '../../shared/library';
 import { SOURCE_LABEL, formatClock, formatWatchedAt } from '../../shared/library';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
+import { posterSrc } from './poster-src';
 
 export interface HistoryPageProps {
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
@@ -171,7 +172,7 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
         ) : tab === 'history' ? (
           <div className="hist-list">
             {history.map((h) => (
-              <HistoryRow key={h.id} entry={{ ...h, poster: posterMap[h.poster] || '' }}
+              <HistoryRow key={h.id} entry={{ ...h, poster: posterSrc(posterMap[h.poster] || h.poster) }}
                 onResume={() => props.onResume(h)}
                 onRemove={(ev) => void removeOne(h.id, ev)} />
             ))}
@@ -179,7 +180,7 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
         ) : (
           <div className="posters">
             {favorites.map((f) => (
-              <FavCard key={f.id} fav={{ ...f, poster: posterMap[f.poster] || '' }}
+              <FavCard key={f.id} fav={{ ...f, poster: posterSrc(posterMap[f.poster] || f.poster) }}
                 onOpen={() => props.onResumeFavorite(f)}
                 onFind={() => props.onFindInQuark(f.title)}
                 onUnfav={(ev) => void unfav(f.id, f.title, ev)} />
@@ -210,7 +211,7 @@ function HistoryRow(props: {
       {/* 缩略（有海报就显示，没有就首字 / 本地片用胶片图标） */}
       <div className={`hr-art ${!h.poster && isLocal ? 'local' : ''}`}>
         {h.poster ? (
-          <img src={h.poster} alt=""
+          <img src={h.poster} alt="" loading="lazy" decoding="async"
             onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }} />
         ) : (
           <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-sunk)', color: 'var(--text-3)', fontWeight: 600 }}>
@@ -278,7 +279,7 @@ function FavCard(props: {
     >
       <div className="pc-art">
         {f.poster && !broken ? (
-          <img src={f.poster} alt={f.title} onError={() => setBroken(true)} />
+          <img src={f.poster} alt={f.title} loading="lazy" decoding="async" onError={() => setBroken(true)} />
         ) : (
           <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'linear-gradient(150deg, var(--bg-soft), var(--bg-sunk))' }}>
             <span style={{ fontSize: 24, fontWeight: 600, color: 'var(--text-3)' }}>{f.title.slice(0, 1)}</span>

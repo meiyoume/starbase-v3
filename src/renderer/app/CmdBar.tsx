@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import type { DiscoverItem } from '../../shared/discover';
 import { bridge } from './bridge';
@@ -105,7 +105,7 @@ const QUARK_SHARE_RE = /pan\.quark\.cn\/s\//;
  *
  * 快捷键：`Ctrl+K` 聚焦（App 里注册）、`Esc` 清空并失焦。
  */
-export function CmdBar(props: CmdBarProps): JSX.Element {
+export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
   const localRef = useRef<HTMLInputElement | null>(null);
   const ref = props.inputRef ?? localRef;
   const [focus, setFocus] = useState(false);
@@ -380,4 +380,4 @@ export function CmdBar(props: CmdBarProps): JSX.Element {
       </div>
     </div>
   );
-}
+});

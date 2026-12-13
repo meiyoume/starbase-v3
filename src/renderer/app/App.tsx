@@ -109,7 +109,30 @@ export function App(): JSX.Element {
    * 面板与画面之间不可能重叠。
    */
   const [rightPanel, setRightPanel] = useState<PlayerRightPanel>('episodes');
+  /**
+   * **顶层只保存"离散"播放状态**（v4.2.0 性能核心）。
+   *
+   * 旧实现 `b.on('evt:state', (s) => setMpvState(s))` 把整包塞进顶层 state：
+   * `positionSec` 每 250ms 变一次 → **整个 App 树每秒重渲染 4~10 次**
+   *（v4.2.0 前是 10Hz）。Sidebar / CmdBar / 选集 / 增强面板 /
+   * 海报墙全在每次重渲染里被 diff 一遍，真机表现就是"播放时鼠标都发飘"。
+   *
+   * 现在只有**离散字段**（playing / paused / ready / durationSec /
+   * width / height / volume / muted / speed）变化才更新顶层；
+   * 高频的 `positionSec` 交给 `LiveProgressStrip` 独立订阅（只重绘 2 个节点）。
+   *
+   * `durationSec` 保留在顶层：它是"离散"的（只在起播/切集时变一次），
+   * 而选集抽屉/进度条长度都要读它。
+   */
   const [mpvState, setMpvState] = useState<PlaybackState | null>(null);
+  /**
+   * 高频进度（v4.2.0）：**不进 React state**，只存 ref 供需要时读取。
+   *
+   * 需要它的地方只有 `ProgressBar`（它自己订阅 `evt:state`）与"续播落点"这类
+   * 一次性读取（走 `mpv:state` IPC 拿最新值即可）。存 ref 是为了让
+   * `useCallback` 里的回调能读到最新进度而不产生依赖。
+   */
+  const positionRef = useRef(0);
   /** 当前播放的夸克剧集列表（本地视频时为空） */
   const [episodes, setEpisodes] = useState<readonly ShareEpisode[]>([]);
   const [epIndex, setEpIndex] = useState(0);
@@ -298,7 +321,31 @@ export function App(): JSX.Element {
   /* ---------------- 事件订阅 ---------------- */
   useEffect(() => {
     const b = bridge();
-    const offState = b.on('evt:state', (s) => setMpvState(s));
+    /**
+     * **`evt:state` 按"离散字段指纹"过滤后再进 state**（v4.2.0）。
+     *
+     * 指纹刻意**不含 `positionSec`**：进度每 250ms 变一次，
+     * 但界面只需要 `ProgressBar` 独立组件知道它（见 `LiveProgressStrip`）。
+     * 只要 playing/paused/尺寸/音量/时长这些离散值没变，就直接 return，
+     * React 一次重渲染都不会发生 —— 播放期间主页面重渲染次数降到 0。
+     */
+    let lastDiscrete = '';
+    const offState = b.on('evt:state', (s) => {
+      positionRef.current = s.positionSec ?? 0;
+      const key = [
+        s.playing ? 1 : 0, s.paused ? 1 : 0, s.ready ? 1 : 0,
+        Math.round(s.durationSec ?? 0),
+        s.width ?? 0, s.height ?? 0,
+        s.volume ?? 0, s.muted ? 1 : 0, s.speed ?? 1,
+      ].join('|');
+      if (key === lastDiscrete) return;
+      lastDiscrete = key;
+      /**
+       * ⚠ 只覆盖离散字段，`positionSec` / `rawSubDelay` 等高频字段
+       * 用上一次的值兜住 —— 否则 `PlayerStage` 的进度条会跳回旧位置。
+       */
+      setMpvState((prev) => ({ ...s, positionSec: prev?.positionSec ?? s.positionSec }));
+    });
     const offFs = b.on('evt:fullscreen', (f) => {
       setFullscreen(f.fullscreen);
       document.body.dataset.fullscreen = f.fullscreen ? '1' : '0';
@@ -390,7 +437,7 @@ export function App(): JSX.Element {
     ? false
     : rightPanel === 'episodes'
       ? episodes.length > 1
-      : rightPanel === 'enhance';
+      : rightPanel === 'enhance' || rightPanel === 'subtitle';
 
   useEffect(() => {
     if (!showingStage) return;
@@ -634,11 +681,17 @@ export function App(): JSX.Element {
   }, [pushToast]);
 
   const playLocal = useCallback(async (filePath: string, name: string, startSec = 0) => {
+    /**
+     * **片名兜底**（v4.2.1）：调用方没给名字就从路径剥文件名。
+     * 绝不能让 `title` 为空 —— 字幕搜索框要靠它预填，空着等于让用户重打一遍。
+     */
+    const shown = String(name || '').trim()
+      || String(filePath || '').replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
     try {
       setPlayOrigin('quark');
       setNav('quark');
       setPlaying(true);
-      setTitle(name);
+      setTitle(shown);
       setEpisodes([]);
       setEpIndex(0);
       setLiveMeta(null);
@@ -650,8 +703,13 @@ export function App(): JSX.Element {
        * 旧实现在起播后 `setTimeout(900ms)` 再 `mpv:seek` —— 900ms 是拍脑袋的：
        * 首帧没出来时 seek 会被丢掉，出来晚于 900ms 又会跳帧闪一下。
        * `startSec` 由 `load()` 内部的 `seekAfterLoaded` 在 loadfile 完成时精确落位。
+       *
+       * v4.2.1：**显式传 `title`** —— 否则 mpv 侧的 `titleCache` 会拿到
+       * `file:///C:/...` 整串（旧实现正是这样漏出去的）。
        */
-      const r = await bridge().invoke('mpv:load', startSec > 0 ? { url, startSec } : { url });
+      const r = await bridge().invoke('mpv:load', startSec > 0
+        ? { url, title: shown, startSec }
+        : { url, title: shown });
       if (!r.ok) throw new Error(r.error ?? '播放失败');
       // 起播后重报一次视频区（mpv 窗口刚出现，尺寸要贴合）
       setTimeout(() => { void reportVideoRect(); }, 260);
@@ -1333,6 +1391,33 @@ export function App(): JSX.Element {
   const navTitle = useMemo(() => NAV_TITLE[nav], [nav]);
   const navSubtitle = useMemo(() => NAV_SUBTITLE[nav], [nav]);
 
+  /* ---------------- 子组件回调稳定化（v4.2.0） ----------------
+   * `Sidebar` / `CmdBar` / `EnhancePanel` / `PosterCard` / `PanResultList`
+   * 都上了 `React.memo`；但 memo 只做浅比较 —— 父级每次渲染新建一个箭头函数，
+   * props 引用就变了，memo 完全失效。这里把这些回调全部 `useCallback` 固定，
+   * 播放期间只要离散状态没变，这些子树**一次都不会重渲染**。
+   */
+  const cbOpenLocal = useCallback(() => { void openLocalVideo(); }, [openLocalVideo]);
+  /** 「搜盘源管理」：切到发现页并推一个递增信号（v4.0.0） */
+  const cbPanManage = useCallback(() => {
+    setNav('discover');
+    setOpenSourcesSignal((n) => n + 1);
+  }, []);
+  /** 侧栏宽度上报（v3.4.0 几何护栏铁律：240 / 76 两态都要实时回报） */
+  const cbSidebarWidth = useCallback((w: number) => {
+    void bridge().invoke('stage:setSidebarWidth', w).catch(() => { /* 主进程没就绪 */ });
+  }, []);
+  const cbCmdSubmit = useCallback((t: string) => { void runCommand(t); }, [runCommand]);
+  const cbCmdSearch = useCallback((q: string) => {
+    pushDiscoverSearch(q);
+    setNav('discover');
+  }, [pushDiscoverSearch]);
+  const cbCmdPanDirect = useCallback((q: string) => {
+    pushDiscoverSearch(q);
+    setNav('discover');
+    pushToast(`正在全网搜「${q}」的夸克片源`);
+  }, [pushDiscoverSearch, pushToast]);
+
   /* ============================================================
      渲染
      ------------------------------------------------------------
@@ -1349,26 +1434,15 @@ export function App(): JSX.Element {
         nav={nav}
         onNav={goto}
         theme={theme}
-        onTheme={(t) => setTheme(t)}
-        onOpenLocal={() => void openLocalVideo()}
-        onPanManage={() => {
-          /**
-           * **直接打开「搜盘源管理」弹窗**（v4.0.0）。
-           *
-           * 旧实现只 `setNav('discover')` + 一句 Toast「在发现页右侧的
-           * 『搜盘源管理』里配置片源」—— 用户点了以为按钮坏了。
-           * 现在切到发现页并推一个递增信号，DiscoverPage 收到就把
-           * `sourcesOpen` 置 `true`（弹窗自己弹出来）。
-           */
-          setNav('discover');
-          setOpenSourcesSignal((n) => n + 1);
-        }}
+        onTheme={setTheme}
+        onOpenLocal={cbOpenLocal}
+        onPanManage={cbPanManage}
         /**
          * **实时上报侧栏宽度**（v3.4.0 几何护栏铁律）。
          * 主进程的 `safeVideoDip()` / `clampEmbedRect` 都读这个值；
          * 240 常规 / 76 折叠两种态下视频区左边界永远贴合侧栏右边缘。
          */
-        onWidthChange={(w) => { void bridge().invoke('stage:setSidebarWidth', w).catch(() => { /* 主进程没就绪 */ }); }}
+        onWidthChange={cbSidebarWidth}
         updateReady={updateReady}
       />
 
@@ -1405,9 +1479,9 @@ export function App(): JSX.Element {
           <CmdBar
             value={globalPaste}
             onChange={setGlobalPaste}
-            onSubmit={(t) => void runCommand(t)}
-            onSearch={(q) => { pushDiscoverSearch(q); setNav('discover'); }}
-            onPanDirect={(q) => { pushDiscoverSearch(q); setNav('discover'); pushToast(`正在全网搜「${q}」的夸克片源`); }}
+            onSubmit={cbCmdSubmit}
+            onSearch={cbCmdSearch}
+            onPanDirect={cbCmdPanDirect}
             inputRef={cmdInputRef}
           />
 

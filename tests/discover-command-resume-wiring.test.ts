@@ -191,9 +191,19 @@ describe('发现大厅与记录页接线', () => {
 
   const discover = codeOnly(read('src/renderer/app/DiscoverPage.tsx'));
   it('海报走主进程代理（不直接 <img src=https://img*.doubanio.com>）', () => {
-    expect(discover).toContain("invoke('discover:posters'");
-    /** 图片 src 必须来自代理回来的 data: URL 映射 */
-    expect(discover).toContain('posters[it.poster]');
+    /**
+     * v4.2.1：海报**只走 `star://poster` 二进制直出**。
+     *
+     * 旧断言要求渲染层调 `discover:posters` 拿 base64 —— 那一版每张海报
+     * 送两遍（base64 字符串 + 二进制流），`setPosters` 反复触发整面墙重渲染，
+     * 真机就是"刚打开卡一下"。现在 `<img>` 直接指自定义协议，一个字节都不收。
+     */
+    expect(discover).toContain('posterSrc(');
+    expect(discover).toContain("from './poster-src'");
+    /** 运行时不再发冗余的 base64 批量请求 */
+    expect(discover).not.toContain("invoke('discover:posters'");
+    /** 也不许把豆瓣图床直连塞进 <img> */
+    expect(discover).not.toMatch(/src=\{`https:\/\/img\d?\.doubanio/);
   });
 
   it('海报失败有降级封面（不是破图）', () => {

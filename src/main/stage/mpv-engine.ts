@@ -182,6 +182,48 @@ export class NdjsonLineBuffer {
  *    所以 `Cookie: a=1,b=2` 能原样发出去）
  *  · 含 `\r` / `\n` / `\0` 的头一律丢弃（防注入把一条命令拆成两条）
  */
+/**
+ * **从播放地址里剥出文件名**（v4.2.1）。
+ *
+ * `file:///C:/videos/流浪地球.2019.mkv` → `流浪地球.2019.mkv`
+ * `http://127.0.0.1:9365/s/abc?fid=x`   → `''`（流地址没有文件名，不能当片名）
+ *
+ * 为什么需要它：`load()` 拿不到显式 `title` 时，至少要给出**人看得懂的**说法；
+ * 但绝不能把 `http://127.0.0.1:...` 整串塞给界面（真机上就是这么漏出去的）。
+ */
+export function basenameFromUrl(url: string): string {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  try {
+    if (/^file:\/\//i.test(u)) {
+      const p = decodeURIComponent(new URL(u).pathname).replace(/^\/+/, '');
+      const seg = p.split(/[\\/]/).pop() || '';
+      return seg;
+    }
+    if (/^https?:\/\//i.test(u)) {
+      /**
+       * 只有**看起来像视频文件**的 path 才取文件名。
+       * 本机的流代理路径是 `/s/<token>`、`/stream/<token>` 这类，
+       * 没有扩展名 → 直接返回空（交给上层用真片名）。
+       */
+      const p = new URL(u).pathname;
+      const seg = decodeURIComponent(p.split('/').pop() || '');
+      return /\.(mp4|mkv|avi|mov|webm|ts|m2ts|flv|wmv|m4v|rmvb|mpg|mpeg)$/i.test(seg) ? seg : '';
+    }
+  } catch { /* 解析失败当没有文件名 */ }
+  return '';
+}
+
+/**
+ * **`http-header-fields` 组装**（v3.6.0 起的关键取舍）
+ *
+ * mpv 的 `http-header-fields` 会用**逗号**切分条目，所以：
+ *  · `Referer` / `User-Agent` 单独走 `--referrer` / `--user-agent`（实测
+ *    `http-header-fields` 里的 Referer 不生效，curl 直连也是 403）
+ *  · 其余走 `http-header-fields`（**字符串数组**形态，数组不按逗号切，
+ *    所以 `Cookie: a=1,b=2` 能原样发出去）
+ *  · 含 `\r` / `\n` / `\0` 的头一律丢弃（防注入把一条命令拆成两条）
+ */
 export function splitHeaders(input: Readonly<Record<string, string>> | undefined): {
   referrer: string;
   userAgent: string;
@@ -737,7 +779,22 @@ export class MpvEngine {
       case 'width': this.state = { ...this.state, width: num(value) }; break;
       case 'height': this.state = { ...this.state, height: num(value) }; break;
       case 'idle-active': this.state = { ...this.state, ready: value !== true }; break;
-      case 'path': this.titleCache = String(value ?? ''); break;
+      /**
+       * ⚠ **`path` 不能直接当片名**（v4.2.1 真机根治）。
+       *
+       * 夸克/分享播放的 `path` 是 `http://127.0.0.1:<port>/s/<token>...`，
+       * 本地视频是 `file:///C:/...`。旧实现把两者原样塞进 `titleCache`，
+       * 于是 HUD 顶部与「在线搜字幕」的预填词都变成了那串流地址 ——
+       * 用户看到的是一堆 `http://127.0.0.1:...`，拿去搜字幕必然 0 条。
+       *
+       * 现在只有**真正像片名**的 path（不带协议头）才被采纳；URL 一律忽略，
+       * 片名由上层 `load({ title })` 显式给（见 `mpv:load` / `stage.play`）。
+       */
+      case 'path': {
+        const p = String(value ?? '');
+        if (p && !/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) this.titleCache = p;
+        break;
+      }
       default: break;
     }
   }
@@ -1038,7 +1095,17 @@ export class MpvEngine {
       await this.command(cmd);
 
       this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0 };
-      this.titleCache = url;
+      /**
+       * **片名优先用调用方显式传的**（v4.2.1）。
+       *
+       * 本地视频 `load({ url, title: '片名.mp4' })` 会把文件名传进来；
+       * 取不到时再从 URL 里剥出文件名（`file:///C:/a/b.mp4` → `b.mp4`）。
+       * **绝不再把整条 URL 当片名** —— 那是 `http://127.0.0.1:...` 冒到界面上
+       * 的唯一来源（真机截图里 HUD 顶部与字幕搜索框都被它污染过）。
+       */
+      this.titleCache = opts.title
+        || basenameFromUrl(url)
+        || this.titleCache;
 
       /**
        * **断点续播的 seek 走后台**（v3.4.0 防闪跳关键）。
@@ -1292,6 +1359,28 @@ export class MpvEngine {
     if (!p) throw new Error('没有字幕文件路径');
     await this.command(['sub-add', p, 'select']);
     await this.refreshTracks();
+  }
+
+  /**
+   * **读字幕延迟**（v4.2.0）。
+   *
+   * mpv 的 `sub-delay` 单位是**秒**（浮点，正数 = 字幕延后出现）。
+   * 这条属性总是存在（默认 0），但 idle 状态下读可能拿不到 —— 返回 0 兜底。
+   */
+  async getSubDelay(): Promise<number> {
+    try {
+      const v = await this.getProp('sub-delay');
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    } catch { return 0; }
+  }
+
+  /** **写字幕延迟**（秒）。范围夹在 ±600s，防止手滑写出天文数字。 */
+  async setSubDelay(sec: number): Promise<number> {
+    const n = Number(sec);
+    const v = Math.max(-600, Math.min(600, Number.isFinite(n) ? n : 0));
+    await this.setProp('sub-delay', v);
+    return v;
   }
 
   /* ---------------- 关闭 ---------------- */

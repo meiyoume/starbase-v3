@@ -108,14 +108,22 @@ describe('进度条：20px 热区 + PointerCapture', () => {
     expect(bar).toContain('onPreviewSec');
     const ps = codeOnly(read('src/renderer/app/PlayerStage.tsx'));
     expect(ps).toContain('onPreviewSec={setPreviewSec}');
-    expect(ps).toContain('data-role="player-time"');
-    expect(ps).toContain('data-preview={previewSec !== null}');
+    /**
+     * v4.2.0：时间区搬进 `LiveProgressStrip`（独立订阅 evt:state 的轻量组件）。
+     * PlayerStage 只负责把 previewSec 传下去，具体渲染在组件里。
+     */
+    expect(ps).toContain('LiveProgressStrip');
+    const strip = codeOnly(read('src/renderer/app/LiveProgressStrip.tsx'));
+    expect(strip).toContain('data-role="player-time"');
+    expect(strip).toContain('data-preview={preview !== null}');
   });
 
   it('PlayerStage 真的用了新组件（旧 3px 实现已删除）', () => {
     const ps = codeOnly(read('src/renderer/app/PlayerStage.tsx'));
-    expect(ps).toContain('<ProgressBar');
+    /** v4.2.0：进度条本体在 LiveProgressStrip 里（它内部渲染 <ProgressBar>） */
+    expect(ps).toContain('<LiveProgressStrip');
     expect(ps).not.toContain('h-[3px]');
+    expect(codeOnly(read('src/renderer/app/LiveProgressStrip.tsx'))).toContain('<ProgressBar');
   });
 
   it('HUD 全屏进度条同样 20px 热区', () => {
@@ -196,11 +204,29 @@ describe('操控延迟：单击 0ms / 双击 240 / 泵 100ms / 同步 16ms', () 
     expect(mpv).toContain("'--input-doubleclick-time=' + DOUBLE_CLICK_WINDOW_MS");
   });
 
-  it('状态泵 100ms 且只在值变化时推送', () => {
-    expect(ipc).toContain('if (now - last < 100) return;');
-    expect(ipc).toContain('}, 100);');
+  /**
+   * **v4.2.0：状态泵从 100ms 降到 250ms（4Hz）**。
+   *
+   * 100ms（10Hz）意味着整棵 App 树每秒重渲染 10 次；配合「顶层只收离散字段
+   * + 进度面独立 rAF 外推」之后，4Hz 的信息量已经完全够用（人眼对进度条的
+   * 感知靠外推，不靠 IPC 频率）。这条断言锁的是"别又改回 100ms"。
+   */
+  it('状态泵 250ms（4Hz）且只在值变化时推送', () => {
+    expect(ipc).toContain('PUMP_THROTTLE_MS = 250');
+    expect(ipc).toContain('}, PUMP_THROTTLE_MS);');
     expect(ipc).toContain('function currentKey(');
-    expect(ipc).toContain('if (k === lastKey) return;');
+    /** 指纹相同就不推（v4.2.0 写成 `if (k === lastKey) { dirty = false; return; }`） */
+    expect(ipc).toMatch(/if \(k === lastKey\) \{?[^}]*return;?/);
+    /** 不能回退到 100ms */
+    expect(ipc).not.toContain('PUMP_THROTTLE_MS = 100');
+    /**
+     * v4.2.0：**只能有一个推送来源**（定时器）。
+     * onEvent 里再写一次 `now - last < ...` 判断会让实际频率翻倍
+     * （真的踩过：250ms 节流跑出 ~8Hz）。断言前先剥注释，
+     * 因为说明"为什么删掉它"的那段注释里会提到这行代码。
+     */
+    const bare = ipc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
+    expect(bare).not.toContain('if (now - last < PUMP_THROTTLE_MS) return;');
   });
 
   it('窗口拖动同步 16ms（一帧）', () => {

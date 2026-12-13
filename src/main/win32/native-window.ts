@@ -853,6 +853,27 @@ export function hasExStyle(hwnd: bigint, flag: number): boolean {
 }
 
 /**
+ * **临时增删 `WS_EX_NOACTIVATE`**（v4.2.1，HUD 字幕输入框专用）。
+ *
+ * HUD 平时带 `WS_EX_NOACTIVATE`（点它不夺焦点，也不抢其他软件的激活）。
+ * 但全屏态的字幕搜索框要能打字 —— 键盘（尤其中文输入法）只认**已激活**的窗口。
+ *
+ * `false` 摘掉后调 `SetForegroundWindow` 才真的能拿到键盘；
+ * `true` 加回来即可恢复"点了也不夺焦点"的覆盖层语义。
+ * ⚠ 一定要成对使用，且恢复后不要再 `SetForegroundWindow`。
+ */
+export function setNoActivate(hwnd: bigint, on: boolean): boolean {
+  const n = need();
+  try {
+    const cur = getExStyle(hwnd);
+    const next = on ? (cur | WS_EX_NOACTIVATE) : (cur & ~WS_EX_NOACTIVATE);
+    if (next === cur) return true;
+    n.fns.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, BigInt(next));
+    return true;
+  } catch { return false; }
+}
+
+/**
  * 某个**屏幕坐标**上的像素属于哪个窗口（顶层的）。
  *
  * 验收用：截屏前必须核对"这块像素真是本应用的"，否则会截到旁边的浏览器

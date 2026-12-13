@@ -32,6 +32,7 @@ import type {
 import type {
   FavoriteEntry, FavoriteInput, HistoryEntry, HistoryUpsertInput, ResumeHint,
 } from './library';
+import type { SubtitleMountResult, SubtitleSearchResult, SubtitleState } from './subtitle';
 
 /* ============================================================
    通道 → 入参 / 出参 的唯一映射
@@ -177,6 +178,46 @@ export interface IpcMap {
   'mpv:tracks': { args: []; ret: MediaTrack[] };
   'mpv:setTrack': { args: [TrackType, number]; ret: Result<number> };
   'mpv:addSubtitle': { args: [string]; ret: Result<void> };
+
+  /* ---- v4.2.0：字幕系统 ---- */
+  /**
+   * **在线搜字幕**。`keyword` 可以是文件原始名（`The.Mosquito.Bowl.2026.2160p...`）
+   * 或中文片名（`肖申克的救赎`）—— 主进程自动清洗，必要时经豆瓣换英文原名
+   * （中文词在 OpenSubtitles 会走全文模糊匹配，返回完全无关的片）。
+   *
+   * `STARBASE_OFFLINE=1` 时**不发任何网络请求**，直接返回 `offlineBlocked: true`。
+   */
+  'subtitle:search': { args: [string]; ret: SubtitleSearchResult };
+  /** 下载并热挂载一条在线字幕（解压 → 转 UTF-8 → `mpv sub-add` 并选中） */
+  'subtitle:mountOnline': { args: [string]; ret: Result<SubtitleMountResult> };
+  /** 选本地字幕文件（.srt/.ass/.ssa/.vtt/.zip）并热挂载 */
+  'subtitle:pickLocal': { args: [string]; ret: Result<SubtitleMountResult> };
+  /**
+   * **不弹窗，直接挂一个已知路径的字幕**（v4.2.0）。
+   * 用于「夸克分享包内自带外挂字幕」自动挂载 —— 文件已经在本地会话目录里。
+   * 第二参数是来源标签（显示在字幕菜单上）。
+   */
+  'subtitle:mountPath': { args: [string, string]; ret: Result<SubtitleMountResult> };
+  /** 写字幕延迟（秒，正数=字幕延后）；返回落盘后的真实值 */
+  'subtitle:setDelay': { args: [number]; ret: Result<number> };
+  /** 读字幕延迟（秒） */
+  'subtitle:getDelay': { args: []; ret: number };
+  /** 当前字幕状态（延迟 / 最近挂载路径 / 来源标签） */
+  'subtitle:state': { args: []; ret: SubtitleState };
+  /** 清理"最近挂载"记录（停播时调用，避免下一部片显示上一部字幕的来源） */
+  'subtitle:reset': { args: []; ret: void };
+  /**
+   * **临时把 HUD 变成可聚焦窗口**（v4.2.1）。
+   *
+   * 全屏态的字幕菜单画在 HUD 上，而 HUD 是 `focusable: false` 的透明覆盖窗
+   * —— 鼠标点得进，**键盘（含中文输入法）一个键也进不去**，搜索框等于废的。
+   *
+   * 用户在 HUD 上点搜索框时调 `subtitle:hudFocus(true)`：主进程
+   * `win.setFocusable(true); win.focus()`；提交搜索 / 关闭菜单 / 失焦时
+   * 调 `false` 立刻恢复成不抢焦点的覆盖层（不改变原有 HUD 行为）。
+   */
+  'subtitle:hudFocus': { args: [boolean]; ret: boolean };
+
   /**
    * **真机验收专用**：读 mpv 自己的属性（`vo-configured` / `pause` /
    * `time-pos` / `width` / `height`…）。这些只有 mpv 知道，主进程的
@@ -500,6 +541,15 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'mpv:tracks',
   'mpv:setTrack',
   'mpv:addSubtitle',
+  'subtitle:search',
+  'subtitle:mountOnline',
+  'subtitle:pickLocal',
+  'subtitle:mountPath',
+  'subtitle:setDelay',
+  'subtitle:getDelay',
+  'subtitle:state',
+  'subtitle:reset',
+  'subtitle:hudFocus',
   'mpv:diagProps',
   'mpv:diagScreenshot',
   'fx:get',
@@ -757,6 +807,13 @@ export interface FxHardwareInfo {
 export interface QuarkPlayMeta {
   /** 片名里的分享 id（诊断用，不含凭据） */
   readonly shareId?: string;
+  /**
+   * **当前播放的片名**（v4.2.1）。
+   *
+   * HUD 顶部与「在线搜字幕」的预填词都用它 —— 旧实现只能退到 `mpv.getTitle()`，
+   * 而那串是 `http://127.0.0.1:...` 流地址，搜字幕必然 0 条。
+   */
+  readonly title: string;
   /** 当前集下标（0-based） */
   readonly index: number;
   readonly total: number;

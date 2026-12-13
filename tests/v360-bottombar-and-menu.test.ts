@@ -118,7 +118,12 @@ describe('② 控件分组与冗余清理', () => {
 
   it('胶囊菜单键都带 data-menu-btn 与 data-on 高亮态', () => {
     const s = codeOnly(ps());
-    for (const k of ['speed', 'quality', 'audio', 'subtitle']) {
+    /**
+     * v4.2.1：`subtitle` 也改成「窗口态原生抽屉 / 全屏态 HUD 浮层」，
+     * 所以它和 `enhance` 一样只在全屏态挂 `data-menu-btn`。
+     * 恒弹 HUD 菜单的只剩 `speed` / `quality` / `audio` 三个。
+     */
+    for (const k of ['speed', 'quality', 'audio']) {
       expect(s).toContain(`data-menu-btn="${k}"`);
     }
     expect(s).toContain("data-on={activeMenu === 'speed'}");
@@ -130,6 +135,10 @@ describe('② 控件分组与冗余清理', () => {
     expect(s).toContain("data-menu-btn={props.fullscreen ? 'enhance' : undefined}");
     expect(s).toContain("props.fullscreen ? activeMenu === 'enhance' : panel === 'enhance'");
     expect(s).toContain('data-role="enhance-btn"');
+    /** 字幕键（v4.2.1）：同口径 —— 窗口态走原生抽屉，可聚焦可打中文 */
+    expect(s).toContain("data-menu-btn={props.fullscreen ? 'subtitle' : undefined}");
+    expect(s).toContain("props.fullscreen ? activeMenu === 'subtitle' : panel === 'subtitle'");
+    expect(s).toContain('data-role="subtitle-btn"');
   });
 
   it('增强按钮在补帧/锐化开启时带小蓝点', () => {
@@ -172,10 +181,14 @@ describe('③ 拖动进度条零 IPC，松手只提交 1 次', () => {
 
   it('PlayerStage 不再把 mpv:seek 接到拖动预览上', () => {
     const s = codeOnly(ps());
-    const at = s.indexOf('<ProgressBar');
-    const block = s.slice(at, at + 400);
+    /** v4.2.0：进度条本体在 LiveProgressStrip，PlayerStage 只往下传 preview 与 setter */
+    const at = s.indexOf('<LiveProgressStrip');
+    expect(at).toBeGreaterThan(-1);
+    const block = s.slice(at, at + 500);
     expect(block).not.toContain('onSeekPreview');
     expect(block).toContain('onPreviewSec={setPreviewSec}');
+    /** 拖动预览绝不能直接打 mpv:seek：组件里 onSeek 才走 seek */
+    expect(block).not.toContain("invoke('mpv:seek'");
   });
 
   it('主进程给每次 mpv:seek 记一行账（可真机独立核实次数）', () => {
@@ -191,9 +204,10 @@ describe('③ 拖动进度条零 IPC，松手只提交 1 次', () => {
   });
 
   it('悬停预览时间显示在底栏时间区（不越出底栏上沿）', () => {
-    const s = codeOnly(ps());
-    expect(s).toContain('data-role="player-time"');
-    expect(s).toContain('data-preview={previewSec !== null}');
+    /** v4.2.0：时间区在 LiveProgressStrip（独立订阅 evt:state 的轻量组件）里 */
+    const strip = codeOnly(read('src/renderer/app/LiveProgressStrip.tsx'));
+    expect(strip).toContain('data-role="player-time"');
+    expect(strip).toContain('data-preview={preview !== null}');
     /** 进度条里不再画气泡 */
     expect(bar()).not.toContain('data-role="progress-bubble"');
   });

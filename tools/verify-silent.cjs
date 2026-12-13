@@ -31,6 +31,16 @@ const SHOTS = path.join(OUT, 'shots');
 const results = [];
 const focusChecks = { samples: 0, steals: 0, detail: [] };
 
+/**
+ * **用户增强配置守卫**（v4.2.1）。
+ *
+ * 本轮验收会反复 `fx:set`；必须在进程一起步就备份用户真机配置，
+ * 结束（含异常）时无条件还原 —— 否则会把"锐化+补帧+超分全开"留给用户。
+ */
+const __fxGuard = require('./_fx-settings-guard.cjs').begin({
+  log: (line) => console.log('  ' + line),
+});
+
 function ok(label, pass, detail) {
   results.push({ label, pass: !!pass, detail: detail ?? '' });
   const mark = pass ? 'PASS' : 'FAIL';
@@ -860,6 +870,18 @@ function foregroundHwnd() {
 });
 
 function finish() {
+  /**
+   * **无条件还原用户 `fx-settings.json`**（v4.2.1，铁律红线第 2 条）。
+   *
+   * 本轮验收会反复 `fx:set` 打开锐化/补帧/超分来断言"热应用真的生效"，
+   * 上一轮就是因为**没还原**，把用户真机配置留成了全开态
+   * （v4.2.1 才不得不升 `FX_SCHEMA_VERSION` 做一次性重置）。
+   *
+   * 放在 `finish()` 里：正常结束、提前 return、异常兜底三条路径都会走到。
+   */
+  try { __fxGuard.restore(); } catch (e) {
+    console.log(`  ⚠ fx-settings 还原失败：${e && e.message ? e.message : String(e)}`);
+  }
   const fail = results.filter((r) => !r.pass);
   const pass = results.filter((r) => r.pass && !r.label.startsWith('(note)')).length;
   const total = results.filter((r) => !r.label.startsWith('(note)')).length;

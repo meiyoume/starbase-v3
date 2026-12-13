@@ -570,6 +570,33 @@ export class QuarkApi {
     });
   }
 
+  /**
+   * **下载一个小文件的原始字节**（v4.2.0：分享包内自带字幕用）。
+   *
+   * 与视频流不同：字幕只有几十 KB，不需要流代理与滚动缓存，一次性拉完即可。
+   * 但仍走同一个 `RateLimitedHttpClient`（按域限并发/间隔、403/429 熔断、
+   * `STARBASE_OFFLINE=1` 离线硬闸全部继承）。
+   */
+  async downloadFileBytes(
+    fid: string,
+    maxBytes = 16 * 1024 * 1024,
+  ): Promise<Result<{ name: string; bytes: Uint8Array }>> {
+    const dl = await this.getDownloadUrl(fid);
+    if (!dl.ok) return dl;
+    const size = dl.data.sizeBytes;
+    if (size > maxBytes) return fail(appError('BAD_INPUT', `文件太大（${Math.round(size / 1024)}KB），不像字幕`));
+    const r = await this.client.request(dl.data.url, {
+      headers: { 'User-Agent': QUARK_PC_CLIENT_UA, Referer: 'https://pan.quark.cn/', Accept: '*/*' },
+      /** CDN 域与 API 域分开限流，避免互相拖慢 */
+      hostKey: 'quark-cdn',
+    });
+    if (!r.ok) return fail(r.error);
+    if (r.data.status !== 200) return fail(appError('NETWORK', `字幕下载返回 ${r.data.status}`));
+    if (!r.data.rawBytes.length) return fail(appError('NETWORK', '字幕下载到 0 字节'));
+    if (r.data.rawBytes.length > maxBytes) return fail(appError('BAD_INPUT', '字幕文件超过大小上限'));
+    return ok({ name: dl.data.fileName || `${fid}.srt`, bytes: r.data.rawBytes });
+  }
+
   /* ============================================================
      官方网页播放接口（`file/download` 的兜底）
      ============================================================ */

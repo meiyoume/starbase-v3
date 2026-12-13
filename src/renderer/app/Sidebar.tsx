@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+﻿import { memo, useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import type { QuarkAccountStatus } from '../../shared/ipc-contract';
 import type { ThemeMode } from '../../shared/types';
@@ -101,7 +101,7 @@ function humanBytes(n: number): string {
  * ⚠ **必须把真实宽度回报主进程**（`stage:setSidebarWidth`）：
  * 主进程的几何护栏要拿它算视频区左边界；写死任何一个值都会在折叠态下翻车。
  */
-export function Sidebar(props: SidebarProps): JSX.Element {
+export const Sidebar = memo(function Sidebar(props: SidebarProps): JSX.Element {
   const theme = props.theme ?? 'light';
   const ref = useRef<HTMLElement | null>(null);
   const [acct, setAcct] = useState<QuarkAccountStatus | null>(null);
@@ -270,4 +270,4 @@ export function Sidebar(props: SidebarProps): JSX.Element {
       </div>
     </nav>
   );
-}
+});

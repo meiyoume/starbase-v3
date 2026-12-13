@@ -31,7 +31,7 @@ import { FxStore } from './stage/fx-store';
 import { UpdateService } from './updater/service';
 import { fxToProps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
-import { assertHandlers, evtName, pushFullscreen, pushHudVisible, registerIpc, startStatePump, type IpcContext } from './ipc';
+import { assertHandlers, evtName, pushFullscreen, pushHudVisible, pushState, registerIpc, startStatePump, type IpcContext } from './ipc';
 import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
 /* ============================================================
@@ -434,6 +434,37 @@ function prepareRifeScript(workDir: string): void {
 }
 
 /**
+ * **RIFE 运行时就绪（严格懒加载，v4.2.1）**。
+ *
+ * 只在这一个条件成立时被调用一次：用户**真的**开了补帧，且引擎判成了
+ * `rife` / `cpu-mci`（`setRifeTargetFps` 的唯一调用点）。启动期绝不触发。
+ *
+ * 顺序有讲究：
+ *   ① 先读 `rife-config.json` 里已落盘的 `gpuId` —— 有效（`>= 0`）就**永不**
+ *      再起 `python.exe` 探一次（旧版每次启动都探，真机表现为"开软件卡几秒"）；
+ *   ② 拷脚本（`prepareRifeScript`，纯文件复制，毫秒级）；
+ *   ③ 只有 `gpuId` 缺失/无效时才异步补探，探到写回配置。
+ */
+let rifeRuntimeReady = false;
+function ensureRifeRuntime(): void {
+  if (rifeRuntimeReady) return;
+  rifeRuntimeReady = true;
+  const workDir = join(app.getPath('userData'), 'mpv');
+  /** ① 落盘的 gpuId 优先 */
+  let persisted = -1;
+  try { persisted = Number(readRifeCfg(workDir).gpuId ?? -1); } catch { /* */ }
+  if (Number.isFinite(persisted) && persisted >= 0) rifeGpuId = persisted;
+  /** ② 脚本落位（`writeRifeConfig` 要拿它做 `<fps>` 命名副本的源） */
+  try { prepareRifeScript(workDir); } catch { /* 拷失败只是 rife 档不可用 */ }
+  /** ③ 没有有效 gpuId 才补探一次，探到就持久化 */
+  if (persisted < 0) {
+    void detectRifeGpuId().then((id) => {
+      rlog('main', `首次补帧的独显探测完成 → gpu_id=${id}（已持久化，以后不再探）`);
+    }).catch(() => { /* 探测失败交给 ncnn 默认设备 */ });
+  }
+}
+
+/**
  * **写 RIFE 目标帧率**（v4.0.1）：0 = 自动 2×。
  * `applyFxDiff` / `syncFxForCurrentMedia` 算出真引擎是 rife 时调它，
  * 下一次加载脚本就按新帧率跑（脚本在滤镜初始化时读一次）。
@@ -613,11 +644,55 @@ async function loadMainWindow(win: BrowserWindow): Promise<void> {
   }
 }
 
-/** app:// 协议：把请求映射到 dist/renderer 里的文件，且**限制在目录内**（防穿越） */
-function registerAppProtocol(): void {
+/**
+ * app:// 协议：两件事
+ *   ① 把 `app://app/...` 映射到 `dist/renderer` 里的文件（限制在目录内，防穿越）；
+ *   ② `app://poster?u=<encodedUrl>` —— **海报二进制直出**（v4.2.0）。
+ */
+function registerAppProtocol(getDiscover?: () => DiscoverService | null): void {
   protocol.handle(APP_SCHEME, async (req) => {
     try {
       const u = new URL(req.url);
+      /**
+       * ---- ② 海报二进制流（v4.2.0）----
+       *
+       * 旧链路：主进程取图 → base64 成 `data:image/...` 字符串 → IPC →
+       * 渲染进程 state → `<img src>`。一张 200KB 的 JPEG 变成 267KB 字符串，
+       * 一屏 50 张就是十几 MB 在进程间来回复制。
+       *
+       * 新链路：`<img src="star://poster?u=...">`（⚠ scheme 是 `star`，
+       * 见 `shared/app-paths.ts` 的 `APP_SCHEME` —— 这里能命中就是因为
+       * `protocol.handle` 接管的是同一个 scheme），主进程命中内存/磁盘缓存后
+       * 直接 `new Response(bytes)`，Chromium 自己解码并纳入它自己的图片缓存
+       * （`immutable` + 一天有效期）。IPC 上**一个字节都不再传**。
+       *
+       * ⚠ 离线硬闸照旧：`DiscoverService` 内部走 `RateLimitedHttpClient`，
+       * `STARBASE_OFFLINE=1` 时非回环地址一律拦截 —— 缓存命中不联网，
+       * 缓存未命中就直接失败（不会偷偷外连）。
+       */
+      if (u.host === 'poster' || u.pathname === '/poster') {
+        const raw = u.searchParams.get('u') || '';
+        if (!raw) return new Response('missing u', { status: 400 });
+        /**
+         * `discover` 是在 `registerAppProtocol` **之后**才构造的
+         * （协议注册要在 `whenReady` 最早做，服务构造要等 IPC 一起），
+         * 所以这里用 getter 闭包取，避免拿到 `null` 快照。
+         */
+        const svc = getDiscover ? getDiscover() : null;
+        if (!svc) return new Response('no discover', { status: 503 });
+        const hit = await svc.posterBytes(raw);
+        if (!hit) return new Response('poster unavailable', { status: 404 });
+        return new Response(hit.bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': hit.mime,
+            'Content-Length': String(hit.bytes.length),
+            /** 海报是不变资源：一天有效期 + immutable，交给 Chromium 自己的缓存 */
+            'Cache-Control': 'public, max-age=86400, immutable',
+          },
+        });
+      }
+
       // app://app/app/index.html → host=app, pathname=/app/index.html
       const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
       const target = normalize(join(RENDERER_DIR, rel));
@@ -686,8 +761,11 @@ app.whenReady().then(async () => {
   rlog('main', `userData：${app.getPath('userData')}`);
   rlog('main', `原生模块：${nativeOk ? 'OK' : '降级(' + (nativeStatus().reason ?? '?') + ')'}`);
 
-  registerAppProtocol();
-  /** v4.0.2：`prepareRifeScript` 推迟到首屏之后再跑（见 reveal） */
+  registerAppProtocol(() => discover);
+  /**
+   * v4.2.1：**启动期不碰 RIFE**。脚本复制 + 独显探测都在
+   * `setRifeTargetFps`（用户真的开补帧那一刻）里懒加载，见 `ensureRifeRuntime`。
+   */
 
   /** **只建壳**：此时还不加载页面，避免首屏请求撞上未注册的 IPC（v4.0.1） */
   mainWindow = createMainWindow();
@@ -915,17 +993,18 @@ app.whenReady().then(async () => {
   }
 
   /**
-   * **首屏就绪 → 亮窗 → 后台服务**（v4.0.2 启动重排）。
+   * **首屏就绪 → 亮窗 → 后台服务**（v4.0.2 启动重排，v4.2.1 再次大幅瘦身）。
    *
-   * 真机问题：启动期并发跑 `loadMainWindow` + `await hud.create`（两个
-   * renderer + 两套 GPU 上下文），主线程/GPU 抢成一团；`ready-to-show`
-   * 亮窗时 React 还没挂载，用户先看到一块纯白。
+   * 真机问题（v4.2.0 用户实测「刚打开卡住几秒」）：启动期并发跑
+   * `loadMainWindow` + `hud.create` + **独显 Vulkan 探测**（`python.exe` 起停）
+   * + `prepareRifeScript`（拷 VS 脚本），主线程与 GPU 抢成一团。
    *
-   * 现在的顺序：
-   *   ① 只建主窗口壳 + 加载页面，HUD **不建**；
-   *   ② 渲染层首帧画完发 `ui:ready`（1.2s 兜底）→ 才 show；
-   *   ③ show 之后 2s 再静默建 HUD；`prepareRifeScript` / 夸克 / 直播
-   *      的启动也全部推迟到这里 —— 绝不和首屏抢时间。
+   * v4.2.1 的三条硬规矩：
+   *   ① **绝不**在启动期探测独显 / 拷 RIFE 脚本 —— 只在用户真的开补帧、
+   *      真的起 mpv 那一刻做，且 `gpuId` 落盘后永不再探；
+   *   ② **绝不**在启动期建 HUD —— 删掉原来那个 2 秒定时器。逛发现大厅时
+   *      只跑 1 个渲染进程，0 后台抢 GPU；
+   *   ③ 夸克流代理 / 直播服务**让出首屏交互帧**（`setTimeout 400ms`）再起。
    */
   let revealed = false;
   let uiFallback: NodeJS.Timeout | null = null;
@@ -942,19 +1021,26 @@ app.whenReady().then(async () => {
     if (!HIDE_WINDOWS && mainWindow) {
       try { mainWindow.show(); } catch { /* 已销毁 */ }
     }
-    /** ② HUD 延迟 2 秒：启动期零 renderer / 零 GPU 开销 */
-    const hudTimer = setTimeout(() => { void ensureHud().catch(() => false); }, 2000);
-    hudTimer.unref?.();
-    /** ③ RIFE 脚本落位 / 夸克流代理 / 直播服务 —— 首屏之后再跑 */
-    try { prepareRifeScript(join(app.getPath('userData'), 'mpv')); } catch { /* */ }
-    /** 独显探测很轻（~0.6s 一次 python 起停），放首屏之后；探到就改写 gpuId */
-    void detectRifeGpuId().catch(() => -1);
-    try {
-      void quark?.start().catch((e) => {
-        rlog('main', '夸克服务启动失败: ' + (e instanceof Error ? e.message : String(e)));
-      });
-    } catch { /* */ }
-    try { live?.start(); } catch { /* */ }
+    /**
+     * ⚠ **这里刻意什么都不做**（v4.2.1）：
+     *  · 不建 HUD（旧版 2 秒后强建 → 多一个 renderer 抢 GPU）；
+     *  · 不拷 RIFE 脚本（`prepareRifeScript` 首次补帧时才做）；
+     *  · 不探独显（`detectRifeGpuId` 要起 `python.exe`，启动期最大冻结元凶）。
+     * 用户打开软件的那一刻，进程里只有主窗口一个 renderer。
+     */
+    /**
+     * ③ 让出**首屏交互帧**再初始化后台服务（夸克流代理要建监听 + 扫残留目录，
+     * 直播服务要拉频道清单）。400ms 足够让用户滚动发现大厅的第一屏。
+     */
+    const t = setTimeout(() => {
+      try {
+        void quark?.start().catch((e) => {
+          rlog('main', '夸克服务启动失败: ' + (e instanceof Error ? e.message : String(e)));
+        });
+      } catch { /* */ }
+      try { live?.start(); } catch { /* */ }
+    }, 400);
+    t.unref?.();
   };
 
   const ipcCtx: IpcContext = {
@@ -975,8 +1061,15 @@ app.whenReady().then(async () => {
     log: logLine,
     /** 输入框焦点 → 快捷键放行（v4.0.0） */
     setTypingFocus: (typing: boolean) => { typingInInput = typing; },
-    /** RIFE 目标帧率落盘（v4.0.1，供 VS 脚本读取） */
-    setRifeTargetFps: (fps: number, srcFps?: number) => writeRifeConfig(fps, srcFps),
+    /**
+     * RIFE 目标帧率落盘（v4.0.1，供 VS 脚本读取）。
+     * **只有走到这里才是"用户真的要补帧"** —— 严格懒加载的唯一入口（v4.2.1）：
+     * 首次拷脚本 + 首次（且仅一次）独显探测都发生在这里，启动期零开销。
+     */
+    setRifeTargetFps: (fps: number, srcFps?: number) => {
+      try { ensureRifeRuntime(); } catch { /* */ }
+      writeRifeConfig(fps, srcFps);
+    },
     /** 渲染层首帧画完（v4.0.2）：此刻才显示窗口，0ms 纯白屏 */
     onUiReady: () => { if (uiFallback) clearTimeout(uiFallback); reveal('ui:ready'); },
     /** 首次进入播放/直播前按需建 HUD（懒创建的第二道保险） */
@@ -1024,6 +1117,11 @@ app.whenReady().then(async () => {
   }
 
   const stopPump = startStatePump(ipcCtx);
+  /**
+   * **HUD 唤醒补偿**（v4.2.0）：`evt:state` 只发给可见 HUD，
+   * 所以亮起来的那一刻要补推一份最新状态，否则 HUD 首帧挂着旧的进度。
+   */
+  try { hud.onShown = () => { try { pushState(ipcCtx); } catch { /* */ } }; } catch { /* 容错 */ }
 
   // 主窗口的层级：全屏进出与几何跟随**统一交给协调器**（bindMainWindowTracking）
   /**

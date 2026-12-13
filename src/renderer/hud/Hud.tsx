@@ -3,6 +3,7 @@ import type {
   FullscreenState, FxFpsInfo, FxHardwareInfo, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality,
 } from '../../shared/ipc-contract';
 import type { FxEngine, FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
+import type { SubtitleCandidate } from '../../shared/subtitle';
 import { volume as mkVolume } from '../../shared/types';
 import {
   COLOR_LABELS, SCALE_HINTS, SCALE_LABELS, SHARPEN_LABELS,
@@ -212,6 +213,20 @@ const HUD_ENGINE_LABELS: Readonly<Record<FxEngine, string>> = {
   fxFps(): Promise<import('../../shared/ipc-contract').FxFpsInfo>;
   /** 硬件检测 + 引擎能力（v4.0.0：全屏面板要显示显卡与可用引擎） */
   fxHardware(): Promise<import('../../shared/ipc-contract').FxHardwareInfo>;
+  /* ---- v4.2.0 字幕 ---- */
+  subtitleSearch(kw: string): Promise<import('../../shared/subtitle').SubtitleSearchResult>;
+  subtitleMountOnline(id: string): Promise<import('../../shared/types').Result<import('../../shared/subtitle').SubtitleMountResult>>;
+  subtitlePickLocal(stem?: string): Promise<import('../../shared/types').Result<import('../../shared/subtitle').SubtitleMountResult>>;
+  subtitleSetDelay(sec: number): Promise<import('../../shared/types').Result<number>>;
+  subtitleGetDelay(): Promise<number>;
+  subtitleState(): Promise<import('../../shared/subtitle').SubtitleState>;
+  /**
+   * **HUD 临时可聚焦**（v4.2.1）：点字幕搜索框时 `true`、提交/失焦/关闭时 `false`。
+   *
+   * HUD 平时 `focusable: false`（点它不夺焦点），但那样键盘与中文输入法
+   * 一个键都进不去；这里按需临时切换，用完立刻恢复。
+   */
+  hudTypingFocus(on: boolean): Promise<boolean>;
   exitFullscreen(): Promise<FullscreenState>;
   /** Esc：交给主进程 `actEscape()`（菜单 → 全屏 → 关闭播放） */
   escape(): Promise<void>;
@@ -406,7 +421,32 @@ export function Hud(): JSX.Element {
    * （只更新帧率文案），3 秒后恢复正常同步。
    */
   const fxLocalEditAt = useRef(0);
+  /**
+   * **按需轮询（v4.2.0）**：只有 `visible && menu === 'enhance'` 才跑 1000ms 定时器。
+   *
+   * 旧实现是挂载即 `setInterval(1000)` 永不停 —— 而 HUD 在窗口态常年隐藏
+   * （`show:false`），等于让一个看不见的渲染进程每秒敲两次 `fx:get` + `fx:fps`
+   * 去问 mpv。真机待机时这两个 IPC 就是白白唤醒 mpv 主线程。
+   *
+   * 现在：
+   *   · HUD 隐藏 → 定时器停（`evt:state` 也不再发给它，见 ipc.ts 的 `both()`）；
+   *   · 增强菜单关着 → 定时器停（用户看不到帧率读数，没必要采）；
+   *   · 一旦可见且菜单打开 → 立刻补一次，然后 1Hz 跟进。
+   * 非帧率的静态信息（`fxHardware` / `fxGet`）仍在挂载时各取一次。
+   */
   useEffect(() => {
+    let alive = true;
+    /** 静态信息：挂载取一次就够 */
+    void window.hud.fxHardware().then((h) => { if (alive) setFxHw(h); }).catch(() => { /* 按核显处理 */ });
+    void window.hud.fxGet().then((s) => { if (alive && s) setFxState(s); }).catch(() => { /* */ });
+    return () => { alive = false; };
+  }, []);
+  useEffect(() => {
+    /**
+     * 只有"看得见 + 正开着增强菜单"才需要实时帧率。
+     * 其余情况一条 IPC 都不发（这是 v4.2.0 的硬指标之一：隐藏态 fx:fps 调用 = 0）。
+     */
+    if (!visible || menu !== 'enhance') return;
     let alive = true;
     const tick = async (): Promise<void> => {
       try {
@@ -421,13 +461,11 @@ export function Hud(): JSX.Element {
         if (f) { setFxFps(f.text); setFxInfo(f); }
       } catch { /* */ }
     };
+    /** 菜单刚打开：立刻补一次，别让用户等满 1 秒 */
     void tick();
-    /** 硬件/可用引擎是静态信息，挂载取一次就够 */
-    void window.hud.fxHardware().then((h) => { if (alive) setFxHw(h); }).catch(() => { /* 检测失败按核显处理 */ });
-    /** 帧率/丢帧是实时量；v4.0.3 与窗口态增强面板统一 1000ms 节奏 */
     const t = window.setInterval(() => { void tick(); }, 1000);
     return () => { alive = false; window.clearInterval(t); };
-  }, []);
+  }, [visible, menu]);
 
   /** 增强项热应用：0ms 本地翻转（乐观）+ IPC 后台跑 */
   const applyFx = (patch: Partial<FxSettings>, label = ''): void => {
@@ -734,6 +772,101 @@ export function Hud(): JSX.Element {
   const audioTracks = tracks.filter((t) => t.type === 'audio');
   const subTracks = tracks.filter((t) => t.type === 'sub');
 
+  /* ============================================================
+     v4.2.0 字幕菜单状态（全屏态）
+     ============================================================ */
+  const [subSearchOpen, setSubSearchOpen] = useState(false);
+  const [subKeyword, setSubKeyword] = useState('');
+  const [subSearching, setSubSearching] = useState(false);
+  const [subResults, setSubResults] = useState<readonly SubtitleCandidate[]>([]);
+  const [subSearchMsg, setSubSearchMsg] = useState('');
+  const [subMountingId, setSubMountingId] = useState('');
+  const [subDelay, setSubDelay] = useState(0);
+  const [subLastLabel, setSubLastLabel] = useState('');
+
+  /**
+   * 打开字幕菜单时把**关键词预填成片名**、把延迟读回来。
+   *
+   * 预填很关键：用户点「🔍 在线搜字幕」时最想搜的就是"正在看的这部"，
+   * 让他自己再打一遍片名是多余的一步。`snap.title` 是主进程给的当前片名
+   * （夸克是文件名，本地是文件名），交给主进程的 `cleanKeyword` 去洗。
+   */
+  useEffect(() => {
+    if (menu !== 'subtitle') {
+      /** 菜单关了 / 换别的菜单 → 立刻把 HUD 恢复成"点了不夺焦点"（v4.2.1） */
+      if (!menu) void window.hud.hudTypingFocus(false).catch(() => { /* */ });
+      return;
+    }
+    let alive = true;
+    void window.hud.subtitleState()
+      .then((s) => { if (alive) { setSubDelay(s.delaySec); setSubLastLabel(s.lastLabel); } })
+      .catch(() => { /* 读不到就保持 0 */ });
+    return () => { alive = false; };
+  }, [menu]);
+
+  /** 卸载（HUD 隐藏/销毁）时也要把可聚焦态收回去，避免残留抢焦点 */
+  useEffect(() => () => { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }, []);
+
+  const runSubSearch = async (): Promise<void> => {
+    const kw = subKeyword.trim() || (snap?.title ?? '');
+    if (!kw) { setSubSearchMsg('先填一个片名'); return; }
+    if (!subKeyword.trim()) setSubKeyword(kw);
+    setSubSearching(true);
+    setSubSearchMsg('');
+    try {
+      const r = await window.hud.subtitleSearch(kw);
+      setSubResults(r.items);
+      if (r.offlineBlocked) {
+        setSubSearchMsg('离线模式（STARBASE_OFFLINE=1）下不能联网搜字幕');
+      } else if (!r.items.length) {
+        const why = r.stats.find((s) => s.error)?.error ?? '没有搜到可用字幕，换个片名再试';
+        setSubSearchMsg(why);
+      } else {
+        /** v4.2.1：降级到英文原声时界面必须说清楚，否则用户以为拿到的是中文 */
+        const note = r.fallbackNote ? ` · ${r.fallbackNote}` : '';
+        setSubSearchMsg(`「${r.query}」命中 ${r.items.length} 条${note}`);
+      }
+    } catch (e) {
+      setSubSearchMsg(e instanceof Error ? e.message : '搜索失败');
+    } finally { setSubSearching(false); }
+  };
+
+  const mountSub = async (c: SubtitleCandidate): Promise<void> => {
+    setSubMountingId(c.id);
+    setSubSearchMsg('');
+    try {
+      const r = await window.hud.subtitleMountOnline(c.id);
+      if (!r.ok) { setSubSearchMsg(r.error.message); return; }
+      setSubDelay(r.data.delaySec);
+      setSubLastLabel(`在线 · ${c.lang} ${c.format}`);
+      setSubSearchMsg('已挂载并选中');
+      /** 轨道列表由主进程重推：这里重拉一次快照即可（不行就等 evt:state 后再开菜单） */
+      setMenu(null);
+    } catch (e) {
+      setSubSearchMsg(e instanceof Error ? e.message : '挂载失败');
+    } finally { setSubMountingId(''); }
+  };
+
+  const pickLocalSubtitle = async (): Promise<void> => {
+    setSubSearchMsg('');
+    try {
+      const r = await window.hud.subtitlePickLocal(snap?.title ?? '');
+      if (!r.ok) { setSubSearchMsg(r.error.message); return; }
+      setSubDelay(r.data.delaySec);
+      setSubLastLabel(`本地 · ${r.data.ext}${r.data.converted ? `（${r.data.encoding}→UTF-8）` : ''}`);
+      setMenu(null);
+    } catch (e) {
+      setSubSearchMsg(e instanceof Error ? e.message : '加载失败');
+    }
+  };
+
+  const adjustSubDelay = async (delta: number): Promise<void> => {
+    try {
+      const r = await window.hud.subtitleSetDelay(subDelay + delta);
+      if (r.ok) setSubDelay(r.data);
+    } catch { /* 延迟调不了不影响播放 */ }
+  };
+
   /** 夸克画质档（只有通过夸克播放时才有；本地视频为空 → 退回 mpv 内部视频轨） */
   const quarkQualityList = snap?.quark?.qualities ?? [];
 
@@ -990,7 +1123,16 @@ export function Hud(): JSX.Element {
   const fDlt = fxInfo?.deltaFrames ?? 0;
   const fDrp = fxInfo?.droppedFrames ?? 0;
   const fxRealSmooth = !!fxInfo && fxInfo.smoothMotion && fDlt >= 2;
-  const fxLightMode = !!fxState && fxState.smoothMotion !== 'off' && !fxRealSmooth;
+  /**
+   * **「补帧已开、但首帧率还没采出来」**（v4.2.1，与窗口态 EnhancePanel 同口径）。
+   *
+   * `estimated-vf-fps` 要等 mpv 真出几帧才有值，那一两秒里 `dlt` 恒为 0。
+   * 旧实现会落到"GPU 防抖平滑（不新增帧数）"分支 —— 用户点了补帧却看到
+   * "不新增帧数"，以为功能坏了（真机截图）。
+   */
+  const fxEngineIsReal = fxInfo?.engine === 'rife' || fxInfo?.engine === 'cpu-mci';
+  const fxWarmingUp = !!fxState && fxState.smoothMotion !== 'off' && fxEngineIsReal && !fxRealSmooth && fDlt < 2;
+  const fxLightMode = !!fxState && fxState.smoothMotion !== 'off' && !fxRealSmooth && !fxWarmingUp;
   let fxDot = '#7b848f';
   let fxLine1 = fSrc > 0
     ? `未开启 · 原片 ${fSrc.toFixed(1)} fps · 丢帧 ${Math.round(fDrp)}`
@@ -1001,6 +1143,12 @@ export function Hud(): JSX.Element {
   } else if (fxRealSmooth) {
     fxDot = '#3ddc84';
     fxLine1 = `真补帧生效 · ${fSrc.toFixed(1)} → ${fOut.toFixed(1)} fps (+${Math.round(fDlt)}) · 丢帧 ${Math.round(fDrp)}`;
+  } else if (fxWarmingUp) {
+    fxDot = '#5b9cff';
+    const what = fxInfo?.engine === 'cpu-mci' ? 'CPU 补帧' : '显卡 AI 补帧';
+    fxLine1 = fSrc > 0
+      ? `正在启动${what}（采样中）… · 原片 ${fSrc.toFixed(1)} fps`
+      : `正在启动${what}（采样中）…`;
   } else if (fxLightMode) {
     fxDot = '#5b9cff';
     fxLine1 = fSrc > 0
@@ -1259,7 +1407,12 @@ export function Hud(): JSX.Element {
           data-fs={isFullscreen}
           data-role="hud-menu"
           data-menu-keep="1"
-          style={menuStyle}
+          style={
+            /** v4.2.1：字幕菜单固定 360 宽（340 时「加载本地」会折行） */
+            menu === 'subtitle'
+              ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' }
+              : menuStyle
+          }
           /** 菜单本体吃掉冒泡（v3.7.2）—— 点菜单项不许暂停 */
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
@@ -1516,30 +1669,183 @@ export function Hud(): JSX.Element {
                     </button>
                   ))
                   : <button className="hud-menu__item" disabled>没有可选音轨</button>
-                : subTracks.length
-                  ? [
-                    ...subTracks.map((t) => (
+                : (
+                  /* ============================================================
+                     v4.2.0 字幕菜单（全屏态与窗口态 100% 统一）
+                     ------------------------------------------------------------
+                     四段：
+                      ① 已加载字幕轨（内封 + 外挂）与"关闭字幕"
+                      ② 快捷操作：在线搜字幕（内嵌紧凑搜索区）/ 加载本地字幕
+                      ③ 搜索结果列表（点一下立刻下载并热挂载）
+                      ④ 同步微调：−0.5s / 当前延迟点击归零 / +0.5s
+                     ============================================================ */
+                  <>
+                    {subTracks.length ? (
+                      subTracks.map((t) => (
+                        <button
+                          key={t.id}
+                          className="hud-menu__item"
+                          data-checked={t.selected}
+                          data-role="sub-track"
+                          onClick={() => { void window.hud.setTrack('sub', t.id); setMenu(null); }}
+                        >
+                          <span>{t.title || t.lang || `字幕 ${t.id}`}{t.external ? '（外挂）' : ''}</span>
+                          {t.selected ? <span>✓</span> : null}
+                        </button>
+                      ))
+                    ) : (
+                      <button className="hud-menu__item" disabled>这条视频没有内封字幕</button>
+                    )}
+                    {subTracks.length ? (
                       <button
-                        key={t.id}
                         className="hud-menu__item"
-                        data-checked={t.selected}
-                        onClick={() => { void window.hud.setTrack('sub', t.id); setMenu(null); }}
+                        data-checked={!subTracks.some((t) => t.selected)}
+                        data-role="sub-off"
+                        onClick={() => { void window.hud.setTrack('sub', 0); setMenu(null); }}
                       >
-                        <span>{t.title || t.lang || `字幕 ${t.id}`}{t.external ? '（外挂）' : ''}</span>
-                        {t.selected ? <span>✓</span> : null}
+                        <span>关闭字幕</span>
+                        {!subTracks.some((t) => t.selected) ? <span>✓</span> : null}
                       </button>
-                    )),
-                    <button
-                      key="off"
-                      className="hud-menu__item"
-                      data-checked={!subTracks.some((t) => t.selected)}
-                      onClick={() => { void window.hud.setTrack('sub', 0); setMenu(null); }}
+                    ) : null}
+
+                    {/* ---- ② 快捷操作 ---- */}
+                    <div className="hud-menu__note" style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                      <button
+                        className="hud-btn"
+                        data-role="sub-search-toggle"
+                        style={{
+                          flex: 1, fontSize: 11.5, whiteSpace: 'nowrap',
+                          ...(subSearchOpen ? { borderColor: '#5b9cff', color: '#5b9cff' } : {}),
+                        }}
+                        onClick={() => setSubSearchOpen((v) => !v)}
+                      >🔍 在线搜字幕</button>
+                      <button
+                        className="hud-btn"
+                        data-role="sub-pick-local"
+                        style={{ flex: 1, fontSize: 11.5, whiteSpace: 'nowrap' }}
+                        onClick={pickLocalSubtitle}
+                      >📂 加载本地</button>
+                    </div>
+
+                    {/* ---- ②a 内嵌紧凑搜索区 ---- */}
+                    {subSearchOpen ? (
+                      <div data-role="sub-search-box" style={{ marginTop: 6 }}>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            data-role="sub-search-input"
+                            className="hud-sub-input"
+                            placeholder="片名（中文也行，会自动换英文原名）"
+                            value={subKeyword}
+                            spellCheck={false}
+                            autoComplete="off"
+                            onChange={(e) => setSubKeyword(e.currentTarget.value)}
+                            /**
+                             * **点进输入框 → 让 HUD 临时可聚焦**（v4.2.1）。
+                             *
+                             * HUD 是 `focusable: false` 的透明窗：鼠标能点进去，
+                             * 但键盘（含中文输入法）一个键也进不去 —— 真机症状
+                             * 就是"搜索框点开了打不了字"。这里在聚焦瞬间请主进程
+                             * 摘掉 NOACTIVATE 并 focus，失焦/提交/关闭再恢复。
+                             */
+                            onFocus={() => { void window.hud.hudTypingFocus(true); }}
+                            onBlur={() => { void window.hud.hudTypingFocus(false); }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                void runSubSearch();
+                                /** 提交后立刻交还焦点，HUD 回到"点了不夺焦点" */
+                                void window.hud.hudTypingFocus(false);
+                              }
+                              if (e.key === 'Escape') {
+                                e.stopPropagation();
+                                setSubSearchOpen(false);
+                                void window.hud.hudTypingFocus(false);
+                              }
+                            }}
+                            style={{
+                              flex: 1, minWidth: 0, height: 28, borderRadius: 7, padding: '0 8px',
+                              background: 'rgba(255,255,255,.08)', border: '1px solid rgba(255,255,255,.12)',
+                              color: '#fff', fontSize: 11.5, outline: 'none',
+                            }}
+                          />
+                          <button
+                            className="hud-btn"
+                            data-role="sub-search-go"
+                            style={{ flexShrink: 0, fontSize: 11.5, whiteSpace: 'nowrap' }}
+                            disabled={subSearching}
+                            onClick={() => {
+                              void runSubSearch();
+                              void window.hud.hudTypingFocus(false);
+                            }}
+                          >{subSearching ? '搜索中…' : '搜索'}</button>
+                        </div>
+                        {subSearchMsg ? (
+                          <div
+                            data-role="sub-search-msg"
+                            style={{ marginTop: 5, fontSize: 10.5, lineHeight: 1.45, opacity: .78 }}
+                          >{subSearchMsg}</div>
+                        ) : null}
+                        {subResults.length ? (
+                          <div style={{ marginTop: 5, maxHeight: 132, overflowY: 'auto' }}>
+                            {subResults.map((c) => (
+                              <button
+                                key={c.id}
+                                className="hud-menu__item"
+                                data-role="sub-result"
+                                data-sub-id={c.id}
+                                disabled={subMountingId === c.id}
+                                onClick={() => void mountSub(c)}
+                                title={c.title}
+                              >
+                                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {subMountingId === c.id ? '正在下载…' : c.title}
+                                </span>
+                                <span style={{ flexShrink: 0, fontSize: 10, opacity: .7 }}>
+                                  {c.lang} · {c.format}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {/* ---- ④ 同步微调 ---- */}
+                    <div
+                      className="hud-menu__note"
+                      data-role="sub-delay-row"
+                      style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,.08)' }}
                     >
-                      <span>关闭字幕</span>
-                      {!subTracks.some((t) => t.selected) ? <span>✓</span> : null}
-                    </button>,
-                  ]
-                  : <button className="hud-menu__item" disabled>没有字幕轨</button>}
+                      <button
+                        className="hud-btn"
+                        data-role="sub-delay-minus"
+                        style={{ flex: 'none', minWidth: 46, fontSize: 11, whiteSpace: 'nowrap' }}
+                        onClick={() => void adjustSubDelay(-0.5)}
+                      >−0.5s</button>
+                      <button
+                        className="hud-btn"
+                        data-role="sub-delay-reset"
+                        title="点一下把字幕延迟归零"
+                        style={{
+                          flex: 1, fontSize: 11.5, whiteSpace: 'nowrap',
+                          ...(Math.abs(subDelay) > 0.001 ? { borderColor: '#5b9cff', color: '#5b9cff' } : {}),
+                        }}
+                        onClick={() => void adjustSubDelay(-subDelay)}
+                      >{subDelay === 0 ? '同步 0.0s' : `${subDelay > 0 ? '+' : ''}${subDelay.toFixed(1)}s`}</button>
+                      <button
+                        className="hud-btn"
+                        data-role="sub-delay-plus"
+                        style={{ flex: 'none', minWidth: 46, fontSize: 11, whiteSpace: 'nowrap' }}
+                        onClick={() => void adjustSubDelay(0.5)}
+                      >+0.5s</button>
+                    </div>
+                    {subLastLabel ? (
+                      <div style={{ marginTop: 4, fontSize: 10, opacity: .5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        当前：{subLastLabel}
+                      </div>
+                    ) : null}
+                  </>
+                )}
         </div>
       ) : null}
     </div>

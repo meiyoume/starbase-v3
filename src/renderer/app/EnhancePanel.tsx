@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+﻿import { memo, useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { FxEngine, FxSettings, ColorStyle, ScaleQuality, SharpenLevel, SmoothMotionMode } from '../../shared/types';
 import type { FxHardwareInfo, FxFpsInfo } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
@@ -166,7 +166,7 @@ function Row(p: { title: string; hint?: string; children: JSX.Element | JSX.Elem
   );
 }
 
-export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
+export const EnhancePanel = memo(function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   const [fx, setFx] = useState<FxSettings | null>(null);
   /** 真实帧率全量信息（v3.8.0：原片/输出/+X 帧/引擎） */
   const [fps, setFps] = useState<FxFpsInfo | null>(null);
@@ -346,7 +346,20 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   const dlt = fps?.deltaFrames ?? 0;
   const drp = fps?.droppedFrames ?? 0;
   const realSmooth = !!fps && fps.smoothMotion && dlt >= 2;
-  const lightMode = fx.smoothMotion !== 'off' && !realSmooth;
+  /**
+   * **「补帧已开、但首帧率还没采出来」**（v4.2.1 真机根治）。
+   *
+   * `estimated-vf-fps` 要等 mpv 真出几帧才有值，`dlt` 那一瞬间恒为 0。
+   * 旧实现只看 `realSmooth = dlt >= 2`，于是这一两秒里落到 `lightMode` 分支，
+   * 把「显卡 AI 补帧」错标成「GPU 防抖平滑（不新增帧数）」——
+   * 用户点开补帧看到"不新增帧数"，第一反应就是"这功能坏了"（真机截图）。
+   *
+   * 判据：用户开了补帧（`smoothMotion !== 'off'`）+ 引擎确实是真补帧
+   *（`rife` / `cpu-mci`）+ 还没采到帧率差 → 说"正在启动…（采样中）"。
+   */
+  const engineIsReal = fps?.engine === 'rife' || fps?.engine === 'cpu-mci';
+  const warmingUp = fx.smoothMotion !== 'off' && engineIsReal && !realSmooth && dlt < 2;
+  const lightMode = fx.smoothMotion !== 'off' && !realSmooth && !warmingUp;
 
   let statusTone: 'ok' | 'light' | 'off' | 'warn' = 'off';
   let statusDot: string = '#7b848f';
@@ -358,6 +371,14 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
   } else if (realSmooth) {
     statusTone = 'ok'; statusDot = '#3ddc84'; statusBorder = 'rgba(61,220,132,.32)';
     statusLine1 = `真补帧生效 · ${srcF.toFixed(1)} → ${outF.toFixed(1)} fps (+${Math.round(dlt)}) · 丢帧 ${Math.round(drp)}`;
+  } else if (warmingUp) {
+    statusTone = 'light'; statusDot = '#5b9cff'; statusBorder = 'rgba(91,156,255,.32)';
+    const what = fx.engine === 'cpu-mci' || fps?.engine === 'cpu-mci'
+      ? 'CPU 补帧'
+      : `显卡 AI 补帧`;
+    statusLine1 = srcF > 0
+      ? `正在启动${what}（采样中）… · 原片 ${srcF.toFixed(1)} fps`
+      : `正在启动${what}（采样中）…`;
   } else if (lightMode) {
     statusTone = 'light'; statusDot = '#5b9cff'; statusBorder = 'rgba(91,156,255,.32)';
     statusLine1 = srcF > 0
@@ -590,4 +611,4 @@ export function EnhancePanel(props: EnhancePanelProps): JSX.Element {
       </div>
     </div>
   );
-}
+});

@@ -27,6 +27,13 @@ import { rlog, runtimeLogPath } from './log/runtime-log';
 import type { FxStore } from './stage/fx-store';
 import type { UpdateService } from './updater/service';
 import { INITIAL_UPDATE_STATE } from './updater/service';
+import { decodeHtmlEntities } from '../shared/html-entities';
+import {
+  getDelay as getSubtitleDelay, mountOnline, prepareBundled, prepareLocalFile,
+  resetLast as resetSubtitleLast, searchOnline, setDelay as setSubtitleDelay,
+  stateOf as subtitleStateOf,
+} from './subtitle/service';
+import type { SubtitleMountResult } from '../shared/subtitle';
 import { fxToProps, describeFps, isHighFrameSource, nextSmoothDowngrade, normalizeFx, smoothMotionTargetFps, decideEngine } from '../shared/fx-settings';
 import { isRealInterpolation } from '../shared/gpu-detect';
 import { detectGpu } from './stage/gpu-info';
@@ -87,6 +94,27 @@ export interface IpcContext {
    * 返回是否可用；创建失败返回 false（调用方不该因此中断播放）。
    */
   readonly ensureHud?: () => Promise<boolean>;
+}
+
+/**
+ * **挑一个能给人看的片名**（v4.2.1）。
+ *
+ * 规则（按优先级）：
+ *  ① 任何 `scheme://` 开头的字符串**一律丢弃** —— 那是流地址/文件地址，
+ *     不是片名。`http://127.0.0.1:9365/s/<token>` 冒到 HUD 顶部与
+ *     字幕搜索框里，用户根本没法拿它去搜字幕（真机截图就是这么来的）。
+ *  ② 剥 HTML 实体（豆瓣来的 `J&#39;écris` → `J'écris`）。
+ *  ③ 去首尾空白；全空就返回空串（界面自己决定显示"未命名"还是留白）。
+ */
+export function displayTitleOf(...cands: Array<string | null | undefined>): string {
+  for (const c of cands) {
+    const raw = String(c ?? '').trim();
+    if (!raw) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) continue;
+    const dec = decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim();
+    if (dec) return dec;
+  }
+  return '';
 }
 
 /** 事件名（内联字符串常量，preload 也内联了一份，测试会比对） */
@@ -950,6 +978,135 @@ export function registerIpc(ctx: IpcContext): void {
   handle('mpv:addSubtitle', async (filePath: string) => {
     try { await mpv.addSubtitle(filePath); return ok(undefined); }
     catch (e) { return fail(appError('ENGINE', `加载字幕失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
+
+  /* ============================================================
+     v4.2.0：字幕系统
+     ------------------------------------------------------------
+     · 在线：OpenSubtitles legacy REST（本机实测唯一"零死链全自动"源）
+     · 本地：文件选择 / zip 解包 / GBK·UTF-16→UTF-8
+     · 两条路都走同一个 `addSubtitleAndSelect` 热挂载出口 + 自动选中
+     ============================================================ */
+
+  /**
+   * **挂载本地路径并自动选中**（内部统一出口）。
+   *
+   * `sub-add ... select` 已经让 mpv 选中新轨，这里再把 `sid` 显式写一遍 ——
+   * 某些情况下 `select` 标志会被"用户此前关闭过字幕"的偏好覆盖，显式写更稳。
+   */
+  const addSubtitleAndSelect = async (filePath: string): Promise<number> => {
+    await mpv.addSubtitle(filePath);
+    const tracks = await mpv.getTracks();
+    const added = [...tracks].reverse().find((t) => t.type === 'sub' && t.external);
+    if (!added) return 0;
+    try { await mpv.setTrack('sub', added.id); } catch { /* 已选中就算了 */ }
+    return added.id;
+  };
+
+  /** 挂载 + 回读延迟（返回给界面的就是 mpv 里的真值） */
+  const applySubtitleMount = async (r: SubtitleMountResult): Promise<SubtitleMountResult> => {
+    const trackId = await addSubtitleAndSelect(r.path);
+    const delaySec = await getSubtitleDelay(mpv);
+    return { ...r, trackId, delaySec };
+  };
+
+  handle('subtitle:search', async (keyword: string) => {
+    const kw = String(keyword || '').trim();
+    /**
+     * 中文片名 → 英文原名（复用已有的豆瓣搜索，不为字幕再开一条外网链路）。
+     *
+     * `DiscoverItem` 里有 `title`（中文）与 `year`；没有英文原名字段，
+     * 所以这里只用它补年份 —— 「片名 + 年份」比裸词准得多（实测
+     * Interstellar+2014 是 14/14 年份吻合）。拿不到就原样检索。
+     */
+    const lookup = discover
+      ? async (q: string) => {
+        const r = await discover.search(q);
+        if (!r.ok || !r.data.length) return null;
+        /**
+         * **必须把 `originalTitle` 一起交出去**（v4.2.1）。
+         *
+         * `resolveEnglishName()` 拿到外文原名后才会用它去检索 OpenSubtitles。
+         * 旧实现只给了中文 `title`，于是 `resolveEnglishName` 判定
+         * "没有原名" → 退回中文词检索 → OpenSubtitles 走全文模糊匹配 →
+         * 返回完全无关的片（实测「肖申克的救赎」→ `The.Odyssey.2026`）。
+         *
+         * 挑哪一条：优先**有 originalTitle 的第一条**（中文名搜索时
+         * 豆瓣第一条不一定带原名，往后翻几条往往就有）。
+         */
+        const withOrig = r.data.find((x) => !!x.originalTitle) ?? r.data[0]!;
+        return {
+          title: withOrig.title,
+          ...(withOrig.year ? { year: withOrig.year } : {}),
+          ...(withOrig.originalTitle ? { originalTitle: withOrig.originalTitle } : {}),
+        };      }
+      : null;
+    return searchOnline(kw, { lookup });
+  });
+
+  handle('subtitle:mountOnline', async (id: string) => {
+    try {
+      const r = await mountOnline(String(id || ''));
+      if ('error' in r) return fail(appError('BAD_INPUT', r.error));
+      return ok(await applySubtitleMount(r));
+    } catch (e) {
+      return fail(appError('ENGINE', `挂载在线字幕失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  });
+
+  handle('subtitle:pickLocal', async (videoStem?: string) => {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      title: '选择字幕文件',
+      properties: ['openFile'],
+      filters: [
+        { name: '字幕', extensions: ['srt', 'ass', 'ssa', 'vtt', 'zip'] },
+        { name: '全部文件', extensions: ['*'] },
+      ],
+    });
+    if (r.canceled || !r.filePaths.length) return fail(appError('BAD_INPUT', '没有选择文件'));
+    try {
+      const m = prepareLocalFile(r.filePaths[0] as string, String(videoStem || ''));
+      if ('error' in m) return fail(appError('BAD_INPUT', m.error));
+      return ok(await applySubtitleMount(m));
+    } catch (e) {
+      return fail(appError('ENGINE', `加载字幕失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  });
+
+  handle('subtitle:mountPath', async (filePath: string) => {
+    try {
+      const m = prepareLocalFile(String(filePath || ''), '');
+      if ('error' in m) return fail(appError('BAD_INPUT', m.error));
+      return ok(await applySubtitleMount(m));
+    } catch (e) {
+      return fail(appError('ENGINE', `挂载字幕失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  });
+
+  handle('subtitle:setDelay', async (sec: number) => {
+    try { return ok(await setSubtitleDelay(mpv, Number(sec))); }
+    catch (e) { return fail(appError('ENGINE', `设置字幕延迟失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
+
+  handle('subtitle:getDelay', async () => getSubtitleDelay(mpv));
+
+  handle('subtitle:state', async () => subtitleStateOf(await getSubtitleDelay(mpv)));
+
+  handle('subtitle:reset', async () => { resetSubtitleLast(); });
+
+  /**
+   * **HUD 临时可聚焦**（v4.2.1）。
+   *
+   * 全屏态字幕菜单在 HUD 上（`focusable: false` 的透明覆盖窗），
+   * 点搜索框时前端调 `true`：`setFocusable(true)` + `focus()`，
+   * 键盘与中文输入法才真正进得去。
+   *
+   * ⚠ 必须**成对**：提交搜索 / 关闭菜单 / 输入框失焦都要调 `false` 恢复，
+   * 否则 HUD 会一直抢焦点（用户点别的软件都点不动）——这是原设计
+   * `focusable: false` 的原因，不能丢。
+   */
+  handle('subtitle:hudFocus', (on: boolean) => {
+    try { return ctx.hud.setTypingFocusable(!!on); } catch { return false; }
   });
 
   /* ---------------- 真机验收诊断（只读 mpv 自身状态） ---------------- */
@@ -2094,7 +2251,16 @@ export function registerIpc(ctx: IpcContext): void {
       }
     }
     log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
-    const r = await stage.play({ url: prep.streamUrl, ...(startSec > 0 ? { startSec } : {}) });
+    /**
+     * **必须显式传 `title`**（v4.2.1）：`prep.streamUrl` 是
+     * `http://127.0.0.1:<port>/s/<token>`，mpv 侧拿不到任何片名，
+     * 旧实现就把这条流地址原样进了 HUD 顶部和字幕搜索框（真机截图实锤）。
+     */
+    const r = await stage.play({
+      url: prep.streamUrl,
+      title: prep.title,
+      ...(startSec > 0 ? { startSec } : {}),
+    });
     log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
     if (!r.ok) {
       return fail(appError('ENGINE', r.error ?? '播放器起不来'));
@@ -2131,6 +2297,34 @@ export function registerIpc(ctx: IpcContext): void {
     void syncFxForCurrentMedia().catch((err: unknown) => {
       rlog('fx', `夸克起播后重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
     });
+    /**
+     * **分享包内自带外挂字幕：后台静默挂载**（v4.2.0）。
+     *
+     * 字幕已经跟正片一起转存（见 `quark/service.ts` 的 `wantSubFid`），
+     * 这里只做「取 fid → 下载字节 → 转 UTF-8 → sub-add」。
+     *
+     * ⚠ **必须 `void` 掉、不 await**：整条链要 200~800ms（取直链 + 下载 +
+     * 转码 + mpv 起播），await 它会把首帧一起拖住 —— 那不叫优化叫倒退。
+     * 字幕晚一步出现用户无感；画面晚一步出来用户会以为卡了。
+     */
+    if (quark) {
+      const pending = quark.takeBundledSubtitle();
+      if (pending) {
+        void (async () => {
+          try {
+            const t1 = Date.now();
+            const bytes = await quark.downloadOwnFile(pending.fid);
+            if (!bytes) return;
+            const m = prepareBundled(bytes);
+            if ('error' in m) { rlog('subtitle', `分享包内字幕不可用：${m.error}`); return; }
+            const trackId = await addSubtitleAndSelect(m.path);
+            rlog('subtitle', `分享包内字幕已挂载：${pending.name} → 轨道 ${trackId}（${Date.now() - t1}ms，${m.encoding}${m.converted ? ' → UTF-8' : ''}）`);
+          } catch (e) {
+            rlog('subtitle', `分享包内字幕挂载失败：${e instanceof Error ? e.message : String(e)}`);
+          }
+        })();
+      }
+    }
     // 片名交给 mpv（HUD 顶部显示）+ 续播信息回传界面
     return ok({ ...prep, resumeHint });
   }
@@ -2491,10 +2685,22 @@ export function registerIpc(ctx: IpcContext): void {
     const g = stage.getGeometry();
     const st = mpv.getState();
     const meta = quark ? quark.playMeta() : null;
+    /**
+     * **片名必须是人看得懂的名字，绝不是流地址**（v4.2.1 真机根治）。
+     *
+     * 优先级：夸克会话片名 → mpv 记下的片名 → 空串。
+     * 三者都用 `displayTitleOf()` 过一遍：
+     *  · 剥 HTML 实体（豆瓣来的 `J&#39;écris` → `J'écris`）；
+     *  · **任何 `scheme://` 开头的地址一律丢弃**（`http://127.0.0.1:.../s/<token>`
+     *    与 `file:///...` 都不是片名 —— 旧实现就是这么把流地址冒到 HUD
+     *    顶部和字幕搜索框里的）；
+     *  · 只剩文件名时也接住（本地视频没有别的名字可用）。
+     */
+    const title = displayTitleOf(meta?.title, mpv.getTitle());
     return {
       state: st,
       tracks: [],
-      title: mpv.getTitle(),
+      title,
       fullscreen: g.fullscreen,
       menuOpen: stage.getFullscreenState().menuOpen,
       rect: g.displayPhysical,
@@ -2503,8 +2709,7 @@ export function registerIpc(ctx: IpcContext): void {
     };
   }
 
-  /**
-   * 带完整轨道的快照。
+/**
    *
    * 直播态（`engine === 'embed'`）要**额外**带上 `live` 元信息，
    * 否则 HUD 全屏时不知道频道名、上下台、画质档和登录态 —— 只能画一个空条。
@@ -2527,38 +2732,41 @@ export function registerIpc(ctx: IpcContext): void {
 /* ---------------- 事件推送（节流） ---------------- */
 
 /**
- * 状态推送：4Hz。mpv 的 time-pos 事件密度很高（每帧都可能来），
- * 直接透传会把渲染进程淹掉。
+ * 状态推送：4Hz。
+ *
+ * mpv 的 `time-pos` 事件密度很高（每帧都可能来），直接透传会把渲染进程淹掉。
  */
 export function startStatePump(ctx: IpcContext): () => void {
   /**
-   * **高频状态泵**（v3.2.0：250ms → 100ms）。
+   * **高频状态泵（v4.2.0：100ms → 250ms，且单一来源）**。
    *
-   * 真机反馈「进度条推进一卡一卡的」。mpv 的 `time-pos` 事件大约 4Hz，
-   * 原来再叠一层 250ms 节流，实际界面刷新只有 2~3Hz。
-   * 现在：
-   *   · 事件侧 100ms 节流（有事件就推，最多 10Hz）；
-   *   · **只在值真的变了才推**（`pushStateDeduped`）—— 静止时不发，
-   *     避免白白唤醒两个渲染进程做无意义的重渲染；
-   *   · 兜底定时器仍保留（暂停时 mpv 不发 time-pos），但同样去重。
+   * v3.2.0 把节流从 250ms 调到 100ms 是为了治「进度条一卡一卡」——
+   * 但那个卡顿的**真因是顶层 App 每次 positionSec 变化都全树重渲染**，
+   * 10Hz 只是把卡顿换成了 10 倍的重绘开销。
+   *
+   * v4.2.0 把进度订阅拆成独立轻量组件（见 `LiveProgressStrip`），
+   * 重绘成本降到 2 个节点，于是泵的节流可以安全回到 4Hz：
+   *   · 真实观感由进度条组件的 rAF 外推补足（250ms 步进也连续推进）；
+   *   · 主进程 → 渲染进程的 IPC 序列化量直接砍 60%。
+   *
+   * ⚠ **v4.2.0 修掉的双路径叠加**：
+   * 旧实现有两条推送路径 —— `mpv.onEvent` 里一个「距上次 ≥ 节流」判断，
+   * 外加一个独立的 `setInterval`。两者各自计自己的时间戳，
+   * 结果实际频率是**节流值的一半**（250ms 节流跑出 ~8Hz，实测 5 秒 35 包）。
+   * 现在只保留**定时器**这一个来源，`onEvent` 只负责记"有变化"标记。
    */
-  let last = 0;
+  const PUMP_THROTTLE_MS = 250;
   let lastKey = '';
-  const unsub = ctx.mpv.onEvent(() => {
-    const now = Date.now();
-    if (now - last < 100) return;
-    last = now;
-    const k = currentKey(ctx);
-    lastKey = k;
-    pushState(ctx);
-  });
+  /** 只在"真的读到不同指纹"时才置真，省掉空转的 pushState */
+  let dirty = false;
+  const unsub = ctx.mpv.onEvent(() => { dirty = true; });
   const timer = setInterval(() => {
-    /** 未变化就不推（time-pos 每 100ms 变，其余字段稳定） */
+    if (!dirty) return;
     const k = currentKey(ctx);
-    if (k === lastKey) return;
+    if (k === lastKey) { dirty = false; return; }
     lastKey = k;
     pushState(ctx);
-  }, 100);
+  }, PUMP_THROTTLE_MS);
   timer.unref?.();
   return () => { unsub(); clearInterval(timer); };
 }
@@ -2580,9 +2788,29 @@ function currentKey(ctx: IpcContext): string {
  * 广播给主窗口与 HUD。
  *
  * HUD 是独立渲染进程，必须同时收到 —— 否则全屏时 HUD 上的进度/时间全是 0。
+ *
+ * ⚠ **但 `evt:state` 要对隐藏的 HUD 静默丢弃**（v4.2.0）。
+ *
+ * 窗口态下 HUD 常年 `show:false`（只在全屏鼠标移动 / 弹菜单时亮），
+ * 之前每个状态包都往它那儿 `send` 一次：4Hz × 隐藏窗口 = 纯浪费的
+ * IPC 序列化 + 一个看不见的渲染进程被唤醒做无意义重渲染。
+ * 现在只在 `hud.isVisible()` 为真时发；唤醒那一刻由 `pushState` 补推
+ * 一份最新快照（见 `HudWindow.setVisible` 里的 `onShown` 回调）。
+ *
+ * 其余事件（fullscreen / hudVisible / error / fx / quarkQuality）保持原样 ——
+ * 它们本身就低频，且 HUD 隐藏时也需要知道"该不该亮"。
  */
 function both(ctx: IpcContext, evt: string, payload: unknown): void {
   try { ctx.mainWindow.webContents.send(evt, payload); } catch { /* 窗口关了 */ }
+  /**
+   * `evt:state` 只发给可见的 HUD。
+   * 拿不到 `isVisible()`（主进程早期/已销毁）时保守发送，宁可多一条也不让 HUD 显示旧数据。
+   */
+  if (evt === evtName('state')) {
+    let visible = true;
+    try { visible = ctx.hud.isVisible(); } catch { visible = true; }
+    if (!visible) return;
+  }
   try { ctx.hud.send(evt, payload); } catch { /* */ }
 }
 

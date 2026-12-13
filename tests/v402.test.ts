@@ -14,21 +14,31 @@ const codeOnly = (s: string): string =>
 describe('v4.0.2 ①：首屏 0 白屏 + 卡白屏根因（启动不再等 HUD）', () => {
   const main = codeOnly(read('src/main/main.ts'));
 
-  it('启动路径不再 await HUD，改成首屏后 2 秒懒建', () => {
+  it('启动路径不再 await HUD（v4.2.1：连 2 秒懒建也删了，纯按需）', () => {
     expect(main).not.toContain('await hud.create(mainWindow)');
     expect(main).toContain('const ensureHud = (): Promise<boolean> => {');
-    expect(main).toContain('const hudTimer = setTimeout(() => { void ensureHud()');
-    expect(main).toContain('}, 2000);');
+    /**
+     * v4.0.2 曾用"首屏后 2 秒强建 HUD"兜底；v4.2.1 把它删掉了 ——
+     * 逛发现大厅时多一个 renderer 就多一份 GPU/合成开销，真机表现是
+     * "刚打开卡一下"。现在 HUD **纯按需**创建（进播放/全屏/弹菜单时）。
+     */
+    expect(main).not.toContain('const hudTimer = setTimeout(');
+    expect(main).toContain('ensureHud: () => ensureHud()');
   });
 
-  it('prepareRifeScript / 夸克 / 直播全部挪到 reveal()（首屏之后）', () => {
+  it('夸克 / 直播挪到 reveal() 且让出首屏交互帧（v4.2.1：400ms）', () => {
     const revealAt = main.indexOf('const reveal = (why: string): void => {');
     expect(revealAt).toBeGreaterThan(-1);
-    const body = main.slice(revealAt, revealAt + 1800);
-    expect(body).toContain('prepareRifeScript(');
+    const body = main.slice(revealAt, revealAt + 2200);
     expect(body).toContain('quark?.start()');
     expect(body).toContain('live?.start()');
-    expect(body).toContain("reveal('ui:ready')");
+    /** 让出首屏帧再初始化后台服务，窗口亮出那一毫秒就能滚动 */
+    expect(body).toMatch(/setTimeout\(\(\) => \{[\s\S]{0,600}?quark\?\.start\(\)/);
+    expect(body).toContain('}, 400);');
+    /** 启动期绝不碰 RIFE（拷脚本 / 独显探测都会和首屏抢主线程与 GPU） */
+    expect(body).not.toMatch(/prepareRifeScript\(/);
+    expect(body).not.toMatch(/detectRifeGpuId\(\)/);
+    expect(main).toContain("reveal('ui:ready')");
     /** 兜底 1200ms：渲染层没发 ui:ready 也必须亮窗 */
     expect(main).toContain('uiFallback = setTimeout(');
     expect(main).toContain('1200');

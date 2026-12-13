@@ -5,18 +5,24 @@ import { dipRect } from '../../shared/types';
 import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { EnhancePanel } from './EnhancePanel';
+import { SubtitlePanel } from './SubtitlePanel';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
+import { LiveProgressStrip } from './LiveProgressStrip';
 import { useOptimisticBool } from './use-optimistic';
 
 /**
- * **右侧栏互斥态**（v3.7.1）。
+ * **右侧栏互斥态**（v3.7.1；v4.2.1 加 `subtitle`）。
  *
  * 窗口态的「画面增强」从透明 HUD 浮窗**迁回主窗口原生抽屉**：
  * mpv 是独立原生窗口，按 Airspace 规则永远盖在 HTML 之上，HUD 浮窗
  * 还要跟它抢 z 序（真机残留过"面板看得见、按钮点不动"）。
  * 原生抽屉 + mpv 让位是零冲突解：没有任何叠加，100% 可点。
+ *
+ * **字幕（v4.2.1）同理迁进原生抽屉**：HUD 是 `focusable: false` 的透明窗，
+ * 鼠标点得进、键盘打不了字 —— 在线搜字幕的输入框在 HUD 上等于废的
+ * （中文输入法完全不能用）。主窗口天然可聚焦，输入框在这里才真正好用。
  */
-export type PlayerRightPanel = 'none' | 'episodes' | 'enhance';
+export type PlayerRightPanel = 'none' | 'episodes' | 'enhance' | 'subtitle';
 
 export interface PlayerStageProps {
   readonly stageRef: React.RefObject<HTMLDivElement>;
@@ -151,10 +157,17 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   /**
    * 夸克画质档位 + 当前档。
    *
-   * **轮询 + 事件双通道**：
-   *  · `quark:playMeta` 轮询 2.5s —— 覆盖"起播时只有原画、转码档后到"的场景
-   *    （后台 `file/v2/play` 补拉完成后列表会从 1 项变成 N 项）；
-   *  · `evt:quarkQuality` 事件 —— 到货那一刻立刻刷新，不等下一次轮询。
+   * **v4.2.0：从"无限 2.5s 轮询"改成"初始读一次 + 事件驱动 + 收敛即停"**。
+   *
+   * 旧实现在整个播放期间每 2.5 秒打一次 `quark:playMeta`，而它要跨进程拉
+   * 剧集元数据 —— 播一部两小时的片子就是几千次无效 IPC。
+   * 实际上只有一个场景需要轮询兜底：**起播时只有「原画」，后台补拉的
+   * 转码档几秒后才到货**。所以：
+   *   · 挂载/切集时读一次；
+   *   · `evt:quarkQuality` 事件到达就立刻更新（主进程到货那一刻主动推）；
+   *   · 若第一次读回来只有 ≤1 档（原画），**最多再补轮询 6 次（15 秒）**；
+   *     拿到多档 或 15 秒到点 → 立刻停表，此后只靠事件。
+   *   · 本地视频（没有夸克播放态）第一次就 `null` → 直接不启动轮询。
    */
   const [qc, setQc] = useState<{
     qualities: readonly { id: string; label: string }[];
@@ -162,20 +175,28 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   }>({ qualities: [], selected: 'original' });
   useEffect(() => {
     let alive = true;
-    const tick = async (): Promise<void> => {
-      try {
-        const m = await bridge().invoke('quark:playMeta');
-        if (!alive || !m) return;
-        setQc({ qualities: m.qualities, selected: m.selectedQuality });
-      } catch { /* 没在播夸克 */ }
-    };
-    void tick();
-    const t = window.setInterval(() => { void tick(); }, 2500);
+    /**
+     * **v4.2.0：彻底删掉 2500ms 轮询**。
+     *
+     * 旧实现初读一次，再挂 `setInterval(2500)` 兜底 —— 但夸克转码档是在
+     * 起播后由主进程异步补齐并通过 `evt:quarkQuality` 主动推过来的
+     * （`supplementTranscode()` 完成后 `pushQuarkQuality()`）。也就是说
+     * **事件一定会到**，定时器只是纯浪费：每部片多打 6 次 IPC、每个 tick
+     * 都触发一次 state 比较。
+     *
+     * 现在：初读 1 次 + 订阅事件。事件到了就一定是真数据。
+     */
+    void bridge().invoke('quark:playMeta')
+      .then((m) => { if (alive && m) setQc({ qualities: m.qualities, selected: m.selectedQuality }); })
+      .catch(() => { /* 没在播夸克 */ });
     const off = bridge().on('evt:quarkQuality', (u) => {
       if (!alive) return;
       setQc({ qualities: u.qualities, selected: u.selectedQuality });
     });
-    return () => { alive = false; window.clearInterval(t); try { off(); } catch { /* */ } };
+    return () => {
+      alive = false;
+      try { off(); } catch { /* */ }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -207,22 +228,25 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
   const [switching, setSwitching] = useState('');
   /**
-   * **增强按钮的小蓝点**（v3.6.0）：补帧或锐化开着时提示。
-   * 2.5s 轮询一次 `fx:get`，与画质档同一个节奏（不额外加 IPC 频率）。
+   * **增强按钮的小蓝点**（v4.2.0：**零定时器**）。
+   *
+   * 旧实现每 2.5 秒打一次 `fx:get`，只为算一个布尔值 —— 整个播放期间
+   * 白烧几千次 IPC。现在：
+   *   · 挂载时读 1 次拿初值；
+   *   · 之后只靠 `evt:fx`（主进程在 `fx:set` 后主动推，含 HUD 里改的）；
+   *   · 没有任何 setInterval。
+   * 而且主进程在 `stage:hideHud` 等路径上也会推 `evt:fx`，不会漏。
    */
   const [fxDot, setFxDot] = useState(false);
   useEffect(() => {
     let alive = true;
-    const tick = async (): Promise<void> => {
-      try {
-        const s = await bridge().invoke('fx:get');
-        if (!alive) return;
-        setFxDot(!!(s && (s.smoothMotion !== 'off' || s.sharpen !== 'off')));
-      } catch { /* 没就绪 */ }
+    const apply = (s: { smoothMotion?: string; sharpen?: string } | null): void => {
+      if (!alive || !s) return;
+      setFxDot(!!(s.smoothMotion !== 'off' || s.sharpen !== 'off'));
     };
-    void tick();
-    const t = window.setInterval(() => { void tick(); }, 2500);
-    return () => { alive = false; window.clearInterval(t); };
+    void bridge().invoke('fx:get').then(apply).catch(() => { /* 没就绪 */ });
+    const off = bridge().on('evt:fx', (s) => apply(s as { smoothMotion?: string; sharpen?: string } | null));
+    return () => { alive = false; try { off(); } catch { /* */ } };
   }, []);
   /**
    * **中央瞬态「播放/暂停」图标**（v3.3.0）。
@@ -315,6 +339,26 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   }, [panel, props, toggleMenu]);
 
   /**
+   * **字幕按钮（v4.2.1）**：窗口态切原生右侧抽屉，全屏态才走 HUD 浮层。
+   *
+   * 与「增强」完全同口径 —— 窗口态必须用原生抽屉，因为 HUD 是
+   * `focusable: false` 的透明窗：鼠标点得进，键盘（含中文输入法）打不了字，
+   * 在线搜字幕的输入框在 HUD 上等于废的。
+   */
+  const toggleSubtitle = useCallback((el: HTMLElement | null): void => {
+    if (props.fullscreen) {
+      toggleMenu('subtitle', el);
+      return;
+    }
+    if (panel === 'subtitle') {
+      void bridge().invoke('ui:closeMenus');
+      props.onSetRightPanel('none');
+      return;
+    }
+    props.onSetRightPanel('subtitle');
+  }, [panel, props, toggleMenu]);
+
+  /**
    * **点底栏空白 / 顶栏 / 侧栏 → 秒关菜单**。
    *
    * 用一个 document 级 pointerdown 捕获阶段监听：菜单开着时，
@@ -325,13 +369,15 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * 点面板内部或「增强」按钮本身不算"点外"，点视频区/底栏/侧栏都收。
    */
   useEffect(() => {
-    const enhanceOpen = panel === 'enhance';
-    if (!activeMenu && !enhanceOpen) return;
+    const sideOpen = panel === 'enhance' || panel === 'subtitle';
+    if (!activeMenu && !sideOpen) return;
     const onDown = (e: PointerEvent): void => {
       const t = e.target as HTMLElement | null;
       if (t && t.closest('[data-menu-btn]')) return;
-      if (enhanceOpen) {
-        if (t && (t.closest('[data-role="right-panel"]') || t.closest('[data-role="enhance-btn"]'))) return;
+      if (sideOpen) {
+        if (t && (t.closest('[data-role="right-panel"]')
+          || t.closest('[data-role="enhance-btn"]')
+          || t.closest('[data-role="subtitle-btn"]'))) return;
         props.onSetRightPanel('none');
       }
       setActiveMenu(null);
@@ -358,7 +404,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * 它就能"先收面板、吞掉本次暂停"。
    */
   useEffect(() => {
-    void bridge().invoke('stage:sidePanel', panel === 'enhance').catch(() => { /* */ });
+    void bridge().invoke('stage:sidePanel', panel === 'enhance' || panel === 'subtitle').catch(() => { /* */ });
   }, [panel]);
 
   return (
@@ -611,6 +657,29 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             </div>
           </aside>
         ) : null}
+
+        {/*
+          **字幕原生抽屉**（v4.2.1）。
+
+          窗口态不再把字幕面板画在 HUD 上：HUD 是 `focusable: false` 的透明
+          覆盖窗，鼠标点得进去但**键盘打不了字**（中文输入法、退格、光标全废），
+          真机截图里就是"搜索框点开一个字打不进去"。主窗口自己就可聚焦，
+          输入框放在这里才真正能用。宽度与选集/增强同 `--rail-w`（340）。
+        */}
+        {!props.fullscreen && panel === 'subtitle' ? (
+          <aside
+            data-role="right-panel"
+            data-panel="subtitle"
+            className="app-chrome cinema-drawer flex shrink-0 flex-col"
+            style={{ width: 'var(--rail-w)' }}
+          >
+            <SubtitlePanel
+              title={props.title}
+              onToast={props.onToast}
+              onClose={() => props.onSetRightPanel('none')}
+            />
+          </aside>
+        ) : null}
       </div>
 
       {/*
@@ -621,11 +690,18 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
         悬停预览时间显示在左下时间区（不向上伸出底栏，避免被 mpv 盖住）。
       */}
       <div className="pbar shrink-0" data-role="player-bottombar">
-        {/* ① 进度条：拖动过程零 IPC，松手只提交 1 次 */}
-        <ProgressBar
-          positionSec={pos}
+        {/*
+          ① 进度条 + 时间读数（v4.2.0：**独立订阅 `evt:state`**）。
+          `pos` 不再从 props.state 来 —— 父级只传离散字段（时长/暂停/速率），
+          进度由 `LiveProgressStrip` 自己 4Hz 订阅 + rAF 平滑外推。
+          这样播放期间 PlayerStage / App 的重渲染次数与进度彻底解耦。
+        */}
+        <LiveProgressStrip
           durationSec={dur}
-          onSeek={(sec) => void bridge().invoke('mpv:seek', sec)}
+          paused={!!state?.paused}
+          playing={!!state?.playing}
+          speed={state?.speed ?? 1}
+          previewSec={previewSec}
           onPreviewSec={setPreviewSec}
         />
 
@@ -670,19 +746,10 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           </button>
 
           {/*
-            时间读数：等宽不跳动。悬停/拖动进度条时**原地**显示目标预览时间，
-            不向上浮气泡（气泡会被 mpv 原生窗口盖住）。
+            时间读数已由 `<LiveProgressStrip>` 在进度条那一行渲染（v4.2.0）：
+            它自己订阅 `evt:state` + rAF 外推，只重绘这个数字节点。
+            这里不再重复渲染，否则会出现两份初始化时机不同的时间。
           */}
-          <span
-            className="pbar-time"
-            data-role="player-time"
-            data-preview={previewSec !== null}
-            title={previewSec !== null ? '松开后跳到这个位置' : '当前位置 / 总时长'}
-          >
-            {previewSec !== null
-              ? `${fmt(previewSec)} / ${dur > 0 ? fmt(dur) : '--:--'}`
-              : `${fmt(pos)} / ${dur > 0 ? fmt(dur) : '--:--'}`}
-          </span>
 
           <span className="mx-1 min-w-0 flex-1" />
 
@@ -772,13 +839,14 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             onClick={(e) => toggleMenu('audio', e.currentTarget)}
           >音轨</button>
 
+          {/* 字幕：窗口态开原生抽屉（输入框可聚焦可打中文）；全屏态走 HUD 浮层 */}
           <button
             className="pbtn"
-            data-menu-btn="subtitle"
+            data-menu-btn={props.fullscreen ? 'subtitle' : undefined}
             data-role="subtitle-btn"
-            data-on={activeMenu === 'subtitle'}
-            title="字幕"
-            onClick={(e) => toggleMenu('subtitle', e.currentTarget)}
+            data-on={props.fullscreen ? activeMenu === 'subtitle' : panel === 'subtitle'}
+            title="字幕（在线搜索 / 加载本地 / 同步微调）"
+            onClick={(e) => toggleSubtitle(e.currentTarget)}
           >字幕</button>
 
           {/* 选集：**只有多集才显示**（单集电影严格隐藏） */}

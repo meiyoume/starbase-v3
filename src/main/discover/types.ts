@@ -11,6 +11,7 @@
 import type {
   DiscoverCategory, DiscoverItem, DiscoverSort, DiscoverSubjectDetail,
 } from '../../shared/discover';
+import { decodeHtmlEntities } from '../../shared/html-entities';
 
 export type {
   DiscoverCategory, DiscoverItem, DiscoverListPage, DiscoverSort, DiscoverSubjectDetail,
@@ -165,10 +166,29 @@ export function parseSuggest(raw: unknown): DiscoverItem[] {
     const id = str(o.id);
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const title = str(o.title).trim();
+    const title = decodeHtmlEntities(str(o.title).trim());
     if (!title) continue;
+    /**
+     * **保留外文原名**（v4.2.1）。
+     *
+     * `sub_title` 在豆瓣里有三种形态：
+     *  · 与 `title` 相同（纯中文片的常态）→ 不当作原名；
+     *  · 外文原名（`The Wandering Earth`）→ 收录，字幕检索用它；
+     *  · 多语言名用 `/` 或 `|` 分隔 → 取第一段。
+     *
+     * ⚠ 必须解码 HTML 实体：法语片名 `J&#39;écris ton nom` 不解码的话
+     * 拿去检索 OpenSubtitles 必然 0 条（真机实测）。
+     */
+    const subRaw = decodeHtmlEntities(str(o.sub_title).trim());
+    let originalTitle = '';
+    if (subRaw && subRaw !== title) {
+      const first = subRaw.split(/[\/|]/)[0]?.trim() ?? '';
+      /** 必须含 ≥3 个拉丁字母才算"外文名"（排除 `第1季` 这类噪声） */
+      if (first && /[A-Za-z]{3}/.test(first)) originalTitle = first;
+    }
     out.push({
       id, title,
+      ...(originalTitle ? { originalTitle } : {}),
       score: 0, votes: 0,
       year: yearOf(o.year),
       region: '', genres: [], actors: [],

@@ -310,7 +310,12 @@ describe('v4.0.0 ⑤：基本交互', () => {
 
   it('5.6 本地续播走 startSec；updater 404 白话解释', () => {
     const app = read('src/renderer/app/App.tsx');
-    expect(app).toContain('startSec > 0 ? { url, startSec } : { url }');
+    /**
+     * v4.2.1：`mpv:load` 现在**必传 `title`** —— 否则 mpv 侧的 titleCache
+     * 会拿到 `file:///C:/...` 整串（旧实现正是这样把路径漏成片名的）。
+     */
+    expect(app).toContain('{ url, title: shown, startSec }');
+    expect(app).toContain('{ url, title: shown }');
     expect(app).not.toContain('}, 900);');
     expect(app).toContain('await playLocal(h.filePath, h.title, at)');
 

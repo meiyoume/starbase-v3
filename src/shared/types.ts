@@ -205,7 +205,7 @@ export const DEFAULT_FX_SETTINGS: FxSettings = {
   colorStyle: 'natural',
   hdrAuto: false,
   fpsOsd: false,
-  schemaVersion: 4,
+  schemaVersion: 5,
 };
 
 
@@ -216,8 +216,18 @@ export const DEFAULT_FX_SETTINGS: FxSettings = {
  * `userData/fx-settings.json` 里。那种配置在 4K 60fps + 高刷屏上会直接
  * 打爆显卡（实测丢 2839 帧，且卡到关不掉）。升版本号让旧文件整份重置回
  * 默认流畅态（`smoothMotion:'off'`），用户主动再开才会生效。
+ *
+ * **4 → 5（v4.2.1）**：上一轮的 `verify:silent` 会把用户真机的
+ * `fx-settings.json` 改成"锐化+补帧+超分全开"（测试自己要验增强效果），
+ * 那是**测试污染**，不是用户的选择 —— 真机上就表现为"一开软件画面被强行
+ * 锐化、4K 卡"。升到 5 让这类脏配置在启动时**一次性全部重置为干净的全关态**：
+ * ```
+ * smoothMotion: 'off', sharpen: 'off', scaleQuality: 'eco',
+ * deband: false, colorStyle: 'natural', hdrAuto: false, fpsOsd: false
+ * ```
+ * 同时所有 `verify-*.cjs` 必须备份并还原本文件（见 `_fx-settings-guard.cjs`）。
  */
-export const FX_SCHEMA_VERSION = 4;
+export const FX_SCHEMA_VERSION = 5;
 
 /* ============================================================
    构造器（唯一合法的生产入口）
@@ -302,6 +312,15 @@ export interface PlaybackState {
 
 export interface LoadOptions {
   readonly url: string;
+  /**
+   * **显式片名**（v4.2.1）。
+   *
+   * 夸克/分享播放的 URL 是 `http://127.0.0.1:<port>/s/<token>`，本地视频是
+   * `file:///...` —— 两者都**不能**当片名（旧实现正是这么干的，结果
+   * HUD 顶部与字幕搜索框里全是流地址）。调用方有真实片名时必须传进来；
+   * 不传就退回"从 URL 剥文件名"。
+   */
+  readonly title?: string;
   readonly referrer?: string;
   readonly userAgent?: string;
   readonly headers?: Readonly<Record<string, string>>;

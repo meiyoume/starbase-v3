@@ -204,11 +204,13 @@ describe('v4.0.3 ③：全屏 HUD 唤醒（presentHudAboveVideo + 放宽判据�
 
 /* ============================================================ */
 describe('v4.0.3 ④：增强面板点外收起 + 点视频关菜单吞暂停', () => {
-  it('PlayerStage：pointerdown 对 right-panel / enhance-btn 之外直接收起', () => {
+  it('PlayerStage：pointerdown 对 right-panel / enhance-btn / subtitle-btn 之外直接收起', () => {
     const ps = read('src/renderer/app/PlayerStage.tsx');
-    expect(ps).toContain("const enhanceOpen = panel === 'enhance';");
+    /** v4.2.1：字幕抽屉与增强抽屉同一套"点外收起" */
+    expect(ps).toContain("const sideOpen = panel === 'enhance' || panel === 'subtitle';");
     expect(ps).toContain('t.closest(\'[data-role="right-panel"]\')');
     expect(ps).toContain('t.closest(\'[data-role="enhance-btn"]\')');
+    expect(ps).toContain('t.closest(\'[data-role="subtitle-btn"]\')');
     expect(ps).toContain("props.onSetRightPanel('none')");
   });
 

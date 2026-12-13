@@ -609,7 +609,6 @@ body[data-fullscreen='1'] .stage-pad { padding: 0 !important; gap: 0 !important;
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--ink);
-  backdrop-filter: blur(12px);
   animation: toastIn 200ms var(--ease);
 }
 .toast-item[data-kind='error'] {
@@ -900,12 +899,29 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
   display: flex; align-items: center; padding: 0 52px;
   transition: background 600ms var(--ease);
 }
+/**
+ * **Hero 柔光**（v4.2.0：去掉 `filter: blur(90px)`）。
+ *
+ * 旧实现是一个 560×560 的实心圆 + `blur(90px)`：Chromium 要为一个
+ * **比元素本身大 3 倍**的区域建高斯模糊层，发现页每次首帧/主题切换都要重算
+ * 这张巨大的离屏纹理。改成 `radial-gradient` —— 渐变本身就是模糊的，
+ * 由 GPU 在填充时直接算出软边，**零额外合成层、零离屏纹理**。
+ */
 .hero-glow {
   position: absolute; width: 560px; height: 560px; border-radius: 50%;
-  background: var(--hero-glow, var(--accent)); filter: blur(90px); opacity: 0.28;
+  background: radial-gradient(circle,
+    color-mix(in srgb, var(--hero-glow, var(--accent)) 34%, transparent) 0%,
+    color-mix(in srgb, var(--hero-glow, var(--accent)) 16%, transparent) 42%,
+    transparent 72%);
+  opacity: 1;
   right: -120px; top: -220px; transition: background 600ms var(--ease); pointer-events: none;
 }
-.hero-glow.two { width: 380px; height: 380px; right: 260px; top: auto; bottom: -260px; opacity: 0.16; }
+.hero-glow.two {
+  width: 380px; height: 380px; right: 260px; top: auto; bottom: -260px;
+  background: radial-gradient(circle,
+    color-mix(in srgb, var(--hero-glow, var(--accent)) 22%, transparent) 0%,
+    transparent 68%);
+}
 .hero-grid {
   position: absolute; inset: 0; pointer-events: none;
   background-image: radial-gradient(var(--line-strong) 1px, transparent 1px);
@@ -999,7 +1015,20 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
 
 /* ---- 海报墙 ---- */
 .posters { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 30px 22px; }
-.pc { cursor: pointer; min-width: 0; animation: pcIn 500ms var(--ease-pop) backwards; }
+/**
+ * **海报卡**（v4.2.0：加 `content-visibility`）。
+ *
+ * 发现页一次渲染 100+ 张卡，其中大半在视口外。`content-visibility: auto`
+ * 让浏览器**跳过视口外卡片的布局与绘制**（只保留占位尺寸），
+ * 长列表滚动时省掉绝大部分 layout/paint；`contain-intrinsic-size`
+ * 给出占位高宽，避免滚动条跳动。
+ */
+.pc {
+  cursor: pointer; min-width: 0;
+  animation: pcIn 500ms var(--ease-pop) backwards;
+  content-visibility: auto;
+  contain-intrinsic-size: 180px 300px;
+}
 @keyframes pcIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 .pc-art {
   position: relative; aspect-ratio: 2 / 3; border-radius: 14px; overflow: hidden;
@@ -1008,17 +1037,24 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
 }
 .pc-art > img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .pc:hover .pc-art { transform: translateY(-5px); box-shadow: 0 22px 40px -18px rgba(16, 24, 40, 0.5); }
+/**
+ * **海报卡角标**（v4.2.0：去掉 `backdrop-filter: blur(6px)`）。
+ *
+ * 一屏 40~50 张海报 = 40~50 个实时高斯模糊合成层，滚动时每一帧都要
+ * 重新采样背后那张图（backdrop 是动态的，无法缓存）。
+ * 换成**半透明高质感实底**：视觉差别几乎不可见，合成开销直接归零。
+ */
 .pc-rate {
   position: absolute; top: 9px; left: 9px; background: rgba(255, 255, 255, 0.94);
   color: #111; font-weight: 700; font-size: 12px; padding: 2px 7px 2px 6px;
   border-radius: 7px; display: flex; gap: 3px; align-items: center;
-  backdrop-filter: blur(6px); z-index: 2;
+  z-index: 2;
 }
 .pc-rate .ic { width: 11px; height: 11px; fill: var(--gold); stroke: none; }
 .pc-ep {
-  position: absolute; bottom: 9px; right: 9px; background: rgba(0, 0, 0, 0.55);
+  position: absolute; bottom: 9px; right: 9px; background: rgba(8, 10, 16, 0.78);
   color: #fff; font-size: 11px; font-weight: 600; padding: 1px 7px;
-  border-radius: 6px; backdrop-filter: blur(6px); z-index: 2;
+  border-radius: 6px; z-index: 2;
 }
 .pc-hover {
   position: absolute; inset: 0; display: grid; place-items: center;
@@ -1051,8 +1087,15 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
 
 /* ---- 详情抽屉（避开 64px 顶栏与右上系统按钮）---- */
 .scrim {
-  position: fixed; inset: 0; background: rgba(13, 17, 32, 0.28);
-  backdrop-filter: blur(3px); opacity: 0; pointer-events: none;
+  /**
+   * **v4.2.0：去掉 `backdrop-filter: blur(3px)`**。
+   *
+   * 全屏遮罩上的实时模糊要整块离屏纹理 + 逐帧重算，抽屉滑入动画期间
+   * 每一帧都在重模糊整个窗口。改成稍深的半透明纯色，视觉几乎无差，
+   * 但 GPU 开销归零。
+   */
+  position: fixed; inset: 0; background: rgba(13, 17, 32, 0.42);
+  opacity: 0; pointer-events: none;
   transition: opacity 300ms var(--ease); z-index: 40;
 }
 .scrim[data-on='true'] { opacity: 1; pointer-events: auto; }

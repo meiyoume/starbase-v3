@@ -1,0 +1,389 @@
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import type { MediaTrack } from '../../shared/types';
+import type { SubtitleCandidate, SubtitleState } from '../../shared/subtitle';
+import { bridge } from './bridge';
+
+/**
+ * **「字幕」原生右侧抽屉**（v4.2.1）。
+ *
+ * 为什么必须有这个抽屉：窗口态原来只能弹 HUD 浮层，而 HUD 是
+ * `focusable: false` 的透明覆盖窗 —— 鼠标点得进去，**键盘输入不行**
+ * （输入法、光标、退格全都没反应），真机截图里就是"搜索框点开打不了字"。
+ * 主窗口自己的 HTML 就没有这个限制：它本来就是可聚焦的正常窗口。
+ *
+ * 四段结构（与全屏 HUD 菜单同口径，用户学一次就够）：
+ *   ① 已加载的字幕轨 + 「关闭字幕」
+ *   ② 在线搜字幕：输入框（自动预填清洗后的片名）+ 「搜索」「加载本地」单行按钮
+ *   ③ 搜索结果：可滚动列表，行内「加载」按钮
+ *   ④ 同步微调：`−0.5s` / 当前值（点击归零）/ `+0.5s`
+ *
+ * ⚠ 按钮一律 `whitespace-nowrap`：340px 抽屉里「加载本地」被折成两行
+ * 是上一版的真机截图问题之一。
+ */
+
+const CINEMA = {
+  ink: '#eef2f8',
+  inkSoft: '#9aa4b5',
+  inkMute: '#7d8798',
+  line: 'rgba(255,255,255,.08)',
+  pillOff: 'rgba(255,255,255,.08)',
+  pillLine: 'rgba(255,255,255,.12)',
+  accent: '#5b9cff',
+  ok: '#4ade80',
+} as const;
+
+export interface SubtitlePanelProps {
+  /** 当前片名（用于预填搜索框；主进程已清洗过，不会是流地址） */
+  readonly title: string;
+  readonly onToast: (text: string, kind?: 'info' | 'error') => void;
+  readonly onClose: () => void;
+}
+
+export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
+  const [tracks, setTracks] = useState<readonly MediaTrack[]>([]);
+  const [kw, setKw] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [results, setResults] = useState<readonly SubtitleCandidate[]>([]);
+  const [msg, setMsg] = useState('');
+  const [mountingId, setMountingId] = useState('');
+  const [delay, setDelay] = useState(0);
+  const [lastLabel, setLastLabel] = useState('');
+  /** 用户手动改过输入框就不再自动覆写（避免打字打一半被片名盖掉） */
+  const kwTouched = useRef(false);
+  const alive = useRef(true);
+
+  const subTracks = tracks.filter((t) => t.type === 'sub');
+
+  /** 拉轨道 + 字幕状态（打开抽屉时一次） */
+  useEffect(() => {
+    alive.current = true;
+    void bridge().invoke('mpv:tracks')
+      .then((list) => { if (alive.current) setTracks(list); })
+      .catch(() => { /* 还没起播就没有轨道 */ });
+    void bridge().invoke('subtitle:state')
+      .then((s: SubtitleState) => {
+        if (!alive.current) return;
+        setDelay(s.delaySec);
+        setLastLabel(s.lastLabel);
+      })
+      .catch(() => { /* 读不到就保持 0 */ });
+    return () => { alive.current = false; };
+  }, []);
+
+  /** 预填片名（只在用户没动过输入框时） */
+  useEffect(() => {
+    if (kwTouched.current) return;
+    const t = String(props.title || '').trim();
+    if (!t) return;
+    setKw((prev) => (prev.trim() ? prev : t));
+  }, [props.title]);
+
+  const runSearch = useCallback(async (): Promise<void> => {
+    const q = kw.trim() || String(props.title || '').trim();
+    if (!q) { setMsg('先填一个片名'); return; }
+    if (!kw.trim()) { kwTouched.current = true; setKw(q); }
+    setSearching(true);
+    setMsg('');
+    try {
+      const r = await bridge().invoke('subtitle:search', q);
+      if (!alive.current) return;
+      setResults(r.items);
+      if (r.offlineBlocked) {
+        setMsg('离线模式下不能联网搜字幕');
+      } else if (!r.items.length) {
+        setMsg(r.stats.find((s) => s.error)?.error ?? '没有搜到可用字幕，换个写法（比如加英文名）再试');
+      } else {
+        /** 降级说明必须显示 —— 否则用户以为拿到的是中文字幕（v4.2.1） */
+        const note = r.fallbackNote ? ` · ${r.fallbackNote}` : '';
+        setMsg(`「${r.query}」命中 ${r.items.length} 条${note}`);
+      }
+    } catch (e) {
+      if (alive.current) setMsg(e instanceof Error ? e.message : '搜索失败');
+    } finally {
+      if (alive.current) setSearching(false);
+    }
+  }, [kw, props.title]);
+
+  /** 挂载在线字幕（下载 → 转码 → 热挂载并选中，约 1 秒） */
+  const mountOnline = useCallback(async (c: SubtitleCandidate): Promise<void> => {
+    setMountingId(c.id);
+    setMsg('');
+    try {
+      const r = await bridge().invoke('subtitle:mountOnline', c.id);
+      if (!alive.current) return;
+      if (!r.ok) { setMsg(r.error.message); return; }
+      setDelay(r.data.delaySec);
+      setLastLabel(`在线 · ${c.lang} ${c.format}`);
+      setMsg('已挂载并选中');
+      /** 轨道列表变了（多了一条外挂轨），重拉一次让「已加载」段落同步 */
+      void bridge().invoke('mpv:tracks').then((l) => { if (alive.current) setTracks(l); }).catch(() => { /* */ });
+    } catch (e) {
+      if (alive.current) setMsg(e instanceof Error ? e.message : '挂载失败');
+    } finally {
+      if (alive.current) setMountingId('');
+    }
+  }, []);
+
+  const pickLocal = useCallback(async (): Promise<void> => {
+    setMsg('');
+    try {
+      const r = await bridge().invoke('subtitle:pickLocal', String(props.title || ''));
+      if (!alive.current) return;
+      if (!r.ok) { setMsg(r.error.message); return; }
+      setDelay(r.data.delaySec);
+      setLastLabel(`本地 · ${r.data.ext}${r.data.converted ? `（${r.data.encoding}→UTF-8）` : ''}`);
+      setMsg(`已加载本地字幕 ${r.data.ext}`);
+      void bridge().invoke('mpv:tracks').then((l) => { if (alive.current) setTracks(l); }).catch(() => { /* */ });
+    } catch (e) {
+      if (alive.current) setMsg(e instanceof Error ? e.message : '加载失败');
+    }
+  }, [props.title]);
+
+  const setDelayBy = useCallback(async (next: number): Promise<void> => {
+    try {
+      const r = await bridge().invoke('subtitle:setDelay', next);
+      if (r.ok && alive.current) setDelay(r.data);
+    } catch { /* 延迟调不了不影响播放 */ }
+  }, []);
+
+  const selectTrack = useCallback(async (id: number): Promise<void> => {
+    try {
+      const r = await bridge().invoke('mpv:setTrack', 'sub', id);
+      if (!r.ok) { setMsg(r.error.message); return; }
+      setTracks((prev) => prev.map((t) => (t.type === 'sub' ? { ...t, selected: t.id === id } : t)));
+    } catch (e) { setMsg(e instanceof Error ? e.message : '切换失败'); }
+  }, []);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" style={{ color: CINEMA.ink }}>
+      {/* ---- 顶栏 ---- */}
+      <div className="flex items-center justify-between px-3 pb-1.5 pt-3">
+        <div className="text-[12px] font-semibold">字幕</div>
+        <button
+          className="btn btn-ghost h-6 w-6 px-0"
+          data-role="sub-panel-close"
+          title="收起字幕面板"
+          style={{ whiteSpace: 'nowrap' }}
+          onClick={props.onClose}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <path d="M9 6l6 6-6 6" />
+          </svg>
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-3">
+        {/* ================= ① 已加载字幕轨 ================= */}
+        <div data-role="sub-panel-tracks" style={{ marginBottom: 10 }}>
+          <div style={SEC_TITLE}>已加载</div>
+          {subTracks.length ? (
+            <>
+              {subTracks.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className="ch-card"
+                  data-role="sub-panel-track"
+                  data-active={t.selected}
+                  title={t.title || t.lang || `字幕 ${t.id}`}
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() => void selectTrack(t.id)}
+                >
+                  <span className="min-w-0 flex-1 truncate text-left text-[12px]">
+                    {t.title || t.lang || `字幕 ${t.id}`}{t.external ? '（外挂）' : ''}
+                  </span>
+                  {t.selected ? <span style={{ color: CINEMA.accent }}>✓</span> : null}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="ch-card"
+                data-role="sub-panel-off"
+                data-active={!subTracks.some((t) => t.selected)}
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => void selectTrack(0)}
+              >
+                <span className="min-w-0 flex-1 truncate text-left text-[12px]">关闭字幕</span>
+                {!subTracks.some((t) => t.selected) ? <span style={{ color: CINEMA.accent }}>✓</span> : null}
+              </button>
+            </>
+          ) : (
+            <div style={{ fontSize: 11.5, color: CINEMA.inkMute, padding: '2px 2px 4px' }}>
+              这条视频没有内封字幕，试试在线搜
+            </div>
+          )}
+        </div>
+
+        {/* ================= ② 在线搜字幕 ================= */}
+        <div data-role="sub-panel-search">
+          <div style={SEC_TITLE}>在线搜字幕</div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'stretch' }}>
+            <input
+              data-role="sub-panel-input"
+              className="hud-sub-input"
+              placeholder="片名（中文也行，会自动换原名）"
+              value={kw}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => { kwTouched.current = true; setKw(e.currentTarget.value); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void runSearch(); }
+              }}
+              style={{
+                flex: 1, minWidth: 0, height: 30, borderRadius: 8, padding: '0 9px',
+                background: CINEMA.pillOff, border: `1px solid ${CINEMA.pillLine}`,
+                color: '#fff', fontSize: 12, outline: 'none',
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-role="sub-panel-go"
+              disabled={searching}
+              style={{ flex: 'none', height: 30, padding: '0 12px', fontSize: 12, whiteSpace: 'nowrap' }}
+              onClick={() => void runSearch()}
+            >{searching ? '搜索中…' : '搜索'}</button>
+          </div>
+          <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-role="sub-panel-local"
+              style={{ flex: 1, height: 28, fontSize: 11.5, whiteSpace: 'nowrap' }}
+              onClick={() => void pickLocal()}
+            >加载本地字幕文件</button>
+          </div>
+          {msg ? (
+            <div
+              data-role="sub-panel-msg"
+              style={{ marginTop: 6, fontSize: 10.5, lineHeight: 1.5, color: CINEMA.inkSoft }}
+            >{msg}</div>
+          ) : null}
+        </div>
+
+        {/* ================= ③ 搜索结果 ================= */}
+        {results.length ? (
+          <div data-role="sub-panel-results" style={{ marginTop: 8 }}>
+            <div style={SEC_TITLE}>搜索结果 {results.length} 条</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {results.map((c) => (
+                <div
+                  key={c.id}
+                  data-role="sub-panel-result"
+                  data-sub-id={c.id}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 8,
+                    padding: '6px 8px', borderRadius: 8,
+                    background: CINEMA.pillOff, border: `1px solid ${CINEMA.pillLine}`,
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      title={c.title}
+                      style={{
+                        fontSize: 11.5, lineHeight: 1.35,
+                        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                      }}
+                    >{c.title}</div>
+                    <div style={{ display: 'flex', gap: 5, marginTop: 3, alignItems: 'center' }}>
+                      <span style={badge(LANG_TONE[c.lang] ?? CINEMA.pillOff)}>{c.lang}</span>
+                      <span style={badge(CINEMA.pillOff)}>{c.format}</span>
+                      <span style={{ fontSize: 9.5, color: CINEMA.inkMute, whiteSpace: 'nowrap' }}>{c.source}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    data-role="sub-panel-load"
+                    disabled={mountingId === c.id}
+                    style={{
+                      flex: 'none', height: 26, padding: '0 10px', fontSize: 11.5,
+                      whiteSpace: 'nowrap',
+                      ...(mountingId === c.id ? { opacity: 0.7 } : { borderColor: CINEMA.accent, color: CINEMA.accent }),
+                    }}
+                    onClick={() => void mountOnline(c)}
+                  >{mountingId === c.id ? '加载中' : '加载'}</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* ================= ④ 同步微调 ================= */}
+        <div
+          data-role="sub-panel-delay"
+          style={{
+            display: 'flex', alignItems: 'center', gap: 6,
+            marginTop: 12, paddingTop: 8, borderTop: `1px solid ${CINEMA.line}`,
+          }}
+        >
+          <div style={{ ...SEC_TITLE, margin: 0, flex: 'none', paddingRight: 4 }}>同步微调</div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-role="sub-panel-delay-minus"
+            style={{ flex: 'none', height: 26, padding: '0 9px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+            onClick={() => void setDelayBy(delay - 0.5)}
+          >−0.5s</button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-role="sub-panel-delay-reset"
+            title="点一下把字幕延迟归零"
+            style={{
+              flex: 1, height: 26, fontSize: 11.5, whiteSpace: 'nowrap',
+              ...(Math.abs(delay) > 0.001 ? { borderColor: CINEMA.accent, color: CINEMA.accent } : {}),
+            }}
+            onClick={() => void setDelayBy(-delay)}
+          >{delay === 0 ? '0.0s' : `${delay > 0 ? '+' : ''}${delay.toFixed(1)}s`}</button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            data-role="sub-panel-delay-plus"
+            style={{ flex: 'none', height: 26, padding: '0 9px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+            onClick={() => void setDelayBy(delay + 0.5)}
+          >+0.5s</button>
+        </div>
+        {lastLabel ? (
+          <div
+            data-role="sub-panel-last"
+            style={{
+              marginTop: 6, fontSize: 10, color: CINEMA.inkMute,
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            }}
+          >当前：{lastLabel}</div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+const SEC_TITLE: React.CSSProperties = {
+  fontSize: 10.5,
+  color: '#7d8798',
+  letterSpacing: '.02em',
+  padding: '0 2px 5px',
+};
+
+/** 语言徽章配色：简体偏绿、双语偏蓝、英文偏灰、繁体偏紫 */
+const LANG_TONE: Record<string, string> = {
+  简体: 'rgba(74,222,128,.18)',
+  繁体: 'rgba(167,139,250,.18)',
+  双语: 'rgba(91,156,255,.18)',
+  英文: 'rgba(255,255,255,.10)',
+};
+
+function badge(bg: string): React.CSSProperties {
+  return {
+    flex: 'none',
+    height: 16,
+    padding: '0 5px',
+    borderRadius: 4,
+    background: bg,
+    fontSize: 9.5,
+    lineHeight: '16px',
+    color: '#cfd8e6',
+    whiteSpace: 'nowrap',
+  };
+}

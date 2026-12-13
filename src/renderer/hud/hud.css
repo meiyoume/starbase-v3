@@ -41,9 +41,17 @@ body {
   height: 44px;
   padding: 0 8px;
   border-radius: 12px;
-  background: rgba(18, 21, 27, .72);
+  /**
+   * **透明 HUD 上的 `backdrop-filter` 是纯浪费**（v4.2.0）。
+   *
+   * HUD 窗口本身是 `transparent: true` 的置顶小窗，背后是 mpv 的原生
+   * 视频表面 —— 它**不在 Chromium 的合成范围内**，所以 `backdrop-filter`
+   * 采不到真实视频帧，只能采到窗口自身的空白底（等于白算一次高斯模糊）。
+   * 每次全屏唤醒/弹菜单都要走一遍这张离屏纹理，合成延迟直接翻倍。
+   * 改成不透明感更强的实底，视觉更"实"、开销归零。
+   */
+  background: rgba(18, 21, 27, .90);
   border: 1px solid rgba(255, 255, 255, .09);
-  backdrop-filter: blur(14px) saturate(1.2);
 }
 
 .hud-btn {
@@ -118,9 +126,8 @@ body {
   max-width: min(400px, calc(100vw - 24px));
   padding: 6px;
   border-radius: 12px;
-  background: rgba(20, 24, 31, .92);
+  background: rgba(20, 24, 31, .96);
   border: 1px solid rgba(255, 255, 255, .1);
-  backdrop-filter: blur(16px);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
   box-sizing: border-box;
 }
@@ -212,3 +219,29 @@ body {
 
 /* 增强按钮本身要能定位小蓝点 */
 .hud-btn[data-role='hud-enhance-btn'] { position: relative; }
+
+/* ============================================================
+   v4.2.0 字幕菜单（全屏态与窗口态共用）
+   ------------------------------------------------------------
+   搜索区的按钮要有可见边框 —— .hud-btn 默认透明，
+   在深色菜单面板里用户看不出那儿有个按钮。
+   ============================================================ */
+.hud-btn[data-role='sub-search-toggle'],
+.hud-btn[data-role='sub-pick-local'],
+.hud-btn[data-role='sub-search-go'],
+.hud-btn[data-role='sub-delay-minus'],
+.hud-btn[data-role='sub-delay-plus'],
+.hud-btn[data-role='sub-delay-reset'] {
+  background: rgba(255, 255, 255, .07);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .13);
+}
+.hud-btn[data-role='sub-search-toggle']:hover,
+.hud-btn[data-role='sub-pick-local']:hover,
+.hud-btn[data-role='sub-search-go']:hover,
+.hud-btn[data-role='sub-delay-minus']:hover,
+.hud-btn[data-role='sub-delay-plus']:hover,
+.hud-btn[data-role='sub-delay-reset']:hover {
+  background: rgba(255, 255, 255, .14);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2);
+}
+.hud-btn[data-role='sub-search-go']:disabled { opacity: .5; cursor: default; }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { PanResource, PanSearchResult, PanSourceConfig } from '../../shared/discover';
 import { sortPanResources } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
@@ -126,7 +126,14 @@ function copyText(r: PanResource): string {
   return r.password ? `${r.url} 提取码：${r.password}` : r.url;
 }
 
-export function PanResultList(props: PanResultListProps): JSX.Element {
+/**
+ * **搜盘结果列表**（v4.2.0：`memo`）。
+ *
+ * 抽屉里可能有几十条结果，父级任何 state 变化（搜索词、loading 文案、
+ * 收藏态……）都会整列重算。`memo` 后只有 `result` / `loading` / `error`
+ * 或回调引用真的变了才重渲染。
+ */
+export const PanResultList = memo(function PanResultList(props: PanResultListProps): JSX.Element {
   const { result, loading, error } = props;
   const [copied, setCopied] = useState<string>('');
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -361,7 +368,7 @@ export function PanResultList(props: PanResultListProps): JSX.Element {
       ) : null}
     </div>
   );
-}
+});
 
 /* ============================================================
    ③ 搜盘源管理弹窗

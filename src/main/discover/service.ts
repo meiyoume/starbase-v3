@@ -15,6 +15,7 @@
  *     这里选 `data:` —— 无临时文件、无残留、也能走缓存。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import { RateLimitedHttpClient } from '../net/http-client';
 import type { Result } from '../../shared/types';
@@ -43,6 +44,44 @@ const POSTER_CONCURRENCY = 8;
  * 升级到 v2 后旧文件直接不再命中。
  */
 const POSTER_CACHE_VERSION = 2;
+
+/**
+ * **海报二进制磁盘缓存版本**（v4.2.1）。
+ *
+ * 与上面的 base64 缓存并存但互不覆盖：`poster-bin-v3-<hash>.bin` 里
+ * 是**原始图片字节**（不做 base64），主进程读出来可以 `new Response(bytes)`
+ * 直接吐给 Chromium，也可以就地算 Content-Type —— 省掉一次编解码。
+ */
+const POSTER_BIN_CACHE_VERSION = 3;
+
+/**
+ * 海报二进制内存 LRU 上限（v4.2.1，120 张）。
+ *
+ * 一张海报 ~150KB，120 张 ≈ 18MB —— 够铺满「首屏 24 + 详情 + 历史页」，
+ * 又不会像无上限 Map 那样逛一小时发现页后吃掉几百 MB。
+ */
+const POSTER_BIN_MEM_MAX = 120;
+
+/**
+ * **字节 → 图片 MIME**（v4.2.1，按文件魔数判）。
+ *
+ * 二进制缓存命中时没有 HTTP 头可读，只能靠魔数反推 Content-Type；
+ * 顺便当作**缓存完整性校验**：认不出来说明文件是半截的/坏的，
+ * 调用方会删掉重取（返回空串）。
+ */
+export function mimeOfImageBytes(b: Buffer): string {
+  if (!b || b.length < 4) return '';
+  /** JPEG: FF D8 FF */
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  /** PNG: 89 50 4E 47 0D 0A 1A 0A */
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  /** GIF: 47 49 46 38 */
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'image/gif';
+  /** WebP: 52 49 46 46 .... 57 45 42 50 */
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46
+    && b.length >= 12 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+  return '';
+}
 
 /**
  * 粗验 `data:image/...;base64,...` 是否真的是一张图。
@@ -114,6 +153,11 @@ export class DiscoverService {
   private readonly detailMem = new Map<string, CacheEntry<DiscoverSubjectDetail>>();
   /** 海报 data: URL 缓存（同一张图不重复取） */
   private readonly posterMem = new Map<string, CacheEntry<string>>();
+  /**
+   * **海报原始字节 LRU**（v4.2.1）：`star://poster` 走这条，上限 120 张。
+   * Map 的插入顺序就是 LRU 顺序（命中时 delete+set 把它推到末尾）。
+   */
+  private readonly posterBinMem = new Map<string, { at: number; bytes: Buffer; mime: string }>();
   /** 正在后台刷新的 key（同一 key 不重复打） */
   private readonly refreshing = new Set<string>();
 
@@ -357,9 +401,102 @@ export class DiscoverService {
     return out;
   }
 
+  /**
+   * **取海报的二进制字节**（v4.2.0 引入，v4.2.1 全异步化）。
+   *
+   * 为什么不再走 `poster()` 那条 `data:image/...;base64,...`：
+   *   · 一张 200KB 的 JPEG 编成 base64 是 267KB 的**字符串**；
+   *   · 它要经 IPC 序列化 → 渲染进程反序列化 → 塞进 React state →
+   *     再赋给 `<img src>`，每一步都复制一遍；
+   *   · 一屏 40~50 张就是几十 MB 的字符串在进程间来回搬。
+   *
+   * **v4.2.1 改了三件事**（真机「打开发现页卡一下」的根因）：
+   *   ① 磁盘不再存 base64 文本，直接存**原始字节**（`poster-bin-v3-<hash>.bin`）；
+   *   ② 读写全部 `fs.promises` —— 旧版 `readFileSync` 在**主线程**同步读一个
+   *      几百 KB 的文本文件，40 张就是 40 次同步 IO，事件循环直接停住；
+   *   ③ 内存改成 120 张上限的 LRU，逛久了不会无限涨。
+   *
+   * ⚠ 不再借道 `poster()`：那条路会把字节编成 base64 字符串再解回来，
+   * 每次命中都要多两趟大字符串分配 —— 正是要消掉的开销。
+   */
+  async posterBytes(url: string): Promise<{ bytes: Buffer; mime: string } | null> {
+    const u = normalizePoster(String(url || ''));
+    if (!u || !isDoubanImage(u)) return null;
+
+    /** ① 内存 LRU 命中：delete + set 把它推到末尾（= 最近使用） */
+    const hit = this.posterBinMem.get(u);
+    if (hit && this.now() - hit.at < 6 * 60 * 60 * 1000) {
+      this.posterBinMem.delete(u);
+      this.posterBinMem.set(u, hit);
+      return { bytes: hit.bytes, mime: hit.mime };
+    }
+    if (hit) this.posterBinMem.delete(u);
+
+    /** ② 磁盘二进制缓存（全异步） */
+    const diskPath = this.cacheDir
+      ? join(this.cacheDir, `poster-bin-v${POSTER_BIN_CACHE_VERSION}-${hashName(u)}.bin`)
+      : '';
+    if (diskPath) {
+      try {
+        const bytes = await fsp.readFile(diskPath);
+        const mime = mimeOfImageBytes(bytes);
+        if (mime) {
+          this.rememberPosterBin(u, bytes, mime);
+          return { bytes, mime };
+        }
+        /** 魔数不对 → 半截写入/坏文件，删掉重取 */
+        void fsp.unlink(diskPath).catch(() => { /* 已没了 */ });
+      } catch { /* 不存在或读失败：走网络 */ }
+    }
+
+    /** ③ 走图床（带正确 Referer，见文件头注释） */
+    const r = await this.imgHttp.request(u, { headers: { Referer: DOUBAN_REFERER, Accept: 'image/*' } });
+    if (!r.ok) return null;
+    if (r.data.status !== 200) {
+      this.log(`[discover] 海报 ${r.data.status}：${u.slice(0, 80)}`);
+      return null;
+    }
+    const bytes = Buffer.from(r.data.rawBytes);
+    if (!bytes.length) return null;
+    const mime = mimeOfImageBytes(bytes)
+      || (r.data.headers['content-type'] || 'image/jpeg').split(';')[0]!.trim();
+    this.rememberPosterBin(u, bytes, mime);
+    if (diskPath) {
+      /**
+       * **异步原子写**：先落 `.tmp` 再 rename（同分区 rename 是原子的）。
+       * `void` 掉：写盘失败只影响下次冷启动重取，不该拖慢这次出图。
+       */
+      void (async () => {
+        try {
+          const tmp = `${diskPath}.tmp`;
+          await fsp.writeFile(tmp, bytes);
+          await fsp.rename(tmp, diskPath);
+        } catch { /* 缓存写不进去就算了 */ }
+      })();
+    }
+    return { bytes, mime };
+  }
+
+  /** 写海报字节 LRU（超上限从最旧的开始淘汰） */
+  private rememberPosterBin(u: string, bytes: Buffer, mime: string): void {
+    this.posterBinMem.delete(u);
+    this.posterBinMem.set(u, { at: this.now(), bytes, mime });
+    while (this.posterBinMem.size > POSTER_BIN_MEM_MAX) {
+      const oldest = this.posterBinMem.keys().next();
+      if (oldest.done) break;
+      this.posterBinMem.delete(oldest.value);
+    }
+  }
+
   /** 诊断：当前缓存条目数（真机验收/排障用） */
-  stats(): { mem: number; posters: number; details: number; diskDir: string | null } {
-    return { mem: this.mem.size, posters: this.posterMem.size, details: this.detailMem.size, diskDir: this.cacheDir };
+  stats(): { mem: number; posters: number; posterBins: number; details: number; diskDir: string | null } {
+    return {
+      mem: this.mem.size,
+      posters: this.posterMem.size,
+      posterBins: this.posterBinMem.size,
+      details: this.detailMem.size,
+      diskDir: this.cacheDir,
+    };
   }
 
   /* ---------------- 内部 ---------------- */

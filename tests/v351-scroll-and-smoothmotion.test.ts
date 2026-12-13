@@ -345,10 +345,17 @@ describe('⑤ 高丢帧自动熔断', () => {
    ============================================================ */
 
 describe('⑥ 旧配置安全重置', () => {
-  it('FX_SCHEMA_VERSION 已是 4，默认 smoothMotion 是 off', () => {
-    expect(FX_SCHEMA_VERSION).toBe(4);
+  /**
+   * v4.2.1：schemaVersion 4 → **5**。
+   *
+   * 上一轮 `verify:silent` 会把用户真机 `fx-settings.json` 写成
+   * "锐化 + 补帧 + 超分全开"（测试污染），升版本号让它在启动时一次性
+   * 整份重置为默认全关态。断言口径随之升级。
+   */
+  it('FX_SCHEMA_VERSION 已是 5，默认 smoothMotion 是 off', () => {
+    expect(FX_SCHEMA_VERSION).toBe(5);
     expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(4);
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(5);
   });
 
   it('读到 v2（可能卡在 smoothMotion:on）→ 整份重置为默认流畅态', () => {
@@ -364,15 +371,32 @@ describe('⑥ 旧配置安全重置', () => {
     const m = migrateFxFromDisk(old);
     expect(m.migrated).toBe(true);
     expect(m.settings.smoothMotion).toBe('off');
-    expect(m.settings.schemaVersion).toBe(4);
+    expect(m.settings.schemaVersion).toBe(5);
     /** 不保留旧的高负载选项 */
     expect(m.settings.scaleQuality).toBe(DEFAULT_FX_SETTINGS.scaleQuality);
     expect(m.settings.sharpen).toBe(DEFAULT_FX_SETTINGS.sharpen);
   });
 
-  it('读到 v3 且合法 → 原样保留（不重复重置）', () => {
-    /** v3.8.0：用新档位名（旧名会被 asSmoothMode 正常迁移，但这里测的是"不重置"） */
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' as const, schemaVersion: 4 };
+  it('读到 v4（被上轮测试污染）→ 同样整份重置为全关（v4.2.1）', () => {
+    const dirty = {
+      smoothMotion: 'fps60',
+      sharpen: 'strong',
+      scaleQuality: 'extreme',
+      deband: true,
+      colorStyle: 'warm',
+      hdrAuto: true,
+      schemaVersion: 4,
+    };
+    const m = migrateFxFromDisk(dirty);
+    expect(m.migrated).toBe(true);
+    expect(m.settings.smoothMotion).toBe('off');
+    expect(m.settings.sharpen).toBe('off');
+    expect(m.settings.scaleQuality).toBe('eco');
+    expect(m.settings.schemaVersion).toBe(5);
+  });
+
+  it('读到当前版本且合法 → 原样保留（不重复重置）', () => {
+    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' as const, schemaVersion: 5 };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
     expect(m.settings.smoothMotion).toBe('fps60');
@@ -380,7 +404,7 @@ describe('⑥ 旧配置安全重置', () => {
 
   it('**旧档位名在同一 schemaVersion 下也被平滑迁移**（v3.8.0 不重置用户配置）', () => {
     /** 盘上是 `light`（v3.7.x）但版本号相同 → 不该整份重置，只换名 */
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'light', sharpen: 'strong', schemaVersion: 4 };
+    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'light', sharpen: 'strong', schemaVersion: 5 };
     const m = migrateFxFromDisk(cur);
     expect(m.migrated).toBe(false);
     expect(m.settings.smoothMotion).toBe('cinema2x');

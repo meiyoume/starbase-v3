@@ -20,7 +20,7 @@ import type { PhysicalRect } from '../../shared/types';
 import { physicalToPlain } from '../../shared/types';
 import {
   SW_HIDE, SW_SHOWNOACTIVATE,
-  configureVideoWindow, findWindowsByPid, setOwner, setWindowVisible, stripDwmChrome,
+  configureVideoWindow, findWindowsByPid, setNoActivate, setOwner, setWindowVisible, stripDwmChrome,
 } from '../win32/native-window';
 
 export interface HudWindowOptions {
@@ -234,6 +234,16 @@ export class HudWindow {
   }
 
   /**
+   * **唤醒补偿回调**（v4.2.0）。
+   *
+   * `evt:state` 现在只发给可见的 HUD（见 `ipc.ts` 的 `both()`）——
+   * 隐藏期间一条都不发，省掉 4Hz × 隐藏窗口的 IPC 序列化与重渲染。
+   * 代价是 HUD 刚亮起来的那一帧还挂着旧状态，所以显示瞬间要**补推一份**。
+   * 由 `main.ts` 接线到 `pushState(ctx)`。
+   */
+  onShown: (() => void) | null = null;
+
+  /**
    * 显隐。
    *
    * **隐藏必须用 `SW_HIDE`**：Electron 的 `win.hide()` 在透明窗口上偶尔留一帧残影，
@@ -257,6 +267,8 @@ export class HudWindow {
         // Electron 侧先显示（让 Chromium 开始提交帧），再用 SW_SHOWNOACTIVATE 亮出来
         this.win.showInactive();
         if (this.hwnd) setWindowVisible(this.hwnd, true);
+        /** 亮起来立刻补推最新状态（隐藏期间 `evt:state` 是被丢弃的） */
+        try { this.onShown?.(); } catch { /* 补偿失败不影响显示 */ }
         void opts;
       } else {
         if (this.hwnd) setWindowVisible(this.hwnd, false);
@@ -315,6 +327,42 @@ export class HudWindow {
     const okSet = setOwner(this.hwnd, ownerHwnd);
     if (!okSet) this.log('[hud] setOwner 失败');
     return okSet;
+  }
+
+  /**
+   * **临时把 HUD 变成可聚焦窗口**（v4.2.1）。
+   *
+   * 全屏态的字幕搜索框画在 HUD 上，而 HUD 平时是 `focusable: false` +
+   * `WS_EX_NOACTIVATE` —— 鼠标点得进，键盘（含中文输入法）一个键也进不去。
+   *
+   * `on = true`  → `setFocusable(true)` + `focus()` + 去掉 NOACTIVATE
+   * `on = false` → 立刻恢复 `focusable: false` + 重新补 NOACTIVATE
+   *
+   * ⚠ 恢复这一步**不能省**：HUD 一旦长期可聚焦，就会抢走用户点其他软件的
+   * 点击（"点哪都没反应"），这正是它当初被设成不可聚焦的原因。
+   *
+   * 返回 HUD 当前是否处于可聚焦态（验收可断言）。
+   */
+  setTypingFocusable(on: boolean): boolean {
+    if (!this.win || this.win.isDestroyed()) return false;
+    const hwnd = this.hwnd;
+    try {
+      this.win.setFocusable(!!on);
+      if (on) {
+        /**
+         * **顺序不能反**：`WS_EX_NOACTIVATE` 先摘掉，`focus()` 才真的拿到
+         * 键盘（带 NOACTIVATE 的窗口 `SetForegroundWindow` 会被系统拒绝）。
+         */
+        if (hwnd) { try { setNoActivate(hwnd, false); } catch { /* */ } }
+        if (hwnd) { try { setWindowVisible(hwnd, true); } catch { /* */ } }
+        try { this.win.focus(); } catch { /* */ }
+      } else {
+        try { this.win.blur(); } catch { /* */ }
+        if (hwnd) { try { setNoActivate(hwnd, true); } catch { /* */ } }
+      }
+      this.log(`[hud] typingFocus=${on ? 'on' : 'off'}`);
+      return !!on;
+    } catch { return false; }
   }
 
   /** 给 HUD 的渲染进程推消息 */

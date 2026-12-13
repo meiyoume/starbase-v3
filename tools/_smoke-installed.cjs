@@ -53,9 +53,16 @@ const ok = (label, pass, detail = '') => {
 (async () => {
   if (!fs.existsSync(EXE)) { console.log('缺安装目录 ' + EXE); process.exit(1); }
 
+  /**
+   * **期望版本号从 package.json 读**（而不是写死在脚本里）。
+   *
+   * 写死的话每次发版都要改这个文件：忘了改就是两条假红（明明装对了），
+   * 而且会让人误以为"覆盖安装没生效"。
+   */
+  const WANT = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
   const st = execFileSync('powershell', ['-NoProfile', '-Command',
     `(Get-Item '${EXE.replace(/'/g, "''")}').VersionInfo.FileVersion`], { encoding: 'utf8', windowsHide: true }).trim();
-  ok('安装目录 FileVersion = 4.1.0', st === '4.1.0', st);
+  ok(`安装目录 FileVersion = ${WANT}`, st === WANT, st);
 
   killAll(); await sleep(600);
   const baseFg = fgPid();
@@ -83,7 +90,7 @@ const ok = (label, pass, detail = '') => {
 
     const ver = await cli.eval("window.star.invoke('app:info')", true, 15000).catch(() => null);
     const verText = typeof ver === 'string' ? ver : (ver && (ver.version || (ver.data && ver.data.version)));
-    ok('app:info 报 4.1.0', String(verText || '').startsWith('4.1.0'), String(verText || ''));
+    ok(`app:info 报 ${WANT}`, String(verText || '').startsWith(WANT), String(verText || ''));
 
     /**
      * 首屏判定要**等骨架撤掉**：`STARBASE_HIDE_WINDOWS=1` 下窗口从不 show，

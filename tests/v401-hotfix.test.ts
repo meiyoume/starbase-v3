@@ -156,7 +156,8 @@ describe('v4.0.1 ①：抽屉不再拿超时后的第二候选词硬打', () => 
     const body = page.slice(at, page.indexOf('const closeDetail', at));
     expect(body).toContain('const allFailed = r.data.sources.length > 0 && r.data.sources.every((s) => !s.ok);');
     expect(body).toContain('if (merged.size === 0 && allFailed) {');
-    expect(body).toContain('flush();\n            break;');
+    /** 语义断言：全源失败时先落一次再跳出，绝不换词再打一轮（缩进不锁死） */
+    expect(body).toMatch(/if \(merged\.size === 0 && allFailed\) \{\s*flush\(\);\s*break;/);
   });
 
   it('空态文案说清「源站响应超时，点击重试」', () => {
@@ -216,11 +217,17 @@ describe('v4.0.1 ②：首页秒开（IPC 顺序 / SWR / 海报分批）', () =>
     expect(svc).toContain('const POSTER_CONCURRENCY = 8;');
   });
 
-  it('渲染层海报分 6 张一批，拿到即上屏', () => {
+  it('渲染层海报只走 star://poster（v4.2.1：删掉 base64 双倍请求）', () => {
     const page = codeOnly(read('src/renderer/app/DiscoverPage.tsx'));
-    expect(page).toContain('const BATCH = 6;');
-    expect(page).toContain('posterReq.current.has(u)');
-    expect(page).toContain('setPosters((prev) => ({ ...prev, ...map }));');
+    /**
+     * v4.0.1 那版每批 6 张调 `discover:posters` 拿 base64 → `setPosters`
+     * 触发整面墙重渲染；而 `<img>` 又已经指向 `star://poster`，
+     * 于是每张海报送两遍。v4.2.1 统一只走自定义协议：
+     * Chromium 自己请求/缓存，渲染层一个字节都不收。
+     */
+    expect(page).toContain('posterSrc(');
+    expect(page).not.toContain("invoke('discover:posters'");
+    expect(page).not.toContain('setPosters');
   });
 });
 
@@ -237,8 +244,8 @@ describe('v4.0.1 ③：画面增强默认全关 + v3→v4 迁移归零', () => {
       hdrAuto: false,
       fpsOsd: false,
     });
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(4);
-    expect(FX_SCHEMA_VERSION).toBe(4);
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(5);
+    expect(FX_SCHEMA_VERSION).toBe(5);
   });
 
   it('**旧 v3 配置整份重置**（强烈锐化/影院暖色/60 帧全部归零）', () => {
@@ -255,7 +262,7 @@ describe('v4.0.1 ③：画面增强默认全关 + v3→v4 迁移归零', () => {
     expect(m.settings.colorStyle).toBe('natural');
     expect(m.settings.hdrAuto).toBe(false);
     expect(m.settings.fpsOsd).toBe(false);
-    expect(m.settings.schemaVersion).toBe(4);
+    expect(m.settings.schemaVersion).toBe(5);
   });
 });
 
@@ -301,7 +308,19 @@ describe('v4.0.1 ④：RIFE 运行时接入', () => {
   it('VS 脚本被复制到 mpv 的 CWD（相对路径才找得到）', () => {
     const main = read('src/main/main.ts');
     expect(main).toContain('function prepareRifeScript(');
-    expect(main).toContain("prepareRifeScript(join(app.getPath('userData'), 'mpv'))");
+    /**
+     * v4.2.1：**严格懒加载** —— 不再在 `reveal()` 里无条件拷，
+     * 而是由 `ensureRifeRuntime()` 在用户首次真的开补帧时调一次。
+     * 断言从"启动期调用"改成"懒加载入口里调用"。
+     */
+    expect(main).toContain('function ensureRifeRuntime(');
+    expect(main).toMatch(/ensureRifeRuntime\(\)[\s\S]{0,400}?prepareRifeScript\(workDir\)/);
+    /** 启动期（reveal）绝不许再碰 RIFE */
+    const at = main.indexOf('const reveal = (why: string): void => {');
+    expect(at).toBeGreaterThan(-1);
+    const revealBody = main.slice(at, at + 1800);
+    expect(revealBody).not.toMatch(/prepareRifeScript\(/);
+    expect(revealBody).not.toMatch(/detectRifeGpuId\(\)/);
   });
 
   it('目标帧率写进脚本名（mpv 只在 vf 字符串变化时重建滤镜链）', () => {

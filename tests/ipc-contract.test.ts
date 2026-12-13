@@ -18,9 +18,9 @@ describe('IPC 契约', () => {
     expect(set.size).toBe(IPC_CHANNELS.length);
   });
 
-  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:/live:/cctv:/discover:/library:/fx:/updater:）', () => {
+  it('通道名都带命名空间前缀（app:/stage:/mpv:/ui:/hud:/display:/quark:/live:/cctv:/discover:/library:/fx:/updater:/subtitle:）', () => {
     /** 通道名的字母段允许带数字（如 `stage:win32Snapshot`） */
-    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv|discover|library|fx|updater):[a-zA-Z0-9]+$/.test(c));
+    const bad = IPC_CHANNELS.filter((c) => !/^(app|display|stage|mpv|ui|hud|quark|live|cctv|discover|library|fx|updater|subtitle):[a-zA-Z0-9]+$/.test(c));
     expect(bad).toEqual([]);
   });
 
@@ -83,7 +83,12 @@ describe('IPC 契约', () => {
     }
     // 主进程推事件必须同时发给主窗口与 HUD
     const ipcSrc = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
-    expect(ipcSrc).toMatch(/function both\([\s\S]{0,300}mainWindow\.webContents\.send[\s\S]{0,200}hud\.send/);
+    /**
+     * v4.2.0：`both()` 里多了一层「HUD 不可见就丢掉 evt:state」的裁剪，
+     * 所以 `mainWindow.send` 与 `hud.send` 之间会插入一段可见性判断 ——
+     * 窗口从 200 放宽到 900，但**顺序断言不变**（先主窗、后 HUD）。
+     */
+    expect(ipcSrc).toMatch(/function both\([\s\S]{0,300}mainWindow\.webContents\.send[\s\S]{0,900}hud\.send/);
     for (const fn of ['pushState', 'pushFullscreen', 'pushHudVisible', 'pushError']) {
       /** 窗口放宽到 700：`pushState` 里加了进度保存的注入点，还在 both() 之前 */
       expect(ipcSrc).toMatch(new RegExp(`export function ${fn}\\([^)]*\\)[\\s\\S]{0,700}both\\(ctx,`));
@@ -121,11 +126,17 @@ describe('IPC 契约', () => {
     /**
      * v3.6.0：入口统一走 `toggleMenu('xxx', e.currentTarget)`（同键 Toggle），
      * 不再用 `openMenu(...)` —— 后者无法带按钮锚点。
+     *
+     * v4.2.1：**字幕入口改成原生右侧抽屉**（HUD 是 `focusable: false`，
+     * 全屏态才走 HUD 浮层）。所以 `subtitle` 走 `toggleSubtitle(...)`，
+     * 但 `data-menu-btn="subtitle"` 仍然只在全屏态出现（逻辑分支里）。
      */
-    for (const kind of ['speed', 'quality', 'audio', 'subtitle']) {
+    for (const kind of ['speed', 'quality', 'audio']) {
       expect(new RegExp(`toggleMenu\\('${kind}'`).test(src)).toBe(true);
       expect(new RegExp(`data-menu-btn="${kind}"`).test(src)).toBe(true);
     }
+    expect(src).toMatch(/toggleSubtitle\(/);
+    expect(src).toMatch(/data-menu-btn=\{props\.fullscreen \? 'subtitle' : undefined\}/);
     expect(src).toMatch(/invoke\('ui:openHudMenu'/);
   });
 
@@ -142,10 +153,11 @@ describe('IPC 契约', () => {
     expect(src).toMatch(/\{isFullscreen \? \(\s*<div[\s\S]{0,300}?className="hud-bottom"/);
     /**
      * 菜单本身不受 fullscreen 门禁（窗口态也要能弹）。
-     * v3.6.0 起多了 `ref` / `data-role` / `data-menu-keep` / `style={menuStyle}`
-     * 四个属性，匹配放宽到「className="hud-menu" 之后出现 menuStyle」。
+     * v3.6.0 起多了 `ref` / `data-role` / `data-menu-keep` / `style` 四个属性；
+     * v4.2.1 起 `style` 变成条件表达式（字幕菜单固定 360 宽），
+     * 匹配只要求「className="hud-menu" 之后出现 menuStyle」。
      */
-    expect(src).toMatch(/\{menu \? \(\s*<div\s+ref=\{menuEl\}\s+className="hud-menu"[\s\S]{0,240}?menuStyle/);
+    expect(src).toMatch(/\{menu \? \(\s*<div\s+ref=\{menuEl\}\s+className="hud-menu"[\s\S]{0,400}?menuStyle/);
   });
 
   /* ============================================================

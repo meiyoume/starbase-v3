@@ -49,6 +49,16 @@ const CHANNELS: readonly string[] = [
   'mpv:tracks',
   'mpv:setTrack',
   'mpv:addSubtitle',
+  /* ---- v4.2.0 字幕系统（搜索/挂载/延迟）---- */
+  'subtitle:search',
+  'subtitle:mountOnline',
+  'subtitle:pickLocal',
+  'subtitle:mountPath',
+  'subtitle:setDelay',
+  'subtitle:getDelay',
+  'subtitle:state',
+  'subtitle:reset',
+  'subtitle:hudFocus',
   /* ---- 真机验收诊断（读 mpv 自身属性 / 导出渲染帧）---- */
   'mpv:diagProps',
   'mpv:diagScreenshot',

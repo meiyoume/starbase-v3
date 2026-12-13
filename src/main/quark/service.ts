@@ -125,6 +125,14 @@ export class QuarkService {
   /** 退播自动清理云端 `/星幕缓存/`（默认开） */
   private autoCleanCloud = true;
   private current: MyPlayState | null = null;
+  /**
+   * **分享包内自带外挂字幕**（v4.2.0）。
+   *
+   * 起播时把同目录字幕一起转存，这里记下它在**自己网盘**里的 fid 与文件名；
+   * 首帧出来后由 `mountBundledSubtitle()` 静默下载 → 转 UTF-8 → 返回本地路径，
+   * IPC 层再 `mpv sub-add`。**不阻塞起播**（首帧优先）。
+   */
+  private pendingSubtitle: { fid: string; name: string } | null = null;
   /** 最近一次解析结果（切集时复用，避免重复解析） */
   private lastResolution: { pwdId: string; stoken: string; res: ShareResolution; fidTokens: Map<string, string> } | null = null;
   /**
@@ -780,6 +788,23 @@ export class QuarkService {
         }
       }
 
+      /**
+       * **分享包内自带外挂字幕：跟正片一起转存**（v4.2.0）。
+       *
+       * `share-parser` 早已解析出 `ep.subtitleFid`（同目录同名/同集数的字幕），
+       * 但一直没人用 —— 用户得自己去点「加载本地字幕」。这里把字幕并进同一次
+       * 转存请求：夸克的 `save` 接口本来就收 `fids` 数组，多带一个文件的成本是 0。
+       *
+       * ⚠ 只带**当前这一集**的字幕（多集分享里其它集的字幕没必要转存）。
+       * 转存回来后按文件名找回它的云盘 fid，交给 `pendingSubtitle`，
+       * 起播完成后由 `mountBundledSubtitle()` 静默下载 + 挂载。
+       */
+      const wantSubFid = ep.subtitleFid && !pick.fids.includes(ep.subtitleFid) ? ep.subtitleFid : '';
+      if (wantSubFid) {
+        pick = { ...pick, fids: [...pick.fids, wantSubFid] };
+        this.log(`[quark] 同目录字幕一并转存：${ep.subtitleName || wantSubFid.slice(0, 8)}`);
+      }
+
       const fidTokens = pick.fids.map((f) => ({ fid: f, share_fid_token: lr.fidTokens.get(f) ?? '' }));
       const saveOnce = async (toDir: string) => this.api.saveShare({
         pwdId: lr.pwdId,
@@ -818,6 +843,27 @@ export class QuarkService {
         dirFid: dir.data,
         originKey,
       });
+      /**
+       * **记下同目录字幕的云盘 fid**（v4.2.0）。
+       *
+       * 字幕是跟正片一起转存的，所以它一定在 `saved.data` 里 ——
+       * 按文件名找回真实 fid（夸克转存后 fid 会变，必须用回来的那个）。
+       * 起播成功后由 `mountBundledSubtitle()` 静默下载 + 挂载，不阻塞首帧。
+       */
+      if (wantSubFid && ep.subtitleName) {
+        const subSaved = saved.data.find((x) => x.fid !== cloudFid && x.name === ep.subtitleName)
+          ?? saved.data.find((x) => x.fid !== cloudFid);
+        if (subSaved?.fid) {
+          this.pendingSubtitle = { fid: subSaved.fid, name: subSaved.name || ep.subtitleName };
+          /** 字幕也进清理账本，停播后跟正片一起清掉 */
+          this.cleaner.recordSaved({
+            fid: subSaved.fid,
+            name: subSaved.name || ep.subtitleName,
+            dirFid: dir.data,
+            originKey: `${originKey}:sub`,
+          });
+        }
+      }
     } else {
       this.log('[quark] 复用 60 秒内已转存的文件，跳过转存');
     }
@@ -930,9 +976,37 @@ export class QuarkService {
     });
   }
 
+  /**
+   * **取走"这一集自带的外挂字幕"**（v4.2.0）。
+   *
+   * 起播时已经把字幕跟正片一起转存，这里返回它在网盘里的 fid 与原名；
+   * 拿过一次就清空（同一集不该被重复挂载）。
+   */
+  takeBundledSubtitle(): { fid: string; name: string } | null {
+    const p = this.pendingSubtitle;
+    this.pendingSubtitle = null;
+    return p;
+  }
+
+  /**
+   * **下载一条自己网盘里的字幕文件**（v4.2.0）。
+   *
+   * 只走只读的 `file/download` 直链 —— 没有转存、没有清理账本副作用，
+   * 所以调用方可以放心地"下载失败就算了"（没有外挂字幕也不影响看片）。
+   */
+  async downloadOwnFile(fid: string): Promise<{ name: string; bytes: Uint8Array } | null> {
+    const id = String(fid || '').trim();
+    if (!id) return null;
+    const r = await this.api.downloadFileBytes(id);
+    if (!r.ok) {
+      this.log(`[quark] 字幕下载失败：${r.error.message}`);
+      return null;
+    }
+    return r.data;
+  }
+
   /** 切集/退播时把上一集放进清理队列（60s 防抖） */
-  private async enqueuePrevious(newFid: string): Promise<void> {    const cur = this.current;
-    if (!cur || !cur.cloudFid || cur.cloudFid === newFid) return;
+  private async enqueuePrevious(newFid: string): Promise<void> {    const cur = this.current;    if (!cur || !cur.cloudFid || cur.cloudFid === newFid) return;
     if (!cur.pwdId) return;              // 自己网盘的文件不删
     if (!this.autoCleanCloud) return;    // 用户关了自动清理就不入队（账本仍留着）
     this.cleaner.schedule([cur.cloudFid]);
@@ -1232,6 +1306,8 @@ export class QuarkService {
     }
     if (st) this.speedSample = { token: c.streamToken, at: now, served: st.downloadBytes };
     return {
+      /** 片名（v4.2.1）：HUD 顶部与字幕搜索预填都读它，不给流地址留机会 */
+      title: c.title,
       index: c.index,
       total: Math.max(1, c.episodes.length),
       qualities: c.qualities,

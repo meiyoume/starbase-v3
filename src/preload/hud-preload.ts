@@ -20,6 +20,9 @@ const ALLOWED = new Set<string>([
   'cctv:login', 'cctv:status', 'cctv:qualities', 'cctv:setQuality',
   /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
   'fx:get', 'fx:set', 'fx:reset', 'fx:fps', 'fx:hardware',
+  /* ---- v4.2.0 字幕（全屏菜单里要能搜/挂/调延迟）---- */
+  'subtitle:search', 'subtitle:mountOnline', 'subtitle:pickLocal',
+  'subtitle:setDelay', 'subtitle:getDelay', 'subtitle:state', 'subtitle:hudFocus',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -68,6 +71,20 @@ const bridge = {
   fxFps: () => call<import('../shared/ipc-contract').FxFpsInfo>('fx:fps'),
   /** 硬件检测 + 引擎能力（v3.8.0：有独显/无独显自动分档） */
   fxHardware: () => call<import('../shared/ipc-contract').FxHardwareInfo>('fx:hardware'),
+  /* ---- v4.2.0 字幕 ---- */
+  subtitleSearch: (kw: string) => call<import('../shared/subtitle').SubtitleSearchResult>('subtitle:search', kw),
+  subtitleMountOnline: (id: string) =>
+    call<Result<import('../shared/subtitle').SubtitleMountResult>>('subtitle:mountOnline', id),
+  subtitlePickLocal: (stem?: string) =>
+    call<Result<import('../shared/subtitle').SubtitleMountResult>>('subtitle:pickLocal', stem),
+  subtitleSetDelay: (sec: number) => call<Result<number>>('subtitle:setDelay', sec),
+  subtitleGetDelay: () => call<number>('subtitle:getDelay'),
+  subtitleState: () => call<import('../shared/subtitle').SubtitleState>('subtitle:state'),
+  /**
+   * **HUD 临时可聚焦**（v4.2.1）：点字幕搜索框时 `true`，提交/失焦/关闭时 `false`。
+   * HUD 平时 `focusable: false`，不切这一下键盘（含中文输入法）进不去。
+   */
+  hudTypingFocus: (on: boolean) => call<boolean>('subtitle:hudFocus', on),
   exitFullscreen: async () => {
     await call<unknown>('stage:setFullscreen', false);
     return call<FullscreenState>('ui:fullscreenState');

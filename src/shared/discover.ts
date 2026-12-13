@@ -10,6 +10,15 @@
 export interface DiscoverItem {
   readonly id: string;
   readonly title: string;
+  /**
+   * **外文原名**（v4.2.1，来自豆瓣 `subject_suggest` 的 `sub_title`）。
+   *
+   * 豆瓣的 `title` 是中文名（`流浪地球`），`sub_title` 常带原名
+   *（`The Wandering Earth`）。字幕检索必须用外文名 —— OpenSubtitles
+   * 对中文词走全文模糊匹配，实测「流浪地球」返回 `Dragon Ball Z`。
+   * 已做 HTML 实体解码（`J&#39;écris` → `J'écris`）。
+   */
+  readonly originalTitle?: string;
   /** 豆瓣评分；0 表示"暂无评分"（不要伪造成 0.0 分） */
   readonly score: number;
   /** 评分人数（榜单接口有，搜索接口没有） */
