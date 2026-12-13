@@ -1,7 +1,8 @@
 import type { JSX } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlaybackState } from '../../shared/types';
 import { dipRect } from '../../shared/types';
+import { decodeHtmlEntities } from '../../shared/html-entities';
 import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { EnhancePanel } from './EnhancePanel';
@@ -149,6 +150,16 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
     ? '返回上一个位置（保留刚才的电影详情与搜盘片源）'
     : props.origin === 'library' ? '返回观看记录（保留刚才浏览的位置）'
       : '返回网盘（保留刚才浏览的目录与位置）';
+
+  /**
+   * **顶栏片名必须先解 HTML 实体**（v4.2.2）。
+   *
+   * 豆瓣来的片名带实体转义：`La Bataille De Gaulle J&#39;écris ton nom`
+   * 真机顶栏里就是这串原始字符（截图实锤）。`decodeHtmlEntities` 在
+   * 主进程的 `displayTitleOf` 里已经解过一次，但渲染层从 history /
+   * 收藏 / 分享包名里拿到的 title 可能没走过那条路 —— 这里再兜一次。
+   */
+  const displayTitle = useMemo(() => decodeHtmlEntities(String(props.title || '')).trim(), [props.title]);
 
   /* ============================================================
      v3.3.0：画质档位（真能切、看得见、有反馈）
@@ -446,12 +457,12 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
         <div
           className="min-w-0 flex-1 truncate text-[13px] font-semibold"
           style={{ color: '#eef2f8' }}
-          title={props.title}
+          title={displayTitle}
         >
-          {shortTitle(props.title) || '未命名影片'}
+          {shortTitle(displayTitle) || '未命名影片'}
         </div>
 
-        {/* 右：清晰度 + 真实分辨率 → 选集 → 显眼「× 关闭」 */}
+        {/* 右：清晰度 + 真实分辨率 → 选集（**不再有「× 关闭」**，v4.2.2） */}
         <div className="flex shrink-0 items-center gap-1.5">
           {!ready ? (
             <span
@@ -493,25 +504,41 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
               </svg>
             </button>
           ) : null}
-
-          {/* **关闭播放**：显眼、悬停微红，点击立刻停播 + 清缓存 + 回网盘 */}
-          <button
-            data-role="stage-close"
-            className="pt-btn pt-btn--danger"
-            title="关闭播放（Esc）"
-            onClick={() => props.onClose?.()}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
-              <path d="M6 6l12 12M18 6L6 18" />
-            </svg>
-            关闭
-          </button>
         </div>
       </div>
 
       {/* ================= 舞台 + 选集抽屉 ================= */}
-      <div className="flex min-h-0 flex-1">
+      <div
+        className="flex min-h-0 flex-1"
+        /**
+         * **拖入字幕文件自动挂载**（v4.2.2）。
+         *
+         * 用户从资源管理器把 `.srt/.ass/.ssa/.vtt/.zip` 拖到播放画面上
+         * 是最自然的动作（PotPlayer/VLC 都这样）。这里只负责"接住 + 转给
+         * 字幕抽屉的处理函数"：抽屉没开着就先打开它，再派发一个自定义
+         * 事件让 `SubtitlePanel` 去调 `subtitle:mountPath`。
+         *
+         * `onDragOver` 必须 `preventDefault`，否则 drop 事件根本不会派发
+         * （HTML5 DnD 规范要求）。
+         */
+        onDragOver={(e) => {
+          if (!e.dataTransfer?.types?.includes('Files')) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }}
+        onDrop={(e) => {
+          const files = Array.from(e.dataTransfer?.files ?? []);
+          if (!files.length) return;
+          e.preventDefault();
+          /** 有字幕类文件才接管（拖视频进来是另一条路，不抢） */
+          const sub = files.find((f) => /\.(srt|ass|ssa|vtt|zip)$/i.test(f.name));
+          if (!sub) return;
+          /** 抽屉没开就先开：用户拖进来就是想让字幕生效 */
+          if (panel !== 'subtitle') props.onSetRightPanel('subtitle');
+          /** 交给抽屉自己处理（它在挂载后要刷新轨道列表与延迟读数） */
+          window.dispatchEvent(new CustomEvent('sbx:drop-subtitle', { detail: { files } }));
+        }}
+      >
         <div className="stage-pad flex min-w-0 flex-1 flex-col">
           <div className="stage-frame relative min-h-0 flex-1">
             {/*

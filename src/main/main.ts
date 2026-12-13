@@ -492,10 +492,22 @@ function writeRifeConfig(targetFps: number, srcFps?: number, gpuId?: number): vo
      * `vf` 指向 `starbase_rife_<fps>.vpy`：mpv 只认字符串变化才重建链。
      * **每次启动都覆盖**（v4.0.3）：旧版是"不存在才拷"，于是升级用户的
      * 运行时脚本永远是安装第一个版本的，调优后的 vpy 根本进不去。
+     *
+     * ⚠ **源缺失时必须补拷**（v4.2.2）：`ensureRifeRuntime()` 里的
+     * `prepareRifeScript` 是懒加载的，用户如果先从别处（旧版残留 /
+     * 手工清理）拿到了 `rife-config.json` 而 `assets/vs` 下的源脚本被换掉，
+     * 这里 `copyFileSync` 会抛 → 整个 `try` 被吞 → **`vf` 指向一个不存在的
+     * vpy，mpv 起播即失败**（表现为"开补帧就黑屏"）。
+     * 所以这条路径要自己保证"源在 + 目标在"，不能只依赖上游。
      */
     if (fps > 0) {
       const named = join(workDir, `starbase_rife_${fps}.vpy`);
-      copyFileSync(join(vsDir, 'starbase_rife.vpy'), named);
+      const rifeSrc = join(vsDir, 'starbase_rife.vpy');
+      if (existsSync(rifeSrc)) copyFileSync(rifeSrc, named);
+      else if (!existsSync(named)) {
+        /** 源没有、目标也没有 → 记一行，让 `rifeRuntimeAvailable` 的判据兜底 */
+        rlog('fx', `RIFE 脚本缺失：既无 ${rifeSrc} 也无 ${named}，本轮不挂 vapoursynth`);
+      }
       /** CPU 档同样按帧率命名（v4.0.3） */
       const mvSrc = join(vsDir, 'starbase_mvtools.vpy');
       const mvNamed = join(workDir, `starbase_mvtools_${fps}.vpy`);

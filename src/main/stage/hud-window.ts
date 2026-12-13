@@ -20,7 +20,7 @@ import type { PhysicalRect } from '../../shared/types';
 import { physicalToPlain } from '../../shared/types';
 import {
   SW_HIDE, SW_SHOWNOACTIVATE,
-  configureVideoWindow, findWindowsByPid, setNoActivate, setOwner, setWindowVisible, stripDwmChrome,
+  configureVideoWindow, findWindowsByPid, isWindowVisible, setNoActivate, setOwner, setWindowVisible, stripDwmChrome,
 } from '../win32/native-window';
 
 export interface HudWindowOptions {
@@ -257,16 +257,28 @@ export class HudWindow {
     const want = !!visible;
     if (this.visible === want) {
       // 状态没变也要保证原生侧一致（可能被外部改过）
-      if (want) { try { if (!this.win.isVisible()) this.win.showInactive(); } catch { /* */ } }
-      if (this.hwnd) setWindowVisible(this.hwnd, want);
+      if (want) {
+        try {
+          const wasEL = this.win.isVisible();
+          if (!wasEL) this.win.showInactive();
+          const elAfter = this.win.isVisible();
+          if (this.hwnd) setWindowVisible(this.hwnd, true);
+          const winVis = this.hwnd ? isWindowVisible(this.hwnd) : null;
+          this.log(`[hud] setVisible(keep,true) electron ${wasEL}→${elAfter} win32Visible=${winVis}`);
+        } catch (e) { this.log('[hud] setVisible(keep) 失败: ' + (e as Error).message); }
+      } else if (this.hwnd) setWindowVisible(this.hwnd, want);
       return;
     }
     this.visible = want;
     try {
       if (want) {
         // Electron 侧先显示（让 Chromium 开始提交帧），再用 SW_SHOWNOACTIVATE 亮出来
+        const wasEL = this.win.isVisible();
         this.win.showInactive();
+        const elAfter = this.win.isVisible();
         if (this.hwnd) setWindowVisible(this.hwnd, true);
+        const winVis = this.hwnd ? isWindowVisible(this.hwnd) : null;
+        this.log(`[hud] setVisible(true) electron ${wasEL}→${elAfter} win32Visible=${winVis}`);
         /** 亮起来立刻补推最新状态（隐藏期间 `evt:state` 是被丢弃的） */
         try { this.onShown?.(); } catch { /* 补偿失败不影响显示 */ }
         void opts;

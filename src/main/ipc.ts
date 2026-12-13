@@ -754,10 +754,14 @@ export function registerIpc(ctx: IpcContext): void {
     /** v4.0.3：起播前确保 HUD 已建（全屏/窗口态都要能立刻出控制条） */
     await ctx.ensureHud?.().catch(() => false);
     /**
-     * **取消空闲回收**（v4.1.0）：热保活的 mpv 正要被复用，
-     * 别让 2 分钟计时器在起播瞬间把它杀掉。
+     * **取消空闲回收 + 作废在途 stop**（v4.1.0，v4.2.2 补齐序号）。
+     *
+     * `mpvStopSeq++` 让"上一次 stop 尾部的那句 `armMpvIdleRecycle()`
+     * （`mySeq === mpvStopSeq` 才挂）"直接失效 —— 否则 stop → load 的
+     * 竞态里仍会挂上一只 2 分钟后的枪。
      */
     cancelMpvIdleRecycle();
+    mpvStopSeq++;
     /**
      * **增强参数已经由 `MpvEngine.startupProps` 作为启动参数带给 mpv**
      * （`--sharpen= --scale=` 等，v3.3.0）。
@@ -821,7 +825,16 @@ export function registerIpc(ctx: IpcContext): void {
    *   ② 切到央视内嵌引擎（互斥，见 `live:playChannel`）
    *   ③ 用户关闭整个软件（`disposeForExit` 同步强杀）
    */
-  const MPV_IDLE_RECYCLE_MS = 2 * 60 * 1000;
+  /**
+   * 空闲回收超时（默认 2 分钟）。
+   *
+   * `STARBASE_MPV_IDLE_MS` 只给**静默验收**压缩时间用（`verify-full` 用 4000
+   * 在几秒内复现"停止后又起播"的竞态），生产环境不设这个变量就是 2 分钟。
+   */
+  const MPV_IDLE_RECYCLE_MS = ((): number => {
+    const raw = Number(process.env['STARBASE_MPV_IDLE_MS'] || 0);
+    return Number.isFinite(raw) && raw >= 1000 ? Math.round(raw) : 2 * 60 * 1000;
+  })();
   let mpvIdleTimer: NodeJS.Timeout | null = null;
   /** 停播序号：并发的两次 stop / 起播要能分清新旧（v4.1.0） */
   let mpvStopSeq = 0;
@@ -871,6 +884,31 @@ export function registerIpc(ctx: IpcContext): void {
     cancelMpvIdleRecycle();
     mpvIdleTimer = setTimeout(() => {
       mpvIdleTimer = null;
+      /**
+       * ⚠⚠ **硬守卫：播放中绝不回收**（v4.2.2 根治「播 2 分钟突然黑屏归零」）。
+       *
+       * 真机症状：看片到第 2 分钟整，画面突然消失、进度条跳回
+       * `00:00 / --:--`，像"自己关了播放器"。
+       *
+       * 根因：`mpv:stop` 挂上 2 分钟回收计时器后，用户马上又点了另一部片
+       * —— 那条路径走的是 `playPrepared` / `quark:setQuality` /
+       * `live:playChannel`，**它们不会 `cancelMpvIdleRecycle()`**（只有
+       * `mpv:load` 会）。于是计时器到点，`reapMpvNow` 把正在播放的
+       * `mpv.exe` 直接 TerminateProcess —— 秒杀在播进程。
+       *
+       * 现在双保险：
+       *  ① 四个起播入口全部 `cancelMpvIdleRecycle() + mpvStopSeq++`；
+       *  ② 这里再加一道运行期守卫：**只要 mpv 真的在播（或有活跃 mpv 引擎），
+       *     就什么都不做**，宁可让进程留着也不许杀掉正在放的东西。
+       */
+      let playing = false;
+      try { playing = !!mpv.getState().playing; } catch { /* 引擎没起 */ }
+      let mpvActive = false;
+      try { mpvActive = stage.activeKind() === 'mpv'; } catch { /* 协调器未就绪 */ }
+      if (playing || mpvActive) {
+        rlog('mpv', `热保活：到期但 mpv 仍在播（playing=${playing} active=${mpvActive}）→ 放弃回收`);
+        return;
+      }
       rlog('mpv', `热保活：空闲超过 ${Math.round(MPV_IDLE_RECYCLE_MS / 1000)}s，回收 mpv.exe`);
       reapMpvNow('空闲超时');
     }, MPV_IDLE_RECYCLE_MS);
@@ -993,9 +1031,12 @@ export function registerIpc(ctx: IpcContext): void {
    *
    * `sub-add ... select` 已经让 mpv 选中新轨，这里再把 `sid` 显式写一遍 ——
    * 某些情况下 `select` 标志会被"用户此前关闭过字幕"的偏好覆盖，显式写更稳。
+   *
+   * `label` = 字幕菜单里显示的**可读轨名**（v4.2.2）。不传就会显示
+   * 内容哈希文件名 `36e180706f3edc27.srt`，用户分不清语言。
    */
-  const addSubtitleAndSelect = async (filePath: string): Promise<number> => {
-    await mpv.addSubtitle(filePath);
+  const addSubtitleAndSelect = async (filePath: string, label = ''): Promise<number> => {
+    await mpv.addSubtitle(filePath, label);
     const tracks = await mpv.getTracks();
     const added = [...tracks].reverse().find((t) => t.type === 'sub' && t.external);
     if (!added) return 0;
@@ -1005,7 +1046,12 @@ export function registerIpc(ctx: IpcContext): void {
 
   /** 挂载 + 回读延迟（返回给界面的就是 mpv 里的真值） */
   const applySubtitleMount = async (r: SubtitleMountResult): Promise<SubtitleMountResult> => {
-    const trackId = await addSubtitleAndSelect(r.path);
+    /**
+     * 轨名优先级：`r.label`（调用方给的语言/来源）> 原始文件名 > 空。
+     * 落盘路径是哈希名，所以拿它当兜底没意义 —— 为空就让 mpv 自己命名。
+     */
+    const label = String(r.label || '').trim();
+    const trackId = await addSubtitleAndSelect(r.path, label);
     const delaySec = await getSubtitleDelay(mpv);
     return { ...r, trackId, delaySec };
   };
@@ -2120,6 +2166,12 @@ export function registerIpc(ctx: IpcContext): void {
     const r = quark.setQuality(id);
     if (!r.ok) return r;
     /**
+     * **取消空闲回收 + 作废在途 stop**（v4.2.2）：换档也是"重新起播"，
+     * 同样会被那只 2 分钟后的枪打到（见 `armMpvIdleRecycle` 的守卫注释）。
+     */
+    cancelMpvIdleRecycle();
+    mpvStopSeq++;
+    /**
      * ⚠ **`awaitSeek: true`**：换档后紧接着 `relayoutActive()` 与补帧重算，
      * 必须等 seek 真正落位；否则后台 seek 还没跑完，量到的仍是 `time-pos=0`，
      * 真机表现为"换档回到片头"（417.3s → 0.7s）。这条路径窗口早已存在，
@@ -2217,6 +2269,15 @@ export function registerIpc(ctx: IpcContext): void {
     }
     /** v4.0.3：夸克/分享播放不走 mpv:load，这里也要确保 HUD 已建 */
     await ctx.ensureHud?.().catch(() => false);
+    /**
+     * **取消空闲回收 + 作废在途 stop**（v4.2.2，与 `mpv:load` 完全同口径）。
+     *
+     * 这条路径**不走 `mpv:load`**，所以旧版只有 `mpv:load` 里那句
+     * `cancelMpvIdleRecycle()` 覆盖不到它 —— 真机症状就是
+     * 「停一部片 → 立刻从网盘/发现页起播另一部 → 2 分钟后突然黑屏归零」。
+     */
+    cancelMpvIdleRecycle();
+    mpvStopSeq++;
     const t0 = Date.now();
     /**
      * **续播判定**。分享视频用 `shareKey`（重新解析用），网盘文件用 `fid`。
@@ -2388,6 +2449,12 @@ export function registerIpc(ctx: IpcContext): void {
     const t0 = Date.now();
     rlog('live', `起播请求：${id}`);
     /**
+     * **取消空闲回收 + 作废在途 stop**（v4.2.2）：直播走 mpv 的分支同样是
+     * "重新起播"，必须让旧计时器与旧 stop 序号一起失效。
+     */
+    cancelMpvIdleRecycle();
+    mpvStopSeq++;
+    /**
      * **最新点击抢占**（v4.1.0）：
      *  · 递增序号 → 之前排队的切台任务全部过期
      *  · `abortPendingLoad()` 立刻 `webContents.stop()` 打断正在加载的旧台
@@ -2480,6 +2547,19 @@ export function registerIpc(ctx: IpcContext): void {
     try { stage.hideHudForIdle('stage:hideHud'); } catch { /* */ }
   });
 
+  /**
+   * **主动唤醒 HUD**（v4.2.2，静默验收专用）。
+   *
+   * 与真实用户路径（mpv `sb-mouse-move` → `actMouseMove()`）**同一条内部逻辑**，
+   * 只是不移动任何光标 —— 验收红线严禁动鼠标。
+   */
+  handle('stage:wakeHud', (opts?: { force?: boolean }) => {
+    try {
+      if (opts?.force) return stage.forceWakeHudForVerify();
+      stage.actMouseMove();
+    } catch { /* */ }
+    try { return stage.isHudVisible(); } catch { return false; }
+  });
   /** 右侧「画面增强」面板开合（v4.0.4）→ actClick 才能"先收面板不暂停" */
   handle('stage:sidePanel', (open: boolean) => {
     try { stage.setSidePanelOpen(!!open); } catch { /* */ }

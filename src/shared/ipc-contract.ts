@@ -122,6 +122,23 @@ export interface IpcMap {
    * 所以各自一条独立通道，谁都不等谁。
    */
   'stage:hideHud': { args: []; ret: void };
+  /**
+   * **主动唤醒 HUD**（v4.2.2，静默验收入口）。
+   *
+   * 真实用户路径是"鼠标在 mpv 画面上移动" → mpv 脚本发 `sb-mouse-move`
+   * → `actMouseMove()`。而验收红线**严禁动鼠标**，所以这里给一条
+   * 只做唤醒动作的 IPC —— 不移动任何光标。
+   *
+   * `force: true` 跳过"被别的窗口遮挡就不弹"那条守卫 —— 静默验收里
+   * 前台永远是用户的编辑器，守卫必然（且正确地）拒绝。
+   *
+   * 返回三元组：`visible` = 逻辑显隐状态机；`physical` = Win32 物理可见性
+   * （静默模式下必然 false，那是红线要求）；`silent` = 是否静默模式。
+   */
+  'stage:wakeHud': {
+    args: [({ force?: boolean } | undefined)?];
+    ret: boolean | { visible: boolean; physical: boolean; silent: boolean };
+  };
 
   /**
    * **切换全屏**（进/退，方向未知）。
@@ -590,6 +607,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'live:stop',
   'live:hideNow',
   'stage:hideHud',
+  'stage:wakeHud',
   'stage:toggleFullscreen',
   'stage:click',
   'stage:doubleClick',

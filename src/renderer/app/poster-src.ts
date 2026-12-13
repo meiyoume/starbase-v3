@@ -17,13 +17,20 @@
  * `fetch` 报 "Failed to fetch"、`<img>` 直接 `onerror`，
  * 而且**看起来像"协议没实现"**（真机诊断踩过一次）。
  *
- * ⚠ **保留 `data:` 原值直通**：调用方若已经拿到 base64（旧缓存/单测注入），
- * 这里原样返回，不强行加工 —— 保证 `discover:posters` 的旧行为仍然可用。
+ * ⚠⚠ **绝不能放 `https?:` 直通**（v4.2.2 根治「发现页海报全裂图」）。
+ *
+ * 旧版 `if (/^(data:|blob:|star:|file:|https?:)/i.test(s)) return s;` 把
+ * `https://img1.doubanio.com/...` 原样返回 → `<img src>` 直连豆瓣图床 →
+ * 豆瓣防盗链按 Referer 判定：无 Referer 418、错误 Referer 403 →
+ * **整面海报墙全裂**（真机截图）。豆瓣图床只认
+ * `Referer: https://movie.douban.com/`，而浏览器里发出的请求带的是
+ * `star://app/`，必然被拒。所以 http(s) **必须**改写成
+ * `star://poster?u=...`，由主进程带正确 Referer 取字节再吐回来。
  */
 export function posterSrc(u: string | null | undefined): string {
   const s = String(u || '').trim();
   if (!s) return '';
-  /** 已经是 data:/blob:/star:/file: 就直接用 */
-  if (/^(data:|blob:|star:|file:|https?:)/i.test(s)) return s;
+  /** 本地/已代理出来的地址直接用；**http(s) 不在其列**，必须走主进程 */
+  if (/^(data:|blob:|star:|file:)/i.test(s)) return s;
   return `star://poster?u=${encodeURIComponent(s)}`;
 }

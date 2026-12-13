@@ -71,6 +71,14 @@ export interface SubtitleMountResult {
   readonly trackId: number;
   /** 应用的字幕延迟（秒） */
   readonly delaySec: number;
+  /**
+   * **可读轨名**（v4.2.2）。
+   *
+   * 落盘文件名是内容哈希（`36e180706f3edc27.srt`），不传这个的话
+   * 字幕菜单里显示的就是那串十六进制 —— 用户分不清简体/双语/英文。
+   * 形如 `简体 · SubHD` / `本地 · ass` / `分享包内 · 简体`。
+   */
+  readonly label?: string;
 }
 
 /** 当前字幕状态快照（渲染层用来渲染菜单） */

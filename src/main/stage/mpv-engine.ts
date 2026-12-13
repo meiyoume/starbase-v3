@@ -1354,10 +1354,25 @@ export class MpvEngine {
     return target;
   }
 
-  async addSubtitle(filePath: string): Promise<void> {
+  /**
+   * **挂一条外挂字幕并选中**（v4.2.0；v4.2.2 加可读标题）。
+   *
+   * `sub-add <path> select [title]` —— 第四个参数是**轨名**。
+   *
+   * ⚠ 不传 title 时 mpv 会拿**落盘文件名**当轨名，而我们的落盘名是
+   * 内容哈希（`36e180706f3edc27.srt`），字幕菜单里就是这串十六进制
+   * —— 用户根本分不清哪条是简体、哪条是双语（真机截图）。
+   * 所以这里必须把"人类可读的来源标签"传进去。
+   */
+  async addSubtitle(filePath: string, title?: string): Promise<void> {
     const p = String(filePath ?? '');
     if (!p) throw new Error('没有字幕文件路径');
-    await this.command(['sub-add', p, 'select']);
+    const label = String(title ?? '').trim();
+    /** 轨名会显示在字幕菜单与 HUD 上，必须去掉换行/控制字符 */
+    const safe = label.replace(/[\r\n\t]+/g, ' ').slice(0, 80);
+    await this.command(safe
+      ? ['sub-add', p, 'select', safe]
+      : ['sub-add', p, 'select']);
     await this.refreshTracks();
   }
 

@@ -1495,19 +1495,48 @@ export class EmbedEngine implements MediaEngine {
    * `show:false` 的窗口 Chromium 不做光栅合成，CDP 的 `Page.captureScreenshot` 会
    * 一直等不到帧（实测超时）；而 `webContents.capturePage()` 会主动要求一帧，
    * 所以它在不可见窗口下也能拿到真实画面。全程不碰桌面、不上屏。
+   *
+   * ⚠ **主窗口完全不 `show()` 时 `capturePage()` 也会返回空图**（v4.2.2 实测：
+   * `img.isEmpty()` 为真）。这时退回**页面内抓 `<video>` 当前帧**
+   * （`drawImage` → `canvas.toDataURL`）—— 它读的是解码器输出，
+   * 与窗口是否合成无关，因此静默验收下依然能拿到真实像素。
    */
   async capturePng(): Promise<{ pngBase64: string; width: number; height: number } | null> {
     const v = this.view;
     if (!v || v.webContents.isDestroyed()) return null;
     try {
       const img = await v.webContents.capturePage();
-      if (!img || img.isEmpty()) return null;
-      const size = img.getSize();
-      return { pngBase64: img.toPNG().toString('base64'), width: size.width, height: size.height };
+      if (img && !img.isEmpty()) {
+        const size = img.getSize();
+        return { pngBase64: img.toPNG().toString('base64'), width: size.width, height: size.height };
+      }
     } catch (e) {
       this.log('[embed] capturePage 失败：' + (e instanceof Error ? e.message : String(e)));
-      return null;
     }
+    /** 退路：页面内抓视频帧（不可见窗口也拿得到解码器输出） */
+    try {
+      const raw = await v.webContents.executeJavaScript(`
+        (() => {
+          const vs = [...document.querySelectorAll('video')].filter((x) => x.readyState >= 2 && x.videoWidth > 0);
+          if (!vs.length) return null;
+          const vd = vs.sort((a, b) => (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight))[0];
+          const c = document.createElement('canvas');
+          c.width = vd.videoWidth; c.height = vd.videoHeight;
+          c.getContext('2d').drawImage(vd, 0, 0, c.width, c.height);
+          try { return { url: c.toDataURL('image/png'), w: c.width, h: c.height }; }
+          catch (e) { return { err: String(e) }; }
+        })()
+      `, true).catch(() => null);
+      if (raw && raw.url) {
+        const b64 = String(raw.url).replace(/^data:image\/png;base64,/, '');
+        this.log(`[embed] capturePage 空图 → 已从 <video> 抓帧 ${raw.w}x${raw.h}`);
+        return { pngBase64: b64, width: Number(raw.w), height: Number(raw.h) };
+      }
+      if (raw && raw.err) this.log('[embed] 页面内抓帧失败：' + raw.err);
+    } catch (e) {
+      this.log('[embed] 页面内抓帧异常：' + (e instanceof Error ? e.message : String(e)));
+    }
+    return null;
   }
 
   /** 诊断：隔离脚本是否成功注入（用来排"二维码没清掉"这类问题） */

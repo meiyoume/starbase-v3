@@ -783,6 +783,8 @@ export function Hud(): JSX.Element {
   const [subMountingId, setSubMountingId] = useState('');
   const [subDelay, setSubDelay] = useState(0);
   const [subLastLabel, setSubLastLabel] = useState('');
+  /** 英文原声兜底说明（v4.2.2）：非空时结果列表上方挂醒目提示 */
+  const [subFallback, setSubFallback] = useState('');
 
   /**
    * 打开字幕菜单时把**关键词预填成片名**、把延迟读回来。
@@ -816,6 +818,7 @@ export function Hud(): JSX.Element {
     try {
       const r = await window.hud.subtitleSearch(kw);
       setSubResults(r.items);
+      setSubFallback(String(r.fallbackNote || ''));
       if (r.offlineBlocked) {
         setSubSearchMsg('离线模式（STARBASE_OFFLINE=1）下不能联网搜字幕');
       } else if (!r.items.length) {
@@ -1786,25 +1789,37 @@ export function Hud(): JSX.Element {
                           >{subSearchMsg}</div>
                         ) : null}
                         {subResults.length ? (
-                          <div style={{ marginTop: 5, maxHeight: 132, overflowY: 'auto' }}>
-                            {subResults.map((c) => (
-                              <button
-                                key={c.id}
-                                className="hud-menu__item"
-                                data-role="sub-result"
-                                data-sub-id={c.id}
-                                disabled={subMountingId === c.id}
-                                onClick={() => void mountSub(c)}
-                                title={c.title}
-                              >
-                                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  {subMountingId === c.id ? '正在下载…' : c.title}
-                                </span>
-                                <span style={{ flexShrink: 0, fontSize: 10, opacity: .7 }}>
-                                  {c.lang} · {c.format}
-                                </span>
-                              </button>
-                            ))}
+                          <div style={{ marginTop: 5 }}>
+                            {subFallback ? (
+                              <div
+                                data-role="sub-fallback"
+                                style={{
+                                  marginBottom: 4, padding: '4px 7px', borderRadius: 6,
+                                  background: 'rgba(251,191,36,.16)', border: '1px solid rgba(251,191,36,.36)',
+                                  color: '#fbd38d', fontSize: 10, lineHeight: 1.45,
+                                }}
+                              >⚠ {subFallback}</div>
+                            ) : null}
+                            <div style={{ maxHeight: 132, overflowY: 'auto' }}>
+                              {subResults.map((c) => (
+                                <button
+                                  key={c.id}
+                                  className="hud-menu__item"
+                                  data-role="sub-result"
+                                  data-sub-id={c.id}
+                                  disabled={subMountingId === c.id}
+                                  onClick={() => void mountSub(c)}
+                                  title={c.title}
+                                >
+                                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {subMountingId === c.id ? '正在下载…' : c.title}
+                                  </span>
+                                  <span style={{ flexShrink: 0, fontSize: 10, opacity: .7 }}>
+                                    {c.lang} · {c.format}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
                           </div>
                         ) : null}
                       </div>

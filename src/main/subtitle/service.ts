@@ -37,7 +37,7 @@ import {
   decodeToUtf8, extractZipEntry, isSubtitleFileName, isZip, listZipEntries, pickBestZipEntry, subtitleExtOf,
 } from './codec';
 import {
-  MIN_USEFUL_SCORE, downloadOpenSubtitle, makeSubtitleClient, searchOpenSubtitles,
+  MIN_USEFUL_SCORE, downloadOpenSubtitle, langLabel, makeSubtitleClient, searchOpenSubtitles,
   type OsEntry,
 } from './opensubtitles';
 import type { RateLimitedHttpClient } from '../net/http-client';
@@ -135,7 +135,12 @@ export function prepareFromBytes(
   lastPath = w.path;
   lastLabel = label;
   rlog('subtitle', `字幕就绪 ${w.path}（${w.encoding}${w.converted ? ' → UTF-8' : ''}，${body.length}B，来源：${label}）`);
-  return { path: w.path, encoding: w.encoding, converted: w.converted, ext: w.ext, trackId: 0, delaySec: 0 };
+  return {
+    path: w.path, encoding: w.encoding, converted: w.converted, ext: w.ext,
+    trackId: 0, delaySec: 0,
+    /** 可读轨名给 mpv `sub-add` 用（v4.2.2：消灭哈希轨名） */
+    ...(label ? { label } : {}),
+  };
 }
 
 /**
@@ -488,12 +493,38 @@ export async function searchOnline(
     if (engOk.length) {
       items = r3.items; stat = r3.stat; entries = r3.entries;
       usable = engOk;
-      fallback = '未找到中文字幕，已提供英文原声字幕';
+      fallback = '自动源暂无中文字幕，以下为英文原声';
     }
   }
 
   /** 缓存原始条目，`mountOnline(id)` 直接回捞，避免二次搜索 */
   lastEntries = new Map(entries.map((e) => [String(e.IDSubtitleFile || ''), e]));
+
+  /**
+   * **中文优先：有中字时只给中字/双语**（v4.2.2）。
+   *
+   * `chi/zht` 检索本身可能夹带英文条目（OpenSubtitles 的语言标记偶尔不准，
+   * 也可能同一片的中英条混排）。用户点「在线搜字幕」想要的是**中文字幕**；
+   * 列表里混一堆 `英文` 只会让他挑错。所以：
+   *   · 有「简体/繁体/双语」→ 只保留这些（外加文件名带 `chs&eng`/`双语`
+   *     被标成「未知」的漏网条目）；
+   *   · 一条中文都没有 → 原样返回英文，并在 `fallbackNote` 里
+   *     明确告诉用户"以下为英文原声"（界面在列表顶部显示）。
+   */
+  const isChinese = (x: { lang: string; title: string }): boolean => {
+    const l = String(x.lang || '');
+    if (l === '简体' || l === '繁体' || l === '双语') return true;
+    /** 语言标记缺失/不认识的，看文件名里的中文字幕后缀 */
+    return /(chs|cht|sc|tc|简|繁|中字|中英|双语|雙語|chs\s*[&+_]\s*eng)/i.test(String(x.title || ''));
+  };
+  const chineseOnly = usable.filter(isChinese);
+  if (chineseOnly.length) {
+    usable = chineseOnly;
+    /** 原来标成「去掉年份后命中」的提示保留；不覆盖 */
+  } else if (usable.length) {
+    /** 一条中文都没有 → 这是"英文原声兜底"，界面要醒目标出 */
+    fallback = fallback || '自动源暂无中文字幕，以下为英文原声';
+  }
 
   let err = stat.error;
   if (stat.ok && !usable.length) err = '这个片名没有可用字幕，换个写法（比如加英文名）再试';
@@ -529,7 +560,12 @@ export async function mountOnline(id: string): Promise<SubtitleMountResult | { e
 
   const r = await downloadOpenSubtitle(httpClient(false), entry);
   if ('error' in r) return r;
-  const label = `在线 · OpenSubtitles · ${entry.SubLanguageID || ''}`.replace(/ · $/, '');
+  /**
+   * **可读轨名**（v4.2.2）：`简体 · 在线` 而不是 `在线 · OpenSubtitles · chi`。
+   * 轨名要显示在字幕菜单里，越短越清楚（语言在前，用户一眼就能挑）。
+   */
+  const lang = langLabel(String(entry.SubLanguageID || ''));
+  const label = `${lang} · 在线`;
   return prepareFromBytes(r.name, r.bytes, label);
 }
 

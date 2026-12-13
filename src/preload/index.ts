@@ -103,6 +103,7 @@ const CHANNELS: readonly string[] = [
   'live:stop',
   'live:hideNow',
   'stage:hideHud',
+  'stage:wakeHud',
   'stage:toggleFullscreen',
   'stage:escape',
   /** v3.3.0：HUD 透明命中层的单击转发（与 mpv MBTN_LEFT 同一份 actClick） */

@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { join } from 'node:path';
 import type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
 import { HISTORY_LIMIT, percentOf } from '../../shared/library';
+import { decodeHtmlEntities } from '../../shared/html-entities';
 import { shareKeyId, normalizeShareKey } from '../../shared/share-link';
 
 export type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
@@ -189,14 +190,29 @@ export class LibraryStore {
 
   /* ---------------- 观看记录 ---------------- */
 
+  /**
+   * **读出前统一解 HTML 实体**（v4.2.2）。
+   *
+   * 旧版本会把豆瓣来的 `La Bataille De Gaulle J&#39;écris ton nom` 原样写进
+   * `history.json`，于是记录页卡片、收藏卡片、顶栏全部显示实体转义。
+   * 写入侧已经修了，但用户盘上那份脏数据还在 —— 所以读出侧也解一次。
+   */
+  private decodeEntry(h: HistoryEntry): HistoryEntry {
+    const t = decodeHtmlEntities(String(h.title || '')).trim();
+    return t && t !== h.title ? { ...h, title: t } : h;
+  }
+
   listHistory(): HistoryEntry[] {
     this.ensure();
-    return [...this.history].sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...this.history]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((h) => this.decodeEntry(h));
   }
 
   getHistory(id: string): HistoryEntry | null {
     this.ensure();
-    return this.history.find((h) => h.id === id) ?? null;
+    const h = this.history.find((x) => x.id === id) ?? null;
+    return h ? this.decodeEntry(h) : null;
   }
 
   /**
@@ -212,7 +228,8 @@ export class LibraryStore {
     const pct = percentOf(input.currentTime, input.duration);
     const entry: HistoryEntry = {
       id,
-      title: input.title,
+      /** v4.2.2：写入时就解码，别把 `&#39;` 存进盘里 */
+      title: decodeHtmlEntities(String(input.title || '')).trim() || input.title,
       sourceType: input.sourceType,
       fid: input.fid ?? '',
       filePath: input.filePath ?? '',

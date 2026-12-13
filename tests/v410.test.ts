@@ -87,13 +87,22 @@ describe('v4.1.0 ②：mpv 热保活', () => {
     expect(body).toContain('mpv.disposeSync()');
   });
 
-  it('空闲回收 2 分钟 + 起播取消回收', () => {
-    expect(ipc).toContain('const MPV_IDLE_RECYCLE_MS = 2 * 60 * 1000;');
+  it('空闲回收默认 2 分钟（v4.2.2 可由 env 压缩）+ 起播取消回收 + 播放中硬守卫', () => {
+    /**
+     * v4.2.2：默认值改成"可被 `STARBASE_MPV_IDLE_MS` 覆盖"的形式
+     * （静默验收要在几秒内复现"停止后又起播"的竞态），默认仍是 2 分钟。
+     */
+    expect(ipc).toContain("process.env['STARBASE_MPV_IDLE_MS']");
+    expect(ipc).toContain('2 * 60 * 1000');
     expect(ipc).toContain('armMpvIdleRecycle');
     expect(ipc).toContain('cancelMpvIdleRecycle();');
     const loadAt = ipc.indexOf("handle('mpv:load'");
     expect(loadAt).toBeGreaterThan(-1);
     expect(ipc.slice(loadAt, loadAt + 900)).toContain('cancelMpvIdleRecycle()');
+    /** v4.2.2：回收回调必须有"播放中绝不回收"硬守卫 */
+    const armAt = ipc.indexOf('const armMpvIdleRecycle = (): void => {');
+    expect(armAt).toBeGreaterThan(-1);
+    expect(ipc.slice(armAt, armAt + 1800)).toMatch(/if \(playing \|\| mpvActive\)/);
   });
 
   it('mpv:stop 不再 dispose 进程（只 hide + stop + 释放滤镜）', () => {

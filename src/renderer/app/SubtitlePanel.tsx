@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import type { MediaTrack } from '../../shared/types';
 import type { SubtitleCandidate, SubtitleState } from '../../shared/subtitle';
+import { decodeHtmlEntities } from '../../shared/html-entities';
 import { bridge } from './bridge';
 
 /**
@@ -48,6 +49,8 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
   const [mountingId, setMountingId] = useState('');
   const [delay, setDelay] = useState(0);
   const [lastLabel, setLastLabel] = useState('');
+  /** 英文原声兜底说明（`fallbackNote`）；非空时列表顶部挂醒目提示 */
+  const [fallbackNote, setFallbackNote] = useState('');
   /** 用户手动改过输入框就不再自动覆写（避免打字打一半被片名盖掉） */
   const kwTouched = useRef(false);
   const alive = useRef(true);
@@ -88,6 +91,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
       const r = await bridge().invoke('subtitle:search', q);
       if (!alive.current) return;
       setResults(r.items);
+      setFallbackNote(String(r.fallbackNote || ''));
       if (r.offlineBlocked) {
         setMsg('离线模式下不能联网搜字幕');
       } else if (!r.items.length) {
@@ -154,8 +158,117 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     } catch (e) { setMsg(e instanceof Error ? e.message : '切换失败'); }
   }, []);
 
+  /**
+   * **清洗后的中文片名**（v4.2.2）：专业站检索框和标题都用它。
+   *
+   * 不能把 `http://127.0.0.1:...` 或 `.2024.2160p.WEB-DL` 这类噪声带过去
+   * —— 那些站的搜索框会直接 0 结果。只保留片名的可读部分。
+   */
+  const cleanName = useMemo(() => {
+    let s = decodeHtmlEntities(String(props.title || '')).trim();
+    s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^.*[\\/]/, '');
+    s = s.replace(/\.(mp4|mkv|avi|mov|webm|ts|m2ts|flv|wmv|m4v)$/i, '');
+    /** 年份之后的全是技术尾巴 */
+    s = s.replace(/\b(?:19|20)\d{2}\b[\s\S]*$/, '');
+    s = s.replace(/\b(?:4k|8k|2160p|1080p|720p|uhd|hdr\w*|dolby|dv|bluray|blu-ray|webrip|web-dl|webdl|hdtv|dvdrip|remux|x26[45]|h26[45]|hevc|aac|ac3|dts|atmos)\b[\s\S]*$/i, '');
+    return s.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }, [props.title]);
+
+  /**
+   * **专业字幕站直达**（v4.2.2）。
+   *
+   * 自动源（OpenSubtitles）对小众片/新片经常真没有中字，这时候最高效的
+   * 路径是让用户自己去专业中字站搜一眼。三个站都是**免登录**的搜索页，
+   * 直接把清洗后的片名拼进 query。
+   *
+   * 走 `app:openExternal`（主进程只放行 https，且不抢焦点 —— 系统浏览器）。
+   */
+  const openProSite = useCallback((site: 'subhd' | 'zimuku' | 'assrt') => {
+    const q = cleanName || String(props.title || '').trim();
+    if (!q) { setMsg('还没有片名，先搜一次'); return; }
+    const enc = encodeURIComponent(q);
+    const url = site === 'subhd'
+      ? `https://subhd.tv/search/${enc}`
+      : site === 'zimuku'
+        ? `https://zimuku.org/search?q=${enc}`
+        : `https://assrt.net/sub/?searchword=${enc}`;
+    void bridge().invoke('app:openExternal', url).catch(() => { /* 浏览器没起来就算了 */ });
+    setMsg(`已在浏览器打开 ${site === 'subhd' ? 'SubHD' : site === 'zimuku' ? '字幕库' : 'A4K'} 搜索「${q}」`);
+  }, [cleanName, props.title]);
+
+  /**
+   * **拖放字幕文件直接热挂载**（v4.2.2）。
+   *
+   * 用户从资源管理器把 `.srt/.ass/.ssa/.vtt/.zip` 拖到抽屉（或整个播放舞台，
+   * 由 `PlayerStage` 转发同名事件）→ 这里 `subtitle:mountPath` 一次
+   * 完成"解压 zip → 转 UTF-8 → `sub-add select <可读轨名>`"。
+   */
+  const [dropBusy, setDropBusy] = useState(false);
+  const onDropFiles = useCallback(async (files: readonly File[]): Promise<void> => {
+    const f = files.find((x) => /\.(srt|ass|ssa|vtt|zip)$/i.test(x.name));
+    if (!f) { setMsg('只支持 .srt / .ass / .ssa / .vtt / .zip'); return; }
+    const p = bridge().pathForFile(f) || '';
+    if (!p) { setMsg('拿不到这个文件的路径，换「加载本地字幕文件」试试'); return; }
+    setDropBusy(true);
+    setMsg('');
+    try {
+      const r = await bridge().invoke('subtitle:mountPath', p, `拖入 · ${f.name.replace(/\.[^.]+$/, '')}`);
+      if (!alive.current) return;
+      if (!r.ok) { setMsg(r.error.message); return; }
+      setDelay(r.data.delaySec);
+      setLastLabel(`拖入 · ${r.data.ext}${r.data.converted ? `（${r.data.encoding}→UTF-8）` : ''}`);
+      setMsg(`已挂载「${f.name}」${r.data.converted ? `（${r.data.encoding} → UTF-8）` : ''}`);
+      void bridge().invoke('mpv:tracks').then((l) => { if (alive.current) setTracks(l); }).catch(() => { /* */ });
+    } catch (e) {
+      if (alive.current) setMsg(e instanceof Error ? e.message : '挂载失败');
+    } finally {
+      if (alive.current) setDropBusy(false);
+    }
+  }, []);
+
+  const [dragOver, setDragOver] = useState(false);
+
+  /**
+   * **接住 `PlayerStage` 转发过来的拖放**（v4.2.2）。
+   *
+   * 用户把字幕拖到播放画面上时，事件落在 `PlayerStage` 的舞台容器上；
+   * 那边只负责"打开抽屉 + 广播"，真正的挂载在这里做
+   * （只有本组件知道怎么刷新轨道列表和延迟读数）。
+   */
+  useEffect(() => {
+    const onDropEvent = (e: Event): void => {
+      const detail = (e as CustomEvent<{ files?: File[] }>).detail;
+      const files = detail?.files ?? [];
+      if (files.length) void onDropFiles(files);
+    };
+    window.addEventListener('sbx:drop-subtitle', onDropEvent);
+    return () => window.removeEventListener('sbx:drop-subtitle', onDropEvent);
+  }, [onDropFiles]);
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col" style={{ color: CINEMA.ink }}>
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      style={{ color: CINEMA.ink }}
+      data-role="sub-panel"
+      data-drop={dragOver ? 'over' : undefined}
+      /**
+       * **拖放热挂载**（v4.2.2）：`preventDefault` 必须写在 dragover 上，
+       * 否则浏览器不会派发 drop（HTML5 DnD 的老规矩）。
+       */
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        if (!dragOver) setDragOver(true);
+      }}
+      onDragLeave={() => { if (dragOver) setDragOver(false); }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        const files = Array.from(e.dataTransfer?.files ?? []);
+        if (files.length) void onDropFiles(files);
+      }}
+    >
       {/* ---- 顶栏 ---- */}
       <div className="flex items-center justify-between px-3 pb-1.5 pt-3">
         <div className="text-[12px] font-semibold">字幕</div>
@@ -266,6 +379,21 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
         {results.length ? (
           <div data-role="sub-panel-results" style={{ marginTop: 8 }}>
             <div style={SEC_TITLE}>搜索结果 {results.length} 条</div>
+            {/*
+              **英文原声兜底时必须在列表顶部醒目标明**（v4.2.2）。
+              自动源没有中字时我们拉的是 `eng` 字幕 —— 用户点「加载」前
+              必须知道拿到的是什么，否则看片时发现"字幕是英文的"才反应过来。
+            */}
+            {fallbackNote ? (
+              <div
+                data-role="sub-panel-fallback"
+                style={{
+                  marginBottom: 6, padding: '6px 8px', borderRadius: 8,
+                  background: 'rgba(251,191,36,.14)', border: '1px solid rgba(251,191,36,.34)',
+                  color: '#fbd38d', fontSize: 10.5, lineHeight: 1.5,
+                }}
+              >⚠ {fallbackNote}</div>
+            ) : null}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               {results.map((c) => (
                 <div
@@ -354,11 +482,44 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
             }}
           >当前：{lastLabel}</div>
         ) : null}
+
+        {/*
+          ================= ⑤ 中文字幕专业站直达（v4.2.2）=================
+          自动源对小众片/新片经常真没有中字；这时候最省事的是让用户
+          自己去专业中字站搜一眼。三个站都是免登录搜索页，
+          片名用**清洗后的**中文名（不带 .2024.2160p 这类噪声）。
+          走 `app:openExternal` → 系统浏览器，不在应用内开窗、不抢焦点。
+        */}
+        <div
+          data-role="sub-panel-pro"
+          style={{ marginTop: 10, paddingTop: 8, borderTop: `1px solid ${CINEMA.line}` }}
+        >
+          <div style={SEC_TITLE}>中文字幕站（{cleanName || '先搜一次'}）</div>
+          <div style={{ display: 'flex', gap: 5 }}>
+            {([
+              ['subhd', 'SubHD'],
+              ['zimuku', '字幕库'],
+              ['assrt', 'A4K'],
+            ] as const).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className="btn btn-ghost"
+                data-role="sub-panel-pro-link"
+                data-site={k}
+                style={{ flex: 1, height: 26, fontSize: 11, whiteSpace: 'nowrap', padding: '0 4px' }}
+                onClick={() => openProSite(k)}
+              >{label}</button>
+            ))}
+          </div>
+          <div style={{ marginTop: 5, fontSize: 9.5, lineHeight: 1.5, color: CINEMA.inkMute }}>
+            也可以把 .srt / .ass / .zip 直接拖进这里或播放画面
+          </div>
+        </div>
       </div>
     </div>
   );
 }
-
 const SEC_TITLE: React.CSSProperties = {
   fontSize: 10.5,
   color: '#7d8798',

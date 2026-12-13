@@ -103,26 +103,26 @@ describe('mpv 窗口态几何护栏（绝不越界盖住左侧 72px 导航）', 
    ② 关闭 / 返回闭环
    ============================================================ */
 
-describe('播放器退出闭环：× 关闭 / ← 返回 / Esc', () => {
+describe('播放器退出闭环：← 返回 / ⌂ 回首页 / Esc', () => {
   const player = codeOnly(read('src/renderer/app/PlayerStage.tsx'));
   const app = codeOnly(read('src/renderer/app/App.tsx'));
 
-  it('顶部栏有显眼的「关闭」按钮（带 × 图标，走 onClose）', () => {
-    expect(player).toContain('关闭');
-    const at = player.indexOf('props.onClose');
-    expect(at).toBeGreaterThan(-1);
+  it('v4.2.2：顶部栏**已删除**重复的「× 关闭」（只留返回上一层 / 回到首页）', () => {
     /**
-     * v3.6.0：按钮壳从内联样式改成 `.pt-btn--danger` 类（深色影院材质）。
-     * 悬停微红由 CSS 负责，这里断言类名与图标仍然存在。
+     * v4.2.2 用户实测：右上角那个「× 关闭」与左上角「← 返回上一层」语义重复，
+     * 而且两个都能退出播放，用户根本分不清差别。现在只保留：
+     *   · 「← 返回上一层」→ 回起播前的精确位置
+     *   · 「⌂ 回到首页」  → 清空上下文回发现大厅
+     *   · Esc            → 主进程 `actEscape()`（窗口态停播）
      */
-    const before = player.slice(Math.max(0, at - 900), at);
-    expect(before).toContain('pt-btn--danger');
-    expect(before).toContain('data-role="stage-close"');
-    // × 图标在 onClick 之后
-    expect(player.slice(at, at + 400)).toMatch(/M6 6l12 12M18 6L6 18/);
-    /** 红调仍在（搬到 styles.css 的 `.pt-btn--danger:hover`） */
-    const css = read('src/renderer/styles.css');
-    expect(css).toMatch(/\.pt-btn--danger:hover\s*\{[^}]*rgba\(255, 92, 92/);
+    expect(player).not.toContain('data-role="stage-close"');
+    expect(player).not.toContain('pt-btn--danger');
+    expect(player).not.toMatch(/M6 6l12 12M18 6L6 18/);
+    /** 两个语义按钮都在 */
+    expect(player).toContain('data-role="stage-back-prev"');
+    expect(player).toContain('data-role="stage-back-home"');
+    /** `onClose` 属性仍保留在接口上（Esc / 主进程 evt:closePlayback 还要用它） */
+    expect(player).toContain('onClose?: () => void');
   });
 
   it('「← 返回上一层」有边框与悬停底色（不是淡灰文字）', () => {

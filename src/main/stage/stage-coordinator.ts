@@ -1996,6 +1996,37 @@ export class StageCoordinator {
     this.armIdleTimer();
   }
 
+  /**
+   * **验收专用：强制唤醒 HUD**（v4.2.2）。
+   *
+   * 与 `actMouseMove()` 的唯一差别是**跳过 `hudWakeAllowed()`**。
+   *
+   * 为什么必须跳过：那条守卫的语义是"用户无意划过时，别把 HUD 弹到
+   * 别人的窗口上"——静默验收里主窗口从不 `show()`，前台是用户的编辑器，
+   * 守卫正确地判成"被遮挡 → 不弹"（这是**产品正确行为**，不能为验收改掉）。
+   * 但门禁要验的是"HUD 的显隐状态机对不对"，所以给一条只做唤醒动作的入口。
+   *
+   * ⚠ **静默模式（`STARBASE_HIDE_WINDOWS=1`）下 `setWindowVisible` 会把
+   * `SW_SHOWNOACTIVATE` 降级成 `SW_HIDE`**（见 `native-window.ts`），这是
+   * 红线要求（验收期间绝不上屏）。所以这里返回的可见性是
+   * **逻辑可见性**（`HudWindow.isVisible()`，即显隐状态机），不是 Win32
+   * 物理可见性 —— 后者在静默验收里必然是 false，那是设计而非缺陷。
+   */
+  forceWakeHudForVerify(): { visible: boolean; physical: boolean; silent: boolean } {
+    const silent = process.env['STARBASE_HIDE_WINDOWS'] === '1';
+    if (!this.fullscreen) {
+      this.log('[stage] forceWakeHud 跳过：当前不在全屏');
+      return { visible: this.hud.isVisible(), physical: this.isHudVisible(), silent };
+    }
+    this.presentHudAboveVideo();
+    this.onHudVisible?.(true);
+    this.armIdleTimer();
+    const visible = this.hud.isVisible();
+    const physical = this.isHudVisible();
+    this.log(`[stage] forceWakeHud → 逻辑可见=${visible} · Win32 可见=${physical} · 静默=${silent}`);
+    return { visible, physical, silent };
+  }
+
   private embedVolume(): number {
     return this.embedVolume100;
   }
