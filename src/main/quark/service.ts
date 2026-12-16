@@ -101,8 +101,10 @@ export interface MyPlayState {
   readonly episodes: ShareResolution['episodes'];
   /** 流代理 token（销毁时要它） */
   readonly streamToken: string;
-  /** 直链（续签时用） */
+  /** 当前生效直链（原画或当前所选转码档） */
   readonly directUrl: string;
+  /** 原画直链（不可变备份：切到转码档后再切回原画时读它，避免被覆写） */
+  readonly originalDirectUrl: string;
   /** 该 fid 的 originKey（复用判断） */
   readonly originKey: string;
   /** 画质档位 + 当前档（'original' = 会员直链原画） */
@@ -309,8 +311,12 @@ export class QuarkService {
   /** 启动：加载凭证（含分区兜底）+ 清扫本地残留 + 静默清理云端残留 + 起流代理 */
   async start(): Promise<void> {
     if (this.readyPromise) return this.readyPromise;
-    this.readyPromise = this.doStart();
-    return this.readyPromise;
+    const p = this.doStart().catch((err) => {
+      if (this.readyPromise === p) this.readyPromise = null;
+      throw err;
+    });
+    this.readyPromise = p;
+    return p;
   }
 
   private async doStart(): Promise<void> {
@@ -424,6 +430,14 @@ export class QuarkService {
     await this.auth.logout();
     this.api.setSession(null);
     this.lastResolution = null;
+    this.dirCache.clear();
+    this.cacheDirFid = null;
+    this.directUrls.clear();
+    this.transcodeUrlsByFidMap.clear();
+    this.transcodeInflight.clear();
+    this.downloadSizeLimitHit = false;
+    this.pendingSubtitle = null;
+    this.speedSample = null;
   }
 
   /* ============================================================
@@ -563,24 +577,22 @@ export class QuarkService {
   async playOwnFile(fid: string): Promise<Result<SharePlayResult>> {
     await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const seq = ++this.playSeq;
+    const stale = (): boolean => seq !== this.playSeq;
     const got = await this.resolveStreamFor(fid);
     if (!got.ok) return got;
+    if (stale()) return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
     const dl = got.data;
-    /**
-     * **两条直链都走同一个流代理**（v3.3.0 核心修复）。
-     *
-     * 旧实现在 `viaPlayApi`（`file/v2/play` 官方播放流）时把 URL
-     * **直接交给 mpv**，不建流会话 —— 用户这台账号 `file/download`
-     * 必然撞 23018，于是**永远走这条分支**：
-     *   · 没有本地滚动缓存（每次 seek 都要回源）；
-     *   · 没有并发预读（`pump()` 按需一片一片取 → 永远只有 1 路在飞）；
-     *   · 界面上的「上游 1 路 · 3.5 MB/s」就是这么来的（3.5 MB/s 是码率，
-     *     不是带宽 —— 复用 `servedBytes` 的采样口径根本反映不出上游）。
-     *
-     * 现在统一建会话：`directUrls` 里放真实上游 URL，`refreshUrl(fid)`
-     * 续签时走同一条 `resolveStreamFor`（下载通道中途开始拒绝也能降级）。
-     * 4 路并发预读因此对**所有**片源生效。
-     */
+
+    // 清理上一集云端临时文件 + 销毁旧流会话（防泄漏 1.5GB 缓存与后台预读任务）
+    await this.enqueuePrevious(fid);
+    if (stale()) return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
+    const prev = this.current;
+    this.current = null;
+    if (prev) {
+      void this.proxy.destroySession(prev.streamToken).catch(() => { /* 后台清理失败不影响起播 */ });
+    }
+
     this.directUrls.set(fid, dl.link.url);
     const fileName = dl.link.fileName || 'video.mp4';
     const { url, token } = this.proxy.createSession({
@@ -593,7 +605,7 @@ export class QuarkService {
     const qualities = buildQualities(dl.link.transcode);
     this.current = {
       pwdId: '', index: 0, cloudFid: fid, title: fileName,
-      episodes: [], streamToken: token, directUrl: dl.link.url, originKey: 'own:' + fid,
+      episodes: [], streamToken: token, directUrl: dl.link.url, originalDirectUrl: dl.link.url, originKey: 'own:' + fid,
       qualities, selectedQuality: 'original',
       transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
     };
@@ -949,7 +961,7 @@ export class QuarkService {
     this.current = {
       pwdId: lr.pwdId, index: i, cloudFid,
       title: res.title, episodes: res.episodes,
-      streamToken: token, directUrl: dl.data.link.url, originKey,
+      streamToken: token, directUrl: dl.data.link.url, originalDirectUrl: dl.data.link.url, originKey,
       qualities, selectedQuality: 'original',
       transcodeUrls: new Map(dl.data.link.transcode.map((t) => [t.id, t.url])),
     };
@@ -1139,12 +1151,50 @@ export class QuarkService {
         },
         signal: ctl.signal,
       });
-      const buf = Buffer.from(await res.arrayBuffer());
+      // 防御 CDN 忽略 Range 返回 200 OK 整部大文件导致 OOM：按需流式读取并设上限
+      const maxReadBytes = Math.max(CACHE_CHUNK_BYTES * 2, (a.end - a.start) + 65536);
+      const cl = parseInt(res.headers.get('content-length') ?? '0', 10);
+      if (res.status === 200 && Number.isFinite(cl) && cl > maxReadBytes && a.start > 0) {
+        try { await res.body?.cancel(); } catch { /* */ }
+        this.log(`[quark] 上游忽略 Range 返回全量 200（${cl} B），已中止防 OOM`);
+        return { body: Buffer.alloc(0), status: 502, totalBytes: cl, start: a.start, end: a.start };
+      }
+      let buf: Buffer;
+      if (res.body && res.status === 200 && (a.end - a.start) > 0) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let gotBytes = 0;
+        const cap = Math.min(maxReadBytes, Math.max(1, a.end - a.start));
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              const remain = cap - gotBytes;
+              if (value.byteLength >= remain) {
+                chunks.push(value.subarray(0, remain));
+                gotBytes += remain;
+                try { await reader.cancel(); } catch { /* */ }
+                break;
+              }
+              chunks.push(value);
+              gotBytes += value.byteLength;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        buf = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+      } else {
+        buf = Buffer.from(await res.arrayBuffer());
+      }
       let total = 0;
       const cr = res.headers.get('content-range');
       if (cr) {
         const m = /\/(\d+)\s*$/.exec(cr);
         if (m && m[1]) total = parseInt(m[1], 10) || 0;
+      } else if (res.status === 200 && Number.isFinite(cl) && cl > 0) {
+        total = cl;
       }
       return { body: buf, status: res.status, totalBytes: total, start: a.start, end: a.start + buf.length };
     } catch (e) {
@@ -1162,26 +1212,37 @@ export class QuarkService {
     }
   }
 
-  /** 直链续签（CDN 401/403 时流代理会调一次） */
+  /** 直链续签（CDN 401/403/502 时流代理会调一次） */
   private async refreshDirectUrl(fid: string): Promise<string | null> {
-    /**
-     * 续签也走 `resolveStreamFor`：下载通道可能在这一刻才开始拒绝
-     * （23018 是"大小限制"，与播放位置无关），这时续签同样要能降级。
-     */
+    const cur = this.current;
+    // 若当前在播的是官方转码档，优先续签对应转码档，避免中途换回原画导致流编码突变崩溃
+    if (cur && cur.cloudFid === fid && cur.selectedQuality !== 'original') {
+      const wantId = cur.selectedQuality;
+      const playRes = await this.api.getPlayUrl(fid);
+      if (playRes.ok) {
+        const streams = playRes.data.transcode ?? [];
+        const map = this.transcodeUrlsByFid(fid);
+        for (const s of streams) { if (s.url) map.set(s.id, s.url); }
+        const matched = streams.find((s) => s.id === wantId && s.url);
+        if (matched) {
+          this.directUrls.set(fid, matched.url);
+          if (this.current && this.current.cloudFid === fid && this.current.selectedQuality === wantId) {
+            this.current = { ...this.current, directUrl: matched.url, transcodeUrls: new Map(map) };
+          }
+          this.log(`[quark] 转码档(${wantId})直链已续签`);
+          return matched.url;
+        }
+      }
+    }
+
     const r = await this.resolveStreamFor(fid);
     if (!r.ok) {
       this.log('[quark] 直链续签失败：' + r.error.message);
       return null;
     }
-    /**
-     * **必须写进 `directUrls`**（按 fid），不能只写 `current.directUrl`：
-     * 续签之后流代理会拿**同一个 fid** 重试，它读的就是这张表。
-     * 只写 current 的话，一旦 current 恰好被摘掉（切集/停播竞态），
-     * 重试就读到空 → 404 → 熔断 → 画面卡住（真机实测踩过）。
-     */
     this.directUrls.set(fid, r.data.link.url);
     if (this.current && this.current.cloudFid === fid) {
-      this.current = { ...this.current, directUrl: r.data.link.url };
+      this.current = { ...this.current, directUrl: r.data.link.url, originalDirectUrl: r.data.link.url };
     }
     this.log('[quark] 直链已续签（按 fid 记住）'
       + (r.data.viaPlayApi ? ' · 走官方播放流' : ''));
@@ -1228,7 +1289,10 @@ export class QuarkService {
    *     但**账本不删**：下次打开开关仍能清掉历史残留。
    */
   async setCacheConfig(patch: Partial<QuarkCacheConfig>): Promise<QuarkCacheConfig> {
-    if (patch.maxBytes !== undefined) this.maxCacheBytes = clampCache(patch.maxBytes);
+    if (patch.maxBytes !== undefined) {
+      this.maxCacheBytes = clampCache(patch.maxBytes);
+      this.proxy.setMaxCacheBytes(this.maxCacheBytes);
+    }
     if (patch.autoCleanCloud !== undefined) this.autoCleanCloud = !!patch.autoCleanCloud;
 
     const nextDir = typeof patch.dir === 'string' ? patch.dir.trim() : '';
@@ -1351,7 +1415,7 @@ export class QuarkService {
      * `transcodeUrls` 是快照，不会自动包含后到的档位。
      */
     const url = next === 'original'
-      ? c.directUrl
+      ? c.originalDirectUrl
       : (c.transcodeUrls.get(next) ?? this.transcodeUrlsByFidMap.get(c.cloudFid)?.get(next));
     if (!url) {
       return fail(appError('BAD_INPUT',
@@ -1369,7 +1433,7 @@ export class QuarkService {
       maxCacheBytes: this.maxCacheBytes,
     });
     this.directUrls.set(c.cloudFid, url);
-    this.current = { ...c, streamToken: s.token, directUrl: url, selectedQuality: next };
+    this.current = { ...c, streamToken: s.token, directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
     this.speedSample = null;
     this.log(`[quark] 画质切到 ${next}`);
     return ok({ streamUrl: s.url, quality: next });

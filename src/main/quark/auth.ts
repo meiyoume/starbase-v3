@@ -24,7 +24,7 @@
  * **绝不把 Cookie 写进任何日志或错误消息**（`redact()` 兜底）。
  */
 import { BrowserWindow, safeStorage, session, type Session } from 'electron';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { QuarkAccountStatus } from '../../shared/ipc-contract';
 
@@ -241,12 +241,15 @@ export class QuarkAuth {
     const dir = dirname(this.opts.credPath);
     mkdirSync(dir, { recursive: true });
     const blob = safeStorage.encryptString(JSON.stringify(next));
-    const tmp = this.opts.credPath + '.tmp';
+    const tmp = `${this.opts.credPath}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmp, blob);
-    // 原子替换
-    try { rmSync(this.opts.credPath, { force: true }); } catch { /* */ }
-    writeFileSync(this.opts.credPath, blob);
-    try { rmSync(tmp, { force: true }); } catch { /* */ }
+    // 真原子替换（先落盘再 rename，避免写入中途崩溃破坏凭证）
+    try {
+      renameSync(tmp, this.opts.credPath);
+    } catch {
+      try { rmSync(this.opts.credPath, { force: true }); } catch { /* */ }
+      renameSync(tmp, this.opts.credPath);
+    }
   }
 
   /** 当前凭证（未登录返回 null）。**调用方不得打日志**。 */

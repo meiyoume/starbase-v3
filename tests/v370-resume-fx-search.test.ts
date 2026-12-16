@@ -363,20 +363,18 @@ describe('⑦ 搜盘稳定化', () => {
     expect(ps).not.toMatch(/PAN_FAIL_TTL_MS\s*=\s*\d/);
   });
 
-  it('超时/5xx 不写冷却；只有 403/429 写', () => {
+  it('超时/5xx 不写冷却；只有 403/429 与非 JSON 风控页写', () => {
     const ps = read('src/main/discover/pan-search.ts');
     const at = ps.indexOf('private async searchOne(');
-    const body = ps.slice(at, at + 6000);
-    /** 403/429 分支写 cooldown */
+    const body = ps.slice(at, at + 6500);
+    /** 403/429 分支写 cooldown，非 JSON 风控页写风控冷却 */
     expect(body).toContain("if (res.status === 403 || res.status === 429)");
     expect(body).toContain('this.cooldownUntilByHost.set(host, Date.now() + PAN_COOLDOWN_MS)');
-    /**
-     * 超时/5xx 的**收尾分支**不写冷却。
-     *
-     * v3.8.2 注意：`cooldownUntilByHost.set` 在方法里只应出现 **1 次**
-     * （403/429 那条）。任何"结尾兜底也顺手写冷却"的改动都会让这条变成 2 次。
-     */
-    expect((body.match(/cooldownUntilByHost\.set/g) || []).length).toBe(1);
+    expect(body).toContain('this.cooldownUntilByHost.set(host, Date.now() + PAN_RISK_COOLDOWN_MS)');
+    /** 超时/5xx 的异常与收尾分支绝不写冷却 */
+    const catchAt = body.indexOf('} catch (e) {');
+    expect(catchAt).toBeGreaterThan(-1);
+    expect(body.slice(catchAt)).not.toContain('cooldownUntilByHost.set');
   });
 
   it('节流按源域名分桶（Map<host, ts>），不是全局单值', () => {

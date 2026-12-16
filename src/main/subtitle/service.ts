@@ -38,6 +38,7 @@
  *  · A4K（a4k.net）：连接超时（10.6s）。
  */
 import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { app } from 'electron';
@@ -72,6 +73,32 @@ const MAX_ZIP_BYTES = 64 * 1024 * 1024;
 const SUGGEST_TIMEOUT_MS = 10_000;
 /** 精确通道超时 */
 const EXACT_TIMEOUT_MS = 15_000;
+/** 迅雷同源查询最小间隔（ms），避免连打触发限流 */
+const XUNLEI_GAP_MS = 1200;
+/** Stremio 字幕直链允许域白名单（防 SSRF / 任意下载） */
+const STREMIO_DOWNLOAD_HOST_SUFFIXES = [
+  '.strem.io',
+  '.opensubtitles.org',
+  '.opensubtitles.com',
+  '.subs5.strem.io',
+  '.dl.opensubtitles.org',
+];
+
+function isAllowedStremioDownloadUrl(raw: string): boolean {
+  let u: URL;
+  try { u = new URL(String(raw || '')); } catch { return false; }
+  if (u.protocol !== 'https:') return false;
+  const h = u.hostname.toLowerCase();
+  return STREMIO_DOWNLOAD_HOST_SUFFIXES.some((s) => h === s.slice(1) || h.endsWith(s));
+}
+
+function trimMap<K, V>(m: Map<K, V>, max: number): void {
+  while (m.size > max) {
+    const first = m.keys().next().value;
+    if (first === undefined) break;
+    m.delete(first);
+  }
+}
 
 /** 最近一次挂载的记录（渲染层显示"当前字幕来自哪"） */
 let lastPath = '';
@@ -485,7 +512,11 @@ const WORD_INSTALLMENT: Record<string, number> = { two: 2, three: 3, four: 4, fi
 export function titleInstallment(raw: string): number | null {
   const s = normalizeTitle(raw);
   if (!s) return null;
-  const toks = s.split(' ');
+  const toks = s.split(' ').filter(Boolean);
+  /** 剥离尾部 4 位上映年份（如 `流浪地球2 2023` → `流浪地球2`），避免续集硬闸被年份绕过 */
+  while (toks.length > 1 && /^(?:19|20)\d{2}$/.test(toks[toks.length - 1] ?? '')) {
+    toks.pop();
+  }
   const last = toks[toks.length - 1] || '';
   if (ROMAN_INSTALLMENT[last]) return ROMAN_INSTALLMENT[last]!;
   if (WORD_INSTALLMENT[last]) return WORD_INSTALLMENT[last]!;
@@ -510,7 +541,10 @@ export function titleInstallment(raw: string): number | null {
 export function baseTitle(raw: string): string {
   const s = normalizeTitle(raw);
   if (!s) return '';
-  const toks = s.split(' ');
+  const toks = s.split(' ').filter(Boolean);
+  while (toks.length > 1 && /^(?:19|20)\d{2}$/.test(toks[toks.length - 1] ?? '')) {
+    toks.pop();
+  }
   const last = toks[toks.length - 1] ?? '';
   if (ROMAN_INSTALLMENT[last] || WORD_INSTALLMENT[last] || /^[0-9]{1,2}$/.test(last)) {
     toks.pop();
@@ -1080,7 +1114,11 @@ export async function searchOnline(
     let lastErr = '';
     /** 迅雷条目 id → 原始条目（回捞时还要看它的 `name`/`languages`） */
     const byId = new Map<string, XunleiEntry>();
-    for (const q of xunleiQueries) {
+    for (let qi = 0; qi < xunleiQueries.length; qi++) {
+      const q = xunleiQueries[qi]!;
+      if (qi > 0 && !offline) {
+        await new Promise((r) => setTimeout(r, XUNLEI_GAP_MS));
+      }
       const r = await runXunlei(q, { wantNames: [cleaned, resolved.query].filter(Boolean), offline });
       stats.push({ ...r.stat, name: r.stat.name });
       if (r.stat.ok) okAny = true;
@@ -1119,8 +1157,11 @@ export async function searchOnline(
   const [imdbPart, kwPart] = await Promise.all([imdbP, kwP]);
   stats.push(...imdbPart.stats, ...kwPart.stats);
   collected.push(...imdbPart.items, ...kwPart.items);
-  /** 精确通道 + 关键词源的条目都要能回捞（先放 imdb，再叠加关键词，二者不冲突） */
-  lastEntries = new Map([...imdbPart.entries, ...kwPart.entries]);
+  /** 精确通道 + 关键词源的条目合并保留（带上限 LRU 淘汰，防止并发搜索互踩） */
+  for (const [k, v] of imdbPart.entries) lastEntries.set(k, v);
+  for (const [k, v] of kwPart.entries) lastEntries.set(k, v);
+  trimMap(lastEntries, 400);
+  trimMap(stremioUrlById, 400);
   const keywordFallbackNote = kwPart.note;
 
   rememberXunleiEntries(xunleiEntries);
@@ -1183,6 +1224,9 @@ export async function mountOnline(id: string): Promise<SubtitleMountResult | { e
   if (key.startsWith('stremio:')) {
     const url = stremioUrlById.get(key);
     if (!url) return { error: '这条字幕的搜索记录已过期，请重新搜索' };
+    if (!isAllowedStremioDownloadUrl(url)) {
+      return { error: `字幕下载地址不在允许域（${url.slice(0, 60)}）` };
+    }
     const r = await httpClient(false).request(url, {
       headers: { 'User-Agent': 'StarbaseV3/4.2.3', Accept: '*/*' },
     });
@@ -1190,7 +1234,13 @@ export async function mountOnline(id: string): Promise<SubtitleMountResult | { e
     if (r.data.status !== 200) return { error: `下载返回 ${r.data.status}` };
     if (!r.data.rawBytes.length) return { error: '下载到 0 字节' };
     if (r.data.rawBytes.length > MAX_SUBTITLE_BYTES) return { error: '字幕文件超过 16MB' };
-    return prepareFromBytes(`stremio-${key.slice(8)}.srt`, r.data.rawBytes, '在线 · IMDb');
+    let rawBytes: Uint8Array = r.data.rawBytes;
+    if (rawBytes.length > 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b) {
+      try { rawBytes = new Uint8Array(gunzipSync(rawBytes)); } catch { /* 保持原文 */ }
+    }
+    const extMatch = /\.(srt|ass|ssa|vtt)(?:\?|$)/i.exec(url);
+    const ext = extMatch ? extMatch[1]!.toLowerCase() : 'srt';
+    return prepareFromBytes(`stremio-${key.slice(8)}.${ext}`, rawBytes, '在线 · IMDb');
   }
 
   /** ③ OpenSubtitles */

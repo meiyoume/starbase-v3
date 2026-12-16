@@ -34,6 +34,7 @@
  *   · 同域最小间隔 1200ms、并发 1（字幕接口比搜盘源脆）。
  */
 import https from 'node:https';
+import http from 'node:http';
 import dns from 'node:dns';
 import type { LookupFunction } from 'node:net';
 import { gunzipSync } from 'node:zlib';
@@ -202,23 +203,27 @@ interface RawResponse {
   readonly bytes: Uint8Array;
 }
 
-/** 一次 GET；返回原始字节或错误 */
+/** 一次 GET；支持 https / http 与白名单内最多 2 跳重定向，返回原始字节或错误 */
 function rawGet(
   url: string,
-  opts: { timeoutMs: number; accept?: string; extraHeaders?: Record<string, string> } = { timeoutMs: API_TIMEOUT_MS },
+  opts: { timeoutMs: number; accept?: string; extraHeaders?: Record<string, string>; redirectsLeft?: number } = { timeoutMs: API_TIMEOUT_MS },
 ): Promise<RawResponse | { error: string }> {
   return new Promise((resolve) => {
     let u: URL;
     try { u = new URL(url); } catch { resolve({ error: `地址不合法：${String(url).slice(0, 80)}` }); return; }
-    if (u.protocol !== 'https:') { resolve({ error: `只允许 https（收到 ${u.protocol}）` }); return; }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+      resolve({ error: `不支持的协议（收到 ${u.protocol}）` });
+      return;
+    }
 
-    const req = https.request(
+    const transport = u.protocol === 'https:' ? https : http;
+    const req = transport.request(
       {
         hostname: u.hostname,
+        port: u.port || undefined,
         path: u.pathname + u.search,
         method: 'GET',
-        /** SNI 仍然是原域名 —— 证书校验不变 */
-        servername: u.hostname,
+        ...(u.protocol === 'https:' ? { servername: u.hostname } : {}),
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) StarbaseV3/4.2.3',
           Accept: opts.accept ?? 'application/json, text/plain, */*',
@@ -228,6 +233,23 @@ function rawGet(
         lookup: makeBypassLookup(),
       },
       (res) => {
+        const status = res.statusCode ?? 0;
+        const loc = res.headers.location;
+        const redirectsLeft = opts.redirectsLeft ?? 2;
+        if ((status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && loc && redirectsLeft > 0) {
+          res.resume();
+          try {
+            const nextUrl = new URL(loc, u).toString();
+            if (!isAllowedDownloadUrl(nextUrl)) {
+              resolve({ error: `重定向目标不在白名单域（${nextUrl.slice(0, 60)}）` });
+              return;
+            }
+            void rawGet(nextUrl, { ...opts, redirectsLeft: redirectsLeft - 1 }).then(resolve);
+          } catch {
+            resolve({ error: '重定向地址不合法' });
+          }
+          return;
+        }
         const chunks: Uint8Array[] = [];
         let n = 0;
         let aborted = false;
@@ -246,7 +268,7 @@ function rawGet(
           const bytes = new Uint8Array(n);
           let off = 0;
           for (const c of chunks) { bytes.set(c, off); off += c.length; }
-          resolve({ status: res.statusCode ?? 0, bytes });
+          resolve({ status, bytes });
         });
         res.on('error', (e) => { if (!aborted) resolve({ error: e.message }); });
       },
@@ -465,7 +487,8 @@ const urlById = new Map<string, string>();
 /** 候选 id → 原始文件名（决定落盘扩展名，`.ass` 不能写成 `.srt`） */
 const nameById = new Map<string, string>();
 
-/** 记住一次搜索结果里的 id ↔ url / 文件名 映射 */
+/** 记住一次搜索结果里的 id ↔ url / 文件名 映射（带上限淘汰防长会话无限增长） */
+const MAX_XUNLEI_CACHE = 500;
 export function rememberXunleiEntries(entries: readonly XunleiEntry[]): void {
   for (const e of entries) {
     const url = String(e.url || '').trim();
@@ -473,9 +496,19 @@ export function rememberXunleiEntries(entries: readonly XunleiEntry[]): void {
     const id = String(e.gcid || e.cid || '').trim() || String(e.name || '').trim();
     if (!id) continue;
     const key = `xunlei:${id}`;
+    urlById.delete(key);
     urlById.set(key, url);
     const name = String(e.name || '').trim();
-    if (name) nameById.set(key, name);
+    if (name) {
+      nameById.delete(key);
+      nameById.set(key, name);
+    }
+  }
+  while (urlById.size > MAX_XUNLEI_CACHE) {
+    const oldest = urlById.keys().next().value;
+    if (oldest === undefined) break;
+    urlById.delete(oldest);
+    nameById.delete(oldest);
   }
 }
 

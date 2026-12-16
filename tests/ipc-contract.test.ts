@@ -52,6 +52,10 @@ describe('IPC 契约', () => {
     expect(src).toContain('IPC_CHANNELS');
     expect(src).toMatch(/CHANNEL_SET\.has\(channel\)/);
     expect(src).toMatch(/未知 IPC 通道/);
+    // 主 preload 的 EVENTS 白名单必须与 IPC_EVENTS 双向一致（防止 evt:quarkQuality 等事件被静默丢弃）
+    for (const evt of IPC_EVENTS) {
+      expect(src, `主 preload 缺少事件 ${evt}`).toContain(`'${evt}'`);
+    }
   });
 
   it('HUD preload 用最小权限白名单（不是全通道开放）', () => {

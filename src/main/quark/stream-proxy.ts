@@ -98,8 +98,13 @@ interface Session {
    * Range 各发一次请求（真机实测同一 Range 被请求 2~4 次）。
    */
   readonly inflightFetches: Map<string, Promise<UpstreamFetchResult | null>>;
-  /** 与 `inflightFetches` 配对的取消器（参与者 abort 都转发给它） */
-  readonly inflightAborts: Map<string, AbortController>;
+  /** 与 `inflightFetches` 配对的引用计数取消器（防预读取消误杀 pump，且避免客户端 seek 污染预读冷却） */
+  readonly inflightRefs: Map<string, {
+    ctl: AbortController;
+    pumpCount: number;
+    prefetchCount: number;
+    abortedByClient: boolean;
+  }>;
 }
 
 export interface StreamProxyOptions {
@@ -135,6 +140,8 @@ export class StreamProxy {
   private readonly log: (m: string) => void;
   /** 可运行时切换（设置页把缓存挪到 D 盘）；新会话直接建在新根下 */
   private cacheRoot: string;
+  /** 可运行时切换缓存上限（同步给活动会话与预读判断） */
+  private maxCacheBytes: number;
 
   /** 并发信号量（自实现，零依赖） */
   private active = 0;
@@ -159,7 +166,17 @@ export class StreamProxy {
   constructor(opts: StreamProxyOptions) {
     this.opts = opts;
     this.cacheRoot = opts.cacheRoot;
+    this.maxCacheBytes = opts.maxCacheBytes;
     this.log = opts.log ?? (() => { /* silent */ });
+  }
+
+  /** 运行时更新缓存上限（立即同步到现有会话，避免预读继续按旧上限计算） */
+  setMaxCacheBytes(bytes: number): void {
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    this.maxCacheBytes = Math.trunc(bytes);
+    for (const s of this.sessions.values()) {
+      s.cache.setMaxBytes(this.maxCacheBytes);
+    }
   }
 
   /** 切缓存根目录（旧目录的会话由调用方先销毁并清扫） */
@@ -196,7 +213,7 @@ export class StreamProxy {
     const dir = join(this.cacheRoot, sessionDirName(token));
     const cache = new RollingCache({
       dir,
-      maxBytes: input.maxCacheBytes > 0 ? input.maxCacheBytes : this.opts.maxCacheBytes,
+      maxBytes: input.maxCacheBytes > 0 ? input.maxCacheBytes : this.maxCacheBytes,
       totalBytes: input.totalBytes,
       log: this.log,
     });
@@ -211,7 +228,7 @@ export class StreamProxy {
       prefetchFrom: 0,
       prefetchFailed: new Map(),
       inflightFetches: new Map(),
-      inflightAborts: new Map(),
+      inflightRefs: new Map(),
     };
     this.sessions.set(token, s);
     const url = `http://${STREAM_BIND_HOST}:${this.port}/s/${token}/${encodeURIComponent(input.fileName)}`;
@@ -345,6 +362,7 @@ export class StreamProxy {
       if (req.method !== 'GET' && req.method !== 'HEAD') { this.fail(res, 405, '方法不允许'); return; }
 
       const total = s.cache.totalBytes;
+      const hasRangeHeader = typeof req.headers.range === 'string' && req.headers.range.trim().length > 0;
       const range = this.parseRange(req.headers.range, total);
       if (!range) { this.fail(res, 416, 'Range 无效'); return; }
 
@@ -352,17 +370,38 @@ export class StreamProxy {
       const len = Math.max(0, end - start);
       if (len <= 0) { this.fail(res, 416, 'Range 为空'); return; }
 
+      // HEAD 探测：已知总长时直接回响应头，不触发 4MB 拉块与 32 路预读风暴
+      if (req.method === 'HEAD' && total > 0) {
+        const headHeaders: Record<string, string> = {
+          'Content-Type': guessContentType(s.fileName),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+        };
+        if (hasRangeHeader) {
+          headHeaders['Content-Range'] = `bytes ${start}-${Math.min(end, total) - 1}/${total}`;
+          headHeaders['Content-Length'] = String(Math.min(end, total) - start);
+          res.writeHead(206, headHeaders);
+        } else {
+          headHeaders['Content-Length'] = String(total);
+          res.writeHead(200, headHeaders);
+        }
+        res.end();
+        return;
+      }
+
       // 让缓存知道"播放点在哪儿"（淘汰方向 + 预读锁）
-      s.cache.setPlayhead(start);
-      /**
-       * **每个新 Range 请求都重启预读**（v3.3.0）。
-       *
-       * mpv 拖进度条时会带一个全新的 `Range: bytes=N-`，那一刻播放位置变了：
-       * 旧位置的预读必须立刻 abort（否则 4 个名额全被旧位置占着，
-       * 新位置反而要排队 —— 就是"越拖越卡"）。
-       * `restartPrefetch` 内部先 abort 上一组，再从新位置重排。
-       */
-      this.restartPrefetch(s, start);
+      if (req.method === 'GET') {
+        s.cache.setPlayhead(start);
+        /**
+         * **每个新 Range 请求都重启预读**（v3.3.0）。
+         *
+         * mpv 拖进度条时会带一个全新的 `Range: bytes=N-`，那一刻播放位置变了：
+         * 旧位置的预读必须立刻 abort（否则 4 个名额全被旧位置占着，
+         * 新位置反而要排队 —— 就是"越拖越卡"）。
+         * `restartPrefetch` 内部先 abort 上一组，再从新位置重排。
+         */
+        this.restartPrefetch(s, start);
+      }
 
       /**
        * **必须先成功拿到第一块数据，再发 206 头。**
@@ -387,17 +426,17 @@ export class StreamProxy {
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-store',
       };
-      if (realTotal > 0) {
+      if (realTotal > 0 && (hasRangeHeader || start > 0 || end < realTotal)) {
         headers['Content-Range'] = `bytes ${start}-${Math.min(end, realTotal) - 1}/${realTotal}`;
         headers['Content-Length'] = String(Math.min(end, realTotal) - start);
         res.writeHead(206, headers);
       } else {
-        headers['Content-Length'] = String(len);
+        headers['Content-Length'] = String(realTotal > 0 ? realTotal : len);
         res.writeHead(200, headers);
       }
       if (req.method === 'HEAD') { res.end(); return; }
 
-      await this.pump(s, start, end, res, ctl);
+      await this.pump(s, start, realTotal > 0 && !hasRangeHeader ? realTotal : end, res, ctl);
     } catch (e) {
       this.log('[stream] handle 异常: ' + (e instanceof Error ? e.message : String(e)));
       try { if (!res.headersSent) this.fail(res, 500, '本地流服务出错'); else res.end(); } catch { /* */ }
@@ -422,13 +461,13 @@ export class StreamProxy {
     const chunkStart = chunkIndex * CACHE_CHUNK_BYTES;
     const chunkEnd = chunkStart + CACHE_CHUNK_BYTES;
 
-    const got = await this.fetchWithConcurrency(s, chunkStart, chunkEnd, signal);
+    const got = await this.fetchWithConcurrency(s, chunkStart, chunkEnd, signal, false);
     if (!got) {
       if (signal.aborted) return { ok: false, status: 499, message: '客户端已取消' };
       return { ok: false, status: 502, message: '拿不到视频数据（可能触发夸克频控，请稍后再试）' };
     }
     if (got.totalBytes > 0) s.cache.setTotalBytes(got.totalBytes);
-    if (got.body.length > 0) s.cache.writeChunk(chunkIndex, got.body);
+    if (got.body.length > 0) await s.cache.writeChunkAsync(chunkIndex, got.body);
     void end;
     return { ok: true, data: Buffer.alloc(0) };
   }
@@ -463,16 +502,18 @@ export class StreamProxy {
       while (pos < end) {
         if (aborted || ctl.signal.aborted || res.writableEnded || res.destroyed) return;
 
-        // ---- 1. 先吃本地缓存 ----
+        // ---- 1. 先吃本地缓存（异步读取，不阻塞主进程） ----
         const avail = s.cache.availableFrom(pos);
         if (avail > 0) {
           const want = Math.min(avail, end - pos);
-          const buf = s.cache.readLocal(pos, want);
+          const buf = await s.cache.readLocalAsync(pos, want);
+          if (aborted || ctl.signal.aborted || res.writableEnded || res.destroyed) return;
           if (buf.length > 0) {
             s.hitBytes += buf.length;
             s.servedBytes += buf.length;
             if (!res.write(buf)) await onceDrain(res);
             pos += buf.length;
+            s.cache.setPlayhead(pos);
             continue;
           }
         }
@@ -482,7 +523,7 @@ export class StreamProxy {
         const chunkStart = chunkIndex * CACHE_CHUNK_BYTES;
         const chunkEnd = chunkStart + CACHE_CHUNK_BYTES;
 
-        const got = await this.fetchWithConcurrency(s, chunkStart, chunkEnd, ctl.signal);
+        const got = await this.fetchWithConcurrency(s, chunkStart, chunkEnd, ctl.signal, false);
         if (!got) {
           if (!res.writableEnded && !ctl.signal.aborted) this.failAfterHeaders(res);
           else if (!res.writableEnded) { try { res.end(); } catch { /* */ } }
@@ -492,7 +533,7 @@ export class StreamProxy {
         if (got.totalBytes > 0 && got.totalBytes !== s.cache.totalBytes) {
           s.cache.setTotalBytes(got.totalBytes);
         }
-        if (got.body.length > 0) s.cache.writeChunk(chunkIndex, got.body);
+        if (got.body.length > 0) await s.cache.writeChunkAsync(chunkIndex, got.body);
         if (got.body.length === 0) {          // 真的没数据了（EOF）
           if (!res.writableEnded) res.end();
           return;
@@ -501,22 +542,16 @@ export class StreamProxy {
         const readWant = Math.min(Math.max(0, got.start + got.body.length - pos), end - pos);
         if (readWant <= 0) { if (!res.writableEnded) res.end(); return; }
 
-        const buf = s.cache.readLocal(pos, readWant);
-        if (buf.length > 0) {
-          s.servedBytes += buf.length;
-          if (!res.write(buf)) await onceDrain(res);
-          pos += buf.length;
+        const off = pos - got.start;
+        const direct = got.body.subarray(off, off + readWant);
+        if (direct.length > 0) {
+          s.servedBytes += direct.length;
+          if (!res.write(direct)) await onceDrain(res);
+          pos += direct.length;
+          s.cache.setPlayhead(pos);
         } else {
-          const off = pos - got.start;
-          const direct = got.body.subarray(off, off + readWant);
-          if (direct.length > 0) {
-            s.servedBytes += direct.length;
-            if (!res.write(direct)) await onceDrain(res);
-            pos += direct.length;
-          } else {
-            if (!res.writableEnded) res.end();
-            return;
-          }
+          if (!res.writableEnded) res.end();
+          return;
         }
       }
       if (!res.writableEnded) res.end();
@@ -540,41 +575,87 @@ export class StreamProxy {
     start: number,
     end: number,
     signal: AbortSignal,
+    isPrefetch = false,
+    meta?: { abortedByClient?: boolean },
   ): Promise<UpstreamFetchResult | null> {
     /**
-     * **同一区间在飞去重**（v3.3.0 真机踩到）。
-     *
-     * `pump()`（喂 mpv）与滚动预读会**同时**发现同一块缺失，
-     * 于是对同一段 Range 各发一次上游请求 —— 真机日志里的
-     * "同一 Range 被请求 2~4 次"就是这个。既浪费带宽，也会让
-     * 上游风控觉得异常。第一个请求方发起，后面的直接复用它的结果。
-     *
-     * ⚠ **abort 语义不能丢**：共享的不只是结果，还有取消 ——
-     * 任何一个参与者的 signal 被中断（mpv 断连 / seek），
-     * 底层上游请求就该立刻 abort（否则"连拖 8 次仍不释放槽位"会复发）。
-     * 所以这里用一个**内部 controller**：每个参与者的 abort 都转发给它。
+     * **同一区间在飞去重 + 引用计数取消**：
+     *  - 多个请求命中同一 Range 时复用同一个上游请求；
+     *  - 预读取消绝不掐断正在消费的 pump（`pumpCount > 0` 保护）；
+     *  - 客户端断连且无其余 pump 消费该块时，立刻释放上游槽位，并标记
+     *    `abortedByClient` 避免预读误将正常块写入 20s 冷却表。
      */
     const key = `${start}-${end}`;
     const running = s.inflightFetches.get(key);
-    if (running) {
-      const prev = s.inflightAborts.get(key);
-      const relay = (): void => { try { prev?.abort(); } catch { /* */ } };
-      signal.addEventListener('abort', relay, { once: true });
-      try { return await running; } catch { return null; } finally {
-        signal.removeEventListener('abort', relay);
+    const existingRef = s.inflightRefs.get(key);
+    if (running && existingRef) {
+      if (isPrefetch) existingRef.prefetchCount++;
+      else existingRef.pumpCount++;
+      let detached = false;
+      const detach = (aborted: boolean): void => {
+        if (detached) return;
+        detached = true;
+        if (isPrefetch) existingRef.prefetchCount = Math.max(0, existingRef.prefetchCount - 1);
+        else existingRef.pumpCount = Math.max(0, existingRef.pumpCount - 1);
+        if (aborted) {
+          if (!isPrefetch && existingRef.pumpCount === 0) {
+            existingRef.abortedByClient = true;
+            try { existingRef.ctl.abort(); } catch { /* */ }
+          } else if (existingRef.pumpCount === 0 && existingRef.prefetchCount === 0) {
+            try { existingRef.ctl.abort(); } catch { /* */ }
+          }
+        }
+      };
+      const onAbort = (): void => detach(true);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      try {
+        return await running;
+      } catch {
+        return null;
+      } finally {
+        if (meta && existingRef.abortedByClient) meta.abortedByClient = true;
+        signal.removeEventListener('abort', onAbort);
+        detach(false);
       }
     }
-    const ctl = new AbortController();
-    const relayFirst = (): void => { try { ctl.abort(); } catch { /* */ } };
-    signal.addEventListener('abort', relayFirst, { once: true });
-    if (signal.aborted) relayFirst();
-    const task = this.fetchWithConcurrencyInner(s, start, end, ctl.signal);
+
+    const ref = {
+      ctl: new AbortController(),
+      pumpCount: isPrefetch ? 0 : 1,
+      prefetchCount: isPrefetch ? 1 : 0,
+      abortedByClient: false,
+    };
+    let detached = false;
+    const detachFirst = (aborted: boolean): void => {
+      if (detached) return;
+      detached = true;
+      if (isPrefetch) ref.prefetchCount = Math.max(0, ref.prefetchCount - 1);
+      else ref.pumpCount = Math.max(0, ref.pumpCount - 1);
+      if (aborted) {
+        if (!isPrefetch && ref.pumpCount === 0) {
+          ref.abortedByClient = true;
+          try { ref.ctl.abort(); } catch { /* */ }
+        } else if (ref.pumpCount === 0 && ref.prefetchCount === 0) {
+          try { ref.ctl.abort(); } catch { /* */ }
+        }
+      }
+    };
+    const onAbortFirst = (): void => detachFirst(true);
+    signal.addEventListener('abort', onAbortFirst, { once: true });
+    if (signal.aborted) onAbortFirst();
+
+    const task = this.fetchWithConcurrencyInner(s, start, end, ref.ctl.signal);
     s.inflightFetches.set(key, task);
-    s.inflightAborts.set(key, ctl);
-    try { return await task; } finally {
+    s.inflightRefs.set(key, ref);
+    try {
+      return await task;
+    } finally {
+      if (meta && ref.abortedByClient) meta.abortedByClient = true;
       s.inflightFetches.delete(key);
-      s.inflightAborts.delete(key);
-      signal.removeEventListener('abort', relayFirst);
+      s.inflightRefs.delete(key);
+      signal.removeEventListener('abort', onAbortFirst);
+      detachFirst(false);
     }
   }
 
@@ -622,12 +703,12 @@ export class StreamProxy {
         this.throttle(`HTTP ${r.status}`);
         return null;
       }
-      // ---- 签名过期：续签一次 ----
-      if (r.status === 401 || r.status === 403) {
+      // ---- 签名过期或直链挂起超时(502)：续签一次 ----
+      if (r.status === 401 || r.status === 403 || r.status === 502) {
         if (attempt >= STREAM_REFRESH_LIMIT) {
           this.log('[stream] 续签后仍 ' + r.status + ' → 熔断');
           /** 403 也可能是频控（不只是签名过期）：一并降并发，别硬顶 */
-          this.throttle(`HTTP ${r.status}（续签后仍失败）`);
+          if (r.status === 403) this.throttle(`HTTP ${r.status}（续签后仍失败）`);
           return null;
         }
         continue;
@@ -696,70 +777,82 @@ export class StreamProxy {
     for (;;) {
       if (signal.aborted) return;
       const total = s.cache.totalBytes;
-      if (total > 0 && cursor >= total) return;
-      /** 缓存快满就停手（pump 还要写新块，不能把上限全占了） */
-      if (s.cache.sessionBytes() >= this.opts.maxCacheBytes * 0.92) return;
+      if (total > 0 && cursor >= total) {
+        await sleepAbortable(600, signal);
+        if (signal.aborted) return;
+        const ph = s.cache.currentPlayhead();
+        cursor = Math.floor(Math.max(0, ph) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+        if (total > 0 && cursor >= total) return;
+      }
+      const cap = s.cache.maxCacheBytes || this.maxCacheBytes;
+      const ph = s.cache.currentPlayhead();
+      const phAligned = Math.floor(Math.max(0, ph) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+      /**
+       * 若播放头已推进到 cursor 之后，或 cursor 远超播放头前方安全预读视距，
+       * 先回拉到播放头附近，防止把整个缓存都填满未来的不可淘汰块。
+       */
+      const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+      const maxAheadBytes = Math.max(windowBytes, Math.min(Math.floor(cap * 0.75), windowBytes * 2));
+      if (cursor < phAligned) {
+        cursor = phAligned;
+      } else if (cursor - phAligned >= maxAheadBytes) {
+        await sleepAbortable(250, signal);
+        continue;
+      }
+      /**
+       * 缓存逼近上限且**没有可淘汰旧块**（全被首尾/未来块锁定）时，短暂等待播放头前进
+       * 再重检，而不是永久退出导致 4K 电影播到第 2 分钟后 4 路预读彻底停机。
+       */
+      if (s.cache.sessionBytes() >= cap * 0.92 && !s.cache.hasEvictableBeforePlayhead()) {
+        await sleepAbortable(300, signal);
+        continue;
+      }
 
       const tasks: Promise<void>[] = [];
       for (let i = 0; i < STREAM_PREFETCH_CHUNKS; i++) {
         const start = cursor + i * STREAM_PREFETCH_CHUNK_BYTES;
         if (total > 0 && start >= total) break;
+        if (start - phAligned >= maxAheadBytes) break;
         const end = total > 0
           ? Math.min(start + STREAM_PREFETCH_CHUNK_BYTES, total)
           : start + STREAM_PREFETCH_CHUNK_BYTES;
         if (s.cache.availableFrom(start) >= end - start) continue;   // 已完整命中
         /**
          * **失败过的分片不再重打**（v3.3.0）。
-         *
-         * 滚动预读会反复回到同一窗口；如果某个分片被上游 403/429 拒绝，
-         * 下一轮还会再试一次 —— 单测口径是"同一 Range 最多 1+REFRESH 次"，
-         * 无限重试会变成重试风暴（真机表现为被风控得更狠）。
-         * `failedAt` 记下时间戳，`STREAM_THROTTLE_COOLDOWN_MS` 内跳过。
          */
         const failedAt = s.prefetchFailed.get(start);
         if (failedAt !== undefined && Date.now() - failedAt < STREAM_THROTTLE_COOLDOWN_MS) continue;
-        /**
-         * **不 await，让它们真的并行**：`fetchWithConcurrency` 内部
-         * 用信号量限流，所以这里直接把全部任务发出去即可 ——
-         * 多出来的会在 `acquire` 里排队，前 4 个先跑。
-         */
         tasks.push(this.prefetchOne(s, start, end, signal));
       }
       if (tasks.length > 0) await Promise.allSettled(tasks);
       if (signal.aborted) return;
-      /**
-       * **窗口前移**：播放头在动就跟着它，没动就整窗后移一批。
-       * 到片尾则回卷到播放头（不然会一直往片尾之外走然后退出）。
-       */
       const next = cursor + STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
       if (total > 0 && next >= total) {
-        /** 已到片尾：只剩"重试失败片"这一件事可做，歇久一点 */
-        await new Promise<void>((r) => setTimeout(r, 800));
+        await sleepAbortable(800, signal);
         if (signal.aborted) return;
-        const ph = s.cache.currentPlayhead();
-        cursor = Math.floor(Math.max(0, ph) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+        const ph2 = s.cache.currentPlayhead();
+        cursor = Math.floor(Math.max(0, ph2) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
         continue;
       }
       cursor = next;
-      await new Promise<void>((r) => setTimeout(r, tasks.length > 0 ? 60 : 250));
+      await sleepAbortable(tasks.length > 0 ? 60 : 250, signal);
     }
   }
 
   private async prefetchOne(s: Session, start: number, end: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
-    const got = await this.fetchWithConcurrency(s, start, end, signal);
+    const meta: { abortedByClient?: boolean } = {};
+    const got = await this.fetchWithConcurrency(s, start, end, signal, true, meta);
     if (signal.aborted) return;
-    /** 失败（含 403/429/超时）→ 记进冷却表，`runPrefetch` 下一轮跳过 */
-    if (!got) { s.prefetchFailed.set(start, Date.now()); return; }
+    /** 若是客户端 seek 取消导致的共享 abort，不当作上游失败写冷却 */
+    if (!got) {
+      if (!meta.abortedByClient) s.prefetchFailed.set(start, Date.now());
+      return;
+    }
     if (got.totalBytes > 0 && got.totalBytes !== s.cache.totalBytes) s.cache.setTotalBytes(got.totalBytes);
     if (got.body.length === 0) return;
     /** 成功 → 清掉这条失败记录（万一之前失败过） */
     s.prefetchFailed.delete(start);
-    /**
-     * **按缓存块对齐写盘**：预读片与缓存块同为 4 MiB 时是一个块；
-     * 片尾不足一块、或将来改分片大小时仍可能跨块，所以按块切。
-     * 不切的话 `availableFrom()` 会认为块不完整，pump 还会再拉一遍。
-     */
     let pos = got.start;
     const buf = got.body;
     while (pos < got.start + buf.length) {
@@ -769,29 +862,31 @@ export class StreamProxy {
       const segEnd = Math.min(chunkEnd, got.start + buf.length);
       const off = pos - got.start;
       const seg = buf.subarray(off, off + (segEnd - pos));
-      if (seg.length > 0) s.cache.writeChunk(idx, seg);
+      if (seg.length > 0) await s.cache.writeChunkAsync(idx, seg);
       pos = segEnd;
     }
   }
 
-  /** 获取一个并发名额（上限随限流状态在 4 / 2 之间切换） */
+  /** 获取一个并发名额（上限随限流状态在 4 / 2 之间切换；严格清理定时器/waiter/abort 监听防泄漏） */
   private async acquire(signal: AbortSignal): Promise<(() => void) | null> {
     for (;;) {
       this.refreshThrottle();
       if (signal.aborted) return null;
       if (this.active < this.effectiveMax) break;
-      /**
-       * 满了：等 50ms 重试（而不是死等一个 Promise 事件）。
-       *
-       * 为什么要轮询而不是纯事件：`effectiveMax` 会在限流/恢复时变化，
-       * 纯事件模型下"恢复"必须主动唤醒所有等待者；而这里轮询天然覆盖了
-       * 「上限变了」这个条件。50ms 对本地流代理是可接受的开销
-       * （一次 4MB 分片要几百毫秒）。
-       */
       await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 50);
-        this.waiters.push(() => { clearTimeout(t); resolve(); });
-        signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          signal.removeEventListener('abort', finish);
+          const idx = this.waiters.indexOf(finish);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          resolve();
+        };
+        const t = setTimeout(finish, 50);
+        this.waiters.push(finish);
+        signal.addEventListener('abort', finish, { once: true });
       });
     }
     this.active++;
@@ -820,12 +915,11 @@ export class StreamProxy {
     const [, sRaw, eRaw] = m;
     if (sRaw === '' && eRaw === '') return null;
     if (sRaw === '') {
-      // bytes=-N：最后 N 字节
+      // bytes=-N：最后 N 字节（总长未知时无法合法求后缀，返回 416）
       const n = parseInt(eRaw ?? '0', 10);
-      if (!Number.isFinite(n) || n <= 0) return null;
-      const limit = total > 0 ? total : n;
-      const start = Math.max(0, limit - n);
-      return { start, end: limit };
+      if (!Number.isFinite(n) || n <= 0 || total <= 0) return null;
+      const start = Math.max(0, total - n);
+      return { start, end: total };
     }
     const start = parseInt(sRaw ?? '0', 10);
     let end = eRaw === '' || eRaw === undefined ? (total > 0 ? total : start + CACHE_CHUNK_BYTES) : parseInt(eRaw, 10) + 1;
@@ -846,6 +940,19 @@ export class StreamProxy {
     // 已经发了 206 头，不能再改状态码；直接结束（mpv 会当作短读并重试新 Range）
     try { res.end(); } catch { /* */ }
   }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(t);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 function onceDrain(res: ServerResponse): Promise<void> {

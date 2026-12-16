@@ -243,7 +243,8 @@ describe('400 自动降级：file/download → file/v2/play', () => {
 
   it('直链续签也走降级（下载通道可能中途才开始拒绝）', () => {
     const at = svc.indexOf('private async refreshDirectUrl');
-    const body = svc.slice(at, at + 900);
+    const end = svc.indexOf('cacheStats():', at);
+    const body = svc.slice(at, end > at ? end : at + 2200);
     expect(body).toMatch(/this\.resolveStreamFor\(fid\)/);
   });
 

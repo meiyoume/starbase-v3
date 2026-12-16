@@ -60,13 +60,21 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
   const [fallbackNote, setFallbackNote] = useState('');
   /** 用户手动改过输入框就不再自动覆写（避免打字打一半被片名盖掉） */
   const kwTouched = useRef(false);
+  /** 已为哪部片触发过「开抽屉一键自动搜」（避免切集不重搜或打字每键重搜） */
+  const autoTriggeredForRef = useRef('');
   const alive = useRef(true);
 
   const subTracks = tracks.filter((t) => t.type === 'sub');
 
-  /** 拉轨道 + 字幕状态（打开抽屉时一次） */
+  /** 拉轨道 + 字幕状态（打开抽屉或切集换片时刷新） */
   useEffect(() => {
     alive.current = true;
+    setTracksLoaded(false);
+    setResults([]);
+    setFallbackNote('');
+    setMsg('');
+    kwTouched.current = false;
+    setKw(String(props.title || '').trim());
     void bridge().invoke('mpv:tracks')
       .then((list) => { if (alive.current) setTracks(list); })
       .catch(() => { /* 还没起播就没有轨道 */ })
@@ -79,7 +87,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
       })
       .catch(() => { /* 读不到就保持 0 */ });
     return () => { alive.current = false; };
-  }, []);
+  }, [props.title]);
 
   /** 预填片名（只在用户没动过输入框时） */
   useEffect(() => {
@@ -89,8 +97,8 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     setKw((prev) => (prev.trim() ? prev : t));
   }, [props.title]);
 
-  const runSearch = useCallback(async (): Promise<void> => {
-    const q = kw.trim() || String(props.title || '').trim();
+  const runSearch = useCallback(async (overrideQuery?: string): Promise<void> => {
+    const q = (overrideQuery ?? kw).trim() || String(props.title || '').trim();
     if (!q) { setMsg('先填一个片名'); return; }
     if (!kw.trim()) { kwTouched.current = true; setKw(q); }
     autoSearched.add(q);
@@ -104,7 +112,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
       if (r.offlineBlocked) {
         setMsg('离线模式下不能联网搜字幕');
       } else if (!r.items.length) {
-        setMsg(r.stats.find((s) => s.error)?.error ?? '没有搜到可用字幕，换个写法（比如加英文名）再试');
+        setMsg(r.noResultNote || r.fallbackNote || r.stats.find((s) => s.error)?.error || '没有搜到可用字幕，换个写法（比如加英文名）再试');
       } else {
         /** 降级说明必须显示 —— 否则用户以为拿到的是中文字幕（v4.2.1） */
         const note = r.fallbackNote ? ` · ${r.fallbackNote}` : '';
@@ -118,24 +126,20 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
   }, [kw, props.title]);
 
   /**
-   * **一键搜字幕（窗口态）**（v4.2.5）。
-   *
-   * 用户点底栏「字幕」的本意就是"给我找个中文字幕"，不该再让他
-   * 在抽屉里点第二次「搜索」。条件严格限定：
-   *  · 轨道列表已读回（知道有没有内封字幕）；
-   *  · 当前没有**已选中**的字幕轨；
-   *  · 本片在本次进程里没自动搜过；
-   *  · 抽屉刚打开、还没有任何结果。
-   * 只触发一次，输入框仍保留，方便手动改词重搜。
+   * **一键搜字幕（窗口态）**（v4.2.5）：
+   * 仅在打开抽屉/换片且轨道刚加载完时按片名自动触发一次；
+   * 刻意不把 `kw` 放进依赖，防止 0 结果后用户在输入框每敲一个字就全网搜一次。
    */
   useEffect(() => {
     if (!tracksLoaded || searching || results.length) return;
     const t = String(props.title || '').trim();
     if (!t) return;
-    if (subTracks.some((x) => x.selected)) return;
-    if (autoSearched.has(kw.trim() || t)) return;
-    void runSearch();
-  }, [tracksLoaded, searching, results.length, props.title, kw, subTracks, runSearch]);
+    if (autoTriggeredForRef.current === t) return;
+    if (tracks.some((x) => x.type === 'sub' && x.selected)) return;
+    if (autoSearched.has(t)) return;
+    autoTriggeredForRef.current = t;
+    void runSearch(t);
+  }, [tracksLoaded, searching, results.length, props.title, tracks, runSearch]);
 
   /** 挂载在线字幕（下载 → 转码 → 热挂载并选中，约 1 秒） */  const mountOnline = useCallback(async (c: SubtitleCandidate): Promise<void> => {
     setMountingId(c.id);
@@ -491,7 +495,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
               flex: 1, height: 26, fontSize: 11.5, whiteSpace: 'nowrap',
               ...(Math.abs(delay) > 0.001 ? { borderColor: CINEMA.accent, color: CINEMA.accent } : {}),
             }}
-            onClick={() => void setDelayBy(-delay)}
+            onClick={() => void setDelayBy(0)}
           >{delay === 0 ? '0.0s' : `${delay > 0 ? '+' : ''}${delay.toFixed(1)}s`}</button>
           <button
             type="button"

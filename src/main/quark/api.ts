@@ -371,6 +371,16 @@ export class QuarkApi {
       if (!r.ok) {
         this.log('[quark-api] 账号信息拿不到: ' + r.error.message
           + (r.error.detail ? `（${r.error.detail}）` : ''));
+        if (r.error.code === 'AUTH') {
+          return {
+            loggedIn: false,
+            nickname: '',
+            vip: false,
+            usedBytes: -1,
+            totalBytes: -1,
+            reason: r.error.message || '夸克登录状态已失效，请重新扫码登录',
+          };
+        }
         return null;
       }
       const d = asObj((r.data as Record<string, unknown>)['data']);

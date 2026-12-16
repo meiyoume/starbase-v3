@@ -1204,9 +1204,9 @@ export function registerIpc(ctx: IpcContext): void {
     }
   });
 
-  handle('subtitle:mountPath', async (filePath: string) => {
+  handle('subtitle:mountPath', async (filePath: string, label?: string) => {
     try {
-      const m = prepareLocalFile(String(filePath || ''), '');
+      const m = prepareLocalFile(String(filePath || ''), String(label || ''));
       if ('error' in m) return fail(appError('BAD_INPUT', m.error));
       return ok(await applySubtitleMount(m));
     } catch (e) {

@@ -357,7 +357,9 @@ export class PanSearchService {
       await fsp.mkdir(this.cacheFile.replace(/[^\\/]+$/, ''), { recursive: true });
       const obj: Record<string, { at: number; value: PanSearchResult }> = {};
       for (const [kw, e] of entries) obj[kw] = e;
-      await fsp.writeFile(this.cacheFile, JSON.stringify(obj), 'utf8');
+      const tmp = `${this.cacheFile}.${process.pid}.${Date.now()}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(obj), 'utf8');
+      await fsp.rename(tmp, this.cacheFile);
     } catch { /* 写不进去不影响搜索 */ }
   }
 
@@ -384,7 +386,9 @@ export class PanSearchService {
       const now = Date.now();
       const obj: Record<string, number> = {};
       for (const [host, t] of this.cooldownUntilByHost) if (t > now) obj[host] = t;
-      await fsp.writeFile(this.cooldownFile, JSON.stringify(obj), 'utf8');
+      const tmp = `${this.cooldownFile}.${process.pid}.${Date.now()}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(obj), 'utf8');
+      await fsp.rename(tmp, this.cooldownFile);
     } catch { /* 写不进去不影响搜索 */ }
   }
 
@@ -599,21 +603,28 @@ export class PanSearchService {
       }
       return r;
     } finally {
-      this.inflight.delete(q);
-      this.inflightSubs.delete(q);
-      this.lastPackByQuery.delete(q);
+      if (this.inflight.get(q) === p) {
+        this.inflight.delete(q);
+        this.inflightSubs.delete(q);
+        this.lastPackByQuery.delete(q);
+      }
     }
   }
 
-  /** 所有启用的源是否都还在限流冷却里（返回最长剩余毫秒） */
+  /**
+   * 仅当**全部**启用源都还在限流冷却里时返回剩余毫秒（最短剩余时间）；
+   * 只要还有任意 1 个健康源未冷却就返回 0，绝不因单源限流连坐封杀健康源。
+   */
   private cooldownLeft(active: readonly PanSourceConfig[]): number {
+    if (!active.length) return 0;
     const now = Date.now();
-    let max = 0;
+    let minLeft = Number.POSITIVE_INFINITY;
     for (const s of active) {
       const until = this.cooldownUntilByHost.get(PanSearchService.hostOf(s.endpoint)) ?? 0;
-      if (until > now) max = Math.max(max, until - now);
+      if (until <= now) return 0;
+      minLeft = Math.min(minLeft, until - now);
     }
-    return max;
+    return Number.isFinite(minLeft) ? minLeft : 0;
   }
 
   private async doSearch(
@@ -745,12 +756,15 @@ export class PanSearchService {
         attempted.add(ch.ownerId);
         const one = await this.searchOne(ch.src, q, { state, deadline, minIntervalMs: ch.minIntervalMs });
         stats.push(one.stat);
-        /** 双通道同源：速度只记一次（用 fast 名），避免半条记录把 EWMA 弄脏 */
-        if (!ch.src.id.includes('#')) this.recordSpeed(ch.src.id, one.stat);
+        /** 双通道同源：fast 样本记到 ownerId，失败源计入惩罚分 */
+        if (!ch.src.id.includes('#') || ch.src.id.endsWith('#fast')) {
+          this.recordSpeed(ch.ownerId, one.stat);
+        }
         for (const it of one.items) {
           if (seen.has(it.shareId)) continue;
           seen.add(it.shareId);
           items.push(it);
+          if (items.length >= MAX_TOTAL) break;
         }
         if (items.length && firstMs === undefined) {
           firstMs = Date.now() - t0;
@@ -780,6 +794,8 @@ export class PanSearchService {
         const r2 = await this.runAll(active, alt, deadline, attempted);
         if (r2.items.length) {
           this.log(`[pan] 精简词补搜成功：${alt} → ${r2.items.length} 条`);
+          items.push(...r2.items);
+          stats.push(...r2.sources);
           flush(true);
           return this.withRemaining({ ...r2, query: q, usedQuery: alt }, q, active, attempted);
         }
@@ -824,7 +840,7 @@ export class PanSearchService {
    * 用户显式点一次才跑 —— 平时仍保持"够 6 条就停"的省配额形态。
    */
   async searchMore(qRaw: string): Promise<PanSearchResult> {
-    const q = String(qRaw || '').trim();
+    const q = normalizeKeyword(String(qRaw || ''));
     if (!q) return { query: q, items: [], sources: [], cached: false, remainingSources: 0 };
     const active = this.sources.filter((s) => s.enabled);
     const done = this.queriedByQuery.get(q) ?? new Set<string>();
@@ -868,10 +884,14 @@ export class PanSearchService {
     return [...list].sort((a, b) => score(a) - score(b));
   }
 
-  /** 记录一次成功样本的 EWMA 速度（失败样本不写，避免一次限流把它永久钉在队尾） */
+  /** 记录 EWMA 速度（成功按真实耗时；非限流失败施加惩罚分，避免坏源凭历史旧速度霸占队首） */
   private recordSpeed(id: string, stat: PanSourceStat): void {
-    if (!stat.ok) return;
     const prev = this.speedEwmaById.get(id);
+    if (!stat.ok) {
+      if ((stat.retryAfterMs ?? 0) > 0) return;
+      this.speedEwmaById.set(id, prev === undefined ? SPEED_PENALTY_MS : Math.min(SPEED_PENALTY_MS, prev * 0.5 + SPEED_PENALTY_MS * 0.5));
+      return;
+    }
     this.speedEwmaById.set(id, prev === undefined ? stat.ms : prev * 0.6 + stat.ms * 0.4);
   }
 
@@ -1077,7 +1097,9 @@ export class PanSearchService {
           let json: unknown = null;
           try { json = JSON.parse(text); }
           catch {
-            /** 风控页（Cloudflare challenge）重试也没用 */
+            /** 风控页（Cloudflare / PHP 报错页）写入 5 分钟风控冷却并跳过 */
+            this.cooldownUntilByHost.set(host, Date.now() + PAN_RISK_COOLDOWN_MS);
+            await this.saveCooldown();
             return {
               items: [],
               stat: { id: src.id, name: src.name, ok: false, count: 0, error: '返回的不是 JSON（可能被风控）', ms: Date.now() - t0 },

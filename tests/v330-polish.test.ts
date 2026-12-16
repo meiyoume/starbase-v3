@@ -92,7 +92,8 @@ describe('4 路并发预读：常量与实现', () => {
 
   it('预读是**滚动**的（铺完一批继续从播放头往前铺，不是只跑一轮）', () => {
     const at = proxy.indexOf('private async runPrefetch(');
-    const body = proxy.slice(at, at + 2800);
+    const end = proxy.indexOf('private async prefetchOne(', at);
+    const body = proxy.slice(at, end > at ? end : at + 4200);
     expect(body).toContain('for (;;)');
     expect(body).toContain('cursor = next');
     /** 到片尾回卷到播放头，不然会一直往片尾之外走然后退出 */

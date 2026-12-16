@@ -8,7 +8,7 @@
  *   4. `registerIpc()` + `assertHandlers()` —— 契约不完整就当场炸
  */
 import { app, BrowserWindow, protocol, net, shell } from 'electron';
-import { join, normalize } from 'node:path';
+import { isAbsolute, join, normalize, relative } from 'node:path';
 import { existsSync, mkdirSync, copyFileSync, writeFileSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -723,7 +723,8 @@ function registerAppProtocol(getDiscover?: () => DiscoverService | null): void {
       const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
       const target = normalize(join(RENDERER_DIR, rel));
       const root = normalize(RENDERER_DIR);
-      if (!target.startsWith(root)) {
+      const diff = relative(root, target);
+      if (diff.startsWith('..') || isAbsolute(diff)) {
         return new Response('forbidden', { status: 403 });
       }
       if (!existsSync(target)) return new Response('not found: ' + rel, { status: 404 });
@@ -943,11 +944,13 @@ app.whenReady().then(async () => {
    * 启动是异步的（要起本地流代理 + 清扫残留 + 静默清云端），
    * 但**不能阻塞窗口显示** —— 所以 `void start()`，失败只记日志。
    */
+  /** 共享限速 HTTP 客户端（供夸克服务与直播网络源添加共用） */
+  const sharedHttpClient = new RateLimitedHttpClient();
+
   try {
-    const client = new RateLimitedHttpClient();
     quark = new QuarkService({
       userDataDir: app.getPath('userData'),
-      client,
+      client: sharedHttpClient,
       log: logLine,
       /**
        * **转码档异步到货 → 立刻推给界面**（v3.3.0）。
@@ -989,6 +992,7 @@ app.whenReady().then(async () => {
         mpv,
         embed: embedEngine,
         mainWindow,
+        client: sharedHttpClient,
         ...(cctvUrls.loginUrl ? { loginUrl: cctvUrls.loginUrl } : {}),
         ...(cctvUrls.liveTemplate
           ? { liveUrlFor: (slug: string) => cctvUrls.liveTemplate!.replace('{slug}', slug) }
@@ -1098,7 +1102,19 @@ app.whenReady().then(async () => {
   let hudCreating: Promise<boolean> | null = null;
   const ensureHud = (): Promise<boolean> => {
     if (!mainWindow) return Promise.resolve(false);
-    if (!hudCreating) hudCreating = hud.create(mainWindow);
+    if (!hudCreating) {
+      const p = hud.create(mainWindow).then(
+        (ok) => {
+          if (!ok && hudCreating === p) hudCreating = null;
+          return ok;
+        },
+        () => {
+          if (hudCreating === p) hudCreating = null;
+          return false;
+        },
+      );
+      hudCreating = p;
+    }
     return hudCreating;
   };
   const reveal = (why: string): void => {
@@ -1355,46 +1371,30 @@ app.on('window-all-closed', () => {
   app.quit();
 });
 
-app.on('before-quit', () => {
+let exitCleanupDone = false;
+app.on('before-quit', (event) => {
   /**
    * **第一行同步清 mpv + HUD**（v3.8.2）。
-   *
-   * 这条兜住「不经主窗口 close 的退出路径」：任务管理器结束、系统关机、
-   * `app.quit()` 直接调用等。仍然是同步顺序：藏 HUD → 藏 mpv（属主链在）
-   * → taskkill 进程树 → 解属主。
    */
   try { stage?.disposeForExitSync('before-quit'); } catch { /* 退出路径不抛 */ }
   try { libraryStoreForExit?.flushSync(); } catch { /* 退出路径不抛 */ }
-  /** 退出前把日志缓冲刷干净（此时才能接受一次同步写盘） */
   rlog('main', '=== 退出 ===');
   try { flushRuntimeLogSync(); } catch { /* */ }
-  /**
-   * ⚠ **不再调 `mpv.dispose()`**（v4.0.0）。
-   *
-   * `disposeForExitSync()` 已经在上面**同步**把 mpv 进程树杀干净了
-   * （`TerminateProcess` 直调，返回时进程已终止）。再调异步 `dispose()`
-   * 只会重复走一遍 `quit` + `await sleep(600)` + `taskkill` ——
-   * 那 600ms 会把 Electron 的退出硬生生拖长，正是"关窗后进程赖着不走"
-   * 的另一半原因。
-   *
-   * `embed` 引擎（`WebContentsView`）没有独立进程，由 `hudCleanup()`
-   * 与 Chromium 自己的 teardown 处理，不需要这里兜。
-   */
-  hunCleanup();
-  /**
-   * 夸克退出清理：**限时（默认 3 秒）不卡退出**。
-   *
-   * `disposeForExit()` 内部会先删本地会话缓存（秒级、强保证），
-   * 再限时清云端 `/星幕缓存/`（只删账本里的 fid）。
-   * 超时留下的项会在下次启动时静默清理。
-   */
-  if (quark) {
-    void quark.disposeForExit().catch((e) => {
+  hudCleanup();
+  try { live?.dispose(); } catch { /* 退出路径不抛 */ }
+  if (quark && !exitCleanupDone) {
+    exitCleanupDone = true;
+    event.preventDefault();
+    const cleanup = quark.disposeForExit().catch((e) => {
       if (IS_DEV) console.log('[main] 夸克退出清理异常: ' + (e instanceof Error ? e.message : String(e)));
+    });
+    const budget = new Promise<void>((r) => setTimeout(r, 1500));
+    void Promise.race([cleanup, budget]).finally(() => {
+      app.exit(0);
     });
   }
 });
 
-function hunCleanup(): void {
+function hudCleanup(): void {
   try { hud.dispose(); } catch { /* */ }
 }

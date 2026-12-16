@@ -24,7 +24,8 @@
  *     所以磁盘峰值 ≤ maxBytes + 单块 + 一点余量（验收断言用 CACHE_OVERSHOOT_TOLERANCE_BYTES）。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, openSync, closeSync, fsyncSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, openSync, readSync, writeSync, closeSync } from 'node:fs';
+import { open as openAsync, rename as renameAsync, rm as rmAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CACHE_CHUNK_BYTES,
@@ -75,9 +76,10 @@ export interface CacheStatsSnapshot {
  */
 export class RollingCache {
   private readonly dir: string;
-  private readonly maxBytes: number;
+  private maxBytes: number;
   private total: number;
   private readonly log: (m: string) => void;
+  private tmpSeq = 0;
 
   /** index → 状态 */
   private readonly chunks = new Map<number, ChunkState>();
@@ -101,6 +103,17 @@ export class RollingCache {
 
   get directory(): string { return this.dir; }
   get totalBytes(): number { return this.total; }
+  get maxCacheBytes(): number { return this.maxBytes; }
+
+  /** 运行时调整上限（设置页改缓存上限时立刻生效） */
+  setMaxBytes(bytes: number): void {
+    this.maxBytes = Math.max(CACHE_CHUNK_BYTES * 2, Math.trunc(bytes));
+  }
+
+  /** 是否存在位于播放点之前、可被安全淘汰的旧块（供流代理判断是否可继续滚动预读） */
+  hasEvictableBeforePlayhead(): boolean {
+    return this.pickVictim() !== null;
+  }
 
   /** 学到真实总长度（上游返回 Content-Range: bytes 0-…/12345 时调用） */
   setTotalBytes(n: number): void {
@@ -242,7 +255,7 @@ export class RollingCache {
         const fd = openSync(p, 'r');
         try {
           const buf = Buffer.allocUnsafe(canRead);
-          const n = require('node:fs').readSync(fd, buf, 0, canRead, rel);
+          const n = readSync(fd, buf, 0, canRead, rel);
           if (n <= 0) break;
           out.push(buf.subarray(0, n));
           pos += n;
@@ -253,6 +266,46 @@ export class RollingCache {
           if (n < canRead) break;
         } finally { closeSync(fd); }
       } catch { break; }
+    }
+    const buf = Buffer.concat(out);
+    this.servedBytes += buf.length;
+    return buf;
+  }
+
+  /**
+   * 异步读取 [offset, offset+len) 的本地字节（不阻塞主进程事件循环）。
+   * StreamProxy 热路径一律走它，避免 4K 高码率下同步磁盘读卡顿 IPC / HUD。
+   */
+  async readLocalAsync(offset: number, len: number): Promise<Buffer> {
+    if (this.closed) return Buffer.alloc(0);
+    const out: Buffer[] = [];
+    let pos = Math.max(0, Math.trunc(offset));
+    let remain = Math.max(0, Math.trunc(len));
+    while (remain > 0 && !this.closed) {
+      const idx = this.chunkIndexAt(pos);
+      const c = this.chunks.get(idx);
+      if (!c) break;
+      const rel = pos - c.start;
+      if (rel >= c.bytes) break;
+      const canRead = Math.min(c.bytes - rel, remain);
+      const p = this.chunkPath(idx);
+      let fh: Awaited<ReturnType<typeof openAsync>> | null = null;
+      try {
+        fh = await openAsync(p, 'r');
+        const buf = Buffer.allocUnsafe(canRead);
+        const { bytesRead } = await fh.read(buf, 0, canRead, rel);
+        if (bytesRead <= 0) break;
+        out.push(buf.subarray(0, bytesRead));
+        pos += bytesRead;
+        remain -= bytesRead;
+        c.lastUsedAt = Date.now();
+        this.hitBytes += bytesRead;
+        if (bytesRead < canRead) break;
+      } catch {
+        break;
+      } finally {
+        if (fh) { try { await fh.close(); } catch { /* */ } }
+      }
     }
     const buf = Buffer.concat(out);
     this.servedBytes += buf.length;
@@ -277,22 +330,84 @@ export class RollingCache {
     this.evictIfNeeded(data.length);
 
     const p = this.chunkPath(index);
-    const tmp = p + '.tmp';
+    const tmp = `${p}.${process.pid}.${++this.tmpSeq}.tmp`;
+    let unlinkedTarget = false;
     try {
       const fd = openSync(tmp, 'w');
       try {
-        require('node:fs').writeSync(fd, data);
-        try { fsyncSync(fd); } catch { /* 某些文件系统不支持 */ }
+        writeSync(fd, data);
       } finally { closeSync(fd); }
-      // 原子替换（Windows 上 rename 覆盖已存在文件要 unlink）
-      if (existsSync(p)) { try { rmSync(p, { force: true }); } catch { /* */ } }
-      require('node:fs').renameSync(tmp, p);
+      // 原子替换（Windows 上 rename 覆盖已存在文件前先删旧目标）
+      if (existsSync(p)) {
+        try { rmSync(p, { force: true }); unlinkedTarget = true; } catch { /* */ }
+      }
+      renameSync(tmp, p);
     } catch (e) {
       this.log('[cache] 写块失败 ' + index + ': ' + (e instanceof Error ? e.message : String(e)));
       try { rmSync(tmp, { force: true }); } catch { /* */ }
+      if (unlinkedTarget && !existsSync(p)) this.chunks.delete(index);
       return;
     }
 
+    this.recordChunkWritten(index, start, end, expect, data.length);
+  }
+
+  /**
+   * 异步写入缓存块（主进程零同步磁盘 I/O / 零 fsyncSync 阻塞）。
+   * 唯一临时文件名 + Windows EPERM/EBUSY 退避重试，避免杀软扫描或并发读引起写块失败。
+   */
+  async writeChunkAsync(index: number, data: Buffer): Promise<void> {
+    if (this.closed || !data.length) return;
+    const { start, end } = this.chunkRange(index);
+    const expect = end - start;
+
+    await this.evictIfNeededAsync(data.length);
+    if (this.closed) return;
+
+    const p = this.chunkPath(index);
+    const tmp = `${p}.${process.pid}.${++this.tmpSeq}.tmp`;
+    let unlinkedTarget = false;
+    try {
+      await writeFileAsync(tmp, data);
+      if (this.closed) {
+        try { await rmAsync(tmp, { force: true }); } catch { /* */ }
+        return;
+      }
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          if (existsSync(p)) {
+            await rmAsync(p, { force: true });
+            unlinkedTarget = true;
+          }
+          await renameAsync(tmp, p);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+            await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+            continue;
+          }
+          break;
+        }
+      }
+      if (lastErr) throw lastErr;
+    } catch (e) {
+      if (!this.closed) {
+        this.log('[cache] 写块失败 ' + index + ': ' + (e instanceof Error ? e.message : String(e)));
+      }
+      try { await rmAsync(tmp, { force: true }); } catch { /* */ }
+      if (unlinkedTarget && !existsSync(p)) this.chunks.delete(index);
+      return;
+    }
+
+    if (this.closed) return;
+    this.recordChunkWritten(index, start, end, expect, data.length);
+  }
+
+  private recordChunkWritten(index: number, start: number, end: number, expect: number, len: number): void {
     const prev = this.chunks.get(index);
     /**
      * "重拉"的判据：这一块**曾经被淘汰过**，现在又被写回来。
@@ -303,7 +418,7 @@ export class RollingCache {
     this.everEvicted.delete(index);
     this.chunks.set(index, {
       index, start, end,
-      bytes: Math.min(data.length, expect > 0 ? expect : data.length),
+      bytes: Math.min(len, expect > 0 ? expect : len),
       refs: prev ? prev.refs : (this.isPinnedIndex(index) ? 1 : 0),
       pinned: this.isPinnedIndex(index),
       lastUsedAt: Date.now(),
@@ -342,6 +457,22 @@ export class RollingCache {
       const victim = this.pickVictim();
       if (!victim) break;
       this.dropChunk(victim.index);
+    }
+  }
+
+  private async evictIfNeededAsync(incoming: number): Promise<void> {
+    const victims: string[] = [];
+    let guard = 0;
+    while (this.sessionBytes() + incoming > this.maxBytes && guard++ < 10000) {
+      const victim = this.pickVictim();
+      if (!victim) break;
+      this.chunks.delete(victim.index);
+      this.everEvicted.add(victim.index);
+      this.evictedChunks++;
+      victims.push(this.chunkPath(victim.index));
+    }
+    for (const p of victims) {
+      try { await rmAsync(p, { force: true }); } catch { /* */ }
     }
   }
 

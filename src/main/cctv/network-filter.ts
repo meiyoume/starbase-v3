@@ -85,6 +85,9 @@ const ALLOW_PATTERNS: readonly RegExp[] = [
  * 自然放行，不需要按扩展名开口子。
  */
 
+/** 鉴权/登录路径（优先级最高，绝不能被二维码规则误杀） */
+const AUTH_ALLOW_RE = /login|passport|oauth|sso|token|ticket|auth/i;
+
 /** 这个 URL 该不该拦（纯函数，单测直接覆盖） */
 export function shouldBlockUrl(url: string): boolean {
   const u = String(url || '');
@@ -92,14 +95,12 @@ export function shouldBlockUrl(url: string): boolean {
   // 非 http(s) 一律不拦（app://、devtools://、data: 等）
   if (!/^https?:/i.test(u)) return false;
 
-  /**
-   * **先处理"明确的第三方统计/广告"**，再谈扩展名放行。
-   *
-   * 为什么顺序要在前面：统计脚本也是 `.js`（`hm.baidu.com/hm.js`），
-   * 如果先走"`.js` 一律放行"，第三方统计就永远拦不掉（单测当场抓到）。
-   * 这几条都是**具体域名/具体路径**，误杀风险为零。
-   */
+  // 第三方统计/埋点永不放行
   if (/hm\.baidu\.com|cnzz\.com|google-analytics|googletagmanager|doubleclick/i.test(u)) return true;
+
+  // 鉴权与扫码登录链路最高优先级放行（防共享 persist:cctv-auth 分区误杀登录二维码）
+  if (AUTH_ALLOW_RE.test(u)) return false;
+
   if (/\/qr(?:code)?[\/_.-]/i.test(u) || /qrcode/i.test(u)) return true;
   if (/\/sharedownload/i.test(u)) return true;
   if (/\/float(?:ing)?[-_]?(?:bar|banner|tool)/i.test(u) || /\/toolbar[-_]?float/i.test(u)) return true;
