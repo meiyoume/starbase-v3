@@ -5,13 +5,14 @@
  * `sc` 默认关。本文件锁住这些口径，防止后续改歪。
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_FX_SETTINGS } from '../src/shared/types';
 import { fxToProps, vfFor } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 const vpy = read('assets/vs/starbase_rife.vpy');
 const vpyCode = vpy.split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n');
 
@@ -83,12 +84,12 @@ describe('v4.2.6 ②：管线参数（应用内 A/B 实测）', () => {
 });
 
 describe('v4.2.6 ③：rifeRuntimeAvailable 认可真实模型目录', () => {
-  it('ipc.ts 扫描 models 子目录，必须同时有 flownet.bin + flownet.param', () => {
+  it('rife-runtime 扫描 models 子目录，必须同时有 flownet.bin + flownet.param', () => {
     const ipc = read('src/main/ipc.ts');
-    expect(ipc).toContain('const hasRifeModelIn');
+    expect(ipc).toContain('function hasRifeModelIn(');
     expect(ipc).toContain("join(md, name, 'flownet.bin')");
     expect(ipc).toContain("join(md, name, 'flownet.param')");
-    expect(ipc).toContain('return hasVs && hasPlugin && hasRifeModelIn(d);');
+    expect(ipc).toContain('return hasPlugin && hasRifeModelIn(d);');
   });
 
   it('fxToProps 对 rife 仍强制 spline36 缩放器（清晰度契约不变）', () => {

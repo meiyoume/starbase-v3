@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { DEFAULT_FX_SETTINGS, FX_SCHEMA_VERSION } from '../src/shared/types';
 import { migrateFxFromDisk, decideEngine, vfFor } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 const codeOnly = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n');
 
@@ -307,14 +308,14 @@ describe('v4.0.1 ④：RIFE 运行时接入', () => {
 
   it('VS 脚本被复制到 mpv 的 CWD（相对路径才找得到）', () => {
     const main = read('src/main/main.ts');
-    expect(main).toContain('function prepareRifeScript(');
+    expect(main).toContain('async function prepareRifeScriptsAsync(');
     /**
      * v4.2.1：**严格懒加载** —— 不再在 `reveal()` 里无条件拷，
      * 而是由 `ensureRifeReady()` 在用户首次真的开补帧时调一次。
-     * 断言从"启动期调用"改成"懒加载入口里调用"（v4.2.5 改名 + 可 await）。
+     * Phase 2 进一步升级为非阻塞异步 `prepareRifeScriptsAsync`。
      */
     expect(main).toContain('async function ensureRifeReady(');
-    expect(main).toMatch(/async function ensureRifeReady\([\s\S]{0,900}?prepareRifeScript\(workDir\)/);
+    expect(main).toMatch(/async function ensureRifeReady\([\s\S]{0,900}?prepareRifeScriptsAsync\(workDir/);
     /** 启动期（reveal）绝不许再碰 RIFE */
     const at = main.indexOf('const reveal = (why: string): void => {');
     expect(at).toBeGreaterThan(-1);

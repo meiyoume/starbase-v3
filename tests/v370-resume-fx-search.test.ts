@@ -8,6 +8,7 @@
  * 实现（`estimated-vf-fps` 才真的会升）。旧档位名由 `asSmoothMode` 平滑迁移。
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_FX_SETTINGS, type FxSettings } from '../src/shared/types';
@@ -21,7 +22,7 @@ import { simplifyKeyword, normalizeKeyword } from '../src/main/discover/pan-pars
 import { DEFAULT_PAN_SOURCES, PAN_COOLDOWN_MS, PanSearchService } from '../src/main/discover/pan-search';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 export {};
 
@@ -187,19 +188,19 @@ describe('③ 丢帧熔断：智能逐级降档', () => {
 
   it('ipc 熔断按档位分级下发，每级都重算 vf 链', () => {
     const ipc = read('src/main/ipc.ts');
-    const at = ipc.indexOf('const tripFxBreaker');
+    const at = ipc.indexOf('private async tripFxBreaker(');
     const body = ipc.slice(at, at + 4200);
     expect(body).toContain('nextSmoothDowngrade(cur.smoothMotion)');
     expect(body).toContain("smoothMotion: 'cinema2x'");
     expect(body).toContain("smoothMotion: 'adaptive'");
-    expect(body).toContain('await applyFxProps(');
+    expect(body).toContain('await this.applyFxProps(');
     /** 只有降到 off 才走极速通道整条撤掉 */
     expect(body).toContain('fastDisableSmooth()');
   });
 
   it('降档给的是人话，不是"已关闭补帧"一刀切', () => {
     const ipc = read('src/main/ipc.ts');
-    const at = ipc.indexOf('const tripFxBreaker');
+    const at = ipc.indexOf('private async tripFxBreaker(');
     const body = ipc.slice(at, at + 4200);
     expect(body).toContain('2× 影院');
     expect(body).toContain('轻量防抖');

@@ -8,6 +8,7 @@
  *  · 双击不还原 → 双击进全屏后视频自己停住
  */
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -17,7 +18,7 @@ import {
 import { fxToProps, normalizeFx, migrateFxFromDisk, patchFx, describeFps, FX_VERIFY_PROPS, smoothMotionTargetFps } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 function codeOnly(src: string): string {
   return src.split('\n')
@@ -621,19 +622,20 @@ describe('IPC：fx 通道全链路', () => {
   });
 
   it('起播后自动应用已保存的补帧目标刷新率（v3.5.1 起不再全量重发）', () => {
-    const at = ipc.indexOf("handle('mpv:load'");
+    const at = ipc.indexOf('async loadMpv(');
     const body = ipc.slice(at, at + 1400);
     /**
      * 起播走 `startupProps` 带参数，运行期改配置走 `applyFxDiff`。
-     * 起播路径只补 `applySmoothMotionTarget()`（刷新率覆盖）。
+     * 起播路径异步触发 `syncForCurrentMedia()`（其内部再调 `applySmoothMotionTarget()`，避免阻塞首帧）。
      */
-    expect(body).toContain('applySmoothMotionTarget');
+    expect(body).toContain('syncForCurrentMedia()');
     expect(body).not.toContain('applyFx(settings)');
+    expect(ipc).toContain('await this.applySmoothMotionTarget()');
   });
 
   it('每项属性写入失败都如实记录（不让整批回滚）', () => {
     /** v3.5.1 起统一走 applyFxDiff（只下发变更项），失败仍逐条记录 */
-    const at = ipc.indexOf('const applyFxDiff = ');
+    const at = ipc.indexOf('private async applyFxDiff(');
     /** v3.8.1：又多了尺寸等待/复用 + 降级撤 vf，窗口放宽到 10000 */
     const body = ipc.slice(at, at + 10000);
     expect(body).toContain('r.failed.length');

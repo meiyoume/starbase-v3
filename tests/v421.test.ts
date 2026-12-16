@@ -12,6 +12,7 @@
  * 全部是**静态/纯函数**断言，0 外网、0 窗口、0 副作用。
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -24,7 +25,7 @@ import {
 } from '../src/main/subtitle/service';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 剔掉注释，避免"注释里提到旧实现"被误判 */
 function codeOnly(src: string): string {
@@ -92,7 +93,7 @@ describe('v4.2.1 ②：displayTitleOf 过滤流地址', () => {
   });
 
   it('snapshot 用 displayTitleOf(meta?.title, mpv.getTitle())', () => {
-    expect(ipc).toMatch(/const title = displayTitleOf\(meta\?\.title, mpv\.getTitle\(\)\)/);
+    expect(ipc).toMatch(/const title = displayTitleOf\(meta\?\.title, this\.mpv\.getTitle\(\)\)/);
   });
 
   it('mpv-engine：applyProperty("path") 拒收 URL，load() 用 basenameFromUrl', () => {
@@ -324,9 +325,11 @@ describe('v4.2.1 ⑥：冷启动 0 阻塞', () => {
   it('RIFE 严格懒加载 + 可 await：ensureRifeReady 在 setRifeTargetFps 里返回 Promise', () => {
     expect(main).toContain('async function ensureRifeReady(');
     expect(main).toMatch(/setRifeTargetFps: \(fps: number, srcFps\?: number\) => ensureRifeReady\(fps, srcFps\)/);
-    /** 下发 vf 前必须 await —— 这是「跑到核显」的根治点 */
+    /** 下发 vf 前必须 await（applyFxDiff + syncFxForCurrentMediaInner 各合并覆盖 rife 与 cpu-mci） */
     const ipc = read('src/main/ipc.ts');
-    expect((ipc.match(/await ctx\.setRifeTargetFps\?\./g) || []).length).toBe(4);
+    expect((ipc.match(/await this\.setRifeTargetFps\?\./g) || []).length).toBeGreaterThanOrEqual(2);
+    expect(ipc).toContain("engine.engine === 'rife' || (engine.engine === 'cpu-mci' && engine.targetFps > 0)");
+    expect(ipc).toContain("dec.engine === 'rife' || (dec.engine === 'cpu-mci' && dec.targetFps > 0)");
     /** 启动主路径（whenReady 开头到 loadMainWindow）不许出现任何 RIFE 调用 */
     const bootAt = main.indexOf('app.whenReady().then(async () => {');
     const loadAt = main.indexOf('await loadMainWindow(mainWindow);');
@@ -338,7 +341,7 @@ describe('v4.2.1 ⑥：冷启动 0 阻塞', () => {
   });
 
   it('gpuId 已落盘（>=0）时不再起 python 探测', () => {
-    expect(main).toMatch(/persisted >= 0\) \{[\s\S]{0,120}?rifeGpuId = persisted/);
+    expect(main).toMatch(/persisted >= 0\)\s*\{?\s*rifeGpuId = persisted/);
     expect(main).toMatch(/if \(persisted < 0\) \{[\s\S]{0,300}?detectRifeGpuId\(\)/);
     /** 就绪日志必须带真实 gpu_id（验收断言靠它） */
     expect(main).toContain('RIFE gpu_id=');

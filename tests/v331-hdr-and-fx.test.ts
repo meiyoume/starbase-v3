@@ -11,13 +11,14 @@
  * 被硬锁到 48Hz（165Hz 屏的非约数）—— 3 秒丢 15 帧。
  */
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_FX_SETTINGS, FX_SCHEMA_VERSION } from '../src/shared/types';
 import { fxToProps, migrateFxFromDisk, normalizeFx, smoothMotionTargetFps } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 去掉注释行，只留代码（注释里会解释"原来是 yes"，全文搜会误判） */
 function codeOnly(src: string): string {
@@ -258,8 +259,8 @@ describe('⑥ 删掉 48Hz 硬锁', () => {
 
   it('ipc 里的 applySmoothMotionTarget 会写 0（清掉旧值）', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    expect(ipc).toContain("await mpv.applyProps({ 'display-fps-override': target });");
-    expect(ipc).toContain("await mpv.applyProps({ 'display-fps-override': 0 });");
+    expect(ipc).toContain("await this.mpv.applyProps({ 'display-fps-override': target });");
+    expect(ipc).toContain("await this.mpv.applyProps({ 'display-fps-override': 0 });");
     /** 必须同时读屏幕刷新率，否则算不出"能不能整除" */
     expect(ipc).toContain("'container-fps', 'display-fps'");
   });

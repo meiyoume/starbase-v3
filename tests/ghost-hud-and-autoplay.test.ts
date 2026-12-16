@@ -10,11 +10,12 @@
  * 这一组把三件事钉死，防止回流。
  */
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 function codeOnly(src: string): string {
   return src.split('\n')
@@ -65,7 +66,7 @@ describe('切页 / 停播必须无条件硬隐藏 HUD（幽灵灰框根治）', 
   });
 
   it('live:stop / mpv:stop / setEngine(null) 三处都调 hideHudForIdle', () => {
-    for (const ch of ["handle('live:stop'", "handle('mpv:stop'", "handle('stage:setEngine'"]) {
+    for (const ch of ['async stopLive(', 'async stopMpv(', "handle('stage:setEngine'"]) {
       const at = ipc.indexOf(ch);
       expect(at, `找不到 ${ch}`).toBeGreaterThan(-1);
       const body = ipc.slice(at, at + 900);

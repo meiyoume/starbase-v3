@@ -6,11 +6,12 @@
  * "粘链接不播了"或"自动起播永远卡在 CCTV-1"。
  */
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 function codeOnly(src: string): string {
   return src.split('\n')
@@ -333,7 +334,7 @@ describe('主进程续播接线', () => {
   const ipc = read('src/main/ipc.ts');
 
   it('playPrepared 里做续播判定并带 startSec 给 mpv', () => {
-    const at = ipc.indexOf('async function playPrepared');
+    const at = ipc.indexOf('async playPrepared(');
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 2600);
     expect(body).toContain('decideResume');
@@ -342,7 +343,7 @@ describe('主进程续播接线', () => {
   });
 
   it('起播成功后开始追踪进度', () => {
-    const at = ipc.indexOf('async function playPrepared');
+    const at = ipc.indexOf('async playPrepared(');
     const body = ipc.slice(at, at + 2600);
     expect(body).toContain('progress?.begin');
   });
@@ -354,9 +355,10 @@ describe('主进程续播接线', () => {
     expect(body).toContain('ctx.progress?.onState(s)');
   });
 
-  it('mpv:stop / live:stop 都真退进程（零残留）', () => {
-    expect(ipc).toContain('try { await mpv.dispose(); }');
-    const stopCount = (ipc.match(/await mpv\.dispose\(\)/g) ?? []).length;
-    expect(stopCount).toBeGreaterThanOrEqual(2);
+  it('mpv:stop / live:stop 均立即隐窗停播并挂载热保活回收（零残留）', () => {
+    expect(ipc).toContain('await this.mpv.dispose();');
+    expect(ipc).toContain('this.mpv.disposeSync()');
+    const armCount = (ipc.match(/this\.armMpvIdleRecycle\(\)/g) ?? []).length;
+    expect(armCount).toBeGreaterThanOrEqual(2);
   });
 });

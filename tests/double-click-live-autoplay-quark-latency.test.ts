@@ -16,6 +16,7 @@
  * ```
  */
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -24,7 +25,7 @@ import {
 } from '../src/shared/constants';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 只保留代码行（去掉注释），用于"绝不出现某调用"这类断言 */
 function codeOnly(src: string): string {
@@ -258,21 +259,21 @@ describe('② 进直播页自动播 CCTV-1 卡首帧', () => {
      * 「已停止（CCTV-1）」→ 再「起播请求：cctv:cctv1」重建视图。
      * 两边各跑各的多步异步链，谁先到谁赢。
      */
-    expect(ipc).toContain('function liveSerial<T>');
-    const at = ipc.indexOf('function liveSerial<T>');
+    expect(ipc).toContain('private liveSerial<T>');
+    const at = ipc.indexOf('private liveSerial<T>');
     const body = ipc.slice(at, at + 600);
-    expect(body).toContain('liveChain.then(fn, fn)');
+    expect(body).toContain('this.liveChain.then(fn, fn)');
     /** 链本身不许 reject，否则后续命令全被跳过 */
-    expect(body).toContain('liveChain = run.catch(() => undefined)');
+    expect(body).toContain('this.liveChain = run.catch(() => undefined)');
 
     // 三个入口都进队列
-    expect(ipc).toMatch(/liveSerial\(async \(\) => \{[\s\S]{0,400}live\.playChannel/);
-    expect(ipc).toMatch(/liveSerial\(async \(\) => \{[\s\S]{0,300}live\.stepChannel/);
-    expect(ipc).toMatch(/liveSerial\(async \(\) => \{[\s\S]{0,400}live\.stop\(\)/);
+    expect(ipc).toMatch(/liveSerial\(async \(\) => \{[\s\S]{0,400}live!\.playChannel/);
+    expect(ipc).toMatch(/liveSerial\(async \(\) => \{[\s\S]{0,300}live!\.stepChannel/);
+    expect(ipc).toMatch(/liveSerial\(async \(\) => \{[\s\S]{0,400}live!\.stop\(\)/);
   });
 
   it('live:stop 的同步止血动作在队列外（立刻让位，不等 play 跑完）', () => {
-    const at = ipc.indexOf("handle('live:stop'");
+    const at = ipc.indexOf('async stopLive(');
     const body = ipc.slice(at, at + 1100);
     const hideIdx = body.indexOf('hideView');
     const serialIdx = body.indexOf('liveSerial(');

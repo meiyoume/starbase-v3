@@ -11,6 +11,7 @@
  *  ⑤ `verify:full` 门禁存在且覆盖 10 大模块。
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -18,7 +19,7 @@ import { posterSrc } from '../src/renderer/app/poster-src';
 import { decodeHtmlEntities } from '../src/shared/html-entities';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 剔注释（保留字符串/正则里的 `//`：这里只做粗剔，关键断言都另写原文匹配） */
 function codeOnly(src: string): string {
@@ -85,7 +86,7 @@ describe('v4.2.2 ②：热保活回收不误杀在播 mpv', () => {
   });
 
   it('回收回调有"播放中绝不回收"硬守卫', () => {
-    const at = ipc.indexOf('const armMpvIdleRecycle = (): void => {');
+    const at = ipc.indexOf('armMpvIdleRecycle(): void {');
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 1800);
     expect(body).toMatch(/mpv\.getState\(\)\.playing/);
@@ -96,25 +97,25 @@ describe('v4.2.2 ②：热保活回收不误杀在播 mpv', () => {
 
   it('四个起播入口都 cancel + 序号自增', () => {
     /** mpv:load */
-    const loadAt = ipc.indexOf("handle('mpv:load'");
+    const loadAt = ipc.indexOf('async loadMpv(');
     const loadBody = ipc.slice(loadAt, loadAt + 900);
     expect(loadBody).toContain('cancelMpvIdleRecycle()');
     expect(loadBody).toContain('mpvStopSeq++');
 
     /** playPrepared */
-    const prepAt = ipc.indexOf('async function playPrepared(');
+    const prepAt = ipc.indexOf('async playPrepared(');
     const prepBody = ipc.slice(prepAt, prepAt + 1200);
     expect(prepBody).toContain('cancelMpvIdleRecycle()');
     expect(prepBody).toContain('mpvStopSeq++');
 
     /** quark:setQuality */
-    const qAt = ipc.indexOf("handle('quark:setQuality'");
+    const qAt = ipc.indexOf('async setQuarkQuality(');
     const qBody = ipc.slice(qAt, qAt + 700);
     expect(qBody).toContain('cancelMpvIdleRecycle()');
     expect(qBody).toContain('mpvStopSeq++');
 
     /** live:playChannel */
-    const lAt = ipc.indexOf("handle('live:playChannel'");
+    const lAt = ipc.indexOf('async playLiveChannel(');
     const lBody = ipc.slice(lAt, lAt + 900);
     expect(lBody).toContain('cancelMpvIdleRecycle()');
     expect(lBody).toContain('mpvStopSeq++');
@@ -122,7 +123,7 @@ describe('v4.2.2 ②：热保活回收不误杀在播 mpv', () => {
 
   it('writeRifeConfig 保证 rife/mvtools 脚本存在（源缺失时不炸）', () => {
     const main = codeOnly(read('src/main/main.ts'));
-    const at = main.indexOf('function writeRifeConfig(');
+    const at = main.indexOf('function writeRifeConfigAsync(');
     expect(at).toBeGreaterThan(-1);
     const body = main.slice(at, at + 2400);
     expect(body).toContain('const rifeSrc = join(vsDir,');
@@ -190,7 +191,7 @@ describe('v4.2.2 ③：字幕中字优先与完整交互', () => {
 
   it('addSubtitleAndSelect 用 label 而不是哈希文件名', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    expect(ipc).toContain('await mpv.addSubtitle(filePath, label);');
+    expect(ipc).toContain('await this.mpv.addSubtitle(filePath, label);');
     expect(ipc).toContain('const label = String(r.label ||');
   });
 

@@ -4,6 +4,7 @@
  * 纯本地：不联网、不开窗。DNS 兜底全部注入假实现。
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -14,7 +15,7 @@ import { decideEngine } from '../src/shared/fx-settings';
 import { makeRelevanceTarget } from '../src/main/subtitle/service';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 function codeOnly(src: string): string {
   return src
@@ -161,7 +162,7 @@ describe('v4.2.5 ③ 补帧：adaptive + cpu-mci 锁 2×，熔断不再死循环
   it('diff 以真实已写入属性为基线（连点不漏 vf）', () => {
     const src = codeOnly(read('src/main/ipc.ts'));
     expect(src).toContain('lastAppliedProps');
-    expect(src).toContain('const baseline = lastAppliedProps ?? prevProps;');
+    expect(src).toContain('const baseline = this.lastAppliedProps ?? prevProps;');
   });
 
   it('RIFE 爬坡期丢帧不误触熔断', () => {

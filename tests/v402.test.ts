@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { decideEngine, vfFor, describeFps } from '../src/shared/fx-settings';
@@ -6,7 +7,7 @@ import { parsePansou } from '../src/main/discover/pan-parse';
 import { chooseEpisodeAfterFullResolve } from '../src/main/quark/service';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 const codeOnly = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n');
 
@@ -173,7 +174,7 @@ describe('v4.0.2 ③：RIFE 吞吐（独显 + 低分辨率流场 + 并发管线�
     expect(main0()).toContain('function detectRifeGpuId()');
     expect(main0()).toContain('function pickDiscreteGpuId(');
     expect(main0()).toContain('gpuId: gpu');
-    expect(main0()).toContain('gpuId: rifeGpuId');
+    expect(main0()).toContain('rifeGpuId = id');
   });
 
   function main0(): string {
@@ -186,15 +187,15 @@ describe('v4.0.2 ③b：熔断监控 vf + init 预热保护', () => {
   const ipc = codeOnly(read('src/main/ipc.ts'));
 
   it('vf 非空也算在补帧（RIFE 不走 interpolation）', () => {
-    const at = ipc.indexOf('const startFxDropWatch');
+    const at = ipc.indexOf('private startFxDropWatch(');
     const body = ipc.slice(at, at + 2600);
     expect(body).toContain("'vf'");
     expect(body).toContain('!interpOn && !vfOn');
   });
 
   it('前 8 秒只重置基线（滤镜链重建那一波丢帧不判熔断）', () => {
-    expect(ipc).toContain('now - fxDropArmAt < 8000');
-    expect(ipc).toContain('fxDropArmAt = Date.now()');
+    expect(ipc).toContain('now - this.fxDropArmAt < 8000');
+    expect(ipc).toContain('this.fxDropArmAt = Date.now()');
   });
 });
 
@@ -202,7 +203,7 @@ describe('v4.0.2 ③b：熔断监控 vf + init 预热保护', () => {
 describe('v4.0.2 ④：实时帧率（realFps = 标称 − 每秒丢帧）', () => {
   it('主进程按 400ms 窗口算丢帧速率，realFps 不高于标称', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    expect(ipc).toContain('dropsPerSec = Math.max(0, (droppedTotal - fpsDropSample.drops) / dtSec)');
+    expect(ipc).toContain('dropsPerSec = Math.max(0, (droppedTotal - this.fpsDropSample.drops) / dtSec)');
     /** v4.2.5：窗口不可见时不扣呈现层假丢帧（gpu-next 对隐藏窗每帧都记丢） */
     expect(ipc).toContain('const effectiveDropsPerSec = presenting ? dropsPerSec : 0');
     expect(ipc).toContain('const realFps = !paused && outputFps > 0 ? Math.max(0, outputFps - effectiveDropsPerSec) : 0');
@@ -212,7 +213,7 @@ describe('v4.0.2 ④：实时帧率（realFps = 标称 − 每秒丢帧）', () 
 
   it('OSD 500ms、增强面板 1000ms', () => {
     const ipc = read('src/main/ipc.ts');
-    const osdAt = ipc.indexOf('const startFpsOsd');
+    const osdAt = ipc.indexOf('private startFpsOsd(');
     expect(ipc.slice(osdAt, osdAt + 2200)).toContain('}, 500);');
     expect(read('src/renderer/app/EnhancePanel.tsx')).toContain('refreshFps(); }, 1000)');
   });

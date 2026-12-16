@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -10,7 +11,7 @@ import { DEFAULT_PAN_SOURCES } from '../src/main/discover/pan-search';
 import { parseYunso } from '../src/main/discover/pan-parse';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 const codeOnly = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n');
 
@@ -183,7 +184,7 @@ describe('v4.0.3 ③：全屏 HUD 唤醒（presentHudAboveVideo + 放宽判据�
 
   it('ipc 入口都 ensureHud（setFullscreen / openHudMenu / mpv:load / playPrepared / live:playChannel）', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    const count = (ipc.match(/await ctx\.ensureHud\?\.\(\)\.catch\(\(\) => false\)/g) || []).length;
+    const count = (ipc.match(/await (?:ctx|this)\.ensureHud\?\.\(\)\.catch\(\(\) => false\)/g) || []).length;
     expect(count).toBeGreaterThanOrEqual(5);
     expect(ipc).toContain('readonly ensureHud?: () => Promise<boolean>;');
   });
@@ -274,9 +275,9 @@ describe('v4.0.3 ⑤：MVTools 多线程 CPU 补帧', () => {
 
   it('ipc 探测 libmvtools.dll 并把 hasVs 传给 fxToProps', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    expect(ipc).toContain('const mvtoolsRuntimeAvailable = ()');
+    expect(ipc).toContain('export function mvtoolsRuntimeAvailable(): boolean');
     expect(ipc).toContain("join(d, 'plugins', 'libmvtools.dll')");
-    expect((ipc.match(/hasVs: mvtoolsRuntimeAvailable\(\)/g) || []).length).toBeGreaterThanOrEqual(3);
+    expect((ipc.match(/mvtoolsRuntimeAvailable\(\)/g) || []).length).toBeGreaterThanOrEqual(4);
   });
 
   it('vpy 脚本：Super/Analyse/FlowFPS + AssumeFPS 兜底 + 线程数', () => {

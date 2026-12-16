@@ -9,6 +9,7 @@
  *   ⑤ LiveService.ensureStarted() 幂等
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -17,7 +18,7 @@ import { allowsCpuMci, pickEngine } from '../src/shared/gpu-detect';
 
 const ROOT = join(__dirname, '..');
 /** 去掉 UTF-8 BOM（渲染层文件带 BOM，`toContain` 首行会因此失配） */
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8').replace(/^\uFEFF/, '');
+const read = (p: string): string => readSourceCluster(p).replace(/^\uFEFF/, '');
 
 /** 去掉注释，避免"文档里写了关键词"被误判成实现 */
 function codeOnly(src: string): string {
@@ -100,10 +101,10 @@ describe('v4.0.4 ①：hasVs 解锁 4K CPU 补帧', () => {
   it('ipc.ts：所有 decideEngine 调用都带上 hasVs', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
     const calls = (ipc.match(/decideEngine\(\{/g) || []).length;
-    const hasVs = (ipc.match(/hasVs: mvtoolsRuntimeAvailable\(\)/g) || []).length;
+    const hasVsCount = (ipc.match(/decideEngine\(\{[\s\S]{0,360}?\bhasVs\b/g) || []).length;
     expect(calls).toBeGreaterThanOrEqual(4);
-    /** 每个调用点都要传（readFpsInfo 那处是同一行内联） */
-    expect(hasVs).toBeGreaterThanOrEqual(calls);
+    /** 每个调用点都要传 hasVs */
+    expect(hasVsCount).toBeGreaterThanOrEqual(calls);
   });
 
   it('rife 脚本保留独显选择，vf 拼装未回退', () => {
@@ -263,7 +264,7 @@ describe('v4.0.4 ⑥：HDR 假文案 / 重复帧率行 / OSD 边距 / 面板同�
   it('面板丢帧改为新增（基线口径），不再给累计值', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
     /** v4.1.0：抽成 fxDropped 一份，props 与返回值共用（OSD/面板同源） */
-    expect(ipc).toContain('const fxDropped = fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - fxDropBase);');
+    expect(ipc).toContain('const fxDropped = this.fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - this.fxDropBase);');
     /** v4.2.5：不呈现时呈现层丢帧归零，面板/验收不再读假数 */
     expect(ipc).toContain('const effectiveDropped = presenting ? fxDropped : 0;');
     expect(ipc).toContain('droppedFrames: effectiveDropped,');

@@ -9,6 +9,7 @@
  *  · 关 shader 必须真的清空 `glsl-shaders`（不能省略 —— 省略=保持原值）。
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -26,7 +27,7 @@ import {
 import { COLOR_STYLE_PARAMS, DEFAULT_FX_SETTINGS, SHARPEN_VALUE } from '../src/shared/types';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /* ============================================================
    ① 显卡分级
@@ -754,7 +755,7 @@ describe('主进程接线（v3.8.0）', () => {
   });
 
   it('关补帧极速通道**必须清 vf**（否则滤镜链还在跑）', () => {
-    const at = ipc.indexOf('const fastDisableSmooth');
+    const at = ipc.indexOf('private async fastDisableSmooth(');
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 900);
     expect(body).toContain("vf: ''");
@@ -779,25 +780,23 @@ describe('主进程接线（v3.8.0）', () => {
      * "配置在盘上、界面显示已开启，换一部片就变回原样"。
      * v4.0.0 把这段整块提成 `syncFxForCurrentMedia()`，三条路径共用。
      */
-    const loadAt = ipc.indexOf("handle('mpv:load'");
+    const loadAt = ipc.indexOf('async loadMpv(');
     expect(loadAt).toBeGreaterThan(-1);
-    const loadBody = ipc.slice(loadAt, loadAt + 4000);
-    expect(loadBody).toContain('void syncFxForCurrentMedia()');
+    const loadBody = ipc.slice(loadAt, loadAt + 2000);
+    expect(loadBody).toContain('void this.fxController.syncForCurrentMedia()');
     /** fire-and-forget：绝不能 await（出首帧前读属性会挂住） */
-    expect(loadBody).not.toContain('await syncFxForCurrentMedia()');
+    expect(loadBody).not.toContain('await this.fxController.syncForCurrentMedia()');
 
-    const at = ipc.indexOf('const syncFxForCurrentMedia = async (');
+    const at = ipc.indexOf('private async syncFxForCurrentMediaInner(');
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, ipc.indexOf('\n  };\n', at));
+    const body = ipc.slice(at, at + 4200);
     /** 按当前片源重算整条属性 */
     expect(body).toContain('fxToProps(cur0, sFps, dec.engine, dec.targetFps');
     expect(body).toContain("'container-fps', 'width', 'height'");
     expect(body).toContain('decideEngine({');
     /** 只下发与 mpv 当前值不同的项（避免无谓重建链） */
     expect(body).toContain('const patch: Record<string, unknown> = {}');
-    expect(body).toContain("if (mismatch) patch['vf'] = want['vf']");
-    /** `vf` 必须走特殊比较（mpv 读回是滤镜对象数组，不是字符串） */
-    expect(body).toContain("if ('vf' in want)");
+    expect(body).toContain("if ('vf' in want && !isVfMatching(now['vf'], String(want['vf'] ?? '')))");
     /** 只读关键 4 项比对，其余标量无条件写回（读太多会拖慢起播） */
     expect(body).toContain("['vf', 'sharpen', 'scale', 'glsl-shaders']");
     /** 不许写死重发这三种（每项都会重建视频输出链） */
@@ -908,7 +907,7 @@ describe('主进程接线（v3.8.0）', () => {
   it('**fx:fps 单飞 + 短缓存**（轮询不许在管道上叠加）', () => {
     const src = ipc;
     expect(src).toContain('readFpsInfoCached');
-    const at = src.indexOf('function readFpsInfoCached');
+    const at = src.indexOf('private async readFpsInfoCached(');
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, at + 900);
     expect(body).toContain('fpsInflight');
@@ -947,12 +946,11 @@ describe('主进程接线（v3.8.0）', () => {
 
   it('起播后要等新首帧的尺寸再决定引擎（v4.0.0：在 syncFxForCurrentMedia 里）', () => {
     const src = ipc;
-    const at = src.indexOf('const syncFxForCurrentMedia = async (');
+    const at = src.indexOf('private async syncFxForCurrentMediaInner(');
     expect(at).toBeGreaterThan(-1);
-    const body = src.slice(at, src.indexOf('\n  };\n', at));
+    const body = src.slice(at, at + 3500);
     /** 轮询等尺寸（最多 6 秒），不能一 loadfile 就立刻读 */
-    expect(body).toContain('const readSize = async');
-    expect(body).toContain('await readSize();');
+    expect(body).toContain("readProps(['container-fps', 'width', 'height']");
     expect(body).toContain('Date.now() - t0 < 6000');
   });
 });

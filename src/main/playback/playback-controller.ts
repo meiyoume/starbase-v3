@@ -1,0 +1,482 @@
+/**
+ * **播放与生命周期调度控制器**（从 `ipc.ts` 独立拆出）。
+ *
+ * 集中管理：
+ *  1. `mpv` 热保活与 2 分钟空闲回收（带播放态双保险与 `playbackSessionSeq` 代次）；
+ *  2. 本地视频 / 夸克网盘 / 夸克分享 / 画质切换的统一播放编排（含 2.5s 跳尾纠偏代次校验与分享包字幕后台挂载）；
+ *  3. 直播串行队列与最新点击抢占（`playChannel` / `stepChannel` / `stop` 口径完全对齐）；
+ *  4. HUD 快照组装（`snapshot` / `snapshotHud`）。
+ */
+import type { BrowserWindow } from 'electron';
+import type { HudSnapshot, IpcRet, SharePlayResult } from '../../shared/ipc-contract';
+import type { LoadOptions, LoadResult, Result } from '../../shared/types';
+import { appError, fail, ok } from '../../shared/types';
+import type { SubtitleMountResult } from '../../shared/subtitle';
+import { decideResume, formatClock } from '../../shared/library';
+import { decodeHtmlEntities } from '../../shared/html-entities';
+import type { MpvEngine } from '../stage/mpv-engine';
+import type { StageCoordinator } from '../stage/stage-coordinator';
+import type { QuarkService } from '../quark/service';
+import type { LiveService } from '../cctv/live-service';
+import type { LibraryStore } from '../library/store';
+import { historyId } from '../library/store';
+import type { ProgressTracker } from '../library/progress';
+import { getDelay as getSubtitleDelay, prepareBundled } from '../subtitle/service';
+import type { FxController } from '../fx/fx-controller';
+import { rlog } from '../log/runtime-log';
+
+export function displayTitleOf(...cands: Array<string | null | undefined>): string {
+  for (const c of cands) {
+    const raw = String(c ?? '').trim();
+    if (!raw) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) continue;
+    const dec = decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim();
+    if (dec) return dec;
+  }
+  return '';
+}
+
+export interface PlaybackControllerOptions {
+  readonly mainWindow: BrowserWindow;
+  readonly mpv: MpvEngine;
+  readonly stage: StageCoordinator;
+  readonly fxController: FxController;
+  readonly quark?: QuarkService;
+  readonly live?: LiveService;
+  readonly library?: LibraryStore;
+  readonly progress?: ProgressTracker;
+  readonly ensureHud?: () => Promise<boolean>;
+  readonly log: (msg: string) => void;
+}
+
+export class PlaybackController {
+  private readonly mainWindow: BrowserWindow;
+  private readonly mpv: MpvEngine;
+  private readonly stage: StageCoordinator;
+  private readonly fxController: FxController;
+  private readonly quark?: QuarkService;
+  private readonly live?: LiveService;
+  private readonly library?: LibraryStore;
+  private readonly progress?: ProgressTracker;
+  private readonly ensureHud?: () => Promise<boolean>;
+  private readonly log: (msg: string) => void;
+
+  private readonly mpvIdleRecycleMs: number;
+  private mpvIdleTimer: NodeJS.Timeout | null = null;
+  private mpvStopSeq = 0;
+  /** 全局播放会话代次：任何起播/停播/切台均递增，防止换档 2.5s 纠偏或后台字幕挂载串片 */
+  private playbackSessionSeq = 0;
+
+  private liveChain: Promise<unknown> = Promise.resolve();
+  private liveReqSeq = 0;
+
+  constructor(opts: PlaybackControllerOptions) {
+    this.mainWindow = opts.mainWindow;
+    this.mpv = opts.mpv;
+    this.stage = opts.stage;
+    this.fxController = opts.fxController;
+    this.quark = opts.quark;
+    this.live = opts.live;
+    this.library = opts.library;
+    this.progress = opts.progress;
+    this.ensureHud = opts.ensureHud;
+    this.log = opts.log;
+
+    const raw = Number(process.env['STARBASE_MPV_IDLE_MS'] || 0);
+    this.mpvIdleRecycleMs = Number.isFinite(raw) && raw >= 1000 ? Math.round(raw) : 2 * 60 * 1000;
+  }
+
+  get currentSessionSeq(): number {
+    return this.playbackSessionSeq;
+  }
+
+  cancelMpvIdleRecycle(): void {
+    if (this.mpvIdleTimer) {
+      clearTimeout(this.mpvIdleTimer);
+      this.mpvIdleTimer = null;
+    }
+  }
+
+  reapMpvNow(why: string, sync = false): void {
+    this.cancelMpvIdleRecycle();
+    this.fxController.stopAllWatches();
+    if (sync) {
+      try { this.mpv.disposeSync(); } catch { /* 已退出 */ }
+      rlog('mpv', `热保活回收（同步）：${why}`);
+      try { this.stage.forgetMpvWindow(); } catch { /* */ }
+      return;
+    }
+    void (async () => {
+      try {
+        try { await this.mpv.releaseFilters(); } catch { /* */ }
+        await this.mpv.dispose();
+        rlog('mpv', `热保活回收：${why}`);
+        try { this.stage.forgetMpvWindow(); } catch { /* */ }
+      } catch { /* 已退出 */ }
+    })();
+  }
+
+  armMpvIdleRecycle(): void {
+    this.cancelMpvIdleRecycle();
+    this.mpvIdleTimer = setTimeout(() => {
+      this.mpvIdleTimer = null;
+      let playing = false;
+      try { playing = !!this.mpv.getState().playing; } catch { /* */ }
+      let mpvActive = false;
+      try { mpvActive = this.stage.activeKind() === 'mpv'; } catch { /* */ }
+      if (playing || mpvActive) {
+        rlog('mpv', `热保活：到期但 mpv 仍在播（playing=${playing} active=${mpvActive}）→ 放弃回收`);
+        return;
+      }
+      rlog('mpv', `热保活：空闲超过 ${Math.round(this.mpvIdleRecycleMs / 1000)}s，回收 mpv.exe`);
+      this.reapMpvNow('空闲超时');
+    }, this.mpvIdleRecycleMs);
+    this.mpvIdleTimer.unref?.();
+  }
+
+  /* ============================================================
+     mpv 点播起播与热待命停播
+     ============================================================ */
+
+  async loadMpv(opts: LoadOptions): Promise<LoadResult> {
+    await this.ensureHud?.().catch(() => false);
+    this.cancelMpvIdleRecycle();
+    this.mpvStopSeq++;
+    this.playbackSessionSeq++;
+    const r = await this.stage.play(opts);
+    if (r.ok) {
+      this.fxController.resetMediaSizeCache();
+      await this.afterLiveStarted();
+      void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
+        rlog('fx', `重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+    return r;
+  }
+
+  async stopMpv(): Promise<void> {
+    const mySeq = ++this.mpvStopSeq;
+    const mySession = ++this.playbackSessionSeq;
+    const tStop0 = Date.now();
+
+    // 停播即停掉补帧丢帧监视与 OSD 定时器，杜绝热待命期间每秒 14+ 次 IPC 空转
+    this.fxController.stopAllWatches();
+
+    try { this.stage.hideMpvWindowNow('mpv:stop'); } catch { /* */ }
+    const tHide = Date.now() - tStop0;
+    try { this.stage.forgetMpvWindow(); } catch { /* */ }
+    try { this.stage.detachActiveEngine(); } catch { /* */ }
+
+    setImmediate(() => {
+      if (this.playbackSessionSeq !== mySession) return;
+      try { this.stage.hideHudForIdle('mpv:stop'); } catch { /* */ }
+    });
+
+    // 异步停止与清滤镜前先校验代次，防止紧随的新片起播被旧停播误清空
+    void (async () => {
+      if (this.playbackSessionSeq !== mySession) return;
+      try { await this.mpv.stop(); } catch { /* */ }
+      if (this.playbackSessionSeq !== mySession) return;
+      try { await this.mpv.releaseFilters(); } catch { /* */ }
+    })();
+
+    if (this.quark) {
+      void this.quark.stopPlayback().catch(() => { /* */ });
+    }
+
+    if (mySeq === this.mpvStopSeq) this.armMpvIdleRecycle();
+    rlog('mpv', `mpv:stop 完成 ${Date.now() - tStop0}ms（隐窗 ${tHide}ms）`);
+  }
+
+  /* ============================================================
+     字幕挂载复用
+     ============================================================ */
+
+  async addSubtitleAndSelect(filePath: string, label = ''): Promise<number> {
+    await this.mpv.addSubtitle(filePath, label);
+    const tracks = await this.mpv.getTracks();
+    const added = [...tracks].reverse().find((t) => t.type === 'sub' && t.external);
+    if (!added) return 0;
+    try { await this.mpv.setTrack('sub', added.id); } catch { /* */ }
+    return added.id;
+  }
+
+  async applySubtitleMount(r: SubtitleMountResult): Promise<SubtitleMountResult> {
+    const label = String(r.label || '').trim();
+    const trackId = await this.addSubtitleAndSelect(r.path, label);
+    const delaySec = await getSubtitleDelay(this.mpv);
+    return { ...r, trackId, delaySec };
+  }
+
+  /* ============================================================
+     夸克起播与换画质
+     ============================================================ */
+
+  async setQuarkQuality(id: string): Promise<Result<{ quality: string; positionSec: number }>> {
+    if (!this.quark) return fail(appError('UNKNOWN', '夸克模块没启动，请重启软件'));
+    const pos = this.mpv.getState().positionSec;
+    const r = this.quark.setQuality(id);
+    if (!r.ok) return r;
+    this.cancelMpvIdleRecycle();
+    this.mpvStopSeq++;
+    const sessionSeq = ++this.playbackSessionSeq;
+
+    const loaded = await this.stage.play({
+      url: r.data.streamUrl,
+      ...(pos > 0.5 ? { startSec: pos, awaitSeek: true } : {}),
+    });
+    if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
+
+    if (pos > 0.5) {
+      try {
+        const st = Number(this.mpv.getState().positionSec);
+        if (Number.isFinite(st) && Math.abs(st - pos) > 5) {
+          rlog('quark', `换档后位置落在 ${st.toFixed(1)}s（目标 ${pos.toFixed(1)}s），补一次 seek`);
+          await this.mpv.seek(pos);
+        }
+      } catch { /* */ }
+
+      const guard = setTimeout(() => {
+        if (this.playbackSessionSeq !== sessionSeq) return;
+        void (async () => {
+          try {
+            if (this.playbackSessionSeq !== sessionSeq) return;
+            const st = Number(this.mpv.getState().positionSec);
+            const dur = Number(this.mpv.getState().durationSec);
+            if (!Number.isFinite(st) || !Number.isFinite(dur) || dur <= 0) return;
+            const nearEnd = (t: number): boolean => t >= dur * 0.95;
+            if (nearEnd(pos) || !nearEnd(st)) return;
+            rlog('quark', `换档后播放头跳到片尾（${st.toFixed(1)}s/${dur.toFixed(1)}s，目标 ${pos.toFixed(1)}s），拉回`);
+            await this.mpv.seek(pos);
+            await this.mpv.setPaused(false);
+          } catch { /* */ }
+        })();
+      }, 2500);
+      guard.unref?.();
+    }
+
+    await this.stage.relayoutActive();
+    void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
+      rlog('fx', `换档后重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
+    });
+    return ok({ quality: r.data.quality, positionSec: pos });
+  }
+
+  async playPrepared(prep: SharePlayResult): Promise<Result<SharePlayResult>> {
+    if (!prep.streamUrl) {
+      return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
+    }
+    await this.ensureHud?.().catch(() => false);
+    this.cancelMpvIdleRecycle();
+    this.mpvStopSeq++;
+    const sessionSeq = ++this.playbackSessionSeq;
+    const t0 = Date.now();
+
+    const sourceType = prep.shareKey ? 'quark-share' : 'quark';
+    const hId = historyId({
+      sourceType,
+      fid: prep.fid,
+      shareKey: prep.shareKey,
+    });
+    let startSec = 0;
+    let resumeHint: {
+      resume: boolean; atSec: number; percent: number; currentTime: number; duration: number;
+      reason: 'too-early' | 'finished' | 'invalid' | '';
+    } = { resume: false, atSec: 0, percent: 0, currentTime: 0, duration: 0, reason: '' };
+
+    if (this.library) {
+      const h = this.library.getHistory(hId);
+      if (h) {
+        const d = decideResume(h.currentTime, h.duration);
+        resumeHint = {
+          resume: d.action === 'resume',
+          atSec: d.action === 'resume' ? d.atSec : 0,
+          percent: h.percent,
+          currentTime: h.currentTime,
+          duration: h.duration,
+          reason: d.action === 'resume' ? '' : d.reason,
+        };
+        if (d.action === 'resume') {
+          startSec = d.atSec;
+          this.log(`[play] 断点续播：${prep.title} 从 ${formatClock(d.atSec)} 继续（${h.percent}%）`);
+        } else {
+          this.log(`[play] 从头播放：${prep.title}（${d.reason}，上次 ${h.currentTime.toFixed(0)}s/${h.duration.toFixed(0)}s）`);
+        }
+      }
+    }
+
+    this.log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
+    const r = await this.stage.play({
+      url: prep.streamUrl,
+      title: prep.title,
+      ...(startSec > 0 ? { startSec } : {}),
+    });
+    this.log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
+    if (!r.ok) {
+      return fail(appError('ENGINE', r.error ?? '播放器起不来'));
+    }
+
+    try {
+      this.progress?.begin({
+        title: prep.title,
+        sourceType,
+        fid: prep.fid,
+        shareKey: prep.shareKey ?? '',
+      });
+    } catch { /* */ }
+
+    await this.stage.relayoutActive();
+    void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
+      rlog('fx', `夸克起播后重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
+    });
+
+    if (this.quark) {
+      const pending = this.quark.takeBundledSubtitle();
+      if (pending) {
+        void (async () => {
+          try {
+            const t1 = Date.now();
+            const bytes = await this.quark!.downloadOwnFile(pending.fid);
+            if (!bytes || this.playbackSessionSeq !== sessionSeq) return;
+            const m = prepareBundled(bytes);
+            if ('error' in m) { rlog('subtitle', `分享包内字幕不可用：${m.error}`); return; }
+            if (this.playbackSessionSeq !== sessionSeq) return;
+            const trackId = await this.addSubtitleAndSelect(m.path);
+            rlog('subtitle', `分享包内字幕已挂载：${pending.name} → 轨道 ${trackId}（${Date.now() - t1}ms，${m.encoding}${m.converted ? ' → UTF-8' : ''}）`);
+          } catch (e) {
+            rlog('subtitle', `分享包内字幕挂载失败：${e instanceof Error ? e.message : String(e)}`);
+          }
+        })();
+      }
+    }
+
+    return ok({ ...prep, resumeHint });
+  }
+
+  /* ============================================================
+     直播串行队列与最新点击抢占
+     ============================================================ */
+
+  private liveSerial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.liveChain.then(fn, fn);
+    this.liveChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async afterLiveStarted(): Promise<void> {
+    try { await this.stage.relayoutActive(); } catch { /* */ }
+  }
+
+  async playLiveChannel(id: string): Promise<IpcRet<'live:playChannel'>> {
+    if (!this.live) return fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
+    await this.ensureHud?.().catch(() => false);
+    const t0 = Date.now();
+    rlog('live', `起播请求：${id}`);
+    this.cancelMpvIdleRecycle();
+    this.mpvStopSeq++;
+    this.playbackSessionSeq++;
+    const myReq = ++this.liveReqSeq;
+    try { this.live.abortPendingLoad(); } catch { /* */ }
+    if (this.live.channelKindOf(String(id || '')) === 'cctv') {
+      this.reapMpvNow('切央视内嵌互斥', true);
+    }
+    return this.liveSerial(async () => {
+      if (myReq !== this.liveReqSeq) {
+        rlog('live', `起播跳过（已被更新的点击抢占）：${id}`);
+        return fail(appError('UNKNOWN', '已被更新的切台请求取代'));
+      }
+      try {
+        const r = await this.live!.playChannel(String(id || ''));
+        if (myReq !== this.liveReqSeq) {
+          rlog('live', `起播结果丢弃（期间又点了新台）：${id}`);
+          return fail(appError('UNKNOWN', '已被更新的切台请求取代'));
+        }
+        if (r.ok) {
+          rlog('live', `起播成功：${r.data.channelName}（${Date.now() - t0}ms，共 ${r.data.total} 台）`);
+          await this.afterLiveStarted();
+        } else {
+          rlog('live', `起播失败：${r.error.message}（${Date.now() - t0}ms）`);
+          try { this.mainWindow.webContents.send('evt:error', `频道打不开：${r.error.message}`); } catch { /* */ }
+        }
+        return r;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        rlog('live', `起播异常：${msg}（${Date.now() - t0}ms）`);
+        try { this.mainWindow.webContents.send('evt:error', `频道打不开：${msg}`); } catch { /* */ }
+        return fail(appError('ENGINE', msg));
+      }
+    });
+  }
+
+  async stepLiveChannel(delta: number): Promise<IpcRet<'live:stepChannel'>> {
+    if (!this.live) return fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
+    await this.ensureHud?.().catch(() => false);
+    this.cancelMpvIdleRecycle();
+    this.mpvStopSeq++;
+    this.playbackSessionSeq++;
+    const myReq = ++this.liveReqSeq;
+    try { this.live.abortPendingLoad(); } catch { /* */ }
+    return this.liveSerial(async () => {
+      if (myReq !== this.liveReqSeq) {
+        return fail(appError('UNKNOWN', '已被更新的切台请求取代'));
+      }
+      const r = await this.live!.stepChannel(Number(delta) || 1);
+      if (r.ok) await this.afterLiveStarted();
+      return r;
+    });
+  }
+
+  async stopLive(): Promise<Result<void>> {
+    this.liveReqSeq++;
+    this.playbackSessionSeq++;
+    this.fxController.stopAllWatches();
+    try { this.stage.hideHudForIdle('live:stop'); } catch { /* */ }
+    try { this.stage.embedEngine()?.hideView?.(); } catch { /* */ }
+    try { this.live?.abortPendingLoad(); } catch { /* */ }
+    if (!this.live) return fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
+    return this.liveSerial(async () => {
+      const r = await this.live!.stop();
+      if (this.mpv.isReady()) {
+        try { this.stage.hideMpvWindowNow('live:stop'); } catch { /* */ }
+        try { await this.mpv.stop(); } catch { /* */ }
+        try { await this.mpv.releaseFilters(); } catch { /* */ }
+        this.armMpvIdleRecycle();
+      }
+      try { this.stage.forgetMpvWindow(); } catch { /* */ }
+      try { this.stage.hideHudForIdle('live:stop 收尾'); } catch { /* */ }
+      return r;
+    });
+  }
+
+  /* ============================================================
+     HUD 快照
+     ============================================================ */
+
+  snapshot(): HudSnapshot {
+    const g = this.stage.getGeometry();
+    const st = this.mpv.getState();
+    const meta = this.quark ? this.quark.playMeta() : null;
+    const title = displayTitleOf(meta?.title, this.mpv.getTitle());
+    return {
+      state: st,
+      tracks: [],
+      title,
+      fullscreen: g.fullscreen,
+      menuOpen: this.stage.getFullscreenState().menuOpen,
+      rect: g.displayPhysical,
+      engine: this.stage.activeKind() ?? (st.ready ? 'mpv' : null),
+      ...(meta ? { quark: meta } : {}),
+    };
+  }
+
+  snapshotHud(): Promise<HudSnapshot> {
+    return Promise.all([
+      this.mpv.getTracks().catch(() => []),
+      this.live ? this.live.playMeta().catch(() => null) : Promise.resolve(null),
+    ]).then(([tracks, liveMeta]) => ({
+      ...this.snapshot(),
+      tracks,
+      ...(liveMeta ? { live: liveMeta } : {}),
+    })).catch(() => this.snapshot());
+  }
+}

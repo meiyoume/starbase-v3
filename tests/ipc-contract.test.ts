@@ -202,8 +202,8 @@ describe('IPC 契约', () => {
   });
 
   it('HUD 快照带 live 元信息（否则全屏只显示空控制条）', () => {
-    const src = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
-    const at = src.indexOf('function snapshotHud');
+    const src = readFileSync(join(ROOT, 'src', 'main', 'playback', 'playback-controller.ts'), 'utf8');
+    const at = src.indexOf('snapshotHud():');
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, at + 900);
     expect(body).toMatch(/live\.playMeta|liveMeta/);

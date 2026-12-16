@@ -4,6 +4,7 @@
  * 全部离线、零网络。
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -21,7 +22,7 @@ import {
 } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 去掉注释行，只对代码做断言（注释里会写"旧实现"之类的对照文本） */
 function codeOnly(src: string): string {
@@ -235,7 +236,7 @@ describe('④ 关闭补帧走极速逃生通道', () => {
   const ipc = read('src/main/ipc.ts');
 
   it('存在 fastDisableSmooth，只发三条最轻的属性', () => {
-    const at = ipc.indexOf('const fastDisableSmooth');
+    const at = ipc.indexOf('private async fastDisableSmooth(');
     expect(at).toBeGreaterThan(-1);
     /** 收到 `const props: Record<string, unknown> = {` 起、到它的 `};` 为止 */
     const propsAt = ipc.indexOf('const props', at);
@@ -250,34 +251,33 @@ describe('④ 关闭补帧走极速逃生通道', () => {
   });
 
   it('走并行 + 1 秒超时（绝不阻塞等 10×400ms 轮询）', () => {
-    const at = ipc.indexOf('const fastDisableSmooth');
+    const at = ipc.indexOf('private async fastDisableSmooth(');
     const body = ipc.slice(at, at + 1600);
     expect(body).toContain('Promise.all');
     expect(body).toMatch(/setTimeout\([\s\S]{0,120}1000\)/);
   });
 
   it('fx:set 立刻返回（不 await 下发），下发交给串行 worker（v3.8.1 防堵队）', () => {
-    const at = ipc.indexOf("handle('fx:set'");
-    /** 只截到 handler 自己的结尾（`});`），别吞进下一个 handler */
-    const endAt = ipc.indexOf("handle('fx:reset'", at);
+    const at = ipc.indexOf('set(patch: Partial<FxSettings> | undefined)');
+    const endAt = ipc.indexOf('async reset(', at);
     const body = ipc.slice(at, endAt > 0 ? endAt : at + 2200);
     /** ① handler 里绝不能出现 await applyFxDiff（那正是"点了半天没反应"的根因） */
-    expect(body).not.toContain('await applyFxDiff');
+    expect(body).not.toContain('await this.applyFxDiff');
     /** ② 必须立刻返回新 settings（界面拿去做 0ms 乐观更新） */
-    expect(body).toContain('return { settings, applied: fxLastApplied.applied, failed: fxLastApplied.failed }');
+    expect(body).toContain('return { settings, applied: this.fxLastApplied.applied, failed: this.fxLastApplied.failed }');
     /** ③ 下发交给 worker，且只保留最新一份（合并连点） */
-    expect(body).toContain('fxPending = { settings, prev }');
-    expect(body).toContain('void fxWorker()');
+    expect(body).toContain('this.fxPending = { settings, prev }');
+    expect(body).toContain('void this.kickWorker()');
     /** ④ worker 里才调 applyFxDiff + applySmoothMotionTarget */
-    const wAt = ipc.indexOf('const fxWorker = async');
+    const wAt = ipc.indexOf('private async kickWorker(');
     expect(wAt).toBeGreaterThan(-1);
     const wBody = ipc.slice(wAt, wAt + 1800);
-    expect(wBody).toContain('await applyFxDiff(job.settings, job.prev)');
-    expect(wBody).toMatch(/if \(job\.settings\.smoothMotion !== 'off'\) \{[\s\S]{0,120}applySmoothMotionTarget\(\)/);
+    expect(wBody).toContain('await this.applyFxDiff(job.settings, job.prev)');
+    expect(wBody).toMatch(/if \(job\.settings\.smoothMotion !== 'off'\) \{[\s\S]{0,160}applySmoothMotionTarget\(\)/);
   });
 
   it('手动切换补帧/引擎时**立刻重置丢帧基线**（解除按钮死锁）', () => {
-    const at = ipc.indexOf("handle('fx:set'");
+    const at = ipc.indexOf('set(patch: Partial<FxSettings> | undefined)');
     const body = ipc.slice(at, at + 2200);
     /** 用户点按钮 = 我现在要看这个档，历史累计丢帧一律不参与决策 */
     expect(body).toContain("prev.smoothMotion !== settings.smoothMotion || prev.engine !== settings.engine");
@@ -298,8 +298,8 @@ describe('⑤ 高丢帧自动熔断', () => {
   });
 
   it('只在补帧真的生效时采样（补帧没开就不干活）', () => {
-    const at = ipc.indexOf('const startFxDropWatch');
-    const body = ipc.slice(at, at + 2200);
+    const at = ipc.indexOf('private startFxDropWatch(');
+    const body = ipc.slice(at, at + 2600);
     /**
      * v3.8.0：真补帧不再表现为 `interpolation=true`（那是轻量档），
      * 而是 `vf` 里有 minterpolate。判据改成两者任一存在。
@@ -308,11 +308,11 @@ describe('⑤ 高丢帧自动熔断', () => {
     /** v4.0.2：`interpolation` / `vf` 都关时才停采样（RIFE 走 vf，不吃 interpolation） */
     expect(body).toMatch(/if \(!interpOn && !vfOn\) \{/);
     /** v4.0.2：滤镜链刚建的前 8 秒只重置基线，不判熔断（init 丢帧不算负载） */
-    expect(body).toContain('now - fxDropArmAt < 8000');
+    expect(body).toContain('now - this.fxDropArmAt < 8000');
   });
 
   it('熔断动作：60 帧先降 2× 影院，再退轻量，最后才落盘 off', () => {
-    const at = ipc.indexOf('const tripFxBreaker');
+    const at = ipc.indexOf('private async tripFxBreaker(');
     const body = ipc.slice(at, at + 3600);
     /** v3.8.0 逐级降档：fps60 → cinema2x → adaptive → off */
     expect(body).toContain('nextSmoothDowngrade(');
@@ -338,7 +338,7 @@ describe('⑤ 高丢帧自动熔断', () => {
   });
 
   it('熔断后不会连锁触发（幂等）', () => {
-    const at = ipc.indexOf('const tripFxBreaker');
+    const at = ipc.indexOf('private async tripFxBreaker(');
     const body = ipc.slice(at, at + 3600);
     expect(body).toMatch(/fxBreakerTripped\)\s*return;/);
     expect(body).toContain('fxBreakerTripped = true;');
@@ -474,7 +474,7 @@ describe('⑦ HUD 不再把状态弹回旧值', () => {
 describe('⑧ 换档后播放头贴片尾的兜底', () => {
   const ipc = codeOnly(read('src/main/ipc.ts'));
   const setQ = (): string => {
-    const at = ipc.indexOf(`handle('quark:setQuality'`);
+    const at = ipc.indexOf('async setQuarkQuality(');
     return at < 0 ? '' : ipc.slice(at, at + 3200);
   };
 
@@ -490,8 +490,8 @@ describe('⑧ 换档后播放头贴片尾的兜底', () => {
 
   it('拉回目标位置并解除暂停（mpv 在 EOF 会自己 pause）', () => {
     const body = setQ();
-    const seekAt = body.indexOf('await mpv.seek(pos);', body.indexOf('拉回'));
-    const unpauseAt = body.indexOf('await mpv.setPaused(false);', body.indexOf('拉回'));
+    const seekAt = body.indexOf('await this.mpv.seek(pos);', body.indexOf('拉回'));
+    const unpauseAt = body.indexOf('await this.mpv.setPaused(false);', body.indexOf('拉回'));
     expect(seekAt).toBeGreaterThan(-1);
     expect(unpauseAt).toBeGreaterThan(seekAt);
   });

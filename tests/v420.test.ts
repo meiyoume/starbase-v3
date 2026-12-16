@@ -9,6 +9,7 @@
  *   ③ 海报二进制协议：star://poster 路由 + 渲染层用 URL 而非 base64
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
@@ -21,7 +22,7 @@ import { cleanKeyword, hasCjk, splitQueryYear } from '../src/main/subtitle/servi
 import { formatLabel, langLabel, scoreEntry, toCandidate } from '../src/main/subtitle/opensubtitles';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8').replace(/^\uFEFF/, '');
+const read = (p: string): string => readSourceCluster(p).replace(/^\uFEFF/, '');
 function codeOnly(src: string): string {
   return src
     .replace(/\/\*[\s\S]*?\*\//g, '')

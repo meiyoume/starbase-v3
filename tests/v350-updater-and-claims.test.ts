@@ -5,6 +5,7 @@
  * 离线闸门用显式 `offline: true` 断言，不依赖环境变量。
  */
 import { existsSync, readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -18,7 +19,7 @@ import {
 import type { UpdateState } from '../src/shared/types';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /* ============================================================
    ① 窗口认领：链式遍历 + 15s 守卫 + 负坐标
@@ -75,8 +76,8 @@ describe('① mpv 不再脱管成独立大窗', () => {
 
   it('mpv:stop 会复位 stage 状态（引擎归零 + 忘掉句柄）', () => {
     const ipc = read('src/main/ipc.ts');
-    const at = ipc.indexOf("handle('mpv:stop'");
-    const body = ipc.slice(at, ipc.indexOf("handle('mpv:setPaused'"));
+    const at = ipc.indexOf('async stopMpv(');
+    const body = ipc.slice(at, at + 1600);
     expect(body).toContain('stage.forgetMpvWindow()');
     /**
      * v4.1.0：`setEngine(null)` 会 `active.stop() + active.dispose()`，

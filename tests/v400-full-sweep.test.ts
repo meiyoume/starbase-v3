@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { cleanDoubanTitle, searchKeywordCandidates } from '../src/shared/discove
 import { DEFAULT_PAN_SOURCES, PanSearchService } from '../src/main/discover/pan-search';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 /** 去掉注释再断言，避免"注释里提到旧写法"造成假绿/假红 */
 const codeOnly = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n');
@@ -17,9 +18,9 @@ const codeOnly = (s: string): string =>
 describe('v4.0.0 ①：增强链统一入口', () => {
   it('syncFxForCurrentMedia 存在，且三条路径都调它', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    expect(ipc).toContain('const syncFxForCurrentMedia = async (): Promise<void> =>');
+    expect(ipc).toContain('private async syncFxForCurrentMediaInner(): Promise<void>');
     /** mpv:load / playPrepared / quark:setQuality 各一次 */
-    expect((ipc.match(/void syncFxForCurrentMedia\(\)/g) || []).length).toBeGreaterThanOrEqual(3);
+    expect((ipc.match(/void this\.fxController\.syncForCurrentMedia\(\)/g) || []).length).toBeGreaterThanOrEqual(3);
     /** 换档后必须重算（4K → 1080P 要自动恢复真补帧） */
     expect(ipc).toContain('换档后重算增强链异常');
     expect(ipc).toContain('夸克起播后重算增强链异常');
@@ -27,19 +28,19 @@ describe('v4.0.0 ①：增强链统一入口', () => {
 
   it('重算后会推状态给界面 + 同步 OSD 开关', () => {
     const ipc = read('src/main/ipc.ts');
-    const at = ipc.indexOf('const syncFxForCurrentMedia = async (');
+    const at = ipc.indexOf('private async syncFxForCurrentMediaInner(');
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, ipc.indexOf('\n  };\n', at));
-    expect(body).toContain('pushFxToUi()');
+    const body = ipc.slice(at, at + 4200);
+    expect(body).toContain('this.pushFxToUi()');
     expect(body).toContain('armFxDropWatch');
-    expect(body).toMatch(/if \(cur0\.fpsOsd\) startFpsOsd\(\); else stopFpsOsd\(\);/);
+    expect(body).toMatch(/if \(cur0\.fpsOsd\) this\.startFpsOsd\(\); else this\.stopFpsOsd\(\);/);
   });
 
   it('mpv:load 不再留旧的 99 行内联增强块', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    const at = ipc.indexOf("handle('mpv:load'");
-    const body = ipc.slice(at, at + 2600);
-    expect(body).toContain('void syncFxForCurrentMedia()');
+    const at = ipc.indexOf('async loadMpv(');
+    const body = ipc.slice(at, at + 1400);
+    expect(body).toContain('void this.fxController.syncForCurrentMedia()');
     expect(body).not.toContain('applyFxDiff(');
   });
 });
@@ -50,11 +51,11 @@ describe('v4.0.0 ①：增强链统一入口', () => {
 describe('v4.0.0 ②：RIFE 运行时判定', () => {
   it('探测的是 VSScript.dll + RIFE.dll + 模型目录，不是 rife-ncnn-vulkan.exe', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    const at = ipc.indexOf('const rifeRuntimeAvailable = (): boolean =>');
+    const at = ipc.indexOf('export function rifeRuntimeAvailable(): boolean');
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 1600);
-    expect(body).toContain('VSScript.dll');
     expect(body).toContain('RIFE.dll');
+    expect(ipc).toContain('VSScript.dll');
     expect(body).not.toContain('rife-ncnn-vulkan.exe');
   });
 });
@@ -311,16 +312,16 @@ describe('v4.0.0 ⑤：基本交互', () => {
 
   it('5.5 mpv:stop 先隐窗再停播；before-quit 不再重复 dispose', () => {
     const ipc = read('src/main/ipc.ts');
-    const at = ipc.indexOf("handle('mpv:stop'");
+    const at = ipc.indexOf('async stopMpv(');
     /** v4.1.0：停播前多了「引擎复位 + 清 HUD」几步，切片要放宽 */
-    const body = ipc.slice(at, at + 3200);
+    const body = ipc.slice(at, at + 2200);
     const hideAt = body.indexOf('hideMpvWindowNow');
     /** v4.1.0：stop 不再 `await`（拆滤镜链时 mpv 主线程要几百毫秒，会拖慢 IPC） */
-    const stopAt = body.indexOf('mpv.stop()');
+    const stopAt = body.indexOf('this.mpv.stop()');
     expect(hideAt).toBeGreaterThan(-1);
     expect(stopAt).toBeGreaterThan(hideAt);
     /** 热保活：停播**不许**退进程 */
-    expect(body).not.toContain('await mpv.dispose()');
+    expect(body).not.toContain('mpv.dispose()');
     /** 也不许走 setEngine(null)（它内部会 dispose 掉热待命进程） */
     expect(body).not.toContain('stage.setEngine(null)');
 

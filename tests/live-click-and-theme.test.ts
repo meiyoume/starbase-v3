@@ -16,13 +16,14 @@
  *     默认必须是深邃影院暗黑，且粘贴框提示必须是 Windows 的 `Ctrl+V`（不是 `⌘V`）。
  */
 import { describe, it, expect } from 'vitest';
+import { readSourceCluster } from './_src-read';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
 
 function read(rel: string): string {
-  return readFileSync(join(ROOT, rel), 'utf8');
+  return readSourceCluster(rel);
 }
 
 function codeOnly(src: string): string {
@@ -150,7 +151,7 @@ describe('点击频道：立刻反馈 + 上报矩形 + 错误必弹', () => {
 
   it('主进程侧失败会同时写日志 + 推 evt:error', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
-    const at = ipc.indexOf("handle('live:playChannel'");
+    const at = ipc.indexOf('async playLiveChannel(');
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 1800);
     expect(body).toMatch(/rlog\('live'/);

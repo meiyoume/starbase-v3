@@ -9,6 +9,7 @@
  *   ⑤ 丢帧口径统一（OSD 与面板同源增量）+ 状态卡白话 + 底栏不折行
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -16,7 +17,7 @@ import { describeFps, vfFor } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
 /** 去掉 UTF-8 BOM（渲染层文件带 BOM，`toContain` 首行会因此失配） */
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8').replace(/^\uFEFF/, '');
+const read = (p: string): string => readSourceCluster(p).replace(/^\uFEFF/, '');
 
 /** 去掉注释，避免"文档里写了关键词"被误判成实现 */
 function codeOnly(src: string): string {
@@ -71,20 +72,20 @@ describe('v4.1.0 ②：mpv 热保活', () => {
   const ipc = codeOnly(read('src/main/ipc.ts'));
 
   it('回收器只退进程，绝不碰 stage.setEngine（真机黑屏回归根因）', () => {
-    const at = ipc.indexOf('const reapMpvNow = (why: string, sync = false): void => {');
+    const at = ipc.indexOf('reapMpvNow(why: string, sync = false): void {');
     expect(at).toBeGreaterThan(-1);
-    /** 取到下一个顶层 const/函数声明为止，避免越界读到别处 */
-    const body = ipc.slice(at, ipc.indexOf('const armMpvIdleRecycle', at));
+    /** 取到下一个方法声明为止，避免越界读到别处 */
+    const body = ipc.slice(at, ipc.indexOf('armMpvIdleRecycle()', at));
     /** 这是 v4.1.0 真机回归的**唯一防线** */
     expect(body).not.toContain('setEngine(null)');
-    expect(body).toContain('await mpv.dispose();');
+    expect(body).toContain('await this.mpv.dispose();');
   });
 
   it('切央视互斥走同步 disposeSync（不等 600ms，不抢 proc）', () => {
     expect(ipc).toContain("reapMpvNow('切央视内嵌互斥', true)");
-    const at = ipc.indexOf('const reapMpvNow = (why: string, sync = false)');
-    const body = ipc.slice(at, ipc.indexOf('const armMpvIdleRecycle', at));
-    expect(body).toContain('mpv.disposeSync()');
+    const at = ipc.indexOf('reapMpvNow(why: string, sync = false)');
+    const body = ipc.slice(at, ipc.indexOf('armMpvIdleRecycle()', at));
+    expect(body).toContain('this.mpv.disposeSync()');
   });
 
   it('空闲回收默认 2 分钟（v4.2.2 可由 env 压缩）+ 起播取消回收 + 播放中硬守卫', () => {
@@ -96,24 +97,24 @@ describe('v4.1.0 ②：mpv 热保活', () => {
     expect(ipc).toContain('2 * 60 * 1000');
     expect(ipc).toContain('armMpvIdleRecycle');
     expect(ipc).toContain('cancelMpvIdleRecycle();');
-    const loadAt = ipc.indexOf("handle('mpv:load'");
+    const loadAt = ipc.indexOf('async loadMpv(');
     expect(loadAt).toBeGreaterThan(-1);
     expect(ipc.slice(loadAt, loadAt + 900)).toContain('cancelMpvIdleRecycle()');
     /** v4.2.2：回收回调必须有"播放中绝不回收"硬守卫 */
-    const armAt = ipc.indexOf('const armMpvIdleRecycle = (): void => {');
+    const armAt = ipc.indexOf('armMpvIdleRecycle(): void {');
     expect(armAt).toBeGreaterThan(-1);
     expect(ipc.slice(armAt, armAt + 1800)).toMatch(/if \(playing \|\| mpvActive\)/);
   });
 
   it('mpv:stop 不再 dispose 进程（只 hide + stop + 释放滤镜）', () => {
-    const at = ipc.indexOf("handle('mpv:stop'");
+    const at = ipc.indexOf('async stopMpv(');
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, at + 3000);
+    const body = ipc.slice(at, at + 2200);
     expect(body).toContain('stage.hideMpvWindowNow(');
-    /** v4.1.0：stop / releaseFilters 都**不等应答**（mpv 主线程拆滤镜链要几百毫秒） */
-    expect(body).toContain('void mpv.stop()');
-    expect(body).toContain('void mpv.releaseFilters()');
-    expect(body).not.toContain('await mpv.dispose()');
+    /** v4.1.0：stop / releaseFilters 在异步块中执行，不阻塞 IPC 返回 */
+    expect(body).toContain('this.mpv.stop()');
+    expect(body).toContain('this.mpv.releaseFilters()');
+    expect(body).not.toContain('mpv.dispose()');
     /**
      * ⚠ **停播路径绝不能 `setEngine(null)`**：它的实现是
      * `active.stop() + active.dispose()`，而 active 就是 mpv 时等于杀进程。
@@ -122,7 +123,7 @@ describe('v4.1.0 ②：mpv 热保活', () => {
     expect(body).not.toContain('stage.setEngine(null)');
     expect(body).toContain('stage.detachActiveEngine()');
     /** 收尾必须按序号判断再挂回收定时器 */
-    expect(body).toContain('if (mySeq === mpvStopSeq) armMpvIdleRecycle();');
+    expect(body).toContain('if (mySeq === this.mpvStopSeq) this.armMpvIdleRecycle();');
   });
 
   it('detachActiveEngine 只清引用、不碰进程', () => {
@@ -163,17 +164,17 @@ describe('v4.1.0 ③：直播最新点击抢占', () => {
   const embed = codeOnly(read('src/main/cctv/embed-engine.ts'));
 
   it('liveReqSeq 递增 + 两次序号比对（进队列前 / 结果落地后）', () => {
-    expect(ipc).toContain('const myReq = ++liveReqSeq;');
-    const at = ipc.indexOf("handle('live:playChannel'");
+    expect(ipc).toContain('const myReq = ++this.liveReqSeq;');
+    const at = ipc.indexOf('async playLiveChannel(');
     const body = ipc.slice(at, at + 2400);
-    expect(body).toContain('if (myReq !== liveReqSeq) {');
+    expect(body).toContain('if (myReq !== this.liveReqSeq) {');
     /** 必须有两处：排队前跳过 + 结果丢弃 */
-    expect((body.match(/myReq !== liveReqSeq/g) || []).length).toBeGreaterThanOrEqual(2);
+    expect((body.match(/myReq !== this\.liveReqSeq/g) || []).length).toBeGreaterThanOrEqual(2);
   });
 
   it('抢占时调 abortPendingLoad（webContents.stop 掐断旧导航）', () => {
-    const at = ipc.indexOf("handle('live:playChannel'");
-    expect(ipc.slice(at, at + 1200)).toContain('live?.abortPendingLoad()');
+    const at = ipc.indexOf('async playLiveChannel(');
+    expect(ipc.slice(at, at + 1200)).toContain('this.live.abortPendingLoad()');
     expect(live).toContain('abortPendingLoad(): void {');
     expect(live).toContain('this.opts.embed.abortPendingLoad()');
     const ea = embed.indexOf('abortPendingLoad(): void {');
@@ -259,20 +260,21 @@ describe('v4.1.0 ⑤：丢帧口径 / 补帧管线 / 文案', () => {
   });
 
   it('readFpsInfo 把增量以 droppedFrames 塞进 props（OSD 与面板同源）', () => {
-    const at = ipc.indexOf('const readFpsInfo = async ()');
+    const at = ipc.indexOf('private async readFpsInfo(');
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 4200);
-    expect(body).toContain('const fxDropped = fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - fxDropBase);');
+    expect(body).toContain('const fxDropped = this.fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - this.fxDropBase);');
     expect(body).toContain('droppedFrames: effectiveDropped');
     /** props 里必须真的带上，否则 describeFps 还是会读进程累计值 */
     expect(body).toContain('pause: paused, droppedFrames: effectiveDropped');
   });
 
   it('OSD 与面板走同一个 readFpsInfoCached（不可能两处数字不一致）', () => {
-    const osdAt = ipc.indexOf('const startFpsOsd = ()');
+    const osdAt = ipc.indexOf('private startFpsOsd(');
     expect(osdAt).toBeGreaterThan(-1);
     expect(ipc.slice(osdAt, osdAt + 1400)).toContain('readFpsInfoCached()');
-    expect(ipc).toContain("handle('fx:fps', async () => readFpsInfoCached());");
+    expect(ipc).toContain("handle('fx:fps', () => fxCtrl.fps());");
+    expect(ipc).toContain('return this.readFpsInfoCached();');
   });
 
   it('MVTools 管线 8/4（与 RIFE 同口径）', () => {

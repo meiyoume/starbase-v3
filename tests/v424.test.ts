@@ -7,13 +7,14 @@
  *  ③ vpy 静态约束：没有 Bilinear、有 Spline36 / Interleave、没有 960 一刀切。
  */
 import { readFileSync } from 'node:fs';
+import { readSourceCluster } from './_src-read';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_FX_SETTINGS } from '../src/shared/types';
 import { fxToProps, rifeFlowWidth, RIFE_FLOW_TABLE } from '../src/shared/fx-settings';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 const vpy = read('assets/vs/starbase_rife.vpy');
 /** 去掉 `#` 注释行 —— 注释里会提到旧实现（Bilinear / 960），不能误判 */
 const vpyCode = vpy
@@ -155,14 +156,14 @@ describe('v4.2.4 ③：starbase_rife.vpy 静态约束', () => {
 });
 
 describe('v4.2.4 ④：主进程会把新脚本覆盖同步到 userData', () => {
-  it('prepareRifeScript 每次都覆盖 48/50/60 三份', () => {
+  it('prepareRifeScript 每次都覆盖 48/50/60 三份（Phase 2 异步非阻塞）', () => {
     const main = read('src/main/main.ts');
-    expect(main).toContain("copyFileSync(from, join(workDir, 'starbase_rife.vpy'))");
-    expect(main).toContain('for (const fps of [48, 50, 60]) copyFileSync(from, join(workDir, `starbase_rife_${fps}.vpy`))');
+    expect(main).toContain("copyFile(from, join(workDir, 'starbase_rife.vpy'))");
+    expect(main).toContain('[48, 50, 60].map((fps) => copyFile(from, join(workDir, `starbase_rife_${fps}.vpy`)))');
   });
 
   it('writeRifeConfig 在 fps>0 时也覆盖命名副本（老用户升级立即生效）', () => {
     const main = read('src/main/main.ts');
-    expect(main).toContain('if (existsSync(rifeSrc)) copyFileSync(rifeSrc, named);');
+    expect(main).toContain('await copyFile(rifeSrc, named);');
   });
 });
