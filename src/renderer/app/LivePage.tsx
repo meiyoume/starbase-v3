@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import type {
   AddLiveSourceInput, CctvAccountStatus, LiveChannel, LivePlayMeta, LiveQuality, LiveSourceRecord,
 } from '../../shared/ipc-contract';
 import type { PlaybackState } from '../../shared/types';
 import { bridge } from './bridge';
+
+/** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
+export const LivePageMemo = memo(LivePage);
 
 export interface LivePageProps {
   /** 舞台 DOM（主进程据此摆 mpv / 内嵌视图） */
@@ -16,6 +19,8 @@ export interface LivePageProps {
   readonly liveMeta: LivePlayMeta | null;
   /** 点播状态（仅用于控制条上的播放/暂停图标；直播时通常为 null） */
   readonly playback?: PlaybackState | null;
+  /** v4.2.7 Keep-Alive：隐藏页不轮询 playMeta（省掉无谓 IPC） */
+  readonly visible?: boolean;
 }
 
 /**
@@ -151,23 +156,27 @@ export function LivePage(props: LivePageProps): JSX.Element {
     void bridge().invoke('stage:setRailOpen', railOpen).catch(() => { /* 主进程没就绪 */ });
   }, [railOpen]);
 
-  /* 播放态轮询：真实分辨率 / 画质档 / 登录态都在变 */
+  /* 播放态轮询（v4.2.7：3s 低频 + 隐藏页停轮询；主进程侧已合并成 1 次 snapshot） */
   useEffect(() => {
+    if (props.visible === false) return;
+    let alive = true;
     const tick = async (): Promise<void> => {
+      if (!alive) return;
       try {
         const m = await bridge().invoke('live:playMeta');
-        props.onState(m);
+        if (alive) props.onState(m);
       } catch { /* */ }
     };
     void tick();
-    pollRef.current = window.setInterval(() => { void tick(); }, 2000);
+    pollRef.current = window.setInterval(() => { void tick(); }, 3000);
     return () => {
+      alive = false;
       if (pollRef.current !== null) window.clearInterval(pollRef.current);
       pollRef.current = null;
     };
     // onState 是父组件给的稳定回调
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [props.visible]);
 
   /* ---------------- 播放 / 切台 ---------------- */
   const [pendingChannel, setPendingChannel] = useState<string | null>(null);

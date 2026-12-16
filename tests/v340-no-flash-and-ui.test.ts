@@ -316,7 +316,8 @@ describe('⑥ 发现页：Hero 轮播 + 继续观看横排 + 海报墙 + 抽屉'
   it('Hero 340px / 圆角 26 / 8 秒自动轮播 / 悬停暂停', () => {
     expect(css).toMatch(/\.hero\s*\{[^}]*height:\s*340px/);
     expect(css).toMatch(/\.hero\s*\{[^}]*border-radius:\s*26px/);
-    expect(disc).toMatch(/window\.setInterval\(\(\) => \{[\s\S]{0,200}\}, 8000\)/);
+    /** v4.2.7：轮播回调多了「非当前 Tab / Hero 不在视口不轮播」两个守卫 */
+    expect(disc).toMatch(/window\.setInterval\(\(\) => \{[\s\S]{0,400}\}, 8000\)/);
     expect(disc).toContain('onMouseEnter={() => props.onPause(true)}');
     expect(disc).toContain('onMouseLeave={() => props.onPause(false)}');
   });

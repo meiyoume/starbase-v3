@@ -1,36 +1,17 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { PlaybackState } from '../../shared/types';
 import { bridge } from './bridge';
-import { ProgressBar } from './ProgressBar';
+import { ProgressBar, type ProgressBarApi } from './ProgressBar';
 import { fmtClock } from './use-optimistic';
+import { bumpRender } from './perf-probe';
+import { isSilentMode } from './silent-mode';
 
 /**
- * **高频进度订阅条**（v4.2.0 性能核心）。
+ * **高频进度订阅条**（v4.2.0 性能核心，v4.2.7 零 React 重渲染）。
  *
- * ## 为什么要单独拆一个组件
- *
- * v4.2.0 之前，`evt:state` 直接把整包塞进 `App` 的顶层 state：
- * `positionSec` 每 250ms（更早是 100ms）变一次 → **整棵 App 树每秒重渲染
- * 4~10 次**。Sidebar / CmdBar / 选集抽屉 / 增强面板 / 海报墙全在每次重渲染里
- * 被 React diff 一遍，真机表现是"播放时鼠标发飘、滚动掉帧"。
- *
- * 现在顶层 `App` 只保留**离散字段**（playing / paused / 尺寸 / 音量 / 时长），
- * 进度由这个组件**自己订阅 `evt:state`**，并且：
- *   · state 更新只影响它自己（重绘范围 = 进度条 + 时间数字 2 个节点）；
- *   · 用 `requestAnimationFrame` 做**平滑插值**，250ms 一次的数据也能
- *     画出 60fps 顺滑推进（而不是每 250ms 跳一格）。
- *
- * ## 平滑推进的实现要点
- *
- * 服务器（mpv）每 250ms 给我们一个锚点 `(wallClockAt, positionSec)`。
- * 组件用 rAF 按 `anchor + (now - anchorAt)/1000 * speed` 外推 ——
- * 下一个锚点到达时重新校准。这样：
- *   · 推进是连续的（每帧都画）；
- *   · 拖动/暂停/seek 造成的跳变会在下一锚点立刻纠正；
- *   · 拖拽期间完全不外推（交给 ProgressBar 自己的 localRatio）。
- *
- * ⚠ **只订阅自己需要的字段**：`positionSec` 存本地 state，其余一概忽略 ——
- * 音量/暂停这类离散变化由父级 `PlayerStage` 从 props 传下来。
+ * 进度推进完全由 rAF 写 DOM：进度条走命令式 apiRef（transform: scaleX），
+ * 时间数字每秒只改一次 textContent，Pause/Playing 期间不再 setState。
+ * 只有父级离散状态（暂停/速率/时长/预览）变化时才重渲染。
  */
 export interface LiveProgressStripProps {
   readonly durationSec: number;
@@ -49,71 +30,98 @@ export interface LiveProgressStripProps {
 const MAX_EXTRAPOLATE_MS = 1200;
 
 function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
-  /**
-   * 本地进度：只在 `evt:state` 到达时更新。
-   * 用 ref 存锚点，用 state 存"显示值"（每帧 rAF 写它，触发本组件重渲染）。
-   */
+  bumpRender('LiveProgressStrip');
   const anchorPos = useRef(0);
   const anchorAt = useRef(0);
-  const [shown, setShown] = useState(0);
+  const shownRef = useRef(0);
+  const lastSec = useRef(-1);
+  const barApi = useRef<ProgressBarApi | null>(null);
+  const timeRef = useRef<HTMLSpanElement | null>(null);
   /** 拖动/悬停期间父级给的预览值优先，完全不外推 */
   const preview = props.previewSec ?? null;
+  const dur = props.durationSec > 0 ? props.durationSec : 0;
+  const cfg = useRef({ paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview });
+  cfg.current = { paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview };
+
+  const paint = (next: number, forceText = false): void => {
+    const c = cfg.current;
+    const clamped = c.dur > 0 ? Math.min(c.dur, Math.max(0, next)) : Math.max(0, next);
+    shownRef.current = clamped;
+    const r = c.dur > 0 ? Math.min(1, Math.max(0, clamped / c.dur)) : 0;
+    barApi.current?.setRatio(r);
+    const sec = Math.floor(clamped);
+    if (timeRef.current && (forceText || sec !== lastSec.current)) {
+      lastSec.current = sec;
+      timeRef.current.textContent = `${fmtClock(clamped)} / ${c.dur > 0 ? fmtClock(c.dur) : '--:--'}`;
+    }
+  };
 
   /* ---- 订阅 evt:state（只关心 positionSec） ---- */
   useEffect(() => {
     const off = bridge().on('evt:state', (s: PlaybackState) => {
       const p = Number(s && s.positionSec);
       if (!Number.isFinite(p) || p < 0) return;
-      /**
-       * **反向跳变要立刻生效**（seek / 重播 / 切集）。
-       * 只更新锚点而不动 `shown`，会让 rAF 从新锚点重新外推 —— 那一帧就会跳到位。
-       */
       anchorPos.current = p;
       anchorAt.current = performance.now();
+      const c = cfg.current;
+      if (c.paused || !c.playing || c.preview !== null) paint(p, true);
     });
     return () => { try { off(); } catch { /* */ } };
   }, []);
 
-  /* ---- rAF 平滑外推 ---- */
+  /* ---- rAF 平滑外推（只写 DOM，不 setState） ---- */
   useEffect(() => {
-    /**
-     * 暂停 / 悬停预览 / 不在播放：完全不外推，把锚点原样显示出来就够。
-     * 这里提前 return 可以省掉一整条 rAF 循环（暂停时 CPU 归零）。
-     */
     if (props.paused || !props.playing || preview !== null) {
-      setShown(anchorPos.current);
+      paint(anchorPos.current, true);
       return;
     }
     let raf = 0;
     let alive = true;
-    const tick = (): void => {
-      if (!alive) return;
+    const step = (): void => {
+      const c = cfg.current;
       const dt = performance.now() - anchorAt.current;
       /** 太久没锚点（mpv 卡住/暂停事件丢了）就停在锚点，不要无限外推 */
-      const extra = dt > MAX_EXTRAPOLATE_MS ? 0 : (dt / 1000) * (props.speed ?? 1);
-      const next = anchorPos.current + Math.max(0, extra);
-      const dur = props.durationSec;
-      setShown(dur > 0 ? Math.min(dur, next) : next);
+      const extra = dt > MAX_EXTRAPOLATE_MS ? 0 : (dt / 1000) * c.speed;
+      paint(anchorPos.current + Math.max(0, extra));
+    };
+    if (isSilentMode()) {
+      /** 静默验收：隐藏窗激活帧源后 rAF 以 165Hz 空转抢 GPU，改用 4Hz 定时刷新 */
+      const t = window.setInterval(step, 250);
+      return () => { window.clearInterval(t); };
+    }
+    const tick = (): void => {
+      if (!alive) return;
+      step();
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => { alive = false; cancelAnimationFrame(raf); };
   }, [props.paused, props.playing, props.speed, props.durationSec, preview]);
 
+  useEffect(() => {
+    if (preview === null) paint(shownRef.current, true);
+  }, [preview]);
+
+  /**
+   * ⚠ 进度条本体**只能喂真实播放进度**（v4.2.5）。
+   * 悬停预览只写左下角读数（pos），绝不写进比例。
+   */
+  const shown = shownRef.current;
   const pos = preview !== null ? preview : shown;
-  const dur = props.durationSec > 0 ? props.durationSec : 0;
 
   return (
     <>
       {props.withBar !== false ? (
         <ProgressBar
-          positionSec={pos}
+          positionSec={shown}
           durationSec={dur}
+          apiRef={barApi}
           onSeek={(sec) => void bridge().invoke('mpv:seek', sec)}
           onPreviewSec={props.onPreviewSec}
         />
       ) : null}
       <span
+        ref={timeRef}
         className="pbar-time"
         data-role="player-time"
         data-preview={preview !== null}
@@ -125,17 +133,11 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
   );
 }
 
-/**
- * `memo`：父级（PlayerStage）因为离散状态重渲染时，
- * 只要 duration/暂停/速度/预览没变，这条进度面**一次都不会重算**。
- */
+/** `memo`：父级离散重渲染不牵动进度面。 */
 export const LiveProgressStrip = memo(_LiveProgressStrip);
 
 /**
- * **只要时间数字、不要进度条**的轻量版（HUD 用）。
- *
- * HUD 已经有自己的进度条实现（更窄更暗），只需要把"当前位置"从 250ms 的
- * 离散值换成平滑值。复用同一套外推逻辑，避免两处口径不一致。
+ * 兼容旧调用：只在 evt:state（4Hz）更新，不在 rAF 里 setState。
  */
 export function useSmoothPosition(opts: {
   readonly playing: boolean;
@@ -143,35 +145,15 @@ export function useSmoothPosition(opts: {
   readonly durationSec: number;
   readonly speed?: number;
 }): number {
-  const anchorPos = useRef(0);
-  const anchorAt = useRef(0);
-  const [shown, setShown] = useState(0);
-
+  const [pos, setPos] = useState(0);
   useEffect(() => {
     const off = bridge().on('evt:state', (s: PlaybackState) => {
       const p = Number(s && s.positionSec);
       if (!Number.isFinite(p) || p < 0) return;
-      anchorPos.current = p;
-      anchorAt.current = performance.now();
+      setPos(p);
     });
     return () => { try { off(); } catch { /* */ } };
   }, []);
-
-  useEffect(() => {
-    if (opts.paused || !opts.playing) { setShown(anchorPos.current); return; }
-    let raf = 0;
-    let alive = true;
-    const tick = (): void => {
-      if (!alive) return;
-      const dt = performance.now() - anchorAt.current;
-      const extra = dt > MAX_EXTRAPOLATE_MS ? 0 : (dt / 1000) * (opts.speed ?? 1);
-      const next = anchorPos.current + Math.max(0, extra);
-      setShown(opts.durationSec > 0 ? Math.min(opts.durationSec, next) : next);
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => { alive = false; cancelAnimationFrame(raf); };
-  }, [opts.paused, opts.playing, opts.speed, opts.durationSec]);
-
-  return shown;
+  void opts;
+  return pos;
 }

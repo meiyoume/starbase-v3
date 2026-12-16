@@ -6,7 +6,7 @@
  * 而不是等用户点下去才 `No handler registered`（旧项目的典型症状）。
  */
 import { BrowserWindow, dialog, ipcMain, app, shell, webContents } from 'electron';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { IPC_CHANNELS, type IpcChannel, type HudSnapshot, type SharePlayResult, type HudMenuKind, type FxFpsInfo } from '../shared/ipc-contract';
 import type { DipRect, FxSettings, PlaybackState, Result, ThemeMode, TrackType, Volume } from '../shared/types';
@@ -78,7 +78,7 @@ export interface IpcContext {
    * **写 RIFE 目标帧率**（v4.0.1）：主进程把它落到 `userData/mpv/rife-config.json`，
    * VS 脚本初始化时读它。mpv 滤镜参数不能带自定义 key（会 fatal）。
    */
-  readonly setRifeTargetFps?: (fps: number, srcFps?: number) => void;
+  readonly setRifeTargetFps?: (fps: number, srcFps?: number) => Promise<number> | number;
   /**
    * **渲染层首帧画完**（v4.0.2）：`index.html` 骨架 → React 挂载 →
    * 双 rAF → 这里回调 → main.ts 才 `win.show()`。窗口一出现就是完整界面，
@@ -119,7 +119,7 @@ export function displayTitleOf(...cands: Array<string | null | undefined>): stri
 
 /** 事件名（内联字符串常量，preload 也内联了一份，测试会比对） */
 export function evtName(
-  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality' | 'fx',
+  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality' | 'fx' | 'panPartial',
 ): string {
   return 'evt:' + k;
 }
@@ -190,6 +190,8 @@ export function registerIpc(ctx: IpcContext): void {
       logPath: runtimeLogPath() ?? '',
     };
   });
+
+  handle('app:silent', () => process.env['STARBASE_HIDE_WINDOWS'] === '1');
 
   handle('app:theme', (mode: ThemeMode) => {
     try { mainWindow.webContents.send('evt:theme', mode); } catch { /* */ }
@@ -369,6 +371,8 @@ export function registerIpc(ctx: IpcContext): void {
   const FX_DROP_WINDOW_MS = 3000;
   const FX_DROP_THRESHOLD = 25;
   let fxDropTimer: NodeJS.Timeout | null = null;
+  /** 上一轮 readProps 未回来时不再叠新请求：补帧满载时 mpv 属性读可达数秒，1Hz 叠请求会堵住 mpv IPC 拖慢播放 */
+  let fxDropBusy = false;
   let fxDropBase: number | null = null;
   let fxDropBaseAt = 0;
   /** 补帧链刚重建的前几秒会有一波 init 丢帧（实测 60 帧档约 1 秒量），不计入判定 */
@@ -384,6 +388,12 @@ export function registerIpc(ctx: IpcContext): void {
   /** 已经熔断过就不要连锁触发（等用户主动再开） */
   let fxBreakerTripped = false;
   /**
+   * **播放进度锚点**（v4.2.5）：熔断必须同时看到"进度真的落后"。
+   * 只靠 `frame-drop-count` 会在窗口不呈现（隐藏/离屏/最小化）时假阳性。
+   */
+  let fxProgressAt: number | null = null;
+  let fxProgressWallAt = 0;
+  /**
    * **最近一次真正下发的引擎决策**（v3.8.0）。
    *
    * `fx:hardware` / `fx:fps` 都要报"当前生效引擎"，但它不是配置里的
@@ -391,6 +401,17 @@ export function registerIpc(ctx: IpcContext): void {
    * 所以把 `decideEngine` 的结果存下来，两个通道都读它。
    */
   let lastEngine: ReturnType<typeof decideEngine> | null = null;
+  /**
+   * **上一次真实写入 mpv 成功的属性**（v4.2.5）。
+   *
+   * `applyFxDiff` 的 diff 基线不能是"按 prev 配置重新算出来的 props"：
+   * `fxWorker` 合并连点时 `prev` 记录的是**上一次调用 fx:set 时的配置**，
+   * 不一定是 mpv 里真实生效的那份。快速点「显卡 AI → CPU → 显卡 AI」时，
+   * 中间那次可能被合并丢弃，于是 diff 认为 `vf` 没变、漏写整条滤镜链。
+   * 这里只记 `mpv.applyProps` 回报成功的项，diff 永远以真实状态为基线。
+   * `null` = 还没写过（换片后 mpv 重置属性时也清空）。
+   */
+  let lastAppliedProps: Record<string, unknown> | null = null;
 
   /**
    * **把主进程改写后的配置推给渲染层**（v3.8.1）。
@@ -450,8 +471,17 @@ export function registerIpc(ctx: IpcContext): void {
     }
     if (next === 'adaptive') {
       rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：48fps 也撑不住 → 退轻量防抖`);
-      try { fx?.set({ smoothMotion: 'adaptive' }); } catch { /* */ }
-      try { await applyFxProps({ smoothMotion: 'adaptive' }); } catch { /* */ }
+      /**
+       * **必须同时把引擎改成 `gpu-smooth`**（v4.2.5 熔断死循环根治）。
+       *
+       * 旧实现只写 `smoothMotion: 'adaptive'`，`engine` 还留着 `cpu-mci`
+       * （用户手动选的）—— `decideEngine` 在 adaptive 分支发现引擎是
+       * `cpu-mci` 就继续按真补帧算目标帧率（旧代码还是 60），于是
+       * "降档"根本没降负载，3 秒后又触发一次熔断，最终关掉补帧。
+       * 真机表现：点 2× 影院 → 十几秒后补帧自己没了。
+       */
+      try { fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' }); } catch { /* */ }
+      try { await applyFxProps({ smoothMotion: 'adaptive', engine: 'gpu-smooth' }); } catch { /* */ }
       try {
         mainWindow.webContents.send(evtName('error'),
           '当前片源补帧负载过高，已自动切换 GPU 防抖平滑（不再新增帧数）');
@@ -493,6 +523,8 @@ export function registerIpc(ctx: IpcContext): void {
     if (fxDropTimer) { clearInterval(fxDropTimer); fxDropTimer = null; }
     fxDropBase = null;
     fxDropBaseAt = 0;
+    fxProgressAt = null;
+    fxProgressWallAt = 0;
   };
 
   /**
@@ -504,9 +536,16 @@ export function registerIpc(ctx: IpcContext): void {
     /** 诊断开关：`STARBASE_NO_DROPWATCH=1` 时不采样（A/B 排查用） */
     if (process.env['STARBASE_NO_DROPWATCH'] === '1') return;
     const tick = async (): Promise<void> => {
+      if (fxDropBusy) return;
+      fxDropBusy = true;
       try {
         if (!mpv.isReady()) { stopFxDropWatch(); return; }
-        const p = await mpv.readProps(['interpolation', 'frame-drop-count', 'container-fps', 'vf']);
+        const p = await mpv.readProps(['interpolation', 'frame-drop-count', 'container-fps', 'vf', 'estimated-vf-fps', 'playback-time']);
+        /** 播放进度锚点（熔断的"真卡"判据用；readProps 返回后立刻记，误差 < 1s） */
+        {
+          const pt = Number(p['playback-time']);
+          if (Number.isFinite(pt)) { fxProgressAt = pt; fxProgressWallAt = Date.now(); }
+        }
         const interpOn = p['interpolation'] === true || String(p['interpolation']) === 'true';
         /**
          * **RIFE / CPU 光流也要监控**（v4.0.2）。
@@ -525,6 +564,22 @@ export function registerIpc(ctx: IpcContext): void {
         const now = Date.now();
         /** 预热期（8s）只重置基线、不判定：滤镜链重建那一秒的丢帧不是负载问题 */
         if (!fxDropArmAt || now - fxDropArmAt < 8000) { fxDropArmAt = fxDropArmAt || now; fxDropBase = null; return; }
+        /**
+         * **输出帧率还没追到目标 → 仍在爬坡，不算稳态丢帧**（v4.2.5）。
+         *
+         * RIFE 首帧建模型/NCNN 预热要 8~12 秒，前几秒真实输出只有 30fps 左右；
+         * 这段时间累计的丢帧会在 8 秒预热刚结束时被当成"3 秒新丢 119 帧"
+         * 直接熔断 —— 真机表现就是「显卡 AI 补帧开了十几秒自己降成防抖」。
+         * 判据用 mpv 自己报的 `estimated-vf-fps`（实际输出），不靠猜。
+         */
+        const le = lastEngine;
+        if (le && isRealInterpolation(le.engine) && le.targetFps > 0) {
+          const outFps = Number(p['estimated-vf-fps']);
+          if (!Number.isFinite(outFps) || outFps < le.targetFps * 0.92) {
+            fxDropBase = null;
+            return;
+          }
+        }
         if (fxDropBase === null) { fxDropBase = dropped; fxDropBaseAt = now; return; }
         /** 窗口还没走满 3 秒就继续攒（首次采样后 3 秒才判定） */
         if (now - fxDropBaseAt < FX_DROP_WINDOW_MS) return;
@@ -532,10 +587,29 @@ export function registerIpc(ctx: IpcContext): void {
         fxDropBase = dropped;
         fxDropBaseAt = now;
         if (delta >= FX_DROP_THRESHOLD) {
+          /**
+           * **丢帧计数必须与"画面真的没跟上"同时成立才熔断**（v4.2.5 真机）。
+           *
+           * 静默验收/最小化/窗口被摆到屏幕外的场景下，DWM 不呈现窗口，
+           * gpu-next 会把**每一帧**都记进 `frame-drop-count`（实测 3 秒 118 帧），
+           * 而实际播放进度一秒不差（`estimated-vf-fps` 稳定 48、时间正常推进）。
+           * 旧实现只看计数 → 用户"开了显卡 AI 十几秒自己关掉"，验收也假红。
+           *
+           * 现在要求**播放进度也落后**：`playback-time` 的 3 秒增量 < 2.4 秒
+           * （即实时率 < 0.8）才算真的撑不住。正常播放时这个值 ≈ 3.0。
+           */
+          const tNow = Number(p['playback-time']);
+          const realBehind = Number.isFinite(tNow) && fxProgressAt !== null
+            && (now - fxProgressWallAt) >= 2000
+            && (tNow - fxProgressAt) < ((now - fxProgressWallAt) / 1000) * 0.8;
+          if (!realBehind) {
+            rlog('fx', `3 秒新增丢帧 ${delta} 帧但播放进度正常（${Number.isFinite(tNow) ? tNow.toFixed(2) : '?'}s）→ 判定为呈现层假丢帧，不熔断`);
+            return;
+          }
           await tripFxBreaker(delta);
           stopFxDropWatch();
         }
-      } catch { /* 单轮失败不影响下一轮 */ }
+      } catch { /* 单轮失败不影响下一轮 */ } finally { fxDropBusy = false; }
     };
     fxDropTimer = setInterval(() => { void tick(); }, 1000);
     fxDropTimer.unref?.();
@@ -615,15 +689,15 @@ export function registerIpc(ctx: IpcContext): void {
       hasVs: mvtoolsRuntimeAvailable(),
     });
     lastEngine = dec;
-    /** rife 档：先把目标帧率写给 VS 脚本（v4.0.1，见 applyFxDiff 同处注释） */
+    /** rife 档：**先 await 独显就绪**再写脚本/下发 vf（v4.2.5，见 main.ts 的 ensureRifeReady） */
     if (dec.engine === 'rife') {
-      try { ctx.setRifeTargetFps?.(dec.targetFps, sFps); } catch { /* 没注入就跳过 */ }
+      try { await ctx.setRifeTargetFps?.(dec.targetFps, sFps); } catch { /* 没注入就跳过 */ }
     } else if (dec.engine === 'cpu-mci' && dec.targetFps > 0) {
       /**
        * **CPU 档也要按帧率落脚本**（v4.0.3）：`starbase_mvtools_<fps>.vpy`
        * 文件名携带目标帧率；这里复用同一个写入器顺带补一份命名副本。
        */
-      try { ctx.setRifeTargetFps?.(dec.targetFps, sFps); } catch { /* */ }
+      try { await ctx.setRifeTargetFps?.(dec.targetFps, sFps); } catch { /* */ }
     }
     const dir = resolveShaderDir();
     const want = fxToProps(cur0, sFps, dec.engine, dec.targetFps, { width: effW, height: effH }, dir, { hasVs: mvtoolsRuntimeAvailable() });
@@ -666,14 +740,25 @@ export function registerIpc(ctx: IpcContext): void {
     const ordered: Record<string, unknown> = {};
     if ('vf' in patch) ordered['vf'] = patch['vf'];
     for (const [k, v] of Object.entries(patch)) if (k !== 'vf') ordered[k] = v;
+    let syncFailed = new Set<string>();
     if (Object.keys(ordered).length) {
       const pr = await mpv.applyProps(ordered);
       if (pr.failed.length) {
+        syncFailed = new Set(pr.failed.map((f) => f.name));
         rlog('fx', `重算增强链失败：${pr.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
       } else {
         rlog('fx', `已按当前片源重算增强链（${effW}x${effH} · ${sFps.toFixed(1)}fps · ${dec.engine}）：${pr.applied.join(', ')}`);
       }
     }
+    /**
+     * **换片/切画质后重建 diff 基线**（v4.2.5）。
+     *
+     * mpv 的 `loadfile` 会重置大量属性；下一次用户点补帧开关时如果还拿
+     * 上一部片的基线去 diff，就会漏写 `vf`（真机：切片后第一次开补帧没反应）。
+     * 这里以"刚算出的目标属性"为准，失败的项剔除，留给下次重试。
+     */
+    lastAppliedProps = { ...want };
+    for (const k of syncFailed) delete lastAppliedProps[k];
     /**
      * **补帧目标刷新率 + 丢帧监视基线一起重算**（v4.0.0）。
      *
@@ -1326,7 +1411,7 @@ export function registerIpc(ctx: IpcContext): void {
      * 所以帧率走脚本旁边的 `rife-config.json` —— 必须在 `vf` 下发/加载之前写。
      */
     if (engine.engine === 'rife') {
-      try { ctx.setRifeTargetFps?.(engine.targetFps, srcFps); } catch { /* 没注入就跳过 */ }
+      try { await ctx.setRifeTargetFps?.(engine.targetFps, srcFps); } catch { /* 没注入就跳过 */ }
     }
     /**
      * **4K 硬保护 → 回写持久化配置，保证界面与实际不分裂**（v3.8.1）。
@@ -1355,7 +1440,7 @@ export function registerIpc(ctx: IpcContext): void {
     lastEngine = engine;
     /** v4.0.3：CPU 档换帧率时也补一份 `starbase_mvtools_<fps>.vpy` */
     if (engine.engine === 'cpu-mci' && engine.targetFps > 0) {
-      try { ctx.setRifeTargetFps?.(engine.targetFps, srcFps); } catch { /* */ }
+      try { await ctx.setRifeTargetFps?.(engine.targetFps, srcFps); } catch { /* */ }
     }
 
     const shaderDir = resolveShaderDir();
@@ -1378,9 +1463,17 @@ export function registerIpc(ctx: IpcContext): void {
         return fxToProps(prev, srcFps, pe.engine, pe.targetFps, { width: effW, height: effH }, shaderDir, { hasVs: mvtoolsRuntimeAvailable() });
       })()
       : null;
+    /**
+     * **diff 基线 = 真实写进 mpv 的属性**（v4.2.5）。
+     * `prevProps` 只是按 `prev` 配置算出来的推测值，连点时它可能与
+     * mpv 里的实际滤镜链不一致（中间那次被 fxWorker 合并丢弃）；
+     * 用 `lastAppliedProps` 才不会漏写 `vf`。
+     * 首次下发 / 换片后没有基线时才退回 `prevProps`。
+     */
+    const baseline = lastAppliedProps ?? prevProps;
     const diff: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(nextProps)) {
-      if (!prevProps || prevProps[k] !== v) diff[k] = v;
+      if (!baseline || baseline[k] !== v) diff[k] = v;
     }
     /**
      * **降级到 `gpu-smooth` 时必须显式撤 `vf`**（v3.8.1 治本）。
@@ -1416,6 +1509,12 @@ export function registerIpc(ctx: IpcContext): void {
       if (Object.keys(rest).length) {
         try { await mpv.applyProps(rest); } catch { /* 极速通道优先 */ }
       }
+      /** 极速通道的 vf='' 是必写项；其余按实际成功项更新基线 */
+      const nextBaseline: Record<string, unknown> = { ...(lastAppliedProps ?? {}) };
+      nextBaseline['vf'] = '';
+      for (const k of r.applied) nextBaseline[k] = nextProps[k];
+      for (const k of Object.keys(rest)) nextBaseline[k] = rest[k];
+      lastAppliedProps = nextBaseline;
       rlog('fx', `热应用（仅变更 ${keys.length} 项 · 关补帧极速通道）：${keys.join(', ')}`
         + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
       return r;
@@ -1431,6 +1530,13 @@ export function registerIpc(ctx: IpcContext): void {
       if (k !== 'vf') ordered[k] = v;
     }
     const r = await mpv.applyProps(ordered);
+    /** 只把**真实成功**的项写进基线；失败的留给下次 diff 再试 */
+    const nextBaseline: Record<string, unknown> = { ...(lastAppliedProps ?? {}) };
+    const failedNames = new Set(r.failed.map((f) => f.name));
+    for (const [k, v] of Object.entries(ordered)) {
+      if (!failedNames.has(k)) nextBaseline[k] = v;
+    }
+    lastAppliedProps = nextBaseline;
     rlog('fx', `热应用（仅变更 ${keys.length}/${Object.keys(nextProps).length} 项 · 引擎=${engine.engine}`
       + ` 目标=${engine.targetFps}fps）：${keys.join(', ')}`
       + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
@@ -1497,6 +1603,22 @@ export function registerIpc(ctx: IpcContext): void {
     });
     return mvtCache;
   };
+  /**
+   * **模型目录真在**（v4.2.6）：不是"有个 models 文件夹"就算 —— 至少要有
+   * 一个子目录同时含 `flownet.bin` + `flownet.param`。换模型只改目录名，
+   * 本判据自动认（兼容模型放根目录的旧放法）。
+   */
+  const hasRifeModelIn = (d: string): boolean => {
+    const md = join(d, 'models');
+    if (existsSync(md)) {
+      for (const name of readdirSync(md)) {
+        if (existsSync(join(md, name, 'flownet.bin')) && existsSync(join(md, name, 'flownet.param'))) return true;
+      }
+    }
+    return existsSync(join(d, 'rife-v4.6'))
+      || existsSync(join(d, 'rife-v4.25'))
+      || existsSync(join(d, 'rife-v4'));
+  };
   const rifeRuntimeAvailable = (): boolean => {
     if (rifeCache !== undefined) return rifeCache;
     const root = app.getAppPath();
@@ -1514,11 +1636,7 @@ export function registerIpc(ctx: IpcContext): void {
         const hasPlugin = existsSync(join(d, 'RIFE.dll'))
           || existsSync(join(d, 'rife.dll'))
           || existsSync(join(d, 'librife.dll'));
-        const hasModel = existsSync(join(d, 'models'))
-          || existsSync(join(d, 'rife-v4.6'))
-          || existsSync(join(d, 'rife-v4.25'))
-          || existsSync(join(d, 'rife-v4'));
-        return hasVs && hasPlugin && hasModel;
+        return hasVs && hasPlugin && hasRifeModelIn(d);
       } catch { return false; }
     });
     return rifeCache;
@@ -1707,8 +1825,18 @@ export function registerIpc(ctx: IpcContext): void {
     } else if (!fpsDropSample) {
       fpsDropSample = { at: nowMs, drops: droppedTotal };
     }
+    /**
+     * **窗口不可见时不扣呈现层丢帧**（v4.2.5）。
+     *
+     * gpu-next 对 `SW_HIDE`/屏幕外窗口不呈现，会把每帧都记进 `frame-drop-count`
+     * （实测 48fps 输出却记 20/s）。这种情况下 `estimated-vf-fps` 才是管线真吞吐。
+     * 判据用引擎侧 Win32 可见性（静默验收/最小化都命中），不靠环境变量猜。
+     */
+    let presenting = true;
+    try { presenting = stage.isMpvPresenting(); } catch { presenting = true; }
+    const effectiveDropsPerSec = presenting ? dropsPerSec : 0;
     /** 暂停时"实时帧率"无意义，如实给 0（界面显示「暂停」） */
-    const realFps = !paused && outputFps > 0 ? Math.max(0, outputFps - dropsPerSec) : 0;
+    const realFps = !paused && outputFps > 0 ? Math.max(0, outputFps - effectiveDropsPerSec) : 0;
     /**
      * **把增量丢帧以 `droppedFrames` 的名字一起交给 `describeFps`**（v4.1.0）。
      *
@@ -1717,7 +1845,14 @@ export function registerIpc(ctx: IpcContext): void {
      * 与右侧面板的增量值对不上 —— 用户实测反馈的正是「两处数字不一致」。
      */
     const fxDropped = fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - fxDropBase);
-    const props = { ...p, 'real-fps': realFps, 'drops-per-sec': dropsPerSec, pause: paused, droppedFrames: fxDropped };
+    /**
+     * **不呈现时呈现层丢帧一律归零**（v4.2.5）：`frame-drop-count` 此时不是负载证据，
+     * 面板/OSD/验收读的都是这个数。不归零就会出现「realFps=48 满帧」却
+     * 「丢帧 +37」的自相矛盾读数（安装版静默验收实测正是如此）。
+     * 真过载另有硬证据：`playback-time` 推进变慢。
+     */
+    const effectiveDropped = presenting ? fxDropped : 0;
+    const props = { ...p, 'real-fps': realFps, 'drops-per-sec': effectiveDropsPerSec, pause: paused, droppedFrames: effectiveDropped };
 
     return {
       sourceFps,
@@ -1737,7 +1872,7 @@ export function registerIpc(ctx: IpcContext): void {
        * 149 帧吓人。这里优先用 `fxDropBase` 增量基线（切片/切档时清零），
        * 基线未建立（刚起播 8 秒预热期内）才回落到累计值。
        */
-      droppedFrames: fxDropped,
+      droppedFrames: effectiveDropped,
       decoderDropped: num(p['decoder-frame-drop-count']),
       engine,
       engineLabel,
@@ -2553,9 +2688,9 @@ export function registerIpc(ctx: IpcContext): void {
    * 与真实用户路径（mpv `sb-mouse-move` → `actMouseMove()`）**同一条内部逻辑**，
    * 只是不移动任何光标 —— 验收红线严禁动鼠标。
    */
-  handle('stage:wakeHud', (opts?: { force?: boolean }) => {
+  handle('stage:wakeHud', (opts?: { force?: boolean; holdMs?: number }) => {
     try {
-      if (opts?.force) return stage.forceWakeHudForVerify();
+      if (opts?.force) return stage.forceWakeHudForVerify({ holdMs: opts.holdMs });
       stage.actMouseMove();
     } catch { /* */ }
     try { return stage.isHudVisible(); } catch { return false; }
@@ -2583,8 +2718,8 @@ export function registerIpc(ctx: IpcContext): void {
    * 所以"窗口态点 mpv 画面"与"全屏点 HUD 透明区"走的是同一份
    * 0ms 暂停 + 双击还原逻辑，行为不可能不一致。
    */
-  handle('stage:click', () => {
-    try { stage.actClick(); } catch { /* */ }
+  handle('stage:click', (arg?: { at?: number }) => {
+    try { stage.actClick(arg?.at); } catch { /* */ }
   });
 
   /**
@@ -2593,8 +2728,8 @@ export function registerIpc(ctx: IpcContext): void {
    * HUD 命中层先转发单击（`stage:click` 已把暂停翻了一次），再转发双击到这里 ——
    * `actDoubleClick()` 把那一翻还原后只切全屏，净效果与 mpv 双击完全一致。
    */
-  handle('stage:doubleClick', () => {
-    try { stage.actDoubleClick(); } catch { /* */ }
+  handle('stage:doubleClick', (arg?: { at?: number }) => {
+    try { stage.actDoubleClick(arg?.at); } catch { /* */ }
   });
 
   /** Esc：主窗口与 HUD 两个渲染层共用这一个入口（两段语义只在主进程实现一次） */
@@ -2704,9 +2839,20 @@ export function registerIpc(ctx: IpcContext): void {
     : { mem: 0, posters: 0, details: 0, diskDir: null }));
 
   /* ---- 公共夸克搜盘（v3.1.0）---- */
-  handle('discover:panSearch', async (q, opts2) => (panSearch
-    ? ok(await panSearch.search(String(q || ''), opts2 ?? {}))
-    : fail(appError('UNKNOWN', '搜盘未启用。'))));
+  handle('discover:panSearch', async (q, opts2) => {
+    if (!panSearch) return fail(appError('UNKNOWN', '搜盘未启用。'));
+    const searchId = Number(opts2?.searchId) || 0;
+    /**
+     * **流式增量推送**（v4.2.5）：每个通道一回来就推一包 `evt:panPartial`。
+     * 推的是合并去重后的全量，前端整表替换 —— 不清空、不跳滚动条。
+     */
+    const onPartial = searchId > 0
+      ? (p: { query: string; items: readonly import('../shared/discover').PanResource[]; sources: readonly import('../shared/discover').PanSourceStat[]; done: boolean; firstMs?: number; cached?: boolean; weak?: boolean }): void => {
+        try { mainWindow.webContents.send(evtName('panPartial'), { searchId, ...p }); } catch { /* 窗口关了 */ }
+      }
+      : undefined;
+    return ok(await panSearch.search(String(q || ''), { ...(opts2 ?? {}), onPartial }));
+  });
   handle('discover:panSearchMore', async (q) => (panSearch
     ? ok(await panSearch.searchMore(String(q || '')))
     : fail(appError('UNKNOWN', '搜盘未启用。'))));

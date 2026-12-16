@@ -380,11 +380,19 @@ describe('v4.2.0 ②：字幕服务与离线硬闸', () => {
   it('搜索前检查 STARBASE_OFFLINE，离线时不发请求直接返回', () => {
     expect(svc).toContain('STARBASE_OFFLINE');
     const at = svc.indexOf('export async function searchOnline');
-    const body = svc.slice(at, at + 2200);
+    expect(at).toBeGreaterThan(-1);
+    const body = svc.slice(at, at + 3000);
     expect(body).toContain('offlineBlocked: true');
-    /** 离线分支必须在真正调用检索之前 return */
+    /**
+     * 离线分支必须在**任何一个源**开打之前 return。
+     * v4.2.3 源从 1 个变 3 个（迅雷 / IMDb 精确 / OpenSubtitles 关键词），
+     * 断言改成"早于最早的源调用"，而不是钉死某一个函数名。
+     */
     const offIdx = body.indexOf('offlineBlocked: true');
-    const callIdx = body.indexOf('searchOpenSubtitles(');
+    const callIdx = Math.min(
+      ...[body.indexOf('runXunlei('), body.indexOf('runOs('), body.indexOf('runResolve(')]
+        .filter((i) => i > 0),
+    );
     expect(offIdx).toBeGreaterThan(-1);
     expect(callIdx).toBeGreaterThan(offIdx);
   });
@@ -605,7 +613,11 @@ describe('v4.2.0 ④：在线源选择有实测依据', () => {
 
   it('服务里逐条记录了被排除的源与真实原因', () => {
     const svc = read('src/main/subtitle/service.ts');
-    for (const k of ['SubHD', 'zimuku', 'Turnstile', 'ECONNRESET', 'ENOTFOUND', 'A4K']) {
+    /**
+     * v4.2.3 重写文件头时保留了全部实测结论，并补上 2.assrt.net 的复测结果。
+     * `Turnstile` 换成更准确的 `Cloudflare`（SubHD 那道墙的成因）。
+     */
+    for (const k of ['SubHD', 'zimuku', 'Cloudflare', 'ECONNRESET', 'ENOTFOUND', 'A4K', '2.assrt.net']) {
       expect(svc).toContain(k);
     }
   });

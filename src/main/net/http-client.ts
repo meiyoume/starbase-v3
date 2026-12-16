@@ -293,8 +293,13 @@ export class RateLimitedHttpClient {
        */
       const gapWait = Math.max(0, st.nextAllowedAt - this.now());
       const wait = Math.min(gapWait, this.gapSameHostMs);
-      const t = setTimeout(() => this.pump(host), wait);
-      t.unref?.();
+      /**
+       * **不能 `unref()`**：排队的请求还没发出去，此时若没有别的句柄，
+       * 事件循环会被判定为空并直接退出（实测：连着搜第二部片，
+       * 进程报 `unsettled top-level await` 后静默结束）。
+       * 队列里有人 = 有活没干完，必须撑住事件循环。
+       */
+      setTimeout(() => this.pump(host), wait);
     });
   }
 
@@ -321,11 +326,10 @@ export class RateLimitedHttpClient {
       if (st.queue.length) setTimeout(() => this.pump(host), this.gapSameHostMs);
       break;
     }
-    /** 断点续推：队列里还有人就再挂一次（有界，不会自旋） */
+    /** 断点续推：队列里还有人就再挂一次（有界，不会自旋）；同样不能 unref */
     if (st.queue.length && st.blockedUntil <= this.now()) {
       const wait = Math.max(0, Math.min(st.nextAllowedAt - this.now(), this.gapSameHostMs));
-      const t = setTimeout(() => this.pump(host), wait);
-      t.unref?.();
+      setTimeout(() => this.pump(host), wait);
     }
   }
 

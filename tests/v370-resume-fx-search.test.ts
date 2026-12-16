@@ -399,8 +399,8 @@ describe('⑦ 搜盘稳定化', () => {
      * 超时/403/429/网络错误之后再换词打第二次，只会多等一次超时、多烧一次配额。
      * 只有源站确实回了 200 且 0 条，才值得换精简词再试。
      */
-    expect(ps).toContain('const allSourcesOk = r.sources.length > 0 && r.sources.every((s) => s.ok);');
-    expect(ps).toContain('if (!r.items.length && allSourcesOk)');
+    expect(ps).toContain('const allSourcesOk = stats.length > 0 && stats.every((s) => s.ok);');
+    expect(ps).toContain('if (!items.length && allSourcesOk)');
     expect(ps).toContain('simplifyKeyword(q)');
     expect(ps).toContain('usedQuery: alt');
   });
@@ -425,11 +425,16 @@ describe('⑦ 搜盘稳定化', () => {
      */
     /** v4.0.3：新增云搜（yunso）第二条真源（3 片名探活通过），仍要求不同域名、无同域重复 */
     expect(DEFAULT_PAN_SOURCES.length).toBeGreaterThanOrEqual(1);
+    /**
+     * v4.2.3：源允许被**默认关闭**（站点挂了就别让它每轮白烧 13~19 秒超时，
+     * 用户在弹窗里可手动打开）。所以只对**启用中**的源要求 https + {kw} 占位，
+     * 关闭的那条形态仍必须合法，且至少留下一条能用的。
+     */
     for (const s of DEFAULT_PAN_SOURCES) {
       expect(s.endpoint).toMatch(/^https:\/\//);
       expect(s.endpoint).toContain('{kw}');
-      expect(s.enabled).toBe(true);
     }
+    expect(DEFAULT_PAN_SOURCES.filter((s) => s.enabled).length).toBeGreaterThanOrEqual(1);
     /** 同域重复必须消失 */
     const hosts = DEFAULT_PAN_SOURCES.map((s) => new URL(s.endpoint).hostname);
     expect(new Set(hosts).size).toBe(hosts.length);
@@ -472,8 +477,8 @@ describe('⑦ 搜盘稳定化', () => {
 
   it('**预算不够就跳过精简词补搜**（别让用户干等）', () => {
     const ps = read('src/main/discover/pan-search.ts');
-    expect(ps).toContain('const budgetLeftMs = deadline - Date.now()');
-    expect(ps).toContain('if (budgetLeftMs < 2000)');
+    expect(ps).toContain('deadline - Date.now() >= 2000');
+    expect(ps).toContain('预算不足 → 跳过精简词补搜');
   });
 
   it('单源超时收紧到 7.5 秒（串行下一轮要跑多个源）', () => {

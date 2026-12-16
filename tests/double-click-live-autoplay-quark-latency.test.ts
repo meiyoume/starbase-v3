@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 单测：**双击全屏 / 直播首台卡帧 / 网盘响应感** 三项根治的守卫。
  *
  * 全部断言基于 `runtime.log` 里的真机证据（不是猜的）：
@@ -93,33 +93,35 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
   });
 
   it('主进程单击 **0ms 立刻翻转**、双击到达即把这一下还原', () => {
-    const at = stage.indexOf('actClick(): void {');
+    const at = stage.indexOf('actClick(at?: number): void {');
     expect(at).toBeGreaterThan(-1);
     /** v4.0.3：actClick 前面多了菜单开着先收起并吞暂停的分支，窗口放大 */
-    const body = stage.slice(at, at + 1700);
+    const body = stage.slice(at, at + 3400);
     /** v3.3.0：不再等 `CLICK_DELAY_MS` 去歧义 —— 立刻 toggle，手感 0 延迟 */
     expect(body).not.toContain('setTimeout(');
-    expect(body).toContain('void this.mpv.togglePause()');
+    /** v4.2.5：暂停写入串行化，避免并发 toggle 覆盖双击的恢复值 */
+    expect(body).toContain('this.queuePause(');
+    expect(body).toContain('this.mpv.togglePause()');
     /** 翻之前的状态必须记下来，双击才有东西可还原 */
     expect(body).toContain('this.pendingClickPaused = this.mpv.getState().paused');
-    expect(body).toContain('this.pendingClickUntil = Date.now() + DOUBLE_CLICK_WINDOW_MS');
+    expect(body).toContain('this.pendingClickUntil = nowClick + DOUBLE_CLICK_WINDOW_MS');
     /** 中央瞬态图标同帧通知 */
     expect(body).toContain('this.onTogglePauseVisual?.()');
 
-    const dbl = stage.indexOf('actDoubleClick(): void {');
+    const dbl = stage.indexOf('actDoubleClick(at?: number): void {');
     expect(dbl).toBeGreaterThan(-1);
-    const dblBody = stage.slice(dbl, dbl + 2000);
+    const dblBody = stage.slice(dbl, dbl + 4200);
     /**
      * 双击必须把第一击误翻的暂停**还原**。
      *
-     * 还原方式是"**奇数次翻转就再翻一次**"而不是 `setPaused(want)`：
-     * `pendingClickPaused` 取的是 `getState().paused`，那是 mpv 属性推送的
-     * 异步缓存 —— 真机日志实测双击时它已经落后（记成 false、实际 true），
-     * `setPaused(want)` 会把状态设错。翻转次数是我们自己数的，不依赖缓存。
+     * v4.2.5 定稿：手势起点 `clickGestureStart` 由 `actClick` 在**串行 pause 链里**
+     * 用 `togglePause()` 的真实返回值反推（`!r`），不读 ~4Hz 的 paused 缓存。
+     * 240ms / 700ms 窗口只作兜底；不再用 `clickHistory` 配对。
      */
-    expect(dblBody).toContain('this.pendingClickPaused !== null && Date.now() <= this.pendingClickUntil');
-    expect(dblBody).toContain('this.pendingClickFlips');
-    expect(dblBody).toMatch(/flips\s*%\s*2\s*===\s*1/);
+    expect(dblBody).toContain('const needFlip = flips > 0 && (flips % 2) === 1');
+    expect(dblBody).toContain('this.gestureFlips');
+    expect(dblBody).not.toContain('this.clickHistory');
+    expect(dblBody).toContain('this.mpv.togglePause()');
     expect(dblBody).toContain('this.actToggleFullscreen()');
   });
 
@@ -129,13 +131,14 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
      * 第三下是 mpv 双击判定结束后补发的尾随单击；只取消**当时**排队的定时器
      * 是不够的 —— 它会重新排一个，320ms 后把播放暂停。
      */
-    const dbl = stage.indexOf('actDoubleClick(): void {');
-    const dblBody = stage.slice(dbl, dbl + 1500);
-    expect(dblBody).toContain('this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS');
+    const dbl = stage.indexOf('actDoubleClick(at?: number): void {');
+    const dblBody = stage.slice(dbl, dbl + 4200);
+    expect(dblBody).toContain('this.swallowClicksUntil = Math.max(Date.now(), nowDbl) + CLICK_SWALLOW_MS');
 
-    const click = stage.indexOf('actClick(): void {');
-    const clickBody = stage.slice(click, click + 1500);
-    expect(clickBody).toContain('this.swallowClicksUntil > Date.now()');
+    const click = stage.indexOf('actClick(at?: number): void {');
+    /** v4.2.5：比较用**事件时间戳** `nowClick`，不再用 `Date.now()`（IPC 排队会滞后） */
+    const clickBody = stage.slice(click, click + 2600);
+    expect(clickBody).toContain('this.swallowClicksUntil > nowClick');
     /** 吞掉时必须有日志，否则下次排障又要靠猜 */
     expect(clickBody).toContain('双击尾随的单击');
   });

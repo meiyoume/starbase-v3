@@ -145,18 +145,40 @@ describe('v4.2.2 ③：字幕中字优先与完整交互', () => {
   const eng = codeOnly(read('src/main/stage/mpv-engine.ts'));
 
   it('有中字时只保留中文/双语，不混英文', () => {
-    expect(svc).toContain('const isChinese = (x: { lang: string; title: string }): boolean =>');
-    expect(svc).toContain('const chineseOnly = usable.filter(isChinese);');
-    expect(svc).toMatch(/if \(chineseOnly\.length\) \{\s*\n\s*usable = chineseOnly;/);
+    /**
+     * v4.2.3 改成"每个源各自只收中文，再合并排序"：迅雷 / Stremio /
+     * OS-imdb / OS 关键词四条都在收集时用 `简体|繁体|双语` 过滤，
+     * 不再在最后一步做 chineseOnly 二次筛选。断言改成盯收口处的过滤意图。
+     */
+    expect(svc).toMatch(/简体\|繁体\|双语/);
+    expect(svc).toContain('sortCandidates');
+    expect(svc).toContain('dedupeCandidates');
   });
 
-  it('无中字时给出"以下为英文原声"兜底说明', () => {
-    expect(svc).toContain('自动源暂无中文字幕，以下为英文原声');
-    expect(svc).toMatch(/fallback = fallback \|\| '自动源暂无中文字幕/);
+  it('无中字时给明确提示，绝不拿别的片充数', () => {
+    /**
+     * v4.2.3 口径变了：**宁缺毋滥**。
+     * 以前"中文 0 条 → 拉英文原声充数"；现在中文为 0 就直接返回空列表，
+     * 并给 noResultNote（"未找到《片名》的在线中文字幕…去中文站"）。
+     */
+    expect(svc).toContain('未找到');
+    expect(svc).toContain('noResultNote');
+    expect(svc).toContain('去中文站');
   });
 
   it('语言标记缺失时按文件名后缀兜底识别中字', () => {
-    expect(svc).toMatch(/chs\|cht\|sc\|tc\|简\|繁\|中字\|中英\|双语/);
+    /**
+     * v4.2.3：这条兜底搬进了 xunlei / imdb 的语言标签函数。
+     *
+     * ⚠ 这里必须用**原始源码**（`read`）而不是 `codeOnly`：
+     * `codeOnly` 的 `//` 剥离会把 `/(chs|sc|zh-cn|简|简中)/i` 里的
+     * `//` 之外的中文行整段吃掉，正则本身也会被截断 —— 用它断言必然假红。
+     */
+    const x = read('src/main/subtitle/xunlei.ts');
+    const im = read('src/main/subtitle/imdb.ts');
+    expect(x).toMatch(/简\|簡\|chi/i);
+    expect(x).toContain('chs');
+    expect(im).toContain('chs|sc|zh-cn');
   });
 
   it('addSubtitle 传可读轨名（sub-add path select title）', () => {
@@ -338,8 +360,11 @@ describe('v4.2.2 ⑤：永久全功能静默回归门禁', () => {
 
   it('门禁覆盖中字优先与可读轨名', () => {
     const src = read('tools/verify-full.cjs');
-    expect(src).toContain('有中字时只显示中文/双语（不混英文）');
+    /** v4.2.3：门禁扩成"三部片 × (有中字 + 0 错片) + 落盘编码"，标签随之改写 */
+    expect(src).toContain('有中文字幕');
+    expect(src).toContain('0 错片（每条都命中所搜片名）');
     expect(src).toContain('轨名可读（不是 16 位哈希）');
+    expect(src).toContain('落盘字幕含真实中文（无乱码）');
   });
 
   it('门禁末尾有 10 行模块结果表', () => {
@@ -363,7 +388,7 @@ describe('v4.2.2 ⑥：stage:wakeHud 验收入口', () => {
 
   it('force 分支跳过遮挡守卫，但不改 actMouseMove 本身', () => {
     const coord = codeOnly(read('src/main/stage/stage-coordinator.ts'));
-    expect(coord).toContain('forceWakeHudForVerify(): { visible: boolean; physical: boolean; silent: boolean }');
+    expect(coord).toContain('forceWakeHudForVerify(opts: { holdMs?: number } = {}): { visible: boolean; physical: boolean; silent: boolean }');
     /** 原 actMouseMove 的守卫必须还在（产品行为不能被验收改掉） */
     expect(coord).toMatch(/actMouseMove\(\): void \{[\s\S]{0,300}?if \(!this\.hudWakeAllowed\(\)\) return;/);
   });

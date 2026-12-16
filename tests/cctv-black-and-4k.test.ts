@@ -157,7 +157,8 @@ describe('隔离脚本必须强制露出视频（黑屏兜底）', () => {
 
   it('forceRevealIfPlaying 在 isolate() 里被调用', () => {
     expect(src).toMatch(/function forceRevealIfPlaying\(/);
-    const at = src.indexOf('function isolate(');
+    /** v4.2.7：isolate() 加了 observer disconnect/reconnect 外壳，主流程在 isolateCore() */
+    const at = src.indexOf('function isolateCore(');
     const body = src.slice(at, at + 2200);
     expect(body).toMatch(/forceRevealIfPlaying\(doc\)/);
   });

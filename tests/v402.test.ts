@@ -148,17 +148,22 @@ describe('v4.0.2 ③：RIFE 吞吐（独显 + 低分辨率流场 + 并发管线�
     expect(uhd.downgraded).toBe(true);
   });
 
-  it('vpy：显式 gpu_id（核显陷阱）+ 540P 流场 + gpu_thread 3 + sc', () => {
+  it('vpy：显式 gpu_id（核显陷阱）+ 按片源查表的流场 + gpu_thread 3 + sc', () => {
     const vpy = read('assets/vs/starbase_rife.vpy');
     /** ncnn 默认取 device 0＝核显（1.6fps），必须读主进程探测的 gpuId */
     expect(vpy).toContain("get('gpuId'");
     expect(vpy).toContain("STARBASE_RIFE_GPU_ID");
     expect(vpy).toContain('_rife_kwargs[\'gpu_id\'] = _gpu_id');
-    /** 1080P/4K 统一 540P 流场（720P 流场只有 ~38fps，撑不住 48） */
-    expect(vpy).toContain('_FLOW_W = 960');
+    /**
+     * v4.2.4：**不再一刀切 540P**。旧断言把 `_FLOW_W = 960` 当成契约，
+     * 而那正是"开了显卡补帧画面明显发糊"的根因；现在按片源宽度 + 目标帧率
+     * 查实测表（1440 / 1024，见 tests/v424.test.ts 与 vpy 里的实测表）。
+     */
+    expect(vpy).toContain('_FLOW_TABLE');
     expect(vpy).toContain('width=_FLOW_W, height=_FLOW_H');
-    /** 回到原尺寸时输出封顶，4K 的放大交给 mpv GPU（CPU zimg 会压死） */
-    expect(vpy).toContain('_OUT_W = 1280 if _SRC_W >= 2560');
+    expect(vpy).not.toContain('_FLOW_W = 960');
+    /** 旧实现的 CPU 反向放大（_OUT_W 封顶 1080p/720p）已删除，放大交给 GPU */
+    expect(vpy).not.toContain('_OUT_W = 1280 if _SRC_W >= 2560');
     expect(vpy).toContain('core.num_threads = max(2, min(8');
     expect(vpy).toContain('_gpu_thread = 3');
     expect(vpy).toContain('sc=_sc');
@@ -198,9 +203,11 @@ describe('v4.0.2 ④：实时帧率（realFps = 标称 − 每秒丢帧）', () 
   it('主进程按 400ms 窗口算丢帧速率，realFps 不高于标称', () => {
     const ipc = codeOnly(read('src/main/ipc.ts'));
     expect(ipc).toContain('dropsPerSec = Math.max(0, (droppedTotal - fpsDropSample.drops) / dtSec)');
-    expect(ipc).toContain('const realFps = !paused && outputFps > 0 ? Math.max(0, outputFps - dropsPerSec) : 0');
+    /** v4.2.5：窗口不可见时不扣呈现层假丢帧（gpu-next 对隐藏窗每帧都记丢） */
+    expect(ipc).toContain('const effectiveDropsPerSec = presenting ? dropsPerSec : 0');
+    expect(ipc).toContain('const realFps = !paused && outputFps > 0 ? Math.max(0, outputFps - effectiveDropsPerSec) : 0');
     expect(ipc).toContain("'real-fps': realFps");
-    expect(ipc).toContain("'drops-per-sec': dropsPerSec");
+    expect(ipc).toContain("'drops-per-sec': effectiveDropsPerSec");
   });
 
   it('OSD 500ms、增强面板 1000ms', () => {

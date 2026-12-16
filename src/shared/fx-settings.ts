@@ -182,7 +182,19 @@ export function decideEngine(opts: {
     if (!isRealInterpolation(base)) {
       return { engine: base === 'off' ? 'gpu-smooth' : base, targetFps: 0, downgraded: false, reason: '自适应 · 平滑' };
     }
-    const raw = targetFpsFor(tier === 'discrete' ? 'fps60' : 'cinema2x', sourceFps);
+    /**
+     * **`cpu-mci` 在 adaptive 档锁 2×**（v4.2.5 真机修复）。
+     *
+     * 旧实现独显机一律按 `fps60` 算 adaptive 目标帧率，而且后续
+     * `pickEngine` 可能选到 `cpu-mci` —— 等于让 CPU 光流去追 60 帧。
+     * 本机 RTX 4060 + 1080P 实测：3 秒预热后丢帧持续增长 → 熔断到
+     * `adaptive + cpu-mci`（目标仍是 60）→ 再次丢帧 → 关，形成"补帧
+     * 反复自杀"的死循环。CPU 引擎就老老实实 2×（24→48），这是它的稳态。
+     */
+    const adaptMode: SmoothMotionMode = base === 'cpu-mci'
+      ? 'cinema2x'
+      : (tier === 'discrete' ? 'fps60' : 'cinema2x');
+    const raw = targetFpsFor(adaptMode, sourceFps);
     /** 4K 锁 2×（v4.0.2）：4K 强跑 5/2 分数倍（60fps）在 v4.6 上必卡 */
     const fps = uhd && raw > 48 ? 48 : raw;
     return {
@@ -242,6 +254,36 @@ export function decideEngine(opts: {
   return { engine, targetFps: uhd && finalRaw > 48 ? 48 : finalRaw, downgraded, reason };
 }
 
+/**
+ * **补帧流场宽度**（v4.2.5，与 `assets/vs/starbase_rife.vpy` 的 `_FLOW_TABLE` 同一口径）。
+ *
+ * 实测口径换了：以**应用内**的 `playedSec/wallSec ≥ 0.96` 为准（RTX 4060 Laptop）。
+ *   · 1080P + 48fps：1536 在应用内只有 0.913（Electron 渲染进程 + HUD 同抢 GPU，
+ *     独立探针却是 1.0）→ 降到 1280 达标；
+ *   · 60fps（5/2 倍比 2× 贵 25%）→ 1152；
+ *   · 4K + 48fps → 1280；4K + 60fps → 896；
+ *   · 小片源（<1000px）→ 原生 1:1。
+ *
+ * 返回值 < 片源宽 ⇒ 滤镜输出比原片小，**必须**让 mpv 用锐利缩放器放大，
+ * 否则那一步会被 `eco` 档的 bilinear 再糊一遍。
+ */
+export function rifeFlowWidth(srcWidth: number, targetFps: number): number {
+  const w = Math.max(0, Math.round(Number(srcWidth) || 0));
+  if (w <= 0) return 0;
+  if (w < 1000) return w;
+  if (w < 2000) return Number(targetFps) > 48 ? 1152 : 1280;
+  return Number(targetFps) > 48 ? 896 : 1280;
+}
+
+/** 与上面同一张实测表（vpy 里的口径），给界面/日志解释用 */
+export const RIFE_FLOW_TABLE: readonly { maxWidth: number; maxFps: number; flow: number }[] = [
+  { maxWidth: 999, maxFps: 999, flow: 0 },
+  { maxWidth: 1999, maxFps: 48, flow: 1280 },
+  { maxWidth: 1999, maxFps: 999, flow: 1152 },
+  { maxWidth: 99999, maxFps: 48, flow: 1280 },
+  { maxWidth: 99999, maxFps: 999, flow: 896 },
+];
+
 /** 4K 锁 2× 的白话原因（界面状态卡与日志共用） */
 const UHD_LOCK_REASON = '4K 片源锁定 2× 影院档（48fps）：4K 跑 60 帧负载过高，切 1080P 画质可开 60 帧';
 
@@ -297,7 +339,13 @@ export function vfFor(
      * `vapoursynth` 滤镜**自己的**选项（不是自定义 key），默认 4/2 太保守，
      * VS 单线程串行喂帧堵死 RTX 4060。8/4 让 ncnn Vulkan 队列一直有活干。
      */
-    return `vapoursynth=starbase_rife_${Math.round(targetFps)}.vpy:buffered-frames=8:concurrent-frames=4`;
+    /**
+     * v4.2.6：`STARBASE_RIFE_PIPE=buffered/concurrent` 可覆盖本条（仅应用内
+     * 防微卡顿 A/B 调优用；正常播放走标定后的默认值）。
+     */
+    const pipeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.['STARBASE_RIFE_PIPE'];
+    const pipe = /^(\d{1,3})\/(\d{1,2})$/.exec(String(pipeEnv || ''));
+    return `vapoursynth=starbase_rife_${Math.round(targetFps)}.vpy:buffered-frames=${pipe ? pipe[1] : '8'}:concurrent-frames=${pipe ? pipe[2] : '4'}`;
   }
   /**
    * **CPU 档优先走 VapourSynth MVTools 多线程**（v4.0.3）。
@@ -426,6 +474,26 @@ export function fxToProps(
   out['scale'] = k.scale;
   out['cscale'] = k.cscale;
   out['dscale'] = k.dscale;
+
+  /**
+   * **补帧开启时的 GPU 缩放保护**（v4.2.4）。
+   *
+   * 真补帧（`rife`）会把画面插到流场分辨率（1080P/4K 是 1440×810），
+   * 最终上屏要靠 `mpv` 的 GPU 缩放器放大。用户如果停在默认 `eco`（bilinear），
+   * 那一步就会把补帧结果**再糊一遍** —— 这就是"开了显卡补帧明显发糊"的第二层原因。
+   *
+   * 只在「滤镜输出确实小于片源」时才接管缩放器（RTX 4060 上 spline36 几乎零开销）；
+   * 关掉补帧后 `fxToProps` 会用用户原设置重算，自动恢复。
+   */
+  if (realInterp && fx.scaleQuality === 'eco' && engine === 'rife') {
+    const flowW = rifeFlowWidth(size.width, targetFps);
+    if (flowW > 0 && flowW < size.width - 2) {
+      out['scale'] = 'spline36';
+      out['cscale'] = 'spline36';
+      /** 降采样仍用 mitchell（spline36 缩小会振铃），与 `cinema` 档一致 */
+      out['dscale'] = 'mitchell';
+    }
+  }
 
   /* ---- ④ 暗部去色带 ---- */
   out['deband'] = fx.deband ? 'yes' : 'no';

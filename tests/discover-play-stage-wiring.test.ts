@@ -69,7 +69,9 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
   });
 
   it('App 把 onPlayPan 真接到了 DiscoverPage', () => {
-    expect(app).toContain('onPlayPan={(req) => { void startPanPlayback(req); }}');
+    /** v4.2.7：Keep-Alive 下回调目标必须稳定，走 useCallback 包装的 cbPlayPan */
+    expect(app).toContain('onPlayPan={cbPlayPan}');
+    expect(app).toContain('const cbPlayPan = useCallback((req: PlayPanRequest) => { void startPanPlayback(req); }, [startPanPlayback]);');
   });
 
   it('PlayerStage 收到 origin，且返回/关闭都走来源页', () => {
@@ -122,7 +124,7 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
     expect(snapBody).toContain('panOpened,');
     const propsAt = app.indexOf('snapshot={discoverSnap}');
     expect(propsAt).toBeGreaterThan(-1);
-    expect(app.slice(propsAt, propsAt + 120)).toContain('onSnapshot={(s) => setDiscoverSnap(s)}');
+    expect(app.slice(propsAt, propsAt + 120)).toContain('onSnapshot={setDiscoverSnap}');
   });
 
   it('双 Tab 提供「一键直搜」入口（搜盘没跑过时也能一键开搜）', () => {

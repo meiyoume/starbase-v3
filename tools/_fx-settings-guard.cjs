@@ -64,30 +64,45 @@ function begin(opts = {}) {
   }
 
   let restored = false;
-  const restore = () => {
-    if (restored) return;
-    restored = true;
+  const writeBack = () => {
     try {
       if (existed && snapshot) {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, snapshot);
-        log(`[fx-guard] 已还原 ${file}`);
-        return;
+        return true;
       }
       /** 原来没有 → 删掉测试写出来的那份 */
       try { fs.unlinkSync(file); } catch { /* 本来就没生成 */ }
-      log(`[fx-guard] 已清除测试生成的 ${file}`);
+      return true;
     } catch (e) {
       /** 还原失败必须吼出来：用户配置被污染是红线 */
       log(`[fx-guard] ⚠ 还原失败：${e instanceof Error ? e.message : String(e)}`);
+      return false;
     }
   };
 
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    if (writeBack()) log(existed ? `[fx-guard] 已还原 ${file}` : `[fx-guard] 已清除测试生成的 ${file}`);
+  };
+
   /**
-   * 进程被 Ctrl+C / 未捕获异常带走时也兜一次。
-   * `finally` 正常返回时会先跑（`restored` 保证不重复写）。
+   * 进程退出前**再校验一次**。
+   *
+   * 实测踩过：应用退出时 `FxStore` 会再落一次盘，如果它比 `restore()` 晚一点点，
+   * 用户配置就被改成了验收用的全关（`smoothMotion: adaptive → off`）。
+   * 所以这里不信任"已经 restore 过"，而是**按内容比对**：文件被改过就再写回快照。
    */
-  process.once('exit', restore);
+  process.once('exit', () => {
+    try {
+      const now = fs.existsSync(file) ? fs.readFileSync(file) : null;
+      const same = existed && snapshot && now && Buffer.compare(now, snapshot) === 0;
+      if (same) return;
+      if (!existed && now === null) return;
+      if (writeBack()) log('[fx-guard] 退出前发现配置被改写，已再次还原');
+    } catch { /* 退出阶段尽力而为 */ }
+  });
 
   return { path: file, existed, restore };
 }

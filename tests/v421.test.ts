@@ -321,9 +321,12 @@ describe('v4.2.1 ⑥：冷启动 0 阻塞', () => {
     expect(body).toContain('}, 400);');
   });
 
-  it('RIFE 严格懒加载：ensureRifeRuntime 只在 setRifeTargetFps 里触发', () => {
-    expect(main).toContain('function ensureRifeRuntime(');
-    expect(main).toMatch(/setRifeTargetFps: \(fps: number, srcFps\?: number\) => \{[\s\S]{0,200}?ensureRifeRuntime\(\)/);
+  it('RIFE 严格懒加载 + 可 await：ensureRifeReady 在 setRifeTargetFps 里返回 Promise', () => {
+    expect(main).toContain('async function ensureRifeReady(');
+    expect(main).toMatch(/setRifeTargetFps: \(fps: number, srcFps\?: number\) => ensureRifeReady\(fps, srcFps\)/);
+    /** 下发 vf 前必须 await —— 这是「跑到核显」的根治点 */
+    const ipc = read('src/main/ipc.ts');
+    expect((ipc.match(/await ctx\.setRifeTargetFps\?\./g) || []).length).toBe(4);
     /** 启动主路径（whenReady 开头到 loadMainWindow）不许出现任何 RIFE 调用 */
     const bootAt = main.indexOf('app.whenReady().then(async () => {');
     const loadAt = main.indexOf('await loadMainWindow(mainWindow);');
@@ -335,8 +338,10 @@ describe('v4.2.1 ⑥：冷启动 0 阻塞', () => {
   });
 
   it('gpuId 已落盘（>=0）时不再起 python 探测', () => {
-    expect(main).toMatch(/persisted >= 0\) rifeGpuId = persisted/);
-    expect(main).toMatch(/if \(persisted < 0\) \{[\s\S]{0,220}?detectRifeGpuId\(\)/);
+    expect(main).toMatch(/persisted >= 0\) \{[\s\S]{0,120}?rifeGpuId = persisted/);
+    expect(main).toMatch(/if \(persisted < 0\) \{[\s\S]{0,300}?detectRifeGpuId\(\)/);
+    /** 就绪日志必须带真实 gpu_id（验收断言靠它） */
+    expect(main).toContain('RIFE gpu_id=');
   });
 });
 

@@ -265,11 +265,13 @@ export class LiveService {
     let vol = 100;
     let qualityId = '';
     if (isCctv) {
-      qualities = await this.opts.embed.qualities();
-      const size = await this.opts.embed.realVideoSize();
-      realW = size.width; realH = size.height;
-      const ps = await this.opts.embed.pageStatus();
-      if (ps) { muted = ps.muted; vol = ps.volume; qualityId = ps.qualityId; }
+      /** v4.2.7：清晰度 + 分辨率 + 音量合并为一次 executeJavaScript（snapshot） */
+      const snap = await this.opts.embed.snapshot();
+      if (snap) {
+        qualities = Array.isArray(snap.qualities) ? snap.qualities : [];
+        realW = snap.videoWidth ?? 0; realH = snap.videoHeight ?? 0;
+        muted = !!snap.muted; vol = snap.volume ?? 100; qualityId = snap.qualityId || '';
+      }
     } else {
       const s = this.opts.mpv.getState();
       realW = s.width; realH = s.height;
@@ -374,8 +376,24 @@ export class LiveService {
           qs = await this.opts.embed.qualities();
         }
         if (qs.length > 0) {
+          /** v4.2.7：未登录升档后核验；若登录罩/暂停/无画面 → 立刻回退原档 */
+          let prevId = '';
+          for (const q of qs) { if (q.selected) { prevId = q.id; break; } }
           const r = await this.opts.embed.autoUpgradeQuality(st.loggedIn);
           this.log(`[live] 自动升档：${r.ok ? r.label : (r.error ?? '失败')}（登录=${st.loggedIn ? 'Y' : 'n'}）`);
+          if (r.ok && !st.loggedIn && r.qualityId && r.qualityId !== prevId) {
+            let snap = null;
+            for (let k = 0; k < 4; k++) {
+              await sleep(800);
+              snap = await this.opts.embed.snapshot();
+              if (snap && snap.playing && !snap.loginMask) break;
+            }
+            if (snap && (snap.loginMask || !snap.playing)) {
+              this.log('[live] 未登录升档后出现登录罩/暂停 → 回退原档 ' + (prevId || '(免登录最高)'));
+              if (prevId) { await this.opts.embed.setQuality(prevId); }
+              else { await this.opts.embed.autoUpgradeQuality(false); }
+            }
+          }
           return;
         }
         await sleep(600);

@@ -45,6 +45,17 @@ export interface SubtitleSearchResult {
    * 界面必须把它显示出来，否则用户会以为拿到的是中文字幕。
    */
   readonly fallbackNote?: string;
+  /**
+   * **零命中说明**（v4.2.3）。
+   *
+   * 非空表示"这部片一条相关字幕都没找到"。与 [fallbackNote] 的区别：
+   * `fallbackNote` 是"给的是次优结果（比如英文原声）"，
+   * 而 `noResultNote` 是"**确实没有**，别拿别的片充数"。
+   *
+   * 界面必须在列表为空时把它显示出来，并保留「去中文站」入口 ——
+   * 用户至少要有一条明确的下一步，而不是对着空白框猜。
+   */
+  readonly noResultNote?: string;
 }
 
 export interface SubtitleSourceStat {

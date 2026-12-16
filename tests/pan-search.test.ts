@@ -440,10 +440,13 @@ describe('PanSearchService 聚合', () => {
     /**
      * 502 会触发一次重试（v3.2.0 真机：边缘节点随机 502）。
      * 两次都 502 才判失败 —— 断言错误文案里仍是 502。
+     *
+     * ⚠ 必须用 `makeService` 停用内置源（v4.2.5）：`saveSources` 会把
+     * `pansou-io` 自动补回，它在这个 mock 下回 404，会抢在 `x.test` 前面
+     * 成为 `sources[0]`，断言就读到 404 而不是 502。
      */
     const { impl } = mockFetch({ 'x.test': { status: 502, body: {} } });
-    const svc = new PanSearchService({ userDataDir: dir, fetchImpl: impl, log: () => { /* */ } });
-    svc.saveSources([{ id: 'x', name: 'X', endpoint: 'https://x.test/s?kw={kw}', enabled: true, kind: 'custom' }]);
+    const svc = makeService(dir, impl, [{ id: 'x', name: 'X', endpoint: 'https://x.test/s?kw={kw}' }]);
     const r = await svc.search('随便');
     expect(r.items).toEqual([]);
     expect(r.sources[0]!.ok).toBe(false);

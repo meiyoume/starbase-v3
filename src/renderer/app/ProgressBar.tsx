@@ -20,6 +20,12 @@ import { fmtClock } from './use-optimistic';
  * 被视频画面整块盖住（用户看不到）。改成通过 `onPreviewSec` 抛给底栏，
  * 由底栏左下角的时间读数原地显示 —— 永远在底栏内部。
  */
+export interface ProgressBarApi {
+  /** 每帧只写 DOM transform（scaleX / translate3d），不走 React state */
+  setRatio: (ratio: number) => void;
+  setBufferedRatio: (ratio: number) => void;
+}
+
 export interface ProgressBarProps {
   readonly positionSec: number;
   readonly durationSec: number;
@@ -33,6 +39,8 @@ export interface ProgressBarProps {
   /** 已缓冲到的秒数（0 = 不画缓冲条） */
   readonly bufferedSec?: number;
   readonly compact?: boolean;
+  /** 高频进度驱动的命令式入口（v4.2.7：0 React 重渲染） */
+  readonly apiRef?: React.MutableRefObject<ProgressBarApi | null>;
 }
 
 export function ProgressBar(props: ProgressBarProps): JSX.Element {
@@ -53,12 +61,88 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
   /** 松手后短暂锁定显示位置，防"跳回旧进度" */
   const [holdRatio, setHoldRatio] = useState<number | null>(null);
   const holdTimer = useRef(0);
+  /**
+   * **吞掉松手后紧跟的那次 `click`**（v4.2.5）。
+   *
+   * `pointerdown(preventDefault)` → `pointerup` 仍会派发一次兼容 `click`。
+   * 旧实现 `finishDrag` 已经把 `draggingRef` 置回 false，于是 `onClick`
+   * 认为这是一次"纯点击"，又提交一次 `mpv:seek` —— 用户单击/拖一次
+   * 实际发两次 seek（网络片源上就是明显的一顿）。
+   */
+  const suppressClickRef = useRef(false);
+  const suppressTimer = useRef(0);
+  /** DOM 直写引用（v4.2.7：播放中 0 React 重渲染） */
+  const playedRef = useRef<HTMLDivElement | null>(null);
+  const bufferedRef = useRef<HTMLDivElement | null>(null);
+  const knobRef = useRef<HTMLDivElement | null>(null);
+  const hitRef = useRef<HTMLDivElement | null>(null);
+  const durRef = useRef(0);
+  durRef.current = dur;
+  const trackW = useRef(0);
+  const ratioRef = useRef(0);
+  const buffRef = useRef(0);
+  const liveRatioRef = useRef(false);
+  const lastPropRatio = useRef(-1);
 
   const realRatio = dur > 0 ? Math.min(1, Math.max(0, props.positionSec / dur)) : 0;
-  const ratio = localRatio !== null ? localRatio : (holdRatio !== null ? holdRatio : realRatio);
   const buffRatio = props.bufferedSec && dur > 0
     ? Math.min(1, Math.max(0, props.bufferedSec / dur))
     : 0;
+
+  /** 只碰 transform / text，不触发 React commit */
+  const applyDom = useCallback((r: number, buff: number): void => {
+    const pr = playedRef.current;
+    if (pr) pr.style.transform = `scaleX(${r})`;
+    const br = bufferedRef.current;
+    if (br) br.style.transform = `scaleX(${Math.max(buff, r)})`;
+    const kn = knobRef.current;
+    if (kn) kn.style.transform = `translate3d(${trackW.current * r}px,0,0)`;
+    if (hitRef.current) hitRef.current.setAttribute('aria-valuenow', String(Math.round(r * durRef.current)));
+  }, []);
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const measure = (): void => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) trackW.current = w;
+      applyDom(ratioRef.current, buffRef.current);
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    try { ro = new ResizeObserver(measure); ro.observe(el); } catch { /* 老环境 */ }
+    window.addEventListener('resize', measure);
+    return () => { window.removeEventListener('resize', measure); ro?.disconnect(); };
+  }, [applyDom]);
+
+  useEffect(() => {
+    const ref = props.apiRef;
+    if (!ref) return;
+    ref.current = {
+      setRatio: (r: number): void => {
+        ratioRef.current = r;
+        if (!liveRatioRef.current) applyDom(r, buffRef.current);
+      },
+      setBufferedRatio: (b: number): void => {
+        buffRef.current = b;
+        if (!liveRatioRef.current) applyDom(ratioRef.current, b);
+      },
+    };
+    return () => { if (ref) ref.current = null; };
+  }, [props.apiRef, applyDom]);
+
+  useEffect(() => {
+    /** 父级离散重渲染时才把 prop 当权威；播放中的高频更新不走这里 */
+    if (realRatio !== lastPropRatio.current) {
+      lastPropRatio.current = realRatio;
+      ratioRef.current = realRatio;
+    }
+    buffRef.current = buffRatio;
+    liveRatioRef.current = localRatio !== null || holdRatio !== null || dragging;
+    if (!liveRatioRef.current) applyDom(ratioRef.current, buffRatio);
+  }, [realRatio, buffRatio, localRatio, holdRatio, dragging, applyDom]);
+
+  const ratio = localRatio !== null ? localRatio : (holdRatio !== null ? holdRatio : ratioRef.current);
 
   const ratioFromEvent = useCallback((clientX: number): number => {
     const el = trackRef.current;
@@ -72,10 +156,15 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     try { props.onPreviewSec?.(sec); } catch { /* 父级不在意 */ }
   }, [props]);
 
-  useEffect(() => () => { if (holdTimer.current) window.clearTimeout(holdTimer.current); }, []);
+  useEffect(() => () => {
+    if (holdTimer.current) window.clearTimeout(holdTimer.current);
+    if (suppressTimer.current) window.clearTimeout(suppressTimer.current);
+  }, []);
 
   const onPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
     if (dur <= 0) return;
+    /** 只认鼠标左键（v4.2.5）：右键/中键不该拖进度。 */
+    if (e.button !== 0) return;
     e.preventDefault();
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 老浏览器 */ }
     if (holdTimer.current) { window.clearTimeout(holdTimer.current); holdTimer.current = 0; }
@@ -92,6 +181,18 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
   const onPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
     const r = ratioFromEvent(e.clientX);
     setHoverRatio(r);
+    /**
+     * **物理级防自动拖**（v4.2.5）：拖动态下左键必须真的按着。
+     * 原生 mpv 窗口吞掉 `pointerup` 时 buttons 会变 0 但 draggingRef 还挂着，
+     * 这时鼠标一挪就会“没按键也在拖”——立刻静默放弃，绝不发 seek。
+     */
+    if (draggingRef.current && (e.buttons & 1) === 0) {
+      draggingRef.current = false;
+      setDragging(false);
+      setLocalRatio(null);
+      reportPreview(null);
+      return;
+    }
     if (!draggingRef.current) {
       /** 仅悬停：只更新预览时间，不动画面 */
       if (dur > 0) reportPreview(r * dur);
@@ -106,10 +207,14 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     reportPreview(pendingSec.current);
   }, [dur, ratioFromEvent, reportPreview]);
 
-  const finishDrag = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+  /**
+   * **提交拖动**（唯一出口）。不依赖 PointerEvent —— 真机上用户常把光标
+   * 拖出窗口/热区后松手，`pointerup` 可能落在别的元素上，元素级 handler
+   * 收不到；此时由 window 级兜底调用这里，保证"一次拖动只提交 1 次 seek"。
+   */
+  const commitDrag = useCallback((): void => {
     if (!draggingRef.current) return;
     draggingRef.current = false;
-    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* */ }
     setDragging(false);
     const target = pendingSec.current;
     /** **唯一的一次提交** */
@@ -123,11 +228,60 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     holdTimer.current = window.setTimeout(() => { setHoldRatio(null); holdTimer.current = 0; }, 400);
     setLocalRatio(null);
     reportPreview(null);
+    /**
+     * 标记"这次松手已经提交过 seek"：紧随其后的 `click` 必须被吞掉。
+     * 同时挂一个 500ms 兜底清除 —— 拖出热区/系统吞掉 click 时，
+     * 不能让下一次真正的单击被误吞。
+     */
+    suppressClickRef.current = true;
+    if (suppressTimer.current) window.clearTimeout(suppressTimer.current);
+    suppressTimer.current = window.setTimeout(() => {
+      suppressClickRef.current = false;
+      suppressTimer.current = 0;
+    }, 500);
   }, [dur, props, reportPreview]);
+
+  const finishDrag = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!draggingRef.current) return;
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 老浏览器 */ }
+    commitDrag();
+  }, [commitDrag]);
+
+  /** window 级兜底：pointerup 落在热区外/别处也能收口（只提交一次） */
+  useEffect(() => {
+    if (!dragging) return;
+    const onWindowUp = (): void => { commitDrag(); };
+    /**
+     * **窗口失焦 = 静默取消**（v4.2.5）：mpv 原生窗口会抢走 pointerup，
+     * 拖动状态卡死后鼠标一挪就自动跳。失焦立刻放弃姿态，不提交 seek。
+     */
+    const onBlur = (): void => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      setDragging(false);
+      setLocalRatio(null);
+      reportPreview(null);
+    };
+    window.addEventListener('pointerup', onWindowUp, true);
+    window.addEventListener('pointercancel', onWindowUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('pointerup', onWindowUp, true);
+      window.removeEventListener('pointercancel', onWindowUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [dragging, commitDrag, reportPreview]);
 
   /** 点击（不拖）：直接定位，同样只提交 1 次 */
   const onClick = useCallback((e: React.MouseEvent<HTMLDivElement>): void => {
     if (dur <= 0) return;
+    if (e.button !== 0) return;
+    /** 松手后紧跟的兼容 click → 已在 `finishDrag` 提交过，吞掉 */
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      if (suppressTimer.current) { window.clearTimeout(suppressTimer.current); suppressTimer.current = 0; }
+      return;
+    }
     if (draggingRef.current) return;
     const r = ratioFromEvent(e.clientX);
     props.onSeek(r * dur);
@@ -148,6 +302,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
        * ⚠ `h-5` = 20px 是**热区**，不是视觉高度。
        * 真机断言直接量这个元素的 `getBoundingClientRect().height`。
        */
+      ref={hitRef}
       data-role="progress-hit"
       className="group relative flex h-5 w-full cursor-pointer select-none items-center"
       style={{ touchAction: 'none' }}
@@ -184,8 +339,11 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
           <div
             className="absolute left-0 rounded-full transition-[height] duration-150"
             data-role="progress-buffered"
+            ref={bufferedRef}
             style={{
-              width: `${Math.max(buffRatio, ratio) * 100}%`,
+              width: '100%',
+              transform: `scaleX(${Math.max(buffRatio, ratio)})`,
+              transformOrigin: 'left center',
               background: 'rgba(255,255,255,.24)',
               height: thick ? 6 : trackH,
               top: thick ? (trackH - 6) / 2 : 0,
@@ -195,8 +353,12 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
         {/* 已播放 */}
         <div
           className="absolute left-0 rounded-full transition-[height] duration-150"
+          data-role="progress-played"
+          ref={playedRef}
           style={{
-            width: `${ratio * 100}%`,
+            width: '100%',
+            transform: `scaleX(${ratio})`,
+            transformOrigin: 'left center',
             background: '#5b9cff',
             boxShadow: '0 0 8px rgba(91,156,255,.55)',
             height: thick ? 6 : trackH,
@@ -207,9 +369,11 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
         <div
           className="absolute rounded-full transition-opacity duration-150"
           data-role="progress-knob"
+          ref={knobRef}
           style={{
             width: 12, height: 12,
-            left: `calc(${ratio * 100}% - 6px)`,
+            left: 0,
+            transform: 'translate3d(0,0,0)',
             top: (trackH - 12) / 2,
             background: '#fff',
             boxShadow: '0 1px 6px rgba(0,0,0,.55)',

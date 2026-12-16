@@ -99,12 +99,12 @@ describe('全屏命中层不再误触发播放/暂停（v3.7.2）', () => {
   });
 
   it('射出的 sbxClick / sbxDoubleClick 只在过滤之后调用', () => {
-    /** 过滤 return 必须出现在 sbxClick 之前 */
-    const clickAt = hudCode.indexOf('window.sbxClick?.()');
+    /** 过滤 return 必须出现在 sbxClick 之前（v4.2.5 起带上事件时间戳参数） */
+    const clickAt = hudCode.indexOf('.sbxClick?.(eventAt(e))');
     const filterAt = hudCode.indexOf('if (isHudControl(e.target)) return;');
     expect(filterAt).toBeGreaterThan(-1);
     expect(clickAt).toBeGreaterThan(filterAt);
-    const dblAt = hudCode.indexOf('window.sbxDoubleClick?.()');
+    const dblAt = hudCode.indexOf('.sbxDoubleClick?.(eventAt(e))');
     expect(dblAt).toBeGreaterThan(clickAt);
   });
 });

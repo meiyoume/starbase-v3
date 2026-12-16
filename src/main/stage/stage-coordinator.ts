@@ -1,4 +1,4 @@
-/**
+﻿/**
  * **三层窗口栈协调器**。
  *
  * ```
@@ -28,7 +28,7 @@ import {
   configureVideoWindow,
   findWindowByPid, getClientBounds, getCursorPos, getForegroundWindow, getOwner, getRoot,
   getExStyle, getStyle, hasExStyle, isWindowVisible, placeWindow, raiseWindowAbove, setOwner, setWindowVisible,
-  stripResizableFrame, getVisibleBounds, WS_EX_TOPMOST, WS_THICKFRAME, WS_CAPTION, WS_MAXIMIZEBOX,
+  stripResizableFrame, getVisibleBounds, WS_EX_TOPMOST, WS_EX_TOOLWINDOW, WS_THICKFRAME, WS_CAPTION, WS_MAXIMIZEBOX,
 } from '../win32/native-window';
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
 import { CHROME_DIP, PLAYER_TITLEBAR_DIP, clampEmbedRect, isPlausibleStageRect } from '../cctv/embed-geometry';
@@ -254,6 +254,53 @@ export class StageCoordinator {
    * 所以 `actDoubleClick` 要按**奇偶**决定：奇数次才还原。
    */
   private pendingClickFlips = 0;
+  /**
+   * **跨双击窗口的翻转计数**（v4.2.5）。
+   *
+   * 浏览器判定 `dblclick` 用的是系统双击时间（~500ms），比应用自己的
+   * `DOUBLE_CLICK_WINDOW_MS`（240ms）宽。人手 260~350ms 的"慢双击"会出现：
+   * 两次 `click` 各开了一个新窗口（第一次的 `pendingClickFlips` 已作废），
+   * 第二次只记到 `flips=1`；紧接着 `dblclick` 再补翻一次 → 视频被暂停。
+   * 这里用一个更宽的滚动窗口数**真实翻转次数**（mpv 路径仍是 1 次，
+   * HUD 是 2 次），`actDoubleClick` 优先按它判奇偶。
+   */
+  private recentClickFlips = 0;
+  private recentClickUntil = 0;
+  /** 宽窗口内**第一下点击之前**的 paused（双击结束要显式恢复到这个值） */
+  private recentClickPaused: boolean | null = null;
+  /**
+   * **本轮点击手势的起点暂停态**（v4.2.5 定稿）。
+   *
+   * 由 `actClick` 在**串行 pause 链里**用 `togglePause()` 的真实返回值反推
+   * （`before = !result`），不用 `getState().paused` —— 后者是 ~4Hz 的观察者
+   * 缓存，用户刚按「播放」立刻双击时会读到过期的 `true`，双击还原反而把
+   * 视频重新暂停（S4 实测 `paused=true`）。双击收口 / 重置时清空。
+   */
+  private clickGestureStart: boolean | null = null;
+  /** 手势内**真实 toggle 次数**（v4.2.5：双击按奇偶决定要不要补翻） */
+  private gestureFlips = 0;
+  /**
+   * 最近一次 toggle 的**权威结果**（v4.2.5）。
+   *
+   * `mpv.getState().paused` 是 ~4Hz 的观察者缓存，用户刚按「播放」时读到的是旧值；
+   * 串行 pause 链里 `togglePause()` 的返回值才是真实状态。
+   */
+  private lastTogglePaused: boolean | null = null;
+  private lastClickAt = 0;
+  /**
+   * **暂停指令串行链**（v4.2.5）。
+   *
+   * `togglePause()` 是"读当前 paused → 取反 → 写回"，本身不是原子的。
+   * 双击场景会连发两条 toggle（两下 click）再发一条 `setPaused(点击前)`；
+   * 三条命令并发时读到的可能是同一个旧值，后写的 toggle 会把恢复值覆盖掉
+   * —— 真机表现就是「双击进/退全屏后视频自己停住」。把暂停相关写入串起来，
+   * 双击的恢复一定排在两条 toggle 之后，最终状态确定。
+   */
+  private pauseChain: Promise<unknown> = Promise.resolve();
+
+  private queuePause(fn: () => Promise<unknown>): void {
+    this.pauseChain = this.pauseChain.then(fn, fn).catch(() => { /* 单条失败不阻断后续 */ });
+  }
   /**
    * **双击后吞单击的截止时间戳**（毫秒）。
    *
@@ -1074,6 +1121,27 @@ export class StageCoordinator {
   }
 
   /**
+   * **视频窗当前是否真在屏幕上呈现**（v4.2.5）。
+   *
+   * 静默验收/最小化时 gpu-next 会把每帧都记进 `frame-drop-count` ——
+   * 那是**呈现层假丢帧**，不是管线撑不住。
+   *
+   * ⚠ **不能只看 `IsWindowVisible`**：静默模式把 mpv 摆在 `-32000,-32000`
+   * （`WS_VISIBLE` 仍为真，实测 realFps 被扣成 27）。必须同时要求
+   * 窗口**在虚拟桌面范围内**（坐标不是那个 -32000 哨兵值）。
+   */
+  isMpvPresenting(): boolean {
+    if (this.active?.kind !== 'mpv') return true;
+    if (!this.mpvVisible()) return false;
+    try {
+      const b = this.mpvHwnd ? getVisibleBounds(this.mpvHwnd) : null;
+      if (!b) return false;
+      /** -32000 是 Win32 的"摆到屏幕外"约定值；宽高 < 60 是占位窗 */
+      return b.x > -30000 && b.y > -30000 && b.width >= 60 && b.height >= 60;
+    } catch { return false; }
+  }
+
+  /**
    * 主窗口报告视频区变化（窗口态）。
    *
    * 入参是**渲染层 `getBoundingClientRect()` 量出来的 DIP**。这里要挡两种假量测：
@@ -1258,6 +1326,22 @@ export class StageCoordinator {
       }
       this.styledHwnd = this.mpvHwnd;
       this.log('[stage] 已为新句柄配置视频窗样式 ' + String(this.mpvHwnd));
+    } else {
+      /**
+       * **老句柄也不能假设样式还在**（v4.2.5 真机）。
+       *
+       * mpv 的 vo 重建 / `--keep-open` 复位会把 exStyle 打回默认，
+       * 而 `styledHwnd` 仍等于同一个句柄 → 上一分支跳过 → **视频窗丢 TOOLWINDOW**，
+       * 任务栏多出第二个图标（S9 实测 `ex=0x100`）。
+       * 这里只做 `GetWindowLong` 读校验（零副作用，不触发 FRAMECHANGED），
+       * 缺位才补写一次 exStyle —— 不碰 GWL_STYLE，不会打坏 mpv 输入层。
+       */
+      try {
+        if ((getExStyle(this.mpvHwnd) & WS_EX_TOOLWINDOW) === 0) {
+          configureVideoWindow(this.mpvHwnd);
+          this.log('[stage] 视频窗样式被 mpv 重置 → 已补回 TOOLWINDOW');
+        }
+      } catch { /* 原生层不可用时忽略 */ }
     }
 
     /**
@@ -1886,8 +1970,13 @@ export class StageCoordinator {
    *
    * 仍需吞掉双击尾随的第三下 `MBTN_LEFT`（见 `swallowClicksUntil`）。
    */
-  actClick(): void {
-    if (this.swallowClicksUntil > Date.now()) {
+  actClick(at?: number): void {
+    /**
+     * **渲染层时间戳**（v4.2.5）：HUD 的 `invoke` 可能被 IPC 排队拖到几秒后
+     * 才进主进程；手势分组必须用"用户真正点击的那一刻"，不能用处理时刻。
+     */
+    const nowClick = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
+    if (this.swallowClicksUntil > nowClick) {
       this.log('[stage] 忽略双击尾随的单击（吞单击窗口内）');
       return;
     }
@@ -1915,22 +2004,51 @@ export class StageCoordinator {
       return;
     }
     /**
-     * 记下"翻之前"的状态 + 累计窗口内的翻转次数（供 `actDoubleClick` 按奇偶还原）。
-     * **只在窗口第一次记值**：第二次 `click` 若覆盖，就变成"第一次之后"的值。
+     * 记下"翻之前"的状态（供 `actDoubleClick` 还原）。
+     *
+     * ⚠ **不能用 `getState().paused`**：它是 ~4Hz 的观察者缓存。
+     * 用户刚按过「播放」按钮（`mpv:setPaused(false)` 已生效）但缓存还没刷新时，
+     * 这里读到的仍是 `true` → 双击还原把视频**重新暂停**（S4 实测 paused=true）。
+     * 现在在串行链里用 **toggle 的真实返回值**反推：`before = !result`。
      */
-    if (this.pendingClickPaused === null || Date.now() > this.pendingClickUntil) {
+    this.queuePause(async () => {
+      const r = await this.mpv.togglePause();
+      /**
+       * **手势内翻转计数 + 权威当前态**（v4.2.5 真机定稿）。
+       *
+       * `r` 就是翻转后的真实状态（串行链里没有并发覆盖），逐次覆盖
+       * `lastTogglePaused` 即可得到**权威 current paused**；
+       * 双击时按 `gestureFlips % 2` 判断要不要补翻一次：
+       *  · 2 下都到了（正常双击）→ 偶数 → 状态已回到点击前 → 什么都不做；
+       *  · 只到 1 下（合成器合并/丢失）→ 奇数 → 补翻一次。
+       * 绝对不读 `getState().paused`（~4Hz 观察者缓存，刚按播放时是过期的）。
+       */
+      this.gestureFlips += 1;
+      this.lastTogglePaused = r;
+      this.log(`[stage] click toggle done → ${r ? 'P' : 'N'}（本手势第 ${this.gestureFlips} 翻）`);
+      return r;
+    });
+    /** 兼容老路径：窗口内第一次点击时也记一份（`actDoubleClick` 的兜底） */
+    if (this.pendingClickPaused === null || nowClick > this.pendingClickUntil) {
       this.pendingClickPaused = this.mpv.getState().paused;
-      this.pendingClickUntil = Date.now() + DOUBLE_CLICK_WINDOW_MS;
+      this.pendingClickUntil = nowClick + DOUBLE_CLICK_WINDOW_MS;
       this.pendingClickFlips = 0;
     }
     this.pendingClickFlips++;
-    void this.mpv.togglePause();
+    this.lastClickAt = nowClick;
+    /** 宽窗口计数（见 `recentClickFlips` 注释）；每 700ms 重新起算 */
+    if (nowClick > this.recentClickUntil) {
+      this.recentClickFlips = 0;
+      this.recentClickPaused = this.mpv.getState().paused;
+      this.recentClickUntil = nowClick + 700;
+    }
+    this.recentClickFlips++;
     /** 通知界面浮出中央瞬态图标（450ms 自动淡出，不拦截点击） */
     try { this.onTogglePauseVisual?.(); } catch { /* 界面没挂 */ }
   }
 
   /** mpv 墙面双击（`MBTN_LEFT_DBL`）：**还原单击的暂停**，只做全屏切换 */
-  actDoubleClick(): void {
+  actDoubleClick(at?: number): void {
     /**
      * **把单击那一下的暂停翻回去**（v3.3.0）。
      *
@@ -1938,41 +2056,69 @@ export class StageCoordinator {
      * 已经被 `actClick` 当成单击翻过了。此时把它翻回原值，
      * 用户看到的就是"双击只进/退全屏，播放状态没变"。
      */
-    if (this.pendingClickPaused !== null && Date.now() <= this.pendingClickUntil) {
-      const flips = this.pendingClickFlips;
+    const nowDbl = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
+    const recentFresh = this.recentClickFlips > 0 && nowDbl <= this.recentClickUntil;
+    const windowFresh = this.pendingClickPaused !== null && nowDbl <= this.pendingClickUntil;
+    /**
+     * **手势内翻转计数**（v4.2.5 定稿）。
+     *
+     * `gestureFlips` 在串行 pause 链里由真实 toggle 结果累加，`lastTogglePaused`
+     * 是**权威当前态**（不读 ~4Hz 观察者缓存 —— 用户刚按「播放」时它是过期的）。
+     * 只需保证"双击结束后状态 = 点击前"：
+     *  · 偶数翻（正常两下都到）→ 已经回到点击前，**不补翻**；
+     *  · 奇数翻（合成器合并成一下）→ 补翻一次。
+     * 旧实现按 `pendingClickFlips`（IPC 到达计数）算奇偶，那个计数与真实
+     * toggle 次数脱钩 —— 安装版实测 `paused=true` 就是它算反了。
+     */
+    const flips = this.gestureFlips;
+    const hasGesture = flips > 0 || windowFresh || recentFresh;
+    if (hasGesture) {
+      const needFlip = flips > 0 && (flips % 2) === 1;
       this.pendingClickPaused = null;
       this.pendingClickUntil = 0;
       this.pendingClickFlips = 0;
+      this.recentClickFlips = 0;
+      this.recentClickUntil = 0;
+      this.recentClickPaused = null;
+      this.clickGestureStart = null;
+      this.gestureFlips = 0;
+      this.lastClickAt = 0;
       /**
-       * **只按"净翻转次数的奇偶"决定要不要再翻一次**（v3.3.0 真机定案）。
+       * **按真实翻转奇偶补翻**（v4.2.5）。
        *
-       * 不用 `want` 做 `setPaused(want)`：`pendingClickPaused` 取的是
-       * `getState().paused`，那是 mpv 属性推送的**异步缓存** —— 真机日志
-       * 实测双击时缓存值已经落后（记成 false，实际是 true），
-       * `setPaused(want)` 于是把状态设成错的那个，双击后视频自己停住。
-       *
-       * 翻转次数是**我们自己数的**，不依赖任何缓存：
-       *  · 偶数次（HUD/渲染层：浏览器先派发 2 次 `click`）→ 已自然抵消，不动；
-       *  · 奇数次（mpv `MBTN_LEFT_DBL`：前面只有 1 次 `MBTN_LEFT`）→ 再翻一次，
-       *    净效果 = 回到双击之前的状态。
+       * 两下都到 = 偶数 = 状态已回到点击前 → 什么都不做（这才是 99% 的情况，
+       * 旧的"显式 setPaused(before)"反而依赖了一个不可靠的起点快照）。
+       * 只有合成器把两下合并成一下时才补翻，把状态还原。
        */
-      if (flips % 2 === 1 && this.active?.kind === 'mpv') {
-        void this.mpv.togglePause();
-        this.log(`[stage] 双击补翻一次抵消（窗口内翻了 ${flips} 次）`);
+      if (needFlip && this.active?.kind === 'mpv') {
+        this.queuePause(async () => {
+          const r = await this.mpv.togglePause();
+          this.lastTogglePaused = r;
+          this.log(`[stage] 双击补翻一次抵消（本手势共 ${flips} 翻）→ ${r ? 'P' : 'N'}`);
+          return r;
+        });
+        this.log(`[stage] 双击：手势内只翻了 ${flips} 次（奇数）→ 补翻一次回到点击前`);
       } else {
-        this.log(`[stage] 双击无需还原（窗口内已翻 ${flips} 次，奇偶抵消）`);
+        this.log(`[stage] 双击：手势内翻了 ${flips} 次（偶数）→ 状态已回到点击前，无需补翻`);
       }
     } else {
       this.pendingClickPaused = null;
       this.pendingClickUntil = 0;
+      this.pendingClickFlips = 0;
+      this.recentClickFlips = 0;
+      this.recentClickUntil = 0;
+      this.recentClickPaused = null;
+      this.clickGestureStart = null;
+      this.gestureFlips = 0;
+      this.lastClickAt = 0;
     }
     /** 吞掉双击判定窗口内随后补发的单击（见 `actClick` 注释） */
-    this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS;
+    this.swallowClicksUntil = Math.max(Date.now(), nowDbl) + CLICK_SWALLOW_MS;
     this.actToggleFullscreen();
   }
 
   actTogglePause(): void {
-    if (this.active?.kind === 'mpv') void this.mpv.togglePause();
+    if (this.active?.kind === 'mpv') this.queuePause(() => this.mpv.togglePause());
     else if (this.fullscreen) this.showHud();   // 内嵌态：让页面自己处理
   }
 
@@ -2027,18 +2173,36 @@ export class StageCoordinator {
    * **逻辑可见性**（`HudWindow.isVisible()`，即显隐状态机），不是 Win32
    * 物理可见性 —— 后者在静默验收里必然是 false，那是设计而非缺陷。
    */
-  forceWakeHudForVerify(): { visible: boolean; physical: boolean; silent: boolean } {
+  forceWakeHudForVerify(opts: { holdMs?: number } = {}): { visible: boolean; physical: boolean; silent: boolean } {
     const silent = process.env['STARBASE_HIDE_WINDOWS'] === '1';
     if (!this.fullscreen) {
       this.log('[stage] forceWakeHud 跳过：当前不在全屏');
       return { visible: this.hud.isVisible(), physical: this.isHudVisible(), silent };
     }
+    this.hud.activateSilentFrames();
     this.presentHudAboveVideo();
     this.onHudVisible?.(true);
-    this.armIdleTimer();
+    /**
+     * **`holdMs`：验收期间按住不走 2.5s 自动隐藏**（v4.2.5）。
+     *
+     * 静默验收的 CDP 查询在重负载机上可能耗时 3~5 秒，正好跨过默认
+     * 2.5 秒的静止隐藏 —— 命中层刚查到就被 `hideHudHard` 卸掉，
+     * 断言会假失败。真实用户路径不传这个参数，行为完全不变。
+     */
+    const hold = Math.max(0, Number(opts.holdMs) || 0);
+    if (hold > 0) {
+      this.clearIdleTimer();
+      this.hudTimer = setTimeout(() => {
+        if (this.menuOpen || !this.fullscreen) return;
+        this.hideHudHard();
+      }, hold);
+      this.hudTimer.unref?.();
+    } else {
+      this.armIdleTimer();
+    }
     const visible = this.hud.isVisible();
     const physical = this.isHudVisible();
-    this.log(`[stage] forceWakeHud → 逻辑可见=${visible} · Win32 可见=${physical} · 静默=${silent}`);
+    this.log(`[stage] forceWakeHud → 逻辑可见=${visible} · Win32 可见=${physical} · 静默=${silent}${hold ? ` · hold=${hold}ms` : ''}`);
     return { visible, physical, silent };
   }
 

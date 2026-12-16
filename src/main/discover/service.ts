@@ -195,7 +195,7 @@ export class DiscoverService {
     }
     /** 翻页 / 重启都用磁盘缓存 —— **SWR：有旧缓存就 10ms 内先给，别让用户看骨架屏** */
     if (!opts.force) {
-      const disk = this.readDisk(key);
+      const disk = await this.readDisk(key);
       if (disk && disk.value.length) {
         this.mem.set(key, disk);
         const fresh = cacheFresh(disk, this.now());
@@ -212,7 +212,7 @@ export class DiscoverService {
     if (!fetched.ok) return fetched;
 
     this.mem.set(key, { at: this.now(), value: fetched.data });
-    this.writeDisk(key, fetched.data);
+    await this.writeDisk(key, fetched.data);
     return ok({ items: fetched.data, hasMore: fetched.data.length >= SEARCH_LIMIT, nextStart: start + fetched.data.length, cached: false });
   }
 
@@ -229,7 +229,7 @@ export class DiscoverService {
       const fetched = cat === 'top' ? await this.fetchChart(cat, sort) : await this.fetchSearch(cat, sort, start);
       if (!fetched.ok || !fetched.data.length) return;
       this.mem.set(key, { at: this.now(), value: fetched.data });
-      this.writeDisk(key, fetched.data);
+      await this.writeDisk(key, fetched.data);
       this.log(`[discover] 后台刷新完成 ${key} → ${fetched.data.length} 条`);
     } catch { /* 静默：旧列表照用 */ } finally {
       this.refreshing.delete(key);
@@ -533,25 +533,31 @@ export class DiscoverService {
     return join(this.cacheDir, `list-${hashName(key)}.json`);
   }
 
-  private readDisk(key: string): CacheEntry<readonly DiscoverItem[]> | null {
+  private async readDisk(key: string): Promise<CacheEntry<readonly DiscoverItem[]> | null> {
     const p = this.diskPathOf(key);
     if (!p || !existsSync(p)) return null;
     try {
-      const raw = JSON.parse(readFileSync(p, 'utf8')) as DiskCache;
+      const raw = JSON.parse(await fsp.readFile(p, 'utf8')) as DiskCache;
       if (!raw || typeof raw.at !== 'number' || !Array.isArray(raw.items)) return null;
       return { at: raw.at, value: raw.items };
     } catch {
-      /** 损坏就删掉，别让它一直拖慢**/
-      try { unlinkSync(p); } catch { /* */ }
+      /** 损坏就删掉，别让它一直拖慢 */
+      try { await fsp.unlink(p); } catch { /* */ }
       return null;
     }
   }
 
-  private writeDisk(key: string, items: readonly DiscoverItem[]): void {
+  private async writeDisk(key: string, items: readonly DiscoverItem[]): Promise<void> {
     const p = this.diskPathOf(key);
     if (!p) return;
     const payload: DiskCache = { at: this.now(), items };
-    writeAtomic(p, JSON.stringify(payload));
+    const tmp = `${p}.tmp`;
+    try {
+      await fsp.writeFile(tmp, JSON.stringify(payload), 'utf8');
+      await fsp.rename(tmp, p);
+    } catch {
+      try { await fsp.unlink(tmp); } catch { /* */ }
+    }
   }
 }
 

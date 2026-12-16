@@ -23,8 +23,8 @@ describe('v4.0.1 ①：搜盘超时回到 16s + 只对 200-OK-0 条换词', () =
 
   it('精简词补搜只在**所有源都 ok** 时触发', () => {
     const ps = codeOnly(read('src/main/discover/pan-search.ts'));
-    expect(ps).toContain('const allSourcesOk = r.sources.length > 0 && r.sources.every((s) => s.ok);');
-    expect(ps).toMatch(/if \(!r\.items\.length && allSourcesOk\) \{/);
+    expect(ps).toContain('const allSourcesOk = stats.length > 0 && stats.every((s) => s.ok);');
+    expect(ps).toMatch(/if \(!items\.length && allSourcesOk\) \{/);
     /** 有源失败 → 明确记一条"不补搜" */
     expect(ps).toContain('0 条且有源失败（超时/限流/网络）→ 不再补搜');
   });
@@ -310,11 +310,11 @@ describe('v4.0.1 ④：RIFE 运行时接入', () => {
     expect(main).toContain('function prepareRifeScript(');
     /**
      * v4.2.1：**严格懒加载** —— 不再在 `reveal()` 里无条件拷，
-     * 而是由 `ensureRifeRuntime()` 在用户首次真的开补帧时调一次。
-     * 断言从"启动期调用"改成"懒加载入口里调用"。
+     * 而是由 `ensureRifeReady()` 在用户首次真的开补帧时调一次。
+     * 断言从"启动期调用"改成"懒加载入口里调用"（v4.2.5 改名 + 可 await）。
      */
-    expect(main).toContain('function ensureRifeRuntime(');
-    expect(main).toMatch(/ensureRifeRuntime\(\)[\s\S]{0,400}?prepareRifeScript\(workDir\)/);
+    expect(main).toContain('async function ensureRifeReady(');
+    expect(main).toMatch(/async function ensureRifeReady\([\s\S]{0,900}?prepareRifeScript\(workDir\)/);
     /** 启动期（reveal）绝不许再碰 RIFE */
     const at = main.indexOf('const reveal = (why: string): void => {');
     expect(at).toBeGreaterThan(-1);

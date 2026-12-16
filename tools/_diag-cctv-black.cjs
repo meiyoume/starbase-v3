@@ -168,7 +168,33 @@ const SNAPSHOT_EXPR = `(() => {
     return all[0];
   };
   const v = pick();
-  if (!v) return { has: false, videoCount: document.querySelectorAll('video').length, videos: [] };
+  const vinfo = (x) => {
+    const rr = x.getBoundingClientRect();
+    const c = getComputedStyle(x);
+    return {
+      readyState: x.readyState, paused: x.paused, currentTime: +x.currentTime.toFixed(2),
+      videoWidth: x.videoWidth, videoHeight: x.videoHeight,
+      rect: { x: Math.round(rr.x), y: Math.round(rr.y), w: Math.round(rr.width), h: Math.round(rr.height) },
+      display: c.display, visibility: c.visibility, opacity: c.opacity, zIndex: c.zIndex,
+    };
+  };
+  const videos = Array.from(document.querySelectorAll('video')).map(vinfo);
+  const loginMask = (() => {
+    const els = Array.from(document.querySelectorAll('div,section,aside,ul'));
+    for (let i = 0; i < els.length && i < 400; i++) {
+      const e = els[i];
+      const rr = e.getBoundingClientRect();
+      if (rr.width * rr.height < 50000 || rr.width < 120) continue;
+      const c = getComputedStyle(e);
+      if (c.display === 'none' || c.visibility === 'hidden' || Number(c.opacity) < 0.5) continue;
+      const t = (e.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+      if (/扫码登录|请先登录|登录后|开通会员|VIP|试看/.test(t) && e.children.length < 40) {
+        return { found: true, text: t.slice(0, 80), cls: String(e.className || '').slice(0, 60) };
+      }
+    }
+    return { found: false };
+  })();
+  if (!v) return { has: false, videoCount: document.querySelectorAll('video').length, videos, loginMask };
   const r = v.getBoundingClientRect();
   const cs = getComputedStyle(v);
   // 每层祖先
@@ -198,6 +224,7 @@ const SNAPSHOT_EXPR = `(() => {
   return {
     has: true,
     videoCount: document.querySelectorAll('video').length,
+    videos, loginMask,
     videoId: v.id || '',
     videoSrc: (v.currentSrc || v.src || '').slice(0, 200),
     readyState: v.readyState,
@@ -343,6 +370,9 @@ const SNAPSHOT_EXPR = `(() => {
            * 仍保留一次 `live:captureFrame` 用于对照：它能成功就说明窗口是可见的。
            */
           const px = await ec.eval(CANVAS_PIXEL_EXPR, false, 12000).catch(() => null);
+          const sbx = await ec.eval(`window.__SBX__&&window.__SBX__.calls?window.__SBX__.calls():null`, false, 8000).catch(() => null);
+          const mut = await ec.eval(`window.__SBX__&&window.__SBX__.mut?window.__SBX__.mut():null`, false, 8000).catch(() => null);
+          const meta = await cli.eval(`window.star.invoke('live:playMeta')`, true, 12000).catch(() => null);
           const cap = await cli.eval(`window.star.invoke('live:captureFrame')`, true, 20000).catch(() => null);
           const pixels = cap && cap.pngBase64 ? pngStats(cap.pngBase64) : null;
           const sample = {
@@ -354,6 +384,17 @@ const SNAPSHOT_EXPR = `(() => {
               src: s.videoSrc, muted: s.muted,
             } : { has: false, videoCount: s && s.videoCount, err: s && s.err },
             chainDepth: s && s.chainDepth,
+            sbxCalls: sbx,
+            mut,
+            videos: s && s.videos,
+            loginMask: s && s.loginMask,
+            meta: meta && typeof meta === 'object' ? {
+              qualityId: meta.qualityId,
+              loggedIn: meta.loggedIn,
+              videoWidth: meta.videoWidth,
+              videoHeight: meta.videoHeight,
+              qualities: meta.qualities,
+            } : null,
             diag: d ? {
               viewVisible: d.viewVisible, viewBounds: d.viewBounds,
               hasVideo: d.hasVideo, blackoutCount: d.blackoutCount,
@@ -382,10 +423,13 @@ const SNAPSHOT_EXPR = `(() => {
     console.log('  play:', rec.play && rec.play.ms + 'ms', rec.play && rec.play.res && rec.play.res.ok);
     if (f) {
       console.log('  video:', JSON.stringify(f.video));
+      console.log('  videos:', JSON.stringify(f.videos));
+      console.log('  loginMask:', JSON.stringify(f.loginMask));
+      console.log('  meta:', JSON.stringify(f.meta));
       console.log('  diag :', JSON.stringify(f.diag));
       console.log('  canvas:', JSON.stringify(f.canvasPixels));
       console.log('  capturePage:', JSON.stringify(f.pixels));
-      console.log('  chainDepth:', f.chainDepth);
+      console.log('  chainDepth:', f.chainDepth, 'sbxCalls:', f.sbxCalls);
     }
     if (rec.errors.length) console.log('  errors:', rec.errors.join(' | '));
   }

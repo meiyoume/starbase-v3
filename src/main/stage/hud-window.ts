@@ -18,6 +18,7 @@ import { BrowserWindow, type BrowserWindow as BW } from 'electron';
 import { join } from 'node:path';
 import type { PhysicalRect } from '../../shared/types';
 import { physicalToPlain } from '../../shared/types';
+import { APP_SCHEME } from '../../shared/app-paths';
 import {
   HIDE_WINDOWS,
   SW_HIDE, SW_SHOWNOACTIVATE,
@@ -56,6 +57,28 @@ export class HudWindow {
 
   isVisible(): boolean {
     return this.visible;
+  }
+
+  private silentActivating = false;
+  /** 帧源只需激活一次；重复 showInactive/hide 会在验收点击中途打断输入（双击被拉开成两次单击） */
+  private silentActivated = false;
+
+  /** 静默验收：从未 show 过的隐藏窗 Chromium 不激活帧源；透明窗离屏空激活 120ms 后藏回 */
+  activateSilentFrames(): void {
+    if (!HIDE_WINDOWS || !this.win || this.win.isDestroyed() || this.silentActivating || this.silentActivated) return;
+    const win = this.win;
+    this.silentActivating = true;
+    void (async () => {
+      try {
+        win.setOpacity(0);
+        win.showInactive();
+        await new Promise((r) => setTimeout(r, 120));
+        win.hide();
+        win.setOpacity(1);
+        this.silentActivated = true;
+      } catch { /* 忽略 */ }
+      finally { this.silentActivating = false; }
+    })();
   }
 
   getHwnd(): bigint | null {
@@ -142,6 +165,8 @@ export class HudWindow {
      * 用 `did-finish-load` 而不是在 create 时同步执行，是因为此时页面还没文档。
      */
     win.webContents.on('did-finish-load', () => {
+      /** 先按当前权威状态补推一次可见性/全屏/状态（见 onLoaded 注释） */
+      try { this.onLoaded?.(); } catch { /* 补偿失败不影响加载 */ }
       void win.webContents.executeJavaScript(`
         (() => {
           if (window.__sbxDblBound) return;
@@ -164,7 +189,16 @@ export class HudWindow {
     if (this.opts.devServerUrl) {
       await win.loadURL(this.opts.devServerUrl + '/hud/index.html');
     } else {
-      await win.loadFile(join(this.opts.rendererDir, 'hud', 'index.html'));
+      /**
+       * **生产态也走 `star://` 自定义协议**（v4.2.5 真机修复）。
+       *
+       * 旧实现 `loadFile()` 走 `file://`，而 Vite 产物是
+       * `<script type="module" crossorigin>` —— Chromium 对 `file://` 的
+       * ES module 按 CORS 规则拒绝执行，页面只剩一个空的 `<div id=root>`；
+       * 全屏 HUD 的点击层/控制条全部消失（真机：全屏后点画面没反应）。
+       * 主窗本来就走 `star://app/...`，HUD 用同一个协议即可正常执行模块脚本。
+       */
+      await win.loadURL(`${APP_SCHEME}://hud/hud/index.html`);
     }
 
     // 拿 HWND 并配置成"工具窗口 + 不抢焦点"
@@ -254,6 +288,13 @@ export class HudWindow {
    * 由 `main.ts` 接线到 `pushState(ctx)`。
    */
   onShown: (() => void) | null = null;
+  /**
+   * **页面加载完成补偿**（v4.2.5）：HUD 窗口创建/导航比全屏信号晚时，
+   * 早期 `evt:hudVisible/fullscreen` 会落在 preload 订阅之前而丢失，
+   * HUD 就永远以为自己不可见（真机：全屏后控制条整块不出来）。
+   * 加载完成时由主进程按**当前权威状态**补推一次。
+   */
+  onLoaded: (() => void) | null = null;
 
   /**
    * 显隐。

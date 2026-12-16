@@ -721,11 +721,15 @@ const appPids = new Set();
       note('前 5 条标题', items.slice(0, 5).map((x) => String(x.title || '').slice(0, 34)));
       ok('搜盘返回结果', items.length > 0, `${items.length} 条`);
       /**
-       * **相关性**：前 5 条里至少 2 条标题含"流浪地球"。
-       * 不带年份/副标题的片名也能过，这里故意带年份考验清洗。
+       * **相关性**：前 5 条里**全部**标题含"流浪地球"。
+       *
+       * 口径按实际条数取（v4.2.3 修）：上游只回 1 条时旧写法仍要求
+       * "≥2 条命中"，数学上不可能成立 —— 那测的是上游数量，不是相关性。
        */
-      const rel = items.slice(0, 5).filter((x) => /流浪地球/.test(String(x.title || ''))).length;
-      ok('相关性排序有效（前 5 条 ≥2 条命中片名）', rel >= 2, `命中 ${rel}/5`);
+      const head = items.slice(0, Math.min(5, items.length));
+      const rel = head.filter((x) => /流浪地球/.test(String(x.title || ''))).length;
+      ok('相关性排序有效（前几条全部命中片名）', head.length > 0 && rel === head.length,
+        `命中 ${rel}/${head.length}`);
       /** 垃圾过滤：明显无关的"合集/教程/广告"不该排在最前 */
       const junk = items.slice(0, 3).filter((x) => /教程|广告|招聘|课程|合集\d+部|福利/.test(String(x.title || ''))).length;
       ok('无垃圾片顶在最前 3 条', junk === 0, junk ? `${junk} 条可疑` : '干净');
@@ -1075,46 +1079,117 @@ const appPids = new Set();
         ok('字幕抽屉可读', false, 'DOM 读不到');
       }
 
-      /** 在线搜热门中文片 → 命中中文字幕 */
-      const sr = await invoke('subtitle:search', '肖申克的救赎').catch((e) => ({ err: String(e) }));
-      if (sr && !sr.err) {
-        const items = Array.isArray(sr.items) ? sr.items : [];
-        note('检索词', sr.query);
-        note('命中条数', items.length);
-        note('语言分布', items.reduce((m, x) => { m[x.lang] = (m[x.lang] || 0) + 1; return m; }, {}));
-        note('降级说明', sr.fallbackNote || '(无)');
-        ok('在线搜到字幕', items.length > 0, `${items.length} 条`);
-        const hasChinese = items.some((x) => /简体|繁体|双语/.test(String(x.lang || '')));
-        /** 中文优先：有中字时列表里不应再混一堆英文 */
-        if (hasChinese) {
-          const eng = items.filter((x) => x.lang === '英文').length;
-          ok('有中字时只显示中文/双语（不混英文）', eng === 0, `英文 ${eng} 条`);
-        } else {
-          ok('无中字时顶部有醒目英文提示', !!sr.fallbackNote && /英文/.test(String(sr.fallbackNote)),
-            String(sr.fallbackNote || '(无提示)'));
+      /**
+       * **三部片实测**（v4.2.3）：
+       *  · 中文片 `流浪地球2`（迅雷原生中文库的主场，且**必须只出第二部**）
+       *  · 经典英文片 `肖申克的救赎`（必须先靠豆瓣换出英文原名）
+       *  · 带英文名的 `Interstellar`（纯拉丁词直检）
+       *
+       * 每部都断言三件事：
+       *   ① 有中文命中；
+       *   ② **0 错片** —— 返回的每一条都必须过相关性闸（这是本轮的核心验收）；
+       *   ③ 至少一条真实挂载 + 落盘字节含真中文（编码不烂）。
+       *
+       * `seq` 是"续集编号"：`流浪地球2` 必须 0 条第一部（真机反馈的另一半根因），
+       * 所以单独加一条更严的断言 —— 不是"宽泛同 IP 就算对"。
+       */
+      const PROBES = [
+        { kw: '流浪地球2', cjk: /流浪地球|Wandering/i, seq: /流浪地球\s*2|Wandering\.?\s*(Earth\.?\s*)?(2|II)\b/i, noSeq: /流浪地球\s*(\.|\(|\s|$)|Wandering\.Earth\.2019/i },
+        { kw: '肖申克的救赎', cjk: /肖申克|Shawshank/i, seq: null, noSeq: null },
+        { kw: 'Interstellar', cjk: /星际穿越|Interstellar/i, seq: null, noSeq: null },
+      ];
+
+      /** 相关性闸的服务端口径：片名核心词至少命中一个（中文或拉丁） */
+      const relevanceOk = (probe, title) => {
+        const t = String(title || '');
+        if (probe.cjk.test(t)) return true;
+        /** 拉丁核心词：从 kw 里抽（Interstellar 这种纯英文片名本身就是核心词） */
+        const latin = /^[A-Za-z][A-Za-z0-9 .:'-]*$/.test(probe.kw) ? probe.kw.split(/\s+/).filter((w) => w.length >= 3) : [];
+        return latin.some((w) => new RegExp(w, 'i').test(t));
+      };
+
+      const probeResults = [];
+      for (const probe of PROBES) {
+        const r = await invoke('subtitle:search', probe.kw).catch((e) => ({ err: String(e) }));
+        if (!r || r.err) {
+          ok(`《${probe.kw}》搜到字幕`, false, r && r.err ? String(r.err).slice(0, 160) : '返回为空');
+          continue;
         }
-        const first = items.find((x) => /简体|繁体|双语/.test(String(x.lang || ''))) ?? items[0];
-        if (first) {
-          note('用于挂载的候选', `${first.title} [${first.lang}/${first.format}]`);
+        const items = Array.isArray(r.items) ? r.items : [];
+        const cn = items.filter((x) => /简体|繁体|双语/.test(String(x.lang || '')));
+        const wrong = cn.filter((x) => !relevanceOk(probe, x.title));
+        note(`《${probe.kw}》检索词`, r.query);
+        note(`《${probe.kw}》条数`, `共 ${items.length} / 中文 ${cn.length}`);
+        note(`《${probe.kw}》来源`, [...new Set(items.map((x) => x.source))].join(' / '));
+        note(`《${probe.kw}》前 3 条`, cn.slice(0, 3).map((x) => `[${x.source}|${x.lang}] ${x.title}`));
+
+        ok(`《${probe.kw}》有中文字幕`, cn.length > 0, `${cn.length} 条`);
+        ok(`《${probe.kw}》0 错片（每条都命中所搜片名）`, wrong.length === 0,
+          wrong.length ? wrong.slice(0, 2).map((x) => x.title).join(' | ') : '全部命中');
+        /** 续集片额外一条：不许混进第一部（真机反馈的原话：全是无关错片） */
+        if (probe.noSeq) {
+          const prev = cn.filter((x) => probe.noSeq.test(x.title) && !probe.seq.test(x.title));
+          note(`《${probe.kw}》前作混入`, `${prev.length} 条`);
+          ok(`《${probe.kw}》不混入第一部/前作`, prev.length === 0,
+            prev.length ? prev.slice(0, 2).map((x) => x.title).join(' | ') : '全部是第二部');
+        }
+        probeResults.push({ kw: probe.kw, total: items.length, cn: cn.length, wrong: wrong.length, first: cn[0] || null });
+      }
+      note('三片汇总', probeResults.map((x) => `${x.kw}: ${x.cn}/${x.total} 中字, ${x.wrong} 错片`).join('  ·  '));
+
+      /** 拿第一份有中字的结果做「真实挂载 + 落盘编码验证」 */
+      const mountable = probeResults.find((x) => x.first);
+      const first = mountable ? mountable.first : null;
+      if (first) {
+          note('用于挂载的候选', `《${mountable.kw}》 ${first.title} [${first.lang}/${first.format}]`);
           const before = await invoke('mpv:tracks').catch(() => null);
-          const beforeCnt = Array.isArray(before) ? before.filter((t) => t.type === 'sub').length : 0;
-          const mounted = await invoke('subtitle:mountOnline', first.id).catch((e) => ({ err: String(e) }));
+          const beforeTracks = Array.isArray(before?.data) ? before.data : (Array.isArray(before) ? before : []);
+          const beforeCnt = beforeTracks.filter((t) => t.type === 'sub').length;
+          const rawMount = await invoke('subtitle:mountOnline', first.id).catch((e) => ({ ok: false, error: { message: String(e) } }));
           await sleep(900);
+          /**
+           * `window.star.invoke` 返回的是 `Result` 封装 `{ok, data}` —— 挂载结果在 `data` 里
+           * （v4.2.3 修：旧写法直接读 `mounted.path`，永远读不到落盘路径）。
+           */
+          const mounted = rawMount && rawMount.ok !== false ? rawMount.data : null;
+          const mountErr = !mounted
+            ? (rawMount && rawMount.error && (rawMount.error.message || rawMount.error)) || '挂载失败'
+            : '';
           const after = await invoke('mpv:tracks').catch(() => null);
-          const subs = Array.isArray(after) ? after.filter((t) => t.type === 'sub') : [];
+          const afterTracks = Array.isArray(after?.data) ? after.data : (Array.isArray(after) ? after : []);
+          const subs = afterTracks.filter((t) => t.type === 'sub');
           const ext = subs.find((t) => t.external);
           note('挂载后字幕轨', subs.map((t) => `${t.id}:${t.title || t.lang}${t.external ? '(外挂)' : ''}${t.selected ? '✓' : ''}`));
           ok('在线字幕真实热挂载（新增外挂轨）',
-            !!(mounted && mounted.ok !== false) && subs.length > beforeCnt,
-            mounted && mounted.err ? mounted.err : `${beforeCnt} → ${subs.length}`);
+            !!mounted && subs.length > beforeCnt,
+            mountErr || `${beforeCnt} → ${subs.length}`);
           ok('新轨已选中', !!ext && ext.selected === true, ext ? `selected=${ext.selected}` : '无外挂轨');
           const trackTitle = ext ? String(ext.title || '') : '';
           ok('轨名可读（不是 16 位哈希）',
             !!trackTitle && !/^[0-9a-f]{12,}$/i.test(trackTitle) && !/^[0-9a-f]{16}\.(srt|ass|ssa|vtt)$/i.test(trackTitle),
             trackTitle || '(空)');
-        }
+
+          /**
+           * **落盘字节含真中文**（编码不烂的最后一道闸）。
+           *
+           * 只断言"挂了轨"是不够的：GBK 字幕按 UTF-8 写会变成满屏
+           * `锟斤拷`，mpv 照样显示"有一条字幕轨"。这里直接读落盘文件，
+           * 断言「中文汉字数量 ≥ 50」且「不含 U+FFFD / 锟斤拷」。
+           */
+          const subPath = mounted && typeof mounted.path === 'string' ? mounted.path : '';
+          if (subPath && fs.existsSync(subPath)) {
+            const text = fs.readFileSync(subPath, 'utf8');
+            const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+            const mojibake = /锟斤拷|\ufffd|Ã©|â€/.test(text);
+            note('落盘字幕', `${subPath} · ${text.length} 字符 · 汉字 ${cjk} · 编码 ${mounted.encoding} · ${fs.statSync(subPath).size}B`);
+            ok('落盘字幕含真实中文（无乱码）', cjk >= 50 && !mojibake,
+              `汉字 ${cjk}${mojibake ? ' · 检出乱码特征' : ''}`);
+            note('落盘前 3 行', text.split(/\r?\n/).slice(0, 3).join(' ⏎ ').slice(0, 160));
+          } else {
+            ok('落盘字幕含真实中文（无乱码）', false, `读不到落盘路径：${subPath || '(空)'}${mountErr ? ' · ' + mountErr : ''}`);
+          }
       } else {
-        ok('在线搜到字幕', false, sr && sr.err ? sr.err : JSON.stringify(sr).slice(0, 200));
+        ok('在线字幕真实热挂载（新增外挂轨）', false, '三片都没有可挂载的中文候选');
       }
 
       /** 本地 .srt 直接挂载（编码转换 + 可读轨名） */
@@ -1219,6 +1294,38 @@ const appPids = new Set();
         } else {
           ok('RIFE 真补帧起效', false, 'fx:fps 读不到（可能卡死）');
         }
+
+        /**
+         * **补帧开启 + eco 档：GPU 缩放器必须被接管为 spline36**（v4.2.4）。
+         *
+         * 出厂默认 `scaleQuality=eco`（bilinear）。补帧输出是 1024/1440 宽的
+         * 流场画面，靠 mpv 的 GPU 缩放器上屏 —— 如果那一步还是 bilinear，
+         * 补帧结果会被**再糊一遍**（用户反馈"开了显卡补帧明显发糊"的第二层原因）。
+         */
+        const scalers = await invoke('mpv:diagProps', ['scale', 'cscale', 'dscale']).catch(() => null);
+        const sd = scalers && typeof scalers === 'object' && scalers.data ? scalers.data : scalers;
+        note('补帧时缩放器', sd ? `${sd.scale} / ${sd.cscale} / ${sd.dscale}` : '(读不到)');
+        ok('补帧 + eco 档自动接管 spline36',
+          !!sd && String(sd.scale) === 'spline36' && String(sd.cscale) === 'spline36',
+          sd ? `scale=${sd.scale} cscale=${sd.cscale}` : '读不到');
+
+        /**
+         * **运行时脚本已同步到新版本**（老用户升级后立即生效的前提）。
+         * `prepareRifeScript` 每次把 `assets/vs/starbase_rife.vpy` 覆盖拷到
+         * `userData/mpv/starbase_rife_{48,50,60}.vpy`。
+         */
+        const userMpv = path.join(process.env.APPDATA || '', 'starbase-v3', 'mpv');
+        const refreshed = ['starbase_rife_48.vpy', 'starbase_rife_60.vpy'].map((f) => {
+          try {
+            const t = fs.readFileSync(path.join(userMpv, f), 'utf8');
+            /** 只看代码行 —— 注释里会写"旧实现用的是 core.resize.Bilinear"，不能算 */
+            const code = t.split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n');
+            return { f, ok: code.includes('core.resize.Spline36') && !code.includes('resize.Bilinear(') };
+          } catch { return { f, ok: false }; }
+        });
+        note('userData 运行时脚本', refreshed.map((x) => `${x.f}${x.ok ? '✓' : '✗'}`).join(' '));
+        ok('userData 里的 RIFE 脚本已升级（Spline36 / 无 Bilinear）',
+          refreshed.every((x) => x.ok), refreshed.filter((x) => !x.ok).map((x) => x.f).join(' '));
       } else {
         note('RIFE 运行时', '本机未安装 assets/vs（可插拔），跳过 RIFE 断言');
         ok('RIFE 分支可跳过（无运行时）', true, 'availableEngines 不含 rife');

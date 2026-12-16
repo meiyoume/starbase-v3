@@ -92,9 +92,11 @@ describe('进度条：20px 热区 + PointerCapture', () => {
      */
     expect(bar).toMatch(/holdTimer\.current = window\.setTimeout\(\(\) => \{ setHoldRatio\(null\)/);
     expect(bar).toContain('}, 400);');
-    const at = bar.indexOf('const finishDrag');
-    const body = bar.slice(at, at + 900);
+    /** v4.2.5：提交逻辑拆到 `commitDrag`（元素级与 window 级兜底共用） */
+    const at = bar.indexOf('const commitDrag');
+    const body = bar.slice(at, at + 1300);
     expect(body).toContain('props.onSeek(target)');
+    expect(body).toContain('draggingRef.current = false;');
     /** 拖动过程绝不发 IPC（v3.6.0 核心）—— 去掉注释后断言，注释里写着"不许发" */
     const move = codeOnly(bar.slice(bar.indexOf('const onPointerMove'), bar.indexOf('const finishDrag')));
     expect(move).not.toContain('onSeekPreview');
@@ -405,8 +407,8 @@ describe('CCTV：Flash 伪装必须作用于页面世界', () => {
   it('进度条拖动判定读 ref（同一帧 press→release 不能吞掉 seek）', () => {
     const bar = read('src/renderer/app/ProgressBar.tsx');
     expect(bar).toContain('const draggingRef = useRef(false)');
-    const at = bar.indexOf('const finishDrag');
-    const body = bar.slice(at, at + 700);
+    const at = bar.indexOf('const commitDrag');
+    const body = bar.slice(at, at + 900);
     expect(body).toContain('if (!draggingRef.current) return;');
     expect(body).toContain('draggingRef.current = false;');
     /** 旧实现读 state，快速点击会直接 return */

@@ -27,6 +27,13 @@ function HudProgress(props: {
   positionSec: number;
   durationSec: number;
   onSeek: (sec: number) => void;
+  positionRef?: { current: number };
+  positionAtRef?: { current: number };
+  playing?: boolean;
+  paused?: boolean;
+  speed?: number;
+  timeRef?: React.RefObject<HTMLSpanElement | null>;
+  apiRef?: React.MutableRefObject<{ sync: (sec: number) => void } | null>;
 }): JSX.Element {
   const dur = props.durationSec > 0 ? props.durationSec : 0;
   const ref = useRef<HTMLDivElement | null>(null);
@@ -34,6 +41,21 @@ function HudProgress(props: {
   const [hover, setHover] = useState<number | null>(null);
   const dragging = useRef(false);
   const pending = useRef(0);
+  /** 松手后紧跟的兼容 click 已被 pointerup 提交过，必须吞掉（v4.2.5：双击发两次 seek） */
+  const suppressClick = useRef(false);
+  const suppressTimer = useRef(0);
+  /** v4.2.7：DOM 直写引用，播放中 0 React setState */
+  const playedRef = useRef<HTMLDivElement | null>(null);
+  const knobRef = useRef<HTMLDivElement | null>(null);
+  const trackW = useRef(0);
+  const ratioRef = useRef(0);
+  const dragRef = useRef<number | null>(null);
+  const lastSec = useRef(-1);
+  const localPos = useRef(props.positionSec);
+  const localAt = useRef(typeof performance !== 'undefined' ? performance.now() : 0);
+  dragRef.current = drag;
+  const posRef = props.positionRef ?? localPos;
+  const atRef = props.positionAtRef ?? localAt;
 
   const ratioAt = (clientX: number): number => {
     const el = ref.current;
@@ -43,8 +65,6 @@ function HudProgress(props: {
     return Math.min(1, Math.max(0, (clientX - r.left) / r.width));
   };
 
-  const real = dur > 0 ? Math.min(1, Math.max(0, props.positionSec / dur)) : 0;
-  const ratio = drag !== null ? drag : real;
   const fmt = (s: number): string => {
     if (!Number.isFinite(s) || s < 0) return '00:00';
     const h = Math.floor(s / 3600);
@@ -53,8 +73,106 @@ function HudProgress(props: {
     const ss = Math.floor(s % 60);
     return h > 0 ? `${h}:${p(mm)}:${p(ss)}` : `${p(mm)}:${p(ss)}`;
   };
+
+  /** 只写 transform / textContent（不进 React 状态） */
+  const applyDom = useCallback((r: number): void => {
+    if (playedRef.current) playedRef.current.style.transform = `scaleX(${r})`;
+    if (knobRef.current) knobRef.current.style.transform = `translate3d(${trackW.current * r}px,0,0)`;
+  }, []);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = (): void => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) trackW.current = w;
+      if (dragRef.current === null) applyDom(ratioRef.current);
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    try { ro = new ResizeObserver(measure); ro.observe(el); } catch { /* 老环境 */ }
+    window.addEventListener('resize', measure);
+    return () => { window.removeEventListener('resize', measure); ro?.disconnect(); };
+  }, [applyDom]);
+
+  const writeTime = (pos: number, force: boolean): void => {
+    const el = props.timeRef?.current;
+    if (!el) return;
+    const s = Math.floor(pos);
+    if (!force && s === lastSec.current) return;
+    lastSec.current = s;
+    el.textContent = `${fmt(pos)} / ${dur > 0 ? fmt(dur) : '--:--'}`;
+  };
+
+  useEffect(() => {
+    const sync = (sec: number, force = false): void => {
+      const pos = Math.max(0, sec);
+      const r = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
+      ratioRef.current = r;
+      if (dragRef.current === null) applyDom(r);
+      writeTime(pos, force);
+    };
+    if (props.apiRef) props.apiRef.current = { sync: (sec: number) => sync(sec, false) };
+    if (props.paused || !props.playing) {
+      sync(posRef.current, true);
+      return () => { if (props.apiRef) props.apiRef.current = null; };
+    }
+    let raf = 0;
+    let alive = true;
+    const tick = (): void => {
+      if (!alive) return;
+      const dt = performance.now() - atRef.current;
+      const extra = dt > 1200 ? 0 : (dt / 1000) * (props.speed ?? 1);
+      sync(posRef.current + Math.max(0, extra));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      alive = false;
+      cancelAnimationFrame(raf);
+      if (props.apiRef) props.apiRef.current = null;
+    };
+  }, [props.playing, props.paused, props.speed, dur, applyDom]);
+
+  useEffect(() => {
+    if (drag !== null) applyDom(drag);
+    else if (dragRef.current === null) applyDom(ratioRef.current);
+  }, [drag, applyDom]);
+
   const hoverSec = hover !== null ? hover * dur : null;
   const thick = drag !== null || hover !== null;
+  const ratio = drag !== null ? drag : ratioRef.current;
+
+  /** window 级兜底：松手落在热区外也要收口（只提交一次，与窗口态同一修法） */
+  useEffect(() => {
+    const up = (): void => {
+      if (!dragging.current) return;
+      dragging.current = false;
+      if (dur > 0) props.onSeek(pending.current);
+      window.setTimeout(() => setDrag(null), 400);
+      suppressClick.current = true;
+      if (suppressTimer.current) window.clearTimeout(suppressTimer.current);
+      suppressTimer.current = window.setTimeout(() => {
+        suppressClick.current = false;
+        suppressTimer.current = 0;
+      }, 500);
+    };
+    /** 窗口失焦 → 静默取消拖动（mpv 原生窗口常吞掉 pointerup） */
+    const blur = (): void => {
+      if (!dragging.current) return;
+      dragging.current = false;
+      setDrag(null);
+      pending.current = 0;
+    };
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('pointerup', up, true);
+      window.removeEventListener('pointercancel', up, true);
+      window.removeEventListener('blur', blur);
+    };
+  }, [dur, props]);
 
   return (
     <div
@@ -66,6 +184,8 @@ function HudProgress(props: {
       }}
       onPointerDown={(e) => {
         if (dur <= 0) return;
+        /** 只认鼠标左键（v4.2.5） */
+        if (e.button !== 0) return;
         e.preventDefault();
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* */ }
         const r = ratioAt(e.clientX);
@@ -76,6 +196,16 @@ function HudProgress(props: {
       onPointerMove={(e) => {
         const r = ratioAt(e.clientX);
         setHover(r);
+        /**
+         * **物理级防自动拖**（v4.2.5）：左键没按着就绝不可能是拖动。
+         * 原生 mpv 区域吞掉 pointerup 后会残留拖动态，这里一挪就静默放弃、不发 seek。
+         */
+        if (dragging.current && (e.buttons & 1) === 0) {
+          dragging.current = false;
+          setDrag(null);
+          pending.current = 0;
+          return;
+        }
         if (!dragging.current) return;
         setDrag(r);
         pending.current = r * dur;
@@ -86,10 +216,22 @@ function HudProgress(props: {
         try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* */ }
         if (dur > 0) props.onSeek(pending.current);
         window.setTimeout(() => setDrag(null), 400);
+        /** 同一次松手只提交一次 seek：吞掉紧随的 click（v4.2.5） */
+        suppressClick.current = true;
+        if (suppressTimer.current) window.clearTimeout(suppressTimer.current);
+        suppressTimer.current = window.setTimeout(() => {
+          suppressClick.current = false;
+          suppressTimer.current = 0;
+        }, 500);
       }}
       onPointerLeave={() => { if (!dragging.current) setHover(null); }}
       onClick={(e) => {
-        if (dragging.current || dur <= 0) return;
+        if (suppressClick.current) {
+          suppressClick.current = false;
+          if (suppressTimer.current) { window.clearTimeout(suppressTimer.current); suppressTimer.current = 0; }
+          return;
+        }
+        if (dragging.current || dur <= 0 || e.button !== 0) return;
         props.onSeek(ratioAt(e.clientX) * dur);
       }}
     >
@@ -99,19 +241,25 @@ function HudProgress(props: {
           height: thick ? 6 : 4, top: thick ? -1 : 0,
           background: 'rgba(255,255,255,.24)', transition: 'height .15s, top .15s',
         }} />
-        <div style={{
-          position: 'absolute', left: 0, borderRadius: 999,
-          width: `${ratio * 100}%`,
-          height: thick ? 6 : 4, top: thick ? -1 : 0,
-          background: '#5b9cff', boxShadow: '0 0 10px rgba(91,156,255,.65)',
-          transition: 'height .15s, top .15s',
-        }} />
-        <div style={{
-          position: 'absolute', width: 12, height: 12, borderRadius: '50%',
-          left: `calc(${ratio * 100}% - 6px)`, top: -4,
-          background: '#fff', boxShadow: '0 0 0 2px #5b9cff',
-          opacity: thick ? 1 : 0, transition: 'opacity .15s', pointerEvents: 'none',
-        }} />
+        <div
+          ref={playedRef}
+          style={{
+            position: 'absolute', left: 0, width: '100%', borderRadius: 999,
+            transform: `scaleX(${ratio})`, transformOrigin: 'left center',
+            height: thick ? 6 : 4, top: thick ? -1 : 0,
+            background: '#5b9cff', boxShadow: '0 0 10px rgba(91,156,255,.65)',
+            transition: 'height .15s, top .15s',
+          }}
+        />
+        <div
+          ref={knobRef}
+          style={{
+            position: 'absolute', width: 12, height: 12, borderRadius: '50%',
+            left: -6, top: -4,
+            background: '#fff', boxShadow: '0 0 0 2px #5b9cff',
+            opacity: thick ? 1 : 0, transition: 'opacity .15s', pointerEvents: 'none',
+          }}
+        />
         {hoverSec !== null ? (
           <div style={{
             position: 'absolute', left: `calc(${(hover ?? 0) * 100}% - 22px)`, bottom: 15,
@@ -310,36 +458,28 @@ function useHitLayerClicks(enabled: boolean): {
   onDoubleClick: (e: React.MouseEvent) => void;
 } {
   const lastDbl = useRef(0);
+  /**
+   * **用 DOM 事件时间戳**（v4.2.5）：HUD 渲染进程被全屏重排/隐藏窗节流时，
+   * `click` 的**处理时刻**可能比物理点击晚几秒；把处理时刻当手势时间会把
+   * 一次双击拆成两次独立单击，双击还原因此失败（真机：退全屏后视频停住）。
+   */
+  const eventAt = (e: React.MouseEvent): number =>
+    Math.round(performance.timeOrigin + Number(e.timeStamp || 0));
   return {
     onClick: (e) => {
       if (!enabled) return;
       /** ① 硬过滤：控件上的点击绝不转发（否则按钮点了会顺带暂停） */
       if (isHudControl(e.target)) return;
-      /**
-       * **立刻转发，0ms**（v3.3.0）。
-       *
-       * 上一版在这里等 `DOUBLE_CLICK_WINDOW_MS` 来区分单击/双击 ——
-       * 那是另一条 240ms 延迟（用户实测"全屏点画面还是慢半拍"）。
-       * 现在直接转发：主进程 `actClick` 立刻翻暂停并记下
-       * `pendingClickPaused`；如果真是双击，`onDoubleClick` →
-       * `actDoubleClick` 会把那一翻**还原**，净效果只切全屏。
-       */
-      window.sbxClick?.();
+      /** 立即转发（0ms）；双击由 `actDoubleClick` 显式恢复到点击前的 paused */
+      (window as unknown as { sbxClick?: (at?: number) => void }).sbxClick?.(eventAt(e));
     },
     onDoubleClick: (e) => {
       if (!enabled) return;
-      /** ① 同样的硬过滤：双击控件（如双击进度条）不许切全屏 */
       if (isHudControl(e.target)) return;
-      /** 与主进程那边的冷却窗口同口径，防止一次双击被算两次 */
       const now = Date.now();
       if (now - lastDbl.current < DOUBLE_CLICK_COOLDOWN_MS) return;
       lastDbl.current = now;
-      /**
-       * 走 `sbxDoubleClick`（`stage:doubleClick`）而不是 `sbxToggleFullscreen`：
-       * 前者会**先还原**两次单击叠加出来的暂停，再切全屏。用 toggle 的话
-       * 全屏态双击会让视频自己停住（用户实测"双击进去就卡住了"）。
-       */
-      window.sbxDoubleClick?.();
+      (window as unknown as { sbxDoubleClick?: (at?: number) => void }).sbxDoubleClick?.(eventAt(e));
     },
   };
 }
@@ -355,9 +495,17 @@ export function Hud(): JSX.Element {
    */
   const [fsState, setFsState] = useState<{ fullscreen: boolean; menuOpen: boolean } | null>(null);
   const [state, setState] = useState<PlaybackState | null>(null);
+  /** v4.2.7：进度锚点只进 ref，进度条/时间由 rAF 直写 DOM，HUD 不再 4Hz 重渲染 */
+  const posRef = useRef(0);
+  const posAtRef = useRef(0);
+  const hudTimeRef = useRef<HTMLSpanElement | null>(null);
+  const hudProgressApiRef = useRef<{ sync: (sec: number) => void } | null>(null);
+  const hudDiscreteKey = useRef('');
   const [tracks, setTracks] = useState<readonly MediaTrack[]>([]);
   const [menu, setMenu] = useState<MenuKind | null>(null);
   const [visible, setVisible] = useState(true);
+  /** 挂载探针：脚本已 import 但 React 渲染抛错时，验收能一眼分辨（v4.2.5） */
+  useEffect(() => { (window as unknown as { __hudMount?: number }).__hudMount = 1; }, []);
   /** 切画质失败时的白话提示（画在菜单里，不弹系统框） */
   const [qualityError, setQualityError] = useState('');
   /** v3.3.0：画面增强配置（补帧/锐化/超分/去色带/色彩/HDR） */
@@ -398,9 +546,24 @@ export function Hud(): JSX.Element {
     let alive = true;
     void (async () => {
       try {
+        /**
+         * **挂载即拉一次权威全屏/可见态**（v4.2.5）。
+         *
+         * 只靠 `evt:fullscreen` / `evt:hudVisible` 不够：HUD 是在全屏那一瞬
+         * 才创建/加载的，事件可能早于 preload 订阅而丢失，此后没人再发 ——
+         * 真机表现就是「进了全屏，控制条再也不出来」。拉取与事件丢失无关。
+         */
+        const f = await window.hud.fullscreen();
+        if (alive && f) {
+          setVisible(!!f.hudVisible);
+          setFsState({ fullscreen: !!f.fullscreen, menuOpen: !!f.menuOpen });
+        }
+      } catch { /* 主进程还没就绪 */ }
+      try {
         const s = await window.hud.snapshot();
         if (!alive) return;
         setSnap(s);
+        if (s.state) { posRef.current = s.state.positionSec; posAtRef.current = performance.now(); }
         setState(s.state);
         setTracks(s.tracks);
         setLive(s.live ?? null);
@@ -542,7 +705,19 @@ export function Hud(): JSX.Element {
 
   /* ---------------- 事件 ---------------- */
   useEffect(() => {
-    const offState = window.hud.onState((s) => setState(s));
+    const offState = window.hud.onState((s) => {
+      const p = Number(s && s.positionSec);
+      if (Number.isFinite(p) && p >= 0) { posRef.current = p; posAtRef.current = performance.now(); }
+      const key = JSON.stringify([
+        s.playing, s.paused, s.ready, s.durationSec, s.volume, s.muted, s.speed, s.width, s.height,
+      ]);
+      if (key === hudDiscreteKey.current) {
+        if (!s.playing || s.paused) hudProgressApiRef.current?.sync(posRef.current);
+        return;
+      }
+      hudDiscreteKey.current = key;
+      setState(s);
+    });
     const offFs = window.hud.onFullscreen((f) => {
       setVisible(f.hudVisible);
       /** 独立兜底：snap 还没回来也不能丢全屏信号（v4.0.3） */
@@ -556,13 +731,26 @@ export function Hud(): JSX.Element {
         void window.hud.snapshot().then((s) => {
           if (!s) return;
           setSnap(s);
-          setState(s.state);
+          if (s.state) { posRef.current = s.state.positionSec; posAtRef.current = performance.now(); }
+        setState(s.state);
           setTracks(s.tracks);
           setLive(s.live ?? null);
         }).catch(() => { /* 主进程还没就绪 */ });
       }
     });
-    const offVis = window.hud.onHudVisible((v) => setVisible(v));
+    const offVis = window.hud.onHudVisible((v) => {
+      setVisible(v);
+      /**
+       * **亮起来时重拉权威全屏态**（v4.2.5）：HUD 创建与全屏信号并发时，
+       * `evt:fullscreen` 可能早于订阅而丢失，只信旧快照会让 `isFullscreen`
+       * 永远为 false —— 命中层在，但单击/双击被 `enabled=false` 丢掉。
+       */
+      if (v) {
+        void window.hud.fullscreen().then((f) => {
+          if (f) setFsState({ fullscreen: !!f.fullscreen, menuOpen: !!f.menuOpen });
+        }).catch(() => { /* 主进程忙 */ });
+      }
+    });
     // 主窗口控制条点了菜单按钮 → 这里弹菜单
     const offOpen = window.hud.onOpenMenu((r) => {
       setAnchor(r.anchorDip && r.anchorDip.width > 0 ? r.anchorDip : null);
@@ -658,7 +846,7 @@ export function Hud(): JSX.Element {
    * 窗口态的底部控制条在主窗口里；HUD 在窗口态浮出来**只为承载菜单**，
    * 所以此时顶部片名条和底部控制条都不显示（否则会有一条压在视频上）。
    */
-  const isFullscreen = snap?.fullscreen ?? fsState?.fullscreen ?? false;
+  const isFullscreen = fsState?.fullscreen ?? snap?.fullscreen ?? false;
 
   /**
    * **点画面 → 暂停/播放**（v3.3.0）。
@@ -810,7 +998,15 @@ export function Hud(): JSX.Element {
   useEffect(() => () => { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }, []);
 
   const runSubSearch = async (): Promise<void> => {
-    const kw = subKeyword.trim() || (snap?.title ?? '');
+    let kw = subKeyword.trim() || (snap?.title ?? '').trim();
+    /**
+     * **快照没回来也要能搜**（v4.2.5）：HUD 刚建/事件丢失时 `snap` 可能为 null，
+     * 旧实现直接报「先填一个片名」—— 用户点了一键搜却什么都没发生。
+     * 这里现拉一次快照，拿到片名再搜。
+     */
+    if (!kw) {
+      try { kw = String((await window.hud.snapshot())?.title ?? '').trim(); } catch { /* 主进程忙 */ }
+    }
     if (!kw) { setSubSearchMsg('先填一个片名'); return; }
     if (!subKeyword.trim()) setSubKeyword(kw);
     setSubSearching(true);
@@ -1253,6 +1449,13 @@ export function Hud(): JSX.Element {
         */}
         <HudProgress
           positionSec={pos}
+          positionRef={posRef}
+          positionAtRef={posAtRef}
+          playing={!!state?.playing}
+          paused={!!state?.paused}
+          speed={state?.speed ?? 1}
+          timeRef={hudTimeRef}
+          apiRef={hudProgressApiRef}
           durationSec={dur}
           onSeek={(sec) => void window.hud.seek(sec)}
         />
@@ -1299,7 +1502,7 @@ export function Hud(): JSX.Element {
             </svg>
             <span style={{ fontSize: 10 }}>10</span>
           </button>
-          <span className="hud-time">{fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}</span>
+          <span className="hud-time" ref={hudTimeRef}>{fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}</span>
 
           <div style={{ flex: 1 }} />
 
@@ -1718,10 +1921,18 @@ export function Hud(): JSX.Element {
                         data-role="sub-search-toggle"
                         style={{
                           flex: 1, fontSize: 11.5, whiteSpace: 'nowrap',
-                          ...(subSearchOpen ? { borderColor: '#5b9cff', color: '#5b9cff' } : {}),
+                          ...(subSearchOpen || subSearching ? { borderColor: '#5b9cff', color: '#5b9cff' } : {}),
                         }}
-                        onClick={() => setSubSearchOpen((v) => !v)}
-                      >🔍 在线搜字幕</button>
+                        /**
+                         * **一键搜字幕**（v4.2.5）：点一下 = 展开搜索区 + 立刻按当前片名搜。
+                         * 旧实现只展开输入框，用户还得再点一次「搜索」，真机上是两步。
+                         */
+                        onClick={() => {
+                          setSubSearchOpen(true);
+                          if (!subKeyword.trim()) setSubKeyword(snap?.title ?? '');
+                          void runSubSearch();
+                        }}
+                      >{subSearching ? '搜索中…' : '🔍 一键搜字幕'}</button>
                       <button
                         className="hud-btn"
                         data-role="sub-pick-local"

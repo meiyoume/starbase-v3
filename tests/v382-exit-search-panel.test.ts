@@ -135,8 +135,8 @@ describe('v3.8.2 ②：搜盘不再自己打自己', () => {
 
   it('预算不够时跳过精简词补搜（不让用户干等）', () => {
     const src = read('src/main/discover/pan-search.ts');
-    expect(src).toContain('const budgetLeftMs = deadline - Date.now()');
-    expect(src).toContain('if (budgetLeftMs < 2000)');
+    expect(src).toContain('deadline - Date.now() >= 2000');
+    expect(src).toContain('预算不足 → 跳过精简词补搜');
   });
 });
 

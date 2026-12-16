@@ -15,6 +15,7 @@ N 卡（含 RTX 4060）、A 卡、Intel 核显走的都是同一份代码。
     Lib/site-packages/vapoursynth/   Python 模块（vapoursynth.pyd 等）
   RIFE.dll                      vs-rife 插件（Vulkan + ncnn）
   models/rife-v4.6_ensembleFalse/   v4.6 模型（flownet.bin + .param，约 10.6MB）
+                                  v4.2.6 六模型同台实测后的唯一保留模型（见下）
   starbase_rife.vpy             VS 脚本模板（主进程按目标帧率复制成 starbase_rife_48/60.vpy）
   plugins/                      额外 VS 插件目录（avscompat 等）
 
@@ -26,6 +27,18 @@ N 卡（含 RTX 4060）、A 卡、Intel 核显走的都是同一份代码。
                            librife_windows_x86-64.dll（5.0MB，纯 Vulkan）
   模型 rife-v4.6          同一仓库 models/rife-v4.6_ensembleFalse/
   Python 3.12.10 embed     mirrors.tuna.tsinghua.edu.cn/python/3.12.10/
+
+模型选型（v4.2.6，2026-12-15）
+-----------------------------
+RTX 4060 Laptop 上把 rife-v4.25-lite / v4.25 / v4.26 / v4.22-lite / v4.15-lite
+与内置 v4.6 同台盲测（tools/_rife-model-bench.cjs，1080P 与 4K 10-bit HEVC，
+2× 48fps，16 秒稳态 + 应用内 A/B）：**v4.6 仍是综合第一**——
+1080P/4K 独立探针都能跑稳 1440 流场宽（GPU 峰值 45%/53%），应用内 1080@1280
+GPU 均值 64~71%、零丢帧；5 个候选更吃 GPU（应用内 1280 就掉帧或要降到
+1024/1152），全部淘汰。队列参数 (gpu_thread=3, buffered=8, concurrent=4)
+应用内 A/B 亦为最优；`sc` 默认关（运行时无 misc.SCDetect，`sc=True` 空转）。
+换模型时把新目录放进 models/ 并在 starbase_rife.vpy 改 `_MODEL_NAME` 即可，
+`rifeRuntimeAvailable()` 会自动识别含 flownet.bin + flownet.param 的模型目录。
 
 为什么核心 DLL 和 python312.dll 放在同一个目录
 ----------------------------------------------

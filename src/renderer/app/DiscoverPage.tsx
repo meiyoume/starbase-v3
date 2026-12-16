@@ -9,6 +9,10 @@ import { formatClock as clock, formatWatchedAt, type HistoryEntry } from '../../
 import { bridge } from './bridge';
 import { PanResultList, PanSourcesDialog } from './PanSearch';
 import { posterSrc } from './poster-src';
+import { bumpRender } from './perf-probe';
+
+/** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动整面海报墙 */
+export const DiscoverPageMemo = memo(DiscoverPage);
 
 export interface DiscoverPageProps {
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
@@ -78,6 +82,10 @@ export interface DiscoverPageProps {
    */
   readonly snapshot?: DiscoverPageSnapshot | null;
   readonly onSnapshot?: (s: DiscoverPageSnapshot) => void;
+  /** v4.2.7 Keep-Alive：播放页「回到首页」推递增号，本页清空抽屉/搜索/滚动回到干净大厅 */
+  readonly resetSignal?: number;
+  /** v4.2.7 Keep-Alive：非当前 Tab 时不跑轮播定时器（用稳定 ref，避免 prop 变化触发重渲染） */
+  readonly activeRef?: { current: boolean };
 }
 
 /**
@@ -131,6 +139,7 @@ export interface PlayPanRequest {
  *  ③ 数据懒加载：进页面才请求，空态/错误态给白话提示 + 重试按钮。
  */
 export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
+  bumpRender('DiscoverPage');
   const [cat, setCat] = useState<DiscoverCategory>('movie');
   const [sort, setSort] = useState<DiscoverSort>('hot');
   const [items, setItems] = useState<readonly DiscoverItem[]>([]);
@@ -180,6 +189,17 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   const [drawerPanMoreLoading, setDrawerPanMoreLoading] = useState(false);
   const panSeq = useRef(0);
   const drawerPanSeq = useRef(0);
+  /**
+   * **流式搜盘首包计时**（v4.2.5）：`searchId` 与两个 `seq` 各走一套编号，
+   * 主进程推送的 `evt:panPartial` 靠它认领"这是不是我现在等的这一轮"。
+   */
+  /** v4.2.7：主结果页与抽屉共用同一个 searchId 序列，避免两套计数器撞号 */
+  const panSearchId = useRef(0);
+  const drawerSearchId = useRef(0);
+  const panSearchSeq = useRef(0);
+  const nextPanSearchId = useCallback((): number => ++panSearchSeq.current, []);
+  const [panStreaming, setPanStreaming] = useState(false);
+  const [drawerPanStreaming, setDrawerPanStreaming] = useState(false);
   /**
    * **已知失效标记**：由 App 持有并作为只读输入传入（v3.1.1）。
    *
@@ -251,6 +271,27 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
   useEffect(() => {
     performance.mark('sbx:mount');
   }, []);
+
+  /** 「回到首页」重置：Keep-Alive 下本页不卸载，必须主动清空详情抽屉/搜盘/滚动 */
+  useEffect(() => {
+    if (!props.resetSignal) return;
+    setDetail(null);
+    setDrawerPan(null);
+    setPanResult(null);
+    setPanKw('');
+    setQuery('');
+    setPanOpened(false);
+    setResultTab('douban');
+    setPanLoading(false);
+    setDrawerPanLoading(false);
+    setPanStreaming(false);
+    setDrawerPanStreaming(false);
+    setPanError('');
+    setDrawerPanError('');
+    const g = document.querySelector('[data-role="poster-grid"]');
+    if (g) g.scrollTop = 0;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.resetSignal]);
 
   useEffect(() => {
     if (query) return;
@@ -403,11 +444,14 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     /** 在执行搜索时切到「夸克片源」Tab（否则结果存在却不显示） */
     setResultTab('pan');
     const seq = ++panSeq.current;
+    const sid = nextPanSearchId();
+    panSearchId.current = sid;
     setPanKw(kw);
     setPanLoading(true);
+    setPanStreaming(false);
     setPanError('');
     try {
-      const r = await bridge().invoke('discover:panSearch', kw, force ? { force: true } : undefined);
+      const r = await bridge().invoke('discover:panSearch', kw, { ...(force ? { force: true } : {}), searchId: sid });
       if (seq !== panSeq.current) return;
       if (r.ok) setPanResult(r.data);
       else { setPanError(r.error.message); setPanResult(null); }
@@ -416,11 +460,41 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       setPanError(formatErrorMessage(e));
       setPanResult(null);
     } finally {
-      if (seq === panSeq.current) setPanLoading(false);
+      if (seq === panSeq.current) { setPanLoading(false); setPanStreaming(false); }
     }
   }, []);
   /** 让 seed effect（定义在上面）能调到最新实现 */
   runPanSearchRef.current = (kw: string) => { void runPanSearch(kw); };
+
+  /**
+   * **流式搜盘订阅**（v4.2.5）：主进程每拿到一批就推 `evt:panPartial`。
+   *
+   * 顶栏搜盘与抽屉内搜盘各用一个 `searchId`，互不认领；
+   * 收到就整表替换（推的是合并后的全量）→ 已显示条目不会闪、滚动条不动。
+   */
+  useEffect(() => {
+    const off = bridge().on('evt:panPartial', (p) => {
+      if (!p || !p.searchId) return;
+      if (p.searchId === panSearchId.current) {
+        setPanResult({
+          query: p.query, items: p.items, sources: p.sources, cached: !!p.cached,
+          ...(p.weak ? { weak: true } : {}), remainingSources: 0,
+        });
+        setPanStreaming(!p.done);
+        if (p.items.length) setPanLoading(false);
+        return;
+      }
+      if (p.searchId === drawerSearchId.current) {
+        setDrawerPan({
+          query: p.query, items: p.items, sources: p.sources, cached: !!p.cached,
+          ...(p.weak ? { weak: true } : {}),
+        });
+        setDrawerPanStreaming(!p.done);
+        if (p.items.length) setDrawerPanLoading(false);
+      }
+    });
+    return off;
+  }, []);
 
   /** 继续从其他源搜更多（v4.0.2）：严格串行不变，只打上次没轮到的源 */
   const searchMorePan = useCallback(async (kwRaw: string) => {
@@ -488,16 +562,31 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
    */
   const detailOpenRef = useRef(false);
   detailOpenRef.current = detail !== null;
+  /** v4.2.7：Hero 不在视口（滚到海报墙/切走 Tab）时不轮播，避免隐藏区域空转重渲染 */
+  const heroRef = useRef<HTMLDivElement | null>(null);
+  const heroInViewRef = useRef(true);
+  useEffect(() => {
+    const el = heroRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') { heroInViewRef.current = true; return undefined; }
+    const io = new IntersectionObserver((es) => {
+      const e = es[es.length - 1];
+      if (e) heroInViewRef.current = e.isIntersecting;
+    }, { threshold: 0.01 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [heroList.length > 0, query, loading, error]);
 
   /** 8 秒自动轮播；悬停 / 抽屉打开 / 不足 2 条时跳过这一拍（不重建定时器） */
   useEffect(() => {
     if (heroList.length < 2) return undefined;
     const t = window.setInterval(() => {
+      if (props.activeRef && !props.activeRef.current) return;
+      if (!heroInViewRef.current) return;
       if (heroPaused || detailOpenRef.current) return;
       setHeroIdx((i) => (i + 1) % heroList.length);
     }, 8000);
     return () => window.clearInterval(t);
-  }, [heroList.length, heroPaused]);
+  }, [heroList.length, heroPaused, props.activeRef]);
 
   /** Hero「搜片源开播」：清洗片名 → 全网搜盘 */
   const heroSearchPan = useCallback((it: DiscoverItem) => {
@@ -520,7 +609,10 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     const cands = searchKeywordCandidates(title).slice(0, 2);
     if (!cands.length) return;
     const seq = ++drawerPanSeq.current;
+    const sid = nextPanSearchId();
+    drawerSearchId.current = sid;
     setDrawerPanLoading(true);
+    setDrawerPanStreaming(false);
     setDrawerPanError('');
 
     /** 按 shareId 合并去重，保持先到先得（第 1 个候选的结果优先） */
@@ -546,7 +638,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       for (let i = 0; i < cands.length; i++) {
         const kw = cands[i]!;
         lastQuery = kw;
-        const r = await bridge().invoke('discover:panSearch', kw);
+        const r = await bridge().invoke('discover:panSearch', kw, { searchId: sid });
         if (seq !== drawerPanSeq.current) return;
         if (r.ok) {
           for (const it of r.data.items) if (!merged.has(it.shareId)) merged.set(it.shareId, it);
@@ -581,7 +673,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       setDrawerPanError(formatErrorMessage(e));
       setDrawerPan(null);
     } finally {
-      if (seq === drawerPanSeq.current) setDrawerPanLoading(false);
+      if (seq === drawerPanSeq.current) { setDrawerPanLoading(false); setDrawerPanStreaming(false); }
     }
   }, []);
 
@@ -765,6 +857,11 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               {panResult?.cached ? ' · 缓存' : ''}
             </span>
             <div className="flex-1" />
+            {panStreaming ? (
+              <span className="text-[11px]" style={{ color: 'var(--accent)' }} data-role="pan-streaming">
+                已找到 {panResult ? panResult.items.length : 0} 条，正在继续补充更多源…
+              </span>
+            ) : null}
             {panResult && panResult.sources.length ? (
               <span className="text-[11px] tabular-nums" style={{ color: 'var(--ink-mute)' }} data-role="pan-source-stats">
                 {panResult.sources.map((s) => `${s.name} ${s.ok ? s.count : '×'}`).join(' · ')}
@@ -895,6 +992,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               {/* Hero 轮播：当前分类真实热门前 3 部 */}
               {!query && heroList.length > 0 ? (
                 <HeroBanner
+                  rootRef={heroRef}
                   list={heroList}
                   idx={heroIdx}
                   paused={heroPaused}
@@ -976,6 +1074,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
             onSearchMore: () => void searchMoreDrawer(),
             remainingSources: drawerPan?.remainingSources,
             searchingMore: drawerPanMoreLoading,
+            /** 流式补充中（v4.2.5）：抽屉里也显示「正在补充更多源…」 */
+            streaming: drawerPanStreaming,
             /**
              * 「切到全宽结果页查看全部 N 条」：把抽屉结果搬到顶部结果视图，
              * 抽屉关掉，用户看到完整列表（不用在 420px 宽里挤）。
@@ -1171,6 +1271,7 @@ function HeroBanner(props: {
   onDetail: (it: DiscoverItem) => void;
   onToggleFav: (it: DiscoverItem, ev: React.MouseEvent) => void;
   favorited: (it: DiscoverItem) => boolean;
+  rootRef?: { current: HTMLDivElement | null };
 }): JSX.Element {
   const cur = props.list[Math.min(props.idx, props.list.length - 1)]!;
   const [c1, c2] = HERO_PAL[(props.idx + props.list.length) % HERO_PAL.length]!;
@@ -1181,6 +1282,7 @@ function HeroBanner(props: {
     <div
       className="hero"
       data-role="hero"
+      ref={props.rootRef}
       data-paused={props.paused}
       style={{
         ['--hero-t1' as string]: tint(c2, 0.82),
@@ -1327,7 +1429,6 @@ const PosterCard = memo(function PosterCard(props: {
           <img
             src={src}
             alt={item.title}
-            loading="lazy"
             decoding="async"
             onError={() => setBroken(true)}
           />
@@ -1407,6 +1508,8 @@ function DetailDrawer(props: {
     readonly onSearchMore?: () => void;
     readonly remainingSources?: number;
     readonly searchingMore?: boolean;
+    /** 流式补充中（v4.2.5）：首批已上屏，后面还有源在补齐 */
+    readonly streaming?: boolean;
     /** 「切到全宽结果页查看全部 N 条」 */
     readonly onSeeAll?: () => void;
     /** 清洗后的检索词（让用户知道实际搜的是什么） */
@@ -1574,6 +1677,11 @@ function DetailDrawer(props: {
                   </div>
                 </div>
                 <div style={{ maxHeight: 380, overflowY: 'auto' }}>
+                  {props.pan.streaming ? (
+                    <div data-role="drawer-pan-streaming" style={{ fontSize: 11.5, color: 'var(--accent)', padding: '2px 4px 6px' }}>
+                      已找到 {props.pan.result ? props.pan.result.items.length : 0} 条，正在继续补充更多源…
+                    </div>
+                  ) : null}
                   <PanResultList
                     result={props.pan.result}
                     loading={props.pan.loading}

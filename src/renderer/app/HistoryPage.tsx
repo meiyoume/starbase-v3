@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FavoriteEntry, HistoryEntry } from '../../shared/library';
 import { SOURCE_LABEL, formatClock, formatWatchedAt } from '../../shared/library';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
 import { posterSrc } from './poster-src';
+
+/** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
+export const HistoryPageMemo = memo(HistoryPage);
 
 export interface HistoryPageProps {
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;

@@ -236,6 +236,8 @@ let typingInInput = false;
  * 下面的 `registerIpc` 闭包还没执行到初始化点。
  */
 let fx: FxStore | null = null;
+/** v4.2.7：退出前同步 flush 记录/收藏的防抖写盘 */
+let libraryStoreForExit: LibraryStore | null = null;
 /**
  * 应用内更新引擎（v3.5.0）。
  *
@@ -434,34 +436,46 @@ function prepareRifeScript(workDir: string): void {
 }
 
 /**
- * **RIFE 运行时就绪（严格懒加载，v4.2.1）**。
+ * **RIFE 运行时就绪（严格懒加载 + 可 await，v4.2.5）**。
  *
- * 只在这一个条件成立时被调用一次：用户**真的**开了补帧，且引擎判成了
- * `rife` / `cpu-mci`（`setRifeTargetFps` 的唯一调用点）。启动期绝不触发。
+ * 旧实现在 `gpuId` 未落盘时**异步补探**然后立刻返回 —— `applyFxDiff` 紧接着
+ * 就下发 `vf=vapoursynth=...`，脚本读到的 `gpuId` 还是 -1 → ncnn 走 device 0
+ * = **Intel 核显**，1080P 只跑十几帧，用户体感就是"开显卡 AI 反而更卡"。
  *
- * 顺序有讲究：
- *   ① 先读 `rife-config.json` 里已落盘的 `gpuId` —— 有效（`>= 0`）就**永不**
- *      再起 `python.exe` 探一次（旧版每次启动都探，真机表现为"开软件卡几秒"）；
- *   ② 拷脚本（`prepareRifeScript`，纯文件复制，毫秒级）；
- *   ③ 只有 `gpuId` 缺失/无效时才异步补探，探到写回配置。
+ * 现在返回 `Promise<number>`：调用方**必须 await** 才下发 vf。
+ * 顺序：① 读落盘 `gpuId`（>=0 直接返回，永不探）→ ② 拷脚本 → ③ 缺了就真探
+ * `detectRifeGpuId()`（内部会写回配置）→ ④ 回读配置确认 `gpuId`。
  */
 let rifeRuntimeReady = false;
-function ensureRifeRuntime(): void {
-  if (rifeRuntimeReady) return;
-  rifeRuntimeReady = true;
+let rifeReadyPromise: Promise<number> | null = null;
+async function ensureRifeReady(targetFps = 0, srcFps?: number): Promise<number> {
   const workDir = join(app.getPath('userData'), 'mpv');
-  /** ① 落盘的 gpuId 优先 */
+  /** ① 落盘优先 */
   let persisted = -1;
   try { persisted = Number(readRifeCfg(workDir).gpuId ?? -1); } catch { /* */ }
-  if (Number.isFinite(persisted) && persisted >= 0) rifeGpuId = persisted;
-  /** ② 脚本落位（`writeRifeConfig` 要拿它做 `<fps>` 命名副本的源） */
-  try { prepareRifeScript(workDir); } catch { /* 拷失败只是 rife 档不可用 */ }
-  /** ③ 没有有效 gpuId 才补探一次，探到就持久化 */
-  if (persisted < 0) {
-    void detectRifeGpuId().then((id) => {
-      rlog('main', `首次补帧的独显探测完成 → gpu_id=${id}（已持久化，以后不再探）`);
-    }).catch(() => { /* 探测失败交给 ncnn 默认设备 */ });
+  if (Number.isFinite(persisted) && persisted >= 0) {
+    rifeGpuId = persisted;
+    rifeRuntimeReady = true;
   }
+  /** ② 脚本落位（无论是否首启都要跑：升级后 vpy 要覆盖旧的） */
+  try { prepareRifeScript(workDir); } catch { /* 拷失败只是 rife 档不可用 */ }
+  /** ③ 缺有效 gpuId 才真探一次；并发调用共享同一个 Promise */
+  if (persisted < 0) {
+    if (!rifeGpuProbe) {
+      void detectRifeGpuId().then((id) => {
+        rlog('main', `首次补帧的独显探测完成 → gpu_id=${id}（已持久化，以后不再探）`);
+      }).catch(() => { /* 探测失败交给 ncnn 默认设备 */ });
+    }
+    try { await detectRifeGpuId(); } catch { /* */ }
+  }
+  rifeRuntimeReady = true;
+  /** ④ 回读确认（落盘 + 内存双口径，日志留痕给验收断言） */
+  let gpu = -1;
+  try { gpu = Number(readRifeCfg(workDir).gpuId ?? -1); } catch { /* */ }
+  if (!Number.isFinite(gpu) || gpu < 0) gpu = rifeGpuId ?? -1;
+  if (targetFps > 0 || srcFps) writeRifeConfig(targetFps, srcFps, gpu >= 0 ? gpu : undefined);
+  rlog('main', `RIFE gpu_id=${gpu}（fps=${targetFps || 'auto'} srcFps=${srcFps ?? '?'} 落盘=${join(workDir, 'rife-config.json')}）`);
+  return gpu;
 }
 
 /**
@@ -739,6 +753,18 @@ function registerAppProtocol(getDiscover?: () => DiscoverService | null): void {
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 /**
+ * 静默验收：隐藏窗不得被原生遮挡检测降成 1fps/0fps（rAF 停摆会导致 CDP 输入 ack 超时）。
+ * 只在 STARBASE_HIDE_WINDOWS=1 下生效，不影响正常窗口。
+ */
+if (HIDE_WINDOWS) {
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  app.commandLine.appendSwitch('disable-background-timer-throttling');
+  const curDf = app.commandLine.getSwitchValue('disable-features');
+  app.commandLine.appendSwitch('disable-features', curDf ? `${curDf},CalculateNativeWinOcclusion` : 'CalculateNativeWinOcclusion');
+}
+
+/**
  * **单实例锁**：双击两次桌面图标不该起两个进程。
  *
  * 第二份进程会走到 `if (!gotLock)` 分支，**立刻退出**；
@@ -776,9 +802,35 @@ app.on('second-instance', () => {
 app.whenReady().then(async () => {
   /** 第二份进程：`app.quit()` 已经发出，这里不再建任何窗口/引擎 */
   if (!gotSingleInstanceLock) return;
+  /**
+   * **任务栏单图标**（v4.2.5）：显式设置 AppUserModelID。
+   *
+   * 打包版 electron-builder 会把它写进 exe 的 manifest，但开发态
+   * （`electron .`）与部分升级安装场景下不会 —— 任务栏会出现两个图标
+   * （主窗一个、HUD/mpv 一个）。这里统一钉死，和 `build.appId` 完全一致。
+   */
+  try { app.setAppUserModelId('com.meiyoume.starbase.v3'); } catch { /* 非 Windows 忽略 */ }
   const logPath = initRuntimeLog(app.getPath('userData'));
   rlog('main', `=== 启动 v${app.getVersion()} · electron ${process.versions.electron} ===`);
-  rlog('main', `日志文件：${logPath}`);
+  /**
+   * **AUMID 生效回执**（v4.2.5）：未打包进程没有包标识，外部
+   * `GetApplicationUserModelId` 永远拿不到；进程内
+   * `GetCurrentProcessExplicitAppUserModelID` 返回 `S_OK`（hr=0）
+   * 就说明系统里确实存在显式 AUMID（node/explorer 等未设置者是 E_FAIL）。
+   * 指针内容不解引用（不同 koffi 版本对 `wchar_t**` 出参处理不稳），
+   * 只记录回执 + 我们钉的常量，门禁据此断言。
+   */
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const koffi = require('koffi') as typeof import('koffi');
+    const shell32 = koffi.load('shell32.dll');
+    const getter = shell32.func('GetCurrentProcessExplicitAppUserModelID', 'int32', [koffi.pointer(koffi.pointer('void'))]);
+    const holder: Array<unknown> = [null];
+    const hr = getter(holder) as number;
+    rlog('main', `AppUserModelId 回执 = com.meiyoume.starbase.v3（Windows hr=${hr}）`);
+  } catch (e) {
+    rlog('main', 'AppUserModelId 回执失败：' + (e instanceof Error ? e.message : String(e)));
+  }
   rlog('main', `userData：${app.getPath('userData')}`);
   rlog('main', `原生模块：${nativeOk ? 'OK' : '降级(' + (nativeStatus().reason ?? '?') + ')'}`);
 
@@ -848,7 +900,20 @@ app.whenReady().then(async () => {
       try { mainWindow.webContents.send('evt:hudVisible', hudVisible); } catch { /* */ }
       void f;
     },
-    onHudVisible: (v) => { if (ctx) pushHudVisible(ctx, v); },
+    /**
+     * **HUD 显隐变化时补推一次全屏态**（v4.2.5）。
+     *
+     * HUD 被唤醒（含验收的 `forceWakeHud`）时不一定会收到 `evt:fullscreen` ——
+     * 事件只在**状态切换**那一刻发；HUD 若在切换后才建/重挂载，就永远以为
+     * 自己在窗口态，`useHitLayerClicks(enabled=false)` 把点画面全部吞掉
+     * （安装版实测 `{click:6,sbx:0}`、单击不暂停）。
+     * 唤醒是天然的同步点：这里补一份权威全屏态，HUD 立刻自洽。
+     */
+    onHudVisible: (v) => {
+      if (!ctx) return;
+      if (v) pushFullscreen(ctx, true);
+      pushHudVisible(ctx, v);
+    },
     /**
      * **点视频画面收起了菜单/增强面板**（v4.0.3）→ 通知渲染层收起面板。
      * 窗口态的「画面增强」面板画在主窗口里，所以关菜单信号必须回到主窗。
@@ -974,6 +1039,7 @@ app.whenReady().then(async () => {
       log: logLine,
     });
     library = new LibraryStore({ userDataDir: app.getPath('userData'), log: logLine });
+    libraryStoreForExit = library;
     progress = new ProgressTracker({ store: library, log: logLine });
     fx = new FxStore({ userDataDir: app.getPath('userData'), log: logLine });
     logLine(`[main] 观影记录目录：${library.stats().dir}`);
@@ -1043,6 +1109,29 @@ app.whenReady().then(async () => {
       try { mainWindow.show(); } catch { /* 已销毁 */ }
     }
     /**
+     * 静默验收：从未 show 过的隐藏窗 Chromium 不激活帧源，rAF 只有 1Hz
+     * （CDP 输入 ack 也会超时）。在屏幕外 + 全透明做一次 60ms 的 showInactive/hide
+     * 激活帧源，桌面不可见、不抢前台、不改窗口几何。
+     */
+    if (HIDE_WINDOWS && mainWindow) {
+      const w = mainWindow;
+      try {
+        const saved = w.getBounds();
+        w.setSkipTaskbar(true);
+        w.setPosition(-3000, -3000, false);
+        try { w.setOpacity(0); } catch { /* */ }
+        w.showInactive();
+        const t = setTimeout(() => {
+          try {
+            w.hide();
+            w.setOpacity(1);
+            w.setBounds(saved, false);
+          } catch { /* 已销毁 */ }
+        }, 60);
+        t.unref?.();
+      } catch { /* 忽略 */ }
+    }
+    /**
      * ⚠ **这里刻意什么都不做**（v4.2.1）：
      *  · 不建 HUD（旧版 2 秒后强建 → 多一个 renderer 抢 GPU）；
      *  · 不拷 RIFE 脚本（`prepareRifeScript` 首次补帧时才做）；
@@ -1087,10 +1176,7 @@ app.whenReady().then(async () => {
      * **只有走到这里才是"用户真的要补帧"** —— 严格懒加载的唯一入口（v4.2.1）：
      * 首次拷脚本 + 首次（且仅一次）独显探测都发生在这里，启动期零开销。
      */
-    setRifeTargetFps: (fps: number, srcFps?: number) => {
-      try { ensureRifeRuntime(); } catch { /* */ }
-      writeRifeConfig(fps, srcFps);
-    },
+    setRifeTargetFps: (fps: number, srcFps?: number) => ensureRifeReady(fps, srcFps),
     /** 渲染层首帧画完（v4.0.2）：此刻才显示窗口，0ms 纯白屏 */
     onUiReady: () => { if (uiFallback) clearTimeout(uiFallback); reveal('ui:ready'); },
     /** 首次进入播放/直播前按需建 HUD（懒创建的第二道保险） */
@@ -1143,6 +1229,23 @@ app.whenReady().then(async () => {
    * 所以亮起来的那一刻要补推一份最新状态，否则 HUD 首帧挂着旧的进度。
    */
   try { hud.onShown = () => { try { pushState(ipcCtx); } catch { /* */ } }; } catch { /* 容错 */ }
+  /**
+   * **HUD 页面加载完成 → 按权威状态补推**（v4.2.5）。
+   *
+   * HUD 常在与全屏信号并发时创建：`evt:hudVisible(true)` 可能早于 preload
+   * 订阅而丢失，之后没人再发 —— HUD 永远 `visible=false`，全屏控制条整块消失。
+   * 这里用主进程的真实状态补一次，与事件丢失与否无关。
+   */
+  try {
+    hud.onLoaded = () => {
+      try {
+        const vis = hud.isVisible();
+        pushFullscreen(ipcCtx, vis);
+        pushHudVisible(ipcCtx, vis);
+        pushState(ipcCtx);
+      } catch { /* 窗口还没完全就绪 */ }
+    };
+  } catch { /* 容错 */ }
 
   // 主窗口的层级：全屏进出与几何跟随**统一交给协调器**（bindMainWindowTracking）
   /**
@@ -1261,6 +1364,7 @@ app.on('before-quit', () => {
    * → taskkill 进程树 → 解属主。
    */
   try { stage?.disposeForExitSync('before-quit'); } catch { /* 退出路径不抛 */ }
+  try { libraryStoreForExit?.flushSync(); } catch { /* 退出路径不抛 */ }
   /** 退出前把日志缓冲刷干净（此时才能接受一次同步写盘） */
   rlog('main', '=== 退出 ===');
   try { flushRuntimeLogSync(); } catch { /* */ }

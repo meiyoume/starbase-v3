@@ -1,6 +1,6 @@
 {
   "name": "starbase-v3",
-  "version": "4.2.2",
+  "version": "4.2.7",
   "private": true,
   "description": "星幕影院 V3 — 干净架构重建",
   "main": "dist/main/main.js",
@@ -36,6 +36,7 @@
     "verify:v400": "node tools/verify-v400.cjs",
     "verify:v401": "node tools/verify-v401.cjs",
     "verify:rife": "node tools/verify-rife-cli.cjs && node tools/verify-rife-app.cjs",
+    "verify:human": "node tools/verify-human-e2e.cjs",
     "verify:full": "node tools/verify-full.cjs"
   },
   "dependencies": {

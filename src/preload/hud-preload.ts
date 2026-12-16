@@ -168,8 +168,9 @@ contextBridge.exposeInMainWorld('sbxToggleFullscreen', () => {
  * 走 `stage:click` → 主进程的 `actClick()`，与 mpv `MBTN_LEFT`
  * **完全同一份逻辑**（0ms 暂停 + 双击还原）。
  */
-contextBridge.exposeInMainWorld('sbxClick', () => {
-  void ipcRenderer.invoke('stage:click').catch(() => { /* 主进程没就绪 */ });
+contextBridge.exposeInMainWorld('sbxClick', (at?: number) => {
+  /** 带上**事件时间戳**：主进程据此还原双击手势，不受 IPC/渲染排队延迟影响 */
+  void ipcRenderer.invoke('stage:click', { at: typeof at === 'number' ? at : Date.now() }).catch(() => { /* 主进程没就绪 */ });
 });
 
 /**
@@ -180,6 +181,6 @@ contextBridge.exposeInMainWorld('sbxClick', () => {
  * `MBTN_LEFT_DBL` 完全同一份逻辑。不用 `stage:toggleFullscreen`，
  * 那条不带"还原暂停"（双击后视频会莫名其妙停住）。
  */
-contextBridge.exposeInMainWorld('sbxDoubleClick', () => {
-  void ipcRenderer.invoke('stage:doubleClick').catch(() => { /* 主进程没就绪 */ });
+contextBridge.exposeInMainWorld('sbxDoubleClick', (at?: number) => {
+  void ipcRenderer.invoke('stage:doubleClick', { at: typeof at === 'number' ? at : Date.now() }).catch(() => { /* 主进程没就绪 */ });
 });

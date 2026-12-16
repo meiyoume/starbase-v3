@@ -40,8 +40,15 @@ export interface SubtitlePanelProps {
   readonly onClose: () => void;
 }
 
+/**
+ * 本进程内已经自动搜过的片名（抽屉关掉再开不重复烧上游配额）。
+ * 用户手动点「搜索」不受限。
+ */
+const autoSearched = new Set<string>();
+
 export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
   const [tracks, setTracks] = useState<readonly MediaTrack[]>([]);
+  const [tracksLoaded, setTracksLoaded] = useState(false);
   const [kw, setKw] = useState('');
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<readonly SubtitleCandidate[]>([]);
@@ -62,7 +69,8 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     alive.current = true;
     void bridge().invoke('mpv:tracks')
       .then((list) => { if (alive.current) setTracks(list); })
-      .catch(() => { /* 还没起播就没有轨道 */ });
+      .catch(() => { /* 还没起播就没有轨道 */ })
+      .finally(() => { if (alive.current) setTracksLoaded(true); });
     void bridge().invoke('subtitle:state')
       .then((s: SubtitleState) => {
         if (!alive.current) return;
@@ -85,6 +93,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     const q = kw.trim() || String(props.title || '').trim();
     if (!q) { setMsg('先填一个片名'); return; }
     if (!kw.trim()) { kwTouched.current = true; setKw(q); }
+    autoSearched.add(q);
     setSearching(true);
     setMsg('');
     try {
@@ -108,8 +117,27 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     }
   }, [kw, props.title]);
 
-  /** 挂载在线字幕（下载 → 转码 → 热挂载并选中，约 1 秒） */
-  const mountOnline = useCallback(async (c: SubtitleCandidate): Promise<void> => {
+  /**
+   * **一键搜字幕（窗口态）**（v4.2.5）。
+   *
+   * 用户点底栏「字幕」的本意就是"给我找个中文字幕"，不该再让他
+   * 在抽屉里点第二次「搜索」。条件严格限定：
+   *  · 轨道列表已读回（知道有没有内封字幕）；
+   *  · 当前没有**已选中**的字幕轨；
+   *  · 本片在本次进程里没自动搜过；
+   *  · 抽屉刚打开、还没有任何结果。
+   * 只触发一次，输入框仍保留，方便手动改词重搜。
+   */
+  useEffect(() => {
+    if (!tracksLoaded || searching || results.length) return;
+    const t = String(props.title || '').trim();
+    if (!t) return;
+    if (subTracks.some((x) => x.selected)) return;
+    if (autoSearched.has(kw.trim() || t)) return;
+    void runSearch();
+  }, [tracksLoaded, searching, results.length, props.title, kw, subTracks, runSearch]);
+
+  /** 挂载在线字幕（下载 → 转码 → 热挂载并选中，约 1 秒） */  const mountOnline = useCallback(async (c: SubtitleCandidate): Promise<void> => {
     setMountingId(c.id);
     setMsg('');
     try {

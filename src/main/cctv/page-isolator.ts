@@ -291,10 +291,10 @@
   function forceHide(el: HTMLElement | null): void {
     if (!el || !el.style) return;
     try {
-      el.style.setProperty('display', HIDE_CSS.display, 'important');
-      el.style.setProperty('visibility', HIDE_CSS.visibility, 'important');
-      el.style.setProperty('pointer-events', HIDE_CSS.pointerEvents, 'important');
-      el.style.setProperty('opacity', HIDE_CSS.opacity, 'important');
+      setImportant(el, 'display', HIDE_CSS.display);
+      setImportant(el, 'visibility', HIDE_CSS.visibility);
+      setImportant(el, 'pointer-events', HIDE_CSS.pointerEvents);
+      setImportant(el, 'opacity', HIDE_CSS.opacity);
     } catch (e) { /* ignore */ }
   }
 
@@ -310,15 +310,27 @@
   function softHide(el: HTMLElement | null): void {
     if (!el || !el.style) return;
     try {
-      el.style.setProperty('visibility', 'hidden', 'important');
-      el.style.setProperty('pointer-events', 'none', 'important');
-      el.style.setProperty('opacity', '0', 'important');
-      el.setAttribute(SOFT_ATTR, '1');
+      setImportant(el, 'visibility', 'hidden');
+      setImportant(el, 'pointer-events', 'none');
+      setImportant(el, 'opacity', '0');
+      if (!el.hasAttribute(SOFT_ATTR)) el.setAttribute(SOFT_ATTR, '1');
     } catch (e) { /* ignore */ }
   }
 
   function setImportant(el: HTMLElement, prop: string, value: string): void {
-    try { el.style.setProperty(prop, value, 'important'); } catch (e) { /* ignore */ }
+    try {
+      var st = el.style;
+      if (st && typeof st.getPropertyValue === 'function') {
+        var cur = st.getPropertyValue(prop);
+        /** 浏览器会把 0 归一成 0px、#000 归一成 rgb(0, 0, 0)，比对时按等价处理 */
+        var same = cur === value
+          || (value === '0' && cur === '0px')
+          || (value === '#000' && cur === 'rgb(0, 0, 0)');
+        var prioOk = typeof st.getPropertyPriority !== 'function' || st.getPropertyPriority(prop) === 'important';
+        if (same && prioOk) return;
+      }
+      st.setProperty(prop, value, 'important');
+    } catch (e) { /* ignore */ }
   }
 
   /** 元素可见面积（不可见返回 0） */
@@ -333,22 +345,36 @@
      ============================================================ */
 
   /**
-   * 找**面积最大**的 `<video>`。
+   * 找主 `<video>`（v4.2.7）：**严格优先正在解码推进的那个**，再看面积。
    *
-   * 央视页面上可能同时存在：主播放器、左上角小窗预览、广告位 video
-   * （有的只有 1x1 像素但确实在播）。按 clientWidth×clientHeight 取最大，
-   * 拿不到布局尺寸时退回 `videoWidth/videoHeight` 属性。
+   * 央视页面可能同时挂多个 `<video>`（占位/预加载/广告/小窗）。
+   * 旧版只按面积取最大 —— 一旦大的是 `paused` 且无帧的占位元素，
+   * 它会被钉成 `z-index:2147483647; background:#000` 盖住真正在播的小画面，
+   * 底栏读到 videoWidth 但屏幕纯黑。现在按三级优先：
+   *   ② `readyState>=2 && videoWidth>0 && !paused`（正在解码推进）
+   *   ① `readyState>=2 || videoWidth>0`（有帧）
+   *   ⓪ 其余占位元素（首次布局前兜底）
+   * 同级内再按布局面积从大到小选。
    */
   function findMainVideo(doc: Document): HTMLVideoElement | null {
     var list = doc.querySelectorAll('video');
     var best: HTMLVideoElement | null = null;
+    var bestScore = -1;
     var bestArea = -1;
     for (var i = 0; i < list.length; i++) {
       var v = list[i] as HTMLVideoElement;
+      var score = 0;
+      try {
+        var hasFrame = v.readyState >= 2 || (v.videoWidth || 0) > 0;
+        if (hasFrame) score = 1;
+        if (hasFrame && (v.videoWidth || 0) > 0 && !v.paused) score = 2;
+      } catch (e) { score = 0; }
       var a = areaOf(v);
       if (a <= 0) a = (v.videoWidth || 0) * (v.videoHeight || 0);
-      if (a <= 0) a = 1;                   // 首次布局前也算候选
-      if (a > bestArea) { bestArea = a; best = v; }
+      if (a <= 0) a = 1;
+      if (score > bestScore || (score === bestScore && a > bestArea)) {
+        bestScore = score; bestArea = a; best = v;
+      }
     }
     return best;
   }
@@ -394,7 +420,9 @@
   /** 给白名单节点打标记 */
   function markChain(chain: HTMLElement[]): void {
     for (var i = 0; i < chain.length; i++) {
-      try { chain[i].setAttribute(KEEP_ATTR, '1'); } catch (e) { /* ignore */ }
+      try {
+        if (!chain[i].hasAttribute(KEEP_ATTR)) chain[i].setAttribute(KEEP_ATTR, '1');
+      } catch (e) { /* ignore */ }
     }
   }
 
@@ -870,14 +898,41 @@
 
   function hasLockOrVip(el: HTMLElement): boolean {
     try {
-      var html = el.innerHTML || '';
-      if (/lock|锁|vip|VIP/.test(html)) return true;
+      /** v4.2.7：class / title / aria-label / data-* 里的锁或 VIP 图标也要认出来 */
+      var probe = (el.innerHTML || '') + ' ' + (el.className || '')
+        + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')
+        + ' ' + (el.getAttribute('data-title') || '') + ' ' + (el.getAttribute('data-tip') || '');
+      if (/lock|锁|suo|vip|VIP|会员|尊享|付费|开通/.test(probe)) return true;
       if (LOGIN_HINTS.test(el.textContent || '')) return true;
       var p: HTMLElement | null = el;
       for (var depth = 0; p && depth < 3; depth++) {
         var cls = (p.className && String(p.className)) || '';
         if (LOGIN_HINTS.test(cls)) return true;
         p = p.parentElement;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  /** 是否出现可见的登录/会员遮罩（v4.2.7：未登录自动升档后的失败回退依据） */
+  function detectLoginMask(doc: Document): boolean {
+    try {
+      var v = findMainVideo(doc);
+      var all = doc.querySelectorAll('div,section,aside,article');
+      for (var i = 0; i < all.length && i < 500; i++) {
+        var el = all[i] as HTMLElement;
+        if (v && (el === v || el.contains(v))) continue;
+        if (insideChrome(el)) continue;
+        var st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.3) continue;
+        var cls = String(el.className || '');
+        if (st.position !== 'fixed' && st.position !== 'absolute' && st.position !== 'sticky'
+          && !/login|mask|dialog|modal|pop|vip/i.test(cls)) continue;
+        var txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 200) continue;
+        if (!/(扫码登录|请先登录|登录后(播放|观看)?|登录观看|开通会员|试看|VIP专享)/.test(txt)) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width > 60 && r.height > 20) return true;
       }
     } catch (e) { /* ignore */ }
     return false;
@@ -931,7 +986,7 @@
       var key = cls.label;
       if (seen[key]) continue;
       seen[key] = true;
-      el.setAttribute('data-sbx-q', cls.label);
+      if (el.getAttribute('data-sbx-q') !== cls.label) el.setAttribute('data-sbx-q', cls.label);
       out.push({
         id: key,
         label: cls.label,
@@ -1106,7 +1161,7 @@
 
   function detectSilentStall(doc: Document): { stalled: boolean; text: string } {
     try {
-      var v = doc.querySelector('video');
+      var v = findMainVideo(doc);
       if (!v) return { stalled: false, text: '' };
       var playing = v.readyState >= 2;
       var hasBuf = false;
@@ -1187,7 +1242,22 @@
     restricted: false, restrictionText: '',
   };
 
+  var isolateCalls = 0;
+  var isolateDepth = 0;
   function isolate(): typeof lastStats {
+    isolateCalls++;
+    /** 隔离手术自身的样式/属性写入不能反过来触发 MutationObserver 风暴 */
+    if (isolateDepth === 0 && mo) { try { mo.disconnect(); } catch (e) { /* ignore */ } }
+    isolateDepth++;
+    try {
+      return isolateCore();
+    } finally {
+      isolateDepth--;
+      if (isolateDepth === 0 && mo) { try { observeMo(); } catch (e) { /* ignore */ } }
+    }
+  }
+
+  function isolateCore(): typeof lastStats {
     var doc = document;
 
     // 护罩先在（跳转/重建 DOM 时它的 style 可能被冲掉）
@@ -1302,22 +1372,36 @@
      ⑦ MutationObserver + 10 秒复检（播放器初始化重绘会改回去）
      ============================================================ */
 
+  var mo: MutationObserver | null = null;
+  var mutLast = '';
+  function observeMo(): void {
+    if (!mo) return;
+    var root = document.documentElement || document.body;
+    if (!root) return;
+    mo.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'class']
+    });
+  }
+
   var pending = false;
+  var lastScheduledAt = 0;
   function scheduleIsolate(): void {
     if (pending) return;
     pending = true;
+    /** 200ms 节流：DOM 抖动/播放器重绘不允许把 isolate() 打成连续风暴 */
+    var now = Date.now();
+    var wait = Math.max(0, 200 - (now - lastScheduledAt));
+    lastScheduledAt = now + wait;
     var run = (): void => {
       pending = false;
       try { isolate(); } catch (e) { /* ignore */ }
     };
     try {
-      // rAF 在后台标签页会暂停；用 setTimeout 兜底（后台也要生效）
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(function () { setTimeout(run, 0); });
-      } else {
-        setTimeout(run, 0);
-      }
-    } catch (e) { setTimeout(run, 0); }
+      setTimeout(run, wait);
+    } catch (e) { /* ignore */ }
   }
 
   /* ============================================================
@@ -1351,19 +1435,39 @@
 
   function startObserver(): void {
     try {
-      var mo = new MutationObserver(function (records) {
+      mo = new MutationObserver(function (records) {
+        var v = findMainVideo(document);
         for (var i = 0; i < records.length; i++) {
           var r = records[i];
-          if (r.type === 'childList' && (r.addedNodes.length > 0)) { scheduleIsolate(); return; }
-          if (r.type === 'attributes') { scheduleIsolate(); return; }
+          var tt = r.target as any;
+          /**
+           * v4.2.7：只对「与主 video 相关的改动」调度隔离。
+           * 页面里加载动画/图标（如 span.btn_icon）每帧改 style 与画面无关，
+           * 旧版会让整个页面永远 5 次/秒跑 isolate()。
+           */
+          var near = !v || tt === document.body || tt === document.documentElement
+            || tt === v || (tt.contains && tt.contains(v))
+            || (tt.hasAttribute && tt.hasAttribute(KEEP_ATTR));
+          if (r.type === 'childList' && (r.addedNodes.length > 0)) {
+            var hit = !v;
+            for (var n = 0; !hit && n < r.addedNodes.length; n++) {
+              var an = r.addedNodes[n] as any;
+              if (!an || !an.tagName) continue;
+              if (an.tagName === 'VIDEO') { hit = true; break; }
+              try { if (an.querySelector && an.querySelector('video')) { hit = true; break; } } catch (e) { /* */ }
+            }
+            if (!hit && !near) continue;
+            mutLast = 'childList@' + (tt.tagName || '') + '#' + (tt.id || '') + '.' + String(tt.className || '').slice(0, 40);
+            scheduleIsolate(); return;
+          }
+          if (r.type === 'attributes') {
+            if (!near) continue;
+            mutLast = 'attr:' + (r.attributeName || '') + '@' + (tt.tagName || '') + '#' + (tt.id || '') + '.' + String(tt.className || '').slice(0, 40);
+            scheduleIsolate(); return;
+          }
         }
       });
-      mo.observe(document.documentElement || document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['style', 'class']
-      });
+      observeMo();
     } catch (e) { /* ignore */ }
   }
 
@@ -1397,13 +1501,74 @@
     var pick = chooseQuality(qs, loggedIn);
     if (!pick) return { ok: false, qualityId: '', label: '', error: '所有清晰度都需要登录' };
     var cur = '';
-    for (var i = 0; i < qs.length; i++) { if (qs[i].selected) { cur = qs[i].id; break; } }
+    var curEl: HTMLElement | null = null;
+    for (var i = 0; i < qs.length; i++) { if (qs[i].selected) { cur = qs[i].id; curEl = qs[i]._el || null; break; } }
     if (cur === pick.id) {
       var lab = '';
       for (var j = 0; j < qs.length; j++) { if (qs[j].id === pick.id) { lab = qs[j].label; break; } }
       return { ok: true, qualityId: pick.id, label: lab };
     }
-    return setQuality(pick.id);
+    var res = setQuality(pick.id);
+    /** 未登录态点了某档后弹登录罩/会员遮罩 → 立刻点回原档并报错 */
+    if (res.ok && !loggedIn && detectLoginMask(document)) {
+      var pickLabel = '';
+      for (var k = 0; k < qs.length; k++) { if (qs[k].id === pick.id) { pickLabel = qs[k].label; break; } }
+      if (curEl) { try { curEl.click(); } catch (e) { /* ignore */ } }
+      return { ok: false, qualityId: pick.id, label: pickLabel, error: '该清晰度需要登录，已回退原档' };
+    }
+    return res;
+  }
+
+  /**
+   * **合并快照（v4.2.7）**：一次 executeJavaScript 拿全
+   * 清晰度 + 分辨率/音量 + 播放推进 + 登录罩 + 隔离统计。
+   * 结束 buildMeta 的 3 次串行跨进程往返。
+   */
+  function snapshot() {
+    var v = findMainVideo(document);
+    var st = statusOf(document);
+    var qs = readQualities(document).map(function (q) {
+      return { id: q.id, label: q.label, height: q.height, requiresLogin: q.requiresLogin, selected: q.selected };
+    });
+    var s = lastStats;
+    return {
+      videoWidth: st.videoWidth, videoHeight: st.videoHeight,
+      muted: st.muted, volume: st.volume, qualityId: st.qualityId, hasVideo: st.hasVideo,
+      qualities: qs,
+      playing: !!v && v.readyState >= 2 && !v.paused && v.videoWidth > 0,
+      paused: v ? !!v.paused : true,
+      currentTime: v ? Number((v.currentTime || 0).toFixed(2)) : 0,
+      readyState: v ? v.readyState : 0,
+      videoCount: document.querySelectorAll('video').length,
+      loginMask: detectLoginMask(document),
+      hiddenSiblings: s.hiddenSiblings, hiddenOverlays: s.hiddenOverlays,
+      softKept: s.softKept, pinned: s.pinned,
+      restricted: s.restricted, restrictionText: s.restrictionText,
+      calls: isolateCalls,
+    };
+  }
+
+  /** 采样主 <video> 当前帧的纯黑占比（v4.2.7 黑帧巡检，160x90 小画布） */
+  function probeFrame(): { ok: boolean; nonBlackRatio: number } {
+    try {
+      var v = findMainVideo(document);
+      if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return { ok: false, nonBlackRatio: 0 };
+      var w = 160;
+      var h = Math.max(1, Math.round(90 * (v.videoHeight / v.videoWidth)));
+      var c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      var ctx = c.getContext('2d');
+      if (!ctx) return { ok: false, nonBlackRatio: 0 };
+      ctx.drawImage(v, 0, 0, w, h);
+      var d = ctx.getImageData(0, 0, w, h).data;
+      var n = w * h;
+      var nonBlack = 0;
+      for (var i = 0; i < n; i++) {
+        var o = i * 4;
+        if (d[o] > 18 || d[o + 1] > 18 || d[o + 2] > 18) nonBlack++;
+      }
+      return { ok: true, nonBlackRatio: nonBlack / n };
+    } catch (e) { return { ok: false, nonBlackRatio: 0 }; }
   }
 
   W.__SBX__ = {
@@ -1423,7 +1588,13 @@
     setVolume: function (v: number) { return setVolume(document, v); },
     unmute: function () { return unmute(document); },
     /** 诊断：护罩是否仍开启（没有 video 时必须一直开着） */
-    shielded: function () { return shieldOn; }
+    shielded: function () { return shieldOn; },
+    calls: function () { return isolateCalls; },
+    snapshot: snapshot,
+    probeFrame: probeFrame,
+    mut: function () { return mutLast; },
+    setUserPaused: function (b: boolean) { userPaused = !!b; return userPaused; },
+    loginMask: function () { return detectLoginMask(document); }
   };
 
   /* ============================================================

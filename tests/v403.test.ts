@@ -113,13 +113,15 @@ describe('v4.0.3 ②：云搜（yunso）第二真源', () => {
     expect(out[0]!.publishedAt).toContain('T');
   });
 
-  it('多源首轮查满 2 个可用源（并发仍为 1）', () => {
+  it('多源首轮查满 2 个可用源（补搜路径仍严格串行）', () => {
     const ps = codeOnly(read('src/main/discover/pan-search.ts'));
     expect(ps).toContain('PAN_MULTI_SOURCE_TARGET = 2');
     expect(ps).toContain('okRuns >= sourceTarget');
-    /** 仍是 for...await 串行 */
+    /** `runAll`（精简词补搜用的那条）仍是 for...await 串行 */
     expect(ps).toContain('for (const src of this.orderBySpeed(active)) {');
     expect(ps).toContain('const one = await this.searchOne(');
+    /** v4.2.5 流式首轮：组内严格串行（同一个 for 循环里 await） */
+    expect(ps).toContain('for (const ch of group) {');
   });
 });
 
@@ -190,7 +192,8 @@ describe('v4.0.3 ③：全屏 HUD 唤醒（presentHudAboveVideo + 放宽判据�
     const hud = read('src/renderer/hud/Hud.tsx');
     expect(hud).toContain('const [fsState, setFsState]');
     expect(hud).toContain('setFsState({ fullscreen: f.fullscreen, menuOpen: f.menuOpen })');
-    expect(hud).toContain('snap?.fullscreen ?? fsState?.fullscreen ?? false');
+    /** v4.2.5：fsState 优先（亮起/挂载时主动拉取权威全屏态，事件丢失也不会卡在 false） */
+    expect(hud).toContain('fsState?.fullscreen ?? snap?.fullscreen ?? false');
     expect(hud).toContain('if (f.fullscreen && !snap)');
     expect(hud).toContain('void window.hud.snapshot()');
   });
@@ -225,8 +228,8 @@ describe('v4.0.3 ④：增强面板点外收起 + 点视频关菜单吞暂停', 
 
   it('actClick：菜单开着 → 关菜单并吞掉暂停', () => {
     const stage = codeOnly(read('src/main/stage/stage-coordinator.ts'));
-    const at = stage.indexOf('actClick(): void {');
-    const body = stage.slice(at, at + 1400);
+    const at = stage.indexOf('actClick(at?: number): void {');
+    const body = stage.slice(at, at + 1600);
     /** v4.0.4：右侧增强面板也算「开着」，一起走"先收面板不暂停" */
     expect(body).toContain('if (this.menuOpen || this.sidePanelOpen) {');
     expect(body).toContain('this.onMenuClosedByClick?.()');
@@ -290,10 +293,12 @@ describe('v4.0.3 ⑤：MVTools 多线程 CPU 补帧', () => {
     expect(vpy).toContain('libmvtools.dll');
   });
 
-  it('RIFE 脚本未被改动（RTX 4060 已验证参数保持）', () => {
+  it('RIFE 脚本保留 4060 已验证的硬参数（gpu_id / gpu_thread / sc），流场按表取值', () => {
     const vpy = read('assets/vs/starbase_rife.vpy');
     expect(vpy).toContain("get('gpuId'");
-    expect(vpy).toContain('_FLOW_W = 960');
+    /** v4.2.4 把「960 一刀切」换成实测表；这里改为钉住"按表取值"这个行为契约 */
+    expect(vpy).toContain('_FLOW_TABLE');
+    expect(vpy).not.toContain('_FLOW_W = 960');
     expect(vpy).toContain('_gpu_thread = 3');
     expect(vpy).toContain('sc=_sc');
   });

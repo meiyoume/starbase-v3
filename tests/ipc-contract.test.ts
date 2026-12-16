@@ -71,14 +71,15 @@ describe('IPC 契约', () => {
     const hudPreload = readFileSync(join(ROOT, 'src', 'preload', 'hud-preload.ts'), 'utf8');
     for (const evt of IPC_EVENTS) {
       /**
-       * 三条**只给主窗口**的事件，HUD 不收：
+       * 四条**只给主窗口**的事件，HUD 不收：
        *  · `evt:error` —— HUD 不弹错误 toast（它是透明浮层，弹了就糊在画面上）；
        *  · `evt:closePlayback` —— 窗口态 Esc 请求关闭播放，只有主窗口有
        *    "回文件列表"的界面状态要复位（HUD 那时本就不可见）。
        *  · `evt:updateState` —— 应用更新只跟主窗口的设置页有关（v3.5.0），
        *    HUD 是播放期浮层，不该收更新进度。
+       *  · `evt:panPartial` —— 搜盘流式首包只服务发现页（v4.2.5），HUD 没有列表。
        */
-      if (evt === 'evt:error' || evt === 'evt:closePlayback' || evt === 'evt:updateState') continue;
+      if (evt === 'evt:error' || evt === 'evt:closePlayback' || evt === 'evt:updateState' || evt === 'evt:panPartial') continue;
       expect(hudPreload).toContain(`'${evt}'`);
     }
     // 主进程推事件必须同时发给主窗口与 HUD

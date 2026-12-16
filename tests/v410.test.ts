@@ -263,9 +263,9 @@ describe('v4.1.0 ⑤：丢帧口径 / 补帧管线 / 文案', () => {
     expect(at).toBeGreaterThan(-1);
     const body = ipc.slice(at, at + 4200);
     expect(body).toContain('const fxDropped = fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - fxDropBase);');
-    expect(body).toContain('droppedFrames: fxDropped');
+    expect(body).toContain('droppedFrames: effectiveDropped');
     /** props 里必须真的带上，否则 describeFps 还是会读进程累计值 */
-    expect(body).toContain('pause: paused, droppedFrames: fxDropped');
+    expect(body).toContain('pause: paused, droppedFrames: effectiveDropped');
   });
 
   it('OSD 与面板走同一个 readFpsInfoCached（不可能两处数字不一致）', () => {
@@ -391,7 +391,9 @@ describe('v4.1.0 ⑦：央视黑屏根治（祖先链 / 踢活 / 10s 状态卡�
     const body = embed.slice(at, at + 6000);
     expect(body).toContain('this.lastCurTime');
     expect(body).toContain('stuck');
-    expect(body).toContain('.play()');
+    /** v4.2.7：踢活脚本抽到 PLAY_ACTIVE_VIDEO_JS 常量（仍含 .play()） */
+    expect(body).toContain('PLAY_ACTIVE_VIDEO_JS');
+    expect(embed).toContain('.play()');
     expect(body).toContain('踢活');
   });
 

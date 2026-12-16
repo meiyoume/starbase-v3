@@ -174,8 +174,9 @@ describe('③ 拖动进度条零 IPC，松手只提交 1 次', () => {
     expect(src).not.toContain('onSeekPreview?:');
   });
 
-  it('finishDrag 里只提交一次 onSeek(target)', () => {
-    const body = codeOnly(bar().slice(bar().indexOf('const finishDrag'), bar().indexOf('const onClick')));
+  it('拖动提交只有一处 onSeek(target)（元素级与 window 级共用 commitDrag）', () => {
+    const src = bar();
+    const body = codeOnly(src.slice(src.indexOf('const commitDrag'), src.indexOf('const onClick')));
     expect((body.match(/props\.onSeek\(/g) ?? []).length).toBe(1);
   });
 

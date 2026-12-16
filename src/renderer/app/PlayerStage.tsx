@@ -5,6 +5,7 @@ import { dipRect } from '../../shared/types';
 import { decodeHtmlEntities } from '../../shared/html-entities';
 import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
+import { bumpRender } from './perf-probe';
 import { EnhancePanel } from './EnhancePanel';
 import { SubtitlePanel } from './SubtitlePanel';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
@@ -111,6 +112,7 @@ export interface PlayerStageProps {
  *  ② **油管式返回**：顶部 `← 返回网盘` 走 App 的 `onBack`，保留网盘浏览位置。
  */
 export function PlayerStage(props: PlayerStageProps): JSX.Element {
+  bumpRender('PlayerStage');
   const { state } = props;
   const pos = state?.positionSec ?? 0;
   const dur = state?.durationSec ?? 0;

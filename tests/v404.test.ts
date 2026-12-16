@@ -106,10 +106,12 @@ describe('v4.0.4 ①：hasVs 解锁 4K CPU 补帧', () => {
     expect(hasVs).toBeGreaterThanOrEqual(calls);
   });
 
-  it('rife 脚本与调用零改动（RTX 4060 不回退）', () => {
+  it('rife 脚本保留独显选择，vf 拼装未回退', () => {
     const vpy = read('assets/vs/starbase_rife.vpy');
     expect(vpy).toContain("get('gpuId'");
-    expect(vpy).toContain('_FLOW_W = 960');
+    /** v4.2.4：流场宽度改由实测表决定（960 一刀切是发糊根因） */
+    expect(vpy).toContain('_FLOW_TABLE');
+    expect(vpy).not.toContain('_FLOW_W = 960');
     const fx = codeOnly(read('src/shared/fx-settings.ts'));
     expect(fx).toContain('starbase_rife_${Math.round(targetFps)}.vpy');
   });
@@ -262,7 +264,9 @@ describe('v4.0.4 ⑥：HDR 假文案 / 重复帧率行 / OSD 边距 / 面板同�
     const ipc = codeOnly(read('src/main/ipc.ts'));
     /** v4.1.0：抽成 fxDropped 一份，props 与返回值共用（OSD/面板同源） */
     expect(ipc).toContain('const fxDropped = fxDropBase === null ? droppedTotal : Math.max(0, droppedTotal - fxDropBase);');
-    expect(ipc).toContain('droppedFrames: fxDropped,');
+    /** v4.2.5：不呈现时呈现层丢帧归零，面板/验收不再读假数 */
+    expect(ipc).toContain('const effectiveDropped = presenting ? fxDropped : 0;');
+    expect(ipc).toContain('droppedFrames: effectiveDropped,');
   });
 
   it('sidePanelOpen：主进程状态 + setter + actClick 判断 + IPC 通道 + 渲染层上报', () => {

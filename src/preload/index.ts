@@ -22,6 +22,7 @@ const CHANNELS: readonly string[] = [
   'app:theme',
   'app:openExternal',
   'app:quit',
+  'app:silent',
   'display:list',
   'stage:geometry',
   'stage:setVideoRect',
@@ -166,7 +167,7 @@ const CHANNELS: readonly string[] = [
 const EVENTS: readonly string[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
-  'evt:updateState', 'evt:fx',
+  'evt:updateState', 'evt:fx', 'evt:panPartial',
 ];
 
 const CHANNEL_SET = new Set(CHANNELS);

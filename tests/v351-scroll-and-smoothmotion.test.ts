@@ -317,7 +317,12 @@ describe('⑤ 高丢帧自动熔断', () => {
     /** v3.8.0 逐级降档：fps60 → cinema2x → adaptive → off */
     expect(body).toContain('nextSmoothDowngrade(');
     expect(body).toContain("fx?.set({ smoothMotion: 'cinema2x' })");
-    expect(body).toContain("fx?.set({ smoothMotion: 'adaptive' })");
+    /**
+     * v4.2.5：退 adaptive 时必须同时把 engine 改成 gpu-smooth，
+     * 否则 `adaptive + cpu-mci` 会继续按真补帧算目标帧率 → 熔断死循环。
+     */
+    expect(body).toContain("fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' })");
+    expect(body).toContain("applyFxProps({ smoothMotion: 'adaptive', engine: 'gpu-smooth' })");
     expect(body).toContain('applyFxProps');
     /** 最终撑不住才关 */
     expect(body).toContain("fx?.set({ smoothMotion: 'off' })");

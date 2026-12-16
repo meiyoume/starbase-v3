@@ -58,6 +58,8 @@ export interface IpcMap {
    * 我们自己的退出开销，不含 CDP 关页面的协议往返。
    */
   'app:quit': { args: []; ret: void };
+  /** 是否静默验收模式（STARBASE_HIDE_WINDOWS=1）：渲染层据此降低隐藏窗的无效重绘 */
+  'app:silent': { args: []; ret: boolean };
   /* ---- 应用内更新（v3.5.0，对接 GitHub Releases）---- */
   /**
    * 检查更新。
@@ -404,7 +406,7 @@ export interface IpcMap {
    * 内置源只放真机实测可用的（见 `main/discover/pan-search.ts` 顶部结论）。
    */
   'discover:panSearch': {
-    args: [string, ({ force?: boolean } | undefined)?];
+    args: [string, ({ force?: boolean; searchId?: number } | undefined)?];
     ret: Result<PanSearchResult>;
   };
   /**
@@ -537,6 +539,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'app:theme',
   'app:openExternal',
   'app:quit',
+  'app:silent',
   'updater:check',
   'updater:download',
   'updater:cancel',
@@ -709,6 +712,30 @@ export interface IpcEvents {
    * 推的是**完整 FxSettings 快照**（不是增量），渲染层直接 `setFx`。
    */
   'evt:fx': FxSettings;
+  /**
+   * **流式搜盘增量首包**（v4.2.5）。
+   *
+   * 任意通道/源一拿到结果就推一次：`items` 是**合并去重后的全量**（不是增量），
+   * 前端直接整表替换即可 —— 不清空已显示条目、不跳滚动条。
+   * `done=false` 时列表底部显示「已找到 X 条，正在继续补充更多源…」。
+   */
+  'evt:panPartial': PanPartialEvent;
+}
+
+/** 流式搜盘的增量推送载荷（v4.2.5） */
+export interface PanPartialEvent {
+  /** 前端发起搜索时拿到的递增 id；与当前不一致就整包丢弃 */
+  readonly searchId: number;
+  readonly query: string;
+  readonly items: readonly import('./discover').PanResource[];
+  /** 已汇总的源统计（含失败原因） */
+  readonly sources: readonly import('./discover').PanSourceStat[];
+  /** 本轮是否还有通道在补 */
+  readonly done: boolean;
+  /** 首个通道返回的毫秒数（仅首包含，界面可显示"0.3s 首屏"） */
+  readonly firstMs?: number;
+  readonly cached?: boolean;
+  readonly weak?: boolean;
 }
 
 export type IpcEventName = keyof IpcEvents;
@@ -716,7 +743,7 @@ export type IpcEventName = keyof IpcEvents;
 export const IPC_EVENTS: readonly IpcEventName[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
-  'evt:quarkQuality', 'evt:updateState', 'evt:fx',
+  'evt:quarkQuality', 'evt:updateState', 'evt:fx', 'evt:panPartial',
 ] as const;
 
 /* ============================================================

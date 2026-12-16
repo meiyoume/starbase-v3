@@ -303,6 +303,8 @@ export class MpvEngine {
 
   private tracksCache: MediaTrack[] = [];
   private titleCache = '';
+  /** 调用方显式给了片名 → mpv 的 `path` 观测不许再覆盖（v4.2.5） */
+  private titleExplicit = false;
   /**
    * **起播代号**（v3.4.0）。
    *
@@ -792,7 +794,15 @@ export class MpvEngine {
        */
       case 'path': {
         const p = String(value ?? '');
-        if (p && !/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) this.titleCache = p;
+        /**
+         * ⚠ 只有**没有显式片名**时才从 path 兜底（v4.2.5）。
+         * mpv 对本地文件报的 `path` 是不带协议头的 `C:/.../x.mp4`，
+         * 旧判断会把整条绝对路径写进 titleCache —— HUD 标题与字幕搜索词
+         * 都会变成 `C:\Users\...\src1080p.mp4`，搜出来必然 0 条。
+         */
+        if (!this.titleExplicit && p && !/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) {
+          this.titleCache = p.replace(/^.*[\\/]/, '') || p;
+        }
         break;
       }
       default: break;
@@ -1093,6 +1103,11 @@ export class MpvEngine {
 
       const cmd: unknown[] = ['loadfile', url, 'replace'];
       await this.command(cmd);
+      /**
+       * **换片必须恢复播放**（v4.2.5）：mpv 的 `loadfile` 不重置 `pause`，
+       * 上一部片暂停时打开新片会"起播即暂停" —— 真机上就是"本地视频打不开/没画面"。
+       */
+      try { await this.setProp('pause', false); } catch { /* 老 mpv 不支持就靠状态兜底 */ }
 
       this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0 };
       /**
@@ -1103,6 +1118,7 @@ export class MpvEngine {
        * **绝不再把整条 URL 当片名** —— 那是 `http://127.0.0.1:...` 冒到界面上
        * 的唯一来源（真机截图里 HUD 顶部与字幕搜索框都被它污染过）。
        */
+      this.titleExplicit = !!opts.title;
       this.titleCache = opts.title
         || basenameFromUrl(url)
         || this.titleCache;

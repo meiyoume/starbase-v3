@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { bumpRender } from './perf-probe';
 import type { DipRect, PlaybackState, ThemeMode } from '../../shared/types';
 import { dipRect, volume as mkVolume } from '../../shared/types';
 import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
@@ -8,12 +9,12 @@ import { CmdBar } from './CmdBar';
 import { PlayerStage, type PlayerRightPanel } from './PlayerStage';
 import { SettingsPanel } from './SettingsPanel';
 import { Placeholder } from './Placeholder';
-import { QuarkPage } from './QuarkPage';
-import { LivePage } from './LivePage';
-import { DiscoverPage, type DiscoverPageSnapshot, type PlayPanRequest } from './DiscoverPage';
+import { QuarkPageMemo as QuarkPage } from './QuarkPage';
+import { LivePageMemo as LivePage } from './LivePage';
+import { DiscoverPageMemo as DiscoverPage, type DiscoverPageSnapshot, type PlayPanRequest } from './DiscoverPage';
 import { isRealDeadShare } from '../../shared/discover';
 import type { PanResource } from '../../shared/discover';
-import { HistoryPage } from './HistoryPage';
+import { HistoryPageMemo as HistoryPage } from './HistoryPage';
 import type { HistoryEntry, FavoriteEntry } from '../../shared/library';
 import { decideResume, explainResumeFailure, formatClock } from '../../shared/library';
 import { normalizeShareKey } from '../../shared/share-link';
@@ -51,6 +52,7 @@ const NAV_SUBTITLE: Record<NavKey, string> = {
 };
 
 export function App(): JSX.Element {
+  bumpRender('App');
   /**
    * **启动默认首页**（设置里可选，存在 localStorage）。
    *
@@ -69,6 +71,14 @@ export function App(): JSX.Element {
     try { window.localStorage.setItem('starbase.home', h); } catch { /* */ }
   }, []);
   const [nav, setNav] = useState<NavKey>(home);
+  /** v4.2.7：量化 Tab 切换渲染耗时（verify:human 硬指标 <25ms） */
+  const navRenderedRef = useRef<NavKey>(home);
+  useLayoutEffect(() => {
+    if (navRenderedRef.current === nav) return;
+    navRenderedRef.current = nav;
+    const p = (window as unknown as { __SBX_PERF__?: { navSwitchStart: number; lastNavRenderMs: number } }).__SBX_PERF__;
+    if (p) p.lastNavRenderMs = p.navSwitchStart > 0 ? Math.max(0, performance.now() - p.navSwitchStart) : -1;
+  }, [nav]);
   /**
    * 剪贴板 effect 需要调 `runCommand`，但后者依赖一大串回调、定义在下面。
    * 用 ref 间接调用，避免把 `runCommand` 拖进 effect 依赖导致反复重绑。
@@ -147,6 +157,10 @@ export function App(): JSX.Element {
   /** 命令栏输入框（Ctrl+K 聚焦用） */
   const cmdInputRef = useRef<HTMLInputElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  /** v4.2.7 Keep-Alive：直播页与点播页同时挂着各自的舞台，不能用同一个 ref */
+  const liveStageRef = useRef<HTMLDivElement | null>(null);
+  /** 已经访问过的 Tab（Keep-Alive：切走只 display:none，滚动与内部状态全保留） */
+  const visitedTabsRef = useRef<Set<NavKey>>(new Set());
   /** 自动消失计时器（同时只允许一条，所以只需要一个句柄） */
   const toastTimer = useRef<number | null>(null);
   /** 顶栏命令条里输入的"非链接"文本 → 交给夸克页当搜索词 */
@@ -213,6 +227,11 @@ export function App(): JSX.Element {
    * 所以由 App 存一份，重新挂载时传回去。
    */
   const [discoverSnap, setDiscoverSnap] = useState<DiscoverPageSnapshot | null>(null);
+  /** v4.2.7 Keep-Alive：「回到首页」递增此号让常驻发现页清空抽屉/搜索/滚动 */
+  const [discoverResetSignal, setDiscoverResetSignal] = useState(0);
+  /** v4.2.7：用 ref 告知发现页是否可见，避免 nav 变化改变 prop 把整面海报墙重渲染 */
+  const discoverActiveRef = useRef(nav === 'discover');
+  discoverActiveRef.current = nav === 'discover';
   /**
    * **播放会话号**（v4.1.0）：每次「退出播放 / 回首页」递增。
    *
@@ -398,7 +417,7 @@ export function App(): JSX.Element {
    * 用户实测的"侧边栏、顶栏、频道栏全部点不到"就是这么来的。
    */
   const reportVideoRect = useCallback(async () => {
-    const el = stageRef.current;
+    const el = (navRef.current === 'live' ? liveStageRef.current : stageRef.current);
     if (!el) return;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return;
@@ -467,7 +486,8 @@ export function App(): JSX.Element {
     const onResize = (): void => { report(); };
     window.addEventListener('resize', onResize);
     const ro = new ResizeObserver(() => { report(); });
-    if (stageRef.current) ro.observe(stageRef.current);
+    const targetEl = nav === 'live' ? liveStageRef.current : stageRef.current;
+    if (targetEl) ro.observe(targetEl);
     return () => {
       alive = false;
       window.cancelAnimationFrame(raf);
@@ -646,6 +666,8 @@ export function App(): JSX.Element {
   const goto = useCallback((next: NavKey) => {
     const leavingLive = navRef.current === 'live' && next !== 'live';
     const leavingPlayback = !(next === 'live' || (next === 'quark' && playing));
+    const perf = (window as unknown as { __SBX_PERF__?: { navSwitchStart: number } }).__SBX_PERF__;
+    if (perf) perf.navSwitchStart = performance.now();
     setNav(next);
     /**
      * **切页必须清空旧页的错误**。
@@ -1125,6 +1147,7 @@ export function App(): JSX.Element {
      * 把快照重置成"空"再切 nav，DiscoverPage 重新挂载时读到的就是空白态。
      */
     setDiscoverSnap(null);
+    setDiscoverResetSignal((n) => n + 1);
     setNav('discover');
     const seq = ++playSessionSeqRef.current;
     void (async () => {
@@ -1277,9 +1300,9 @@ export function App(): JSX.Element {
       })
       .catch(() => { setResumeList([]); setResumeEntry(null); });
   }, [librarySeed]);
-  const resumeBar = resumeEntry
+  const resumeBar = useMemo(() => (resumeEntry
     ? { title: resumeEntry.title, atSec: resumeEntry.currentTime, durationSec: resumeEntry.duration }
-    : null;
+    : null), [resumeEntry]);
 
   /**
    * **清掉这条「继续观看」记录**（v3.3.1）。
@@ -1417,6 +1440,38 @@ export function App(): JSX.Element {
     setNav('discover');
     pushToast(`正在全网搜「${q}」的夸克片源`);
   }, [pushDiscoverSearch, pushToast]);
+  /** v4.2.7：Tab 改成 Keep-Alive 后这些 props 必须引用稳定，否则藏着的页也会跟着重渲染 */
+  const cbLiveState = useCallback((m: LivePlayMeta | null) => { setLiveMeta(m); }, []);
+  const cbRequestFullscreen = useCallback(() => {
+    void bridge().invoke('stage:setFullscreen', true);
+  }, []);
+  const cbQuarkSeedUsed = useCallback(() => setQuarkSearchSeed(''), []);
+  const cbOpenQuarkLogin = useCallback(() => { void openQuarkLogin(); }, [openQuarkLogin]);
+  const cbSearchSeedUsed = useCallback(() => {
+    setDiscoverSearchSeed({ kw: '', seq: seedSeqRef.current });
+  }, []);
+  const cbFavoritesChanged = useCallback(() => {
+    setLibrarySeed((n) => n + 1);
+    void bridge().invoke('library:favorites')
+      .then((list) => setFavoriteIds(list.map((f) => f.id)))
+      .catch(() => { /* */ });
+  }, []);
+  const cbResumeEntry = useCallback((h: HistoryEntry) => { void resumeFromHistory(h, 'discover'); }, [resumeFromHistory]);
+  const cbRemoveResumeEntry = useCallback((h: HistoryEntry) => {
+    setResumeList((prev) => prev.filter((x) => x.id !== h.id));
+    void bridge().invoke('library:removeHistory', h.id)
+      .then((ok) => {
+        pushToast(ok ? `已移除「${h.title}」` : '删除失败，请稍后再试', ok ? 'info' : 'error');
+        setLibrarySeed((n) => n + 1);
+      })
+      .catch(() => { pushToast('删除失败，请稍后再试', 'error'); setLibrarySeed((n) => n + 1); });
+  }, [pushToast]);
+  const cbResume = useCallback(() => {
+    if (resumeEntry) void resumeFromHistory(resumeEntry, 'discover');
+  }, [resumeEntry, resumeFromHistory]);
+  const cbPlayPan = useCallback((req: PlayPanRequest) => { void startPanPlayback(req); }, [startPanPlayback]);
+  const cbHistoryResume = useCallback((h: HistoryEntry) => { void resumeFromHistory(h); }, [resumeFromHistory]);
+  const cbHistoryResumeFav = useCallback((f: FavoriteEntry) => { void resumeFromFavorite(f); }, [resumeFromFavorite]);
 
   /* ============================================================
      渲染
@@ -1496,46 +1551,24 @@ export function App(): JSX.Element {
             可用高度、才出得来得体的滚动条。
           */}
           <section className="h-full min-h-0 min-w-0 flex-1 overflow-hidden">
-            {nav === 'live' ? (
-              <LivePage
-                stageRef={stageRef}
-                onToast={pushToast}
-                onRequestFullscreen={() => void bridge().invoke('stage:setFullscreen', true)}
-                fullscreen={fullscreen}
-                onState={(m) => setLiveMeta(m)}
-                liveMeta={liveMeta}
-                playback={mpvState}
-              />
-            ) : nav === 'quark' ? (
-              playing ? (
-                <PlayerStage
-                  stageRef={stageRef}
-                  state={mpvState}
-                  title={title}
-                  fullscreen={fullscreen}
-                  rightPanel={rightPanel}
-                  onSetRightPanel={setRightPanel}
-                  onExitFullscreen={() => void exitFullscreen()}
+            {(() => { visitedTabsRef.current.add(nav); return null; })()}
+            {/* Keep-Alive：访问过的 Tab 只 display:none，滚动位置/海报/搜索词原样保留 */}
+            {visitedTabsRef.current.has('live') ? (
+              <div data-keep-alive="live" style={{ display: nav === 'live' ? 'block' : 'none', height: '100%' }}>
+                <LivePage
+                  stageRef={liveStageRef}
                   onToast={pushToast}
-                  onOpenLocal={() => void openLocalVideo()}
-                  /**
-                   * v3.1.1：返回/关闭都回到**来源页** ——
-                   * 从发现大厅进来的就回发现大厅（不是踢去网盘），
-                   * 从网盘进来的维持原行为。
-                   */
-                  onBack={() => void exitPlaybackToOrigin()}
-                  /** v4.1.0：「⌂ 回到首页」= 停播 + 清上下文，直接落发现大厅 */
-                  onGoHome={goHomeFromPlayback}
-                  onClose={() => void exitPlaybackToOrigin()}
-                  origin={playOrigin}
-                  local={episodes.length === 0}
-                  episodes={episodes}
-                  epIndex={epIndex}
-                  epPending={epPending}
-                  onSelectEpisode={(i) => void selectEpisode(i)}
-                  parsing={parsing}
+                  onRequestFullscreen={cbRequestFullscreen}
+                  fullscreen={fullscreen}
+                  onState={cbLiveState}
+                  liveMeta={liveMeta}
+                  playback={mpvState}
+                  visible={nav === 'live'}
                 />
-              ) : (
+              </div>
+            ) : null}
+            {visitedTabsRef.current.has('quark') ? (
+              <div data-keep-alive="quark" style={{ display: nav === 'quark' && !playing ? 'block' : 'none', height: '100%' }}>
                 <QuarkPage
                   onPlayed={onQuarkPlayed}
                   onOpening={enterStagePending}
@@ -1544,59 +1577,74 @@ export function App(): JSX.Element {
                   onToast={pushToast}
                   onError={pushError}
                   searchSeed={quarkSearchSeed}
-                  onSearchSeedUsed={() => setQuarkSearchSeed('')}
+                  onSearchSeedUsed={cbQuarkSeedUsed}
                   reloadSeed={quarkReloadSeed}
-                  onLoginClick={() => void openQuarkLogin()}
+                  onLoginClick={cbOpenQuarkLogin}
                 />
-              )
-            ) : nav === 'discover' ? (
-              <DiscoverPage
+              </div>
+            ) : null}
+            {nav === 'quark' && playing ? (
+              <PlayerStage
+                stageRef={stageRef}
+                state={mpvState}
+                title={title}
+                fullscreen={fullscreen}
+                rightPanel={rightPanel}
+                onSetRightPanel={setRightPanel}
+                onExitFullscreen={() => void exitFullscreen()}
                 onToast={pushToast}
-                onFindInQuark={findInQuark}
-                onAskPasteLink={askPasteLink}
-                searchSeed={discoverSearchSeed}
-                openSourcesSignal={openSourcesSignal}
-                onSearchSeedUsed={() => setDiscoverSearchSeed({ kw: '', seq: seedSeqRef.current })}
-                favoriteIds={favoriteIds}
-                onFavoritesChanged={() => {
-                  setLibrarySeed((n) => n + 1);
-                  void bridge().invoke('library:favorites')
-                    .then((list) => setFavoriteIds(list.map((f) => f.id)))
-                    .catch(() => { /* */ });
-                }}
-                resume={resumeBar}
-                /** v3.4.0：继续观看改成横排多卡，需要完整记录列表 */
-                resumeList={resumeList}
-                onResumeEntry={(h) => { void resumeFromHistory(h, 'discover'); }}
-                onRemoveResumeEntry={(h) => {
-                  setResumeList((prev) => prev.filter((x) => x.id !== h.id));
-                  void bridge().invoke('library:removeHistory', h.id)
-                    .then((ok) => {
-                      pushToast(ok ? `已移除「${h.title}」` : '删除失败，请稍后再试', ok ? 'info' : 'error');
-                      setLibrarySeed((n) => n + 1);
-                    })
-                    .catch(() => { pushToast('删除失败，请稍后再试', 'error'); setLibrarySeed((n) => n + 1); });
-                }}
-                onResume={() => { if (resumeEntry) void resumeFromHistory(resumeEntry, 'discover'); }}
-                onResumeDismiss={dismissResumeEntry}
-                /** v3.1.1：发现页点「直接播放」→ 由 App 切到完整 PlayerStage */
-                onPlayPan={(req) => { void startPanPlayback(req); }}
-                /** 跨页面共享的失效标记（起播失败/换源时登记） */
-                knownDead={panDead}
-                onPanDead={(ids) => markPanDead(ids)}
-                /** 切去播放页前记住搜索词与结果，回来原样恢复 */
-                snapshot={discoverSnap}
-                onSnapshot={(s) => setDiscoverSnap(s)}
+                onOpenLocal={() => void openLocalVideo()}
+                onBack={() => void exitPlaybackToOrigin()}
+                onGoHome={goHomeFromPlayback}
+                onClose={() => void exitPlaybackToOrigin()}
+                origin={playOrigin}
+                local={episodes.length === 0}
+                episodes={episodes}
+                epIndex={epIndex}
+                epPending={epPending}
+                onSelectEpisode={(i) => void selectEpisode(i)}
+                parsing={parsing}
               />
-            ) : nav === 'library' ? (
-              <HistoryPage
-                onToast={pushToast}
-                reloadSeed={librarySeed}
-                onResume={(h) => { void resumeFromHistory(h); }}
-                onResumeFavorite={(f) => { void resumeFromFavorite(f); }}
-                onFindInQuark={findInQuark}
-              />
-            ) : nav === 'settings' ? (
+            ) : null}
+            {visitedTabsRef.current.has('discover') ? (
+              <div data-keep-alive="discover" style={{ display: nav === 'discover' ? 'block' : 'none', height: '100%' }}>
+                <DiscoverPage
+                  onToast={pushToast}
+                  onFindInQuark={findInQuark}
+                  onAskPasteLink={askPasteLink}
+                  searchSeed={discoverSearchSeed}
+                  openSourcesSignal={openSourcesSignal}
+                  onSearchSeedUsed={cbSearchSeedUsed}
+                  favoriteIds={favoriteIds}
+                  onFavoritesChanged={cbFavoritesChanged}
+                  resume={resumeBar}
+                  resumeList={resumeList}
+                  onResumeEntry={cbResumeEntry}
+                  onRemoveResumeEntry={cbRemoveResumeEntry}
+                  onResume={cbResume}
+                  onResumeDismiss={dismissResumeEntry}
+                  onPlayPan={cbPlayPan}
+                  knownDead={panDead}
+                  onPanDead={markPanDead}
+                  snapshot={discoverSnap}
+                  onSnapshot={setDiscoverSnap}
+                  resetSignal={discoverResetSignal}
+                  activeRef={discoverActiveRef}
+                />
+              </div>
+            ) : null}
+            {visitedTabsRef.current.has('library') ? (
+              <div data-keep-alive="library" style={{ display: nav === 'library' ? 'block' : 'none', height: '100%' }}>
+                <HistoryPage
+                  onToast={pushToast}
+                  reloadSeed={librarySeed}
+                  onResume={cbHistoryResume}
+                  onResumeFavorite={cbHistoryResumeFav}
+                  onFindInQuark={findInQuark}
+                />
+              </div>
+            ) : null}
+            {nav === 'settings' ? (
               <SettingsPanel
                 theme={theme}
                 onTheme={setTheme}
@@ -1605,14 +1653,14 @@ export function App(): JSX.Element {
                 home={home}
                 onHome={(h) => { setHome(h); pushToast(`启动默认首页已设为「${h === 'discover' ? '发现大厅' : h === 'quark' ? '夸克网盘' : '电视台直播'}」`); }}
               />
-            ) : (
+            ) : nav !== 'live' && nav !== 'quark' && nav !== 'discover' && nav !== 'library' ? (
               <Placeholder
                 nav={nav}
                 onOpenLocal={() => void openLocalVideo()}
                 onGoLive={() => goto('live')}
                 onGoQuark={() => goto('quark')}
               />
-            )}
+            ) : null}
           </section>
         </div>
       </main>

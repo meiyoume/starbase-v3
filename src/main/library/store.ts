@@ -13,7 +13,7 @@
  * 这样 `npm test` 里可以用内存假 fs 覆盖"损坏 / 并发 / 上限"等分支，
  * 不碰真实磁盘。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
 import { HISTORY_LIMIT, percentOf } from '../../shared/library';
@@ -87,9 +87,14 @@ export class LibraryStore {
   private history: HistoryEntry[] = [];
   private favorites: FavoriteEntry[] = [];
   private loaded = false;
+  /** v4.2.7：真实磁盘走异步防抖写盘；注入 fs（单测）保持同步 */
+  private readonly useAsync: boolean;
+  private readonly pendingWrites = new Map<string, string>();
+  private writeTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: LibraryStoreOptions) {
     this.dir = join(opts.userDataDir, 'library');
+    this.useAsync = !opts.fs;
     this.historyPath = join(this.dir, 'history.json');
     this.favPath = join(this.dir, 'favorites.json');
     this.now = opts.now ?? (() => Date.now());
@@ -176,16 +181,53 @@ export class LibraryStore {
     }
   }
 
-  private write(p: string, data: unknown): void {
+  /** 同步原子写（注入 fs 的单测、或退出前 flush 走这里） */
+  private writeNow(p: string, content: string): void {
     const tmp = `${p}.tmp`;
     try {
       this.fs.mkdirSync(this.dir, { recursive: true });
-      this.fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+      this.fs.writeFileSync(tmp, content, 'utf8');
       this.fs.renameSync(tmp, p);
     } catch (e) {
       try { this.fs.unlinkSync(tmp); } catch { /* */ }
       this.log(`[library] 写入失败：${(e as Error).message}`);
     }
+  }
+
+  /** 异步原子写（主线程不碰同步磁盘 IO） */
+  private async writeAsync(p: string, content: string): Promise<void> {
+    const tmp = `${p}.tmp`;
+    try {
+      await fsp.mkdir(this.dir, { recursive: true });
+      await fsp.writeFile(tmp, content, 'utf8');
+      await fsp.rename(tmp, p);
+    } catch (e) {
+      try { await fsp.unlink(tmp); } catch { /* */ }
+      this.log(`[library] 异步写入失败：${(e as Error).message}`);
+    }
+  }
+
+  private write(p: string, data: unknown): void {
+    const content = JSON.stringify(data, null, 2);
+    if (!this.useAsync) { this.writeNow(p, content); return; }
+    this.pendingWrites.set(p, content);
+    if (this.writeTimer) return;
+    this.writeTimer = setTimeout(() => {
+      this.writeTimer = null;
+      const batch = [...this.pendingWrites.entries()];
+      this.pendingWrites.clear();
+      for (const [path, text] of batch) void this.writeAsync(path, text);
+    }, 250);
+    this.writeTimer.unref?.();
+  }
+
+  /** 退出前同步把所有待写内容落盘（main.ts before-quit 调用） */
+  flushSync(): void {
+    if (this.writeTimer) { clearTimeout(this.writeTimer); this.writeTimer = null; }
+    if (!this.pendingWrites.size) return;
+    const batch = [...this.pendingWrites.entries()];
+    this.pendingWrites.clear();
+    for (const [path, text] of batch) this.writeNow(path, text);
   }
 
   /* ---------------- 观看记录 ---------------- */

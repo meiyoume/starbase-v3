@@ -275,7 +275,10 @@ describe('路由与停播（切页必销毁媒体层）', () => {
      * playing 一为 true 就吃掉整块内容区 → 侧栏点了"什么都不变"（用户实测）。
      * 现在必须是 `nav === 'live' ? <LivePage/> : nav === 'quark' ? ...`。
      */
-    expect(appSrc).toMatch(/\{nav === 'live' \? \(\s*<LivePage/);
+    /** v4.2.7：保留路由以 nav 为唯一真相；页面改为 Keep-Alive（访问过只 display:none） */
+    expect(appSrc).toMatch(/<LivePage\b/);
+    expect(appSrc).toMatch(/data-keep-alive="live"/);
+    expect(appSrc).toContain("nav === 'live'");
     // 不允许 playing 出现在路由选择的第一层
     expect(appSrc).not.toMatch(/\{playing \? \(\s*<PlayerStage/);
   });

@@ -14,6 +14,7 @@
 # mpv 只在 `vf` 字符串变化时重建滤镜链，帧率写文件名才能保证换档真生效。
 
 import os
+import json
 from fractions import Fraction
 
 import vapoursynth as vs
@@ -36,6 +37,17 @@ if _cfg_fps <= 0:
         _cfg_fps = float(globals().get('rifeFps') or 0)
     except Exception:
         _cfg_fps = 0.0
+
+# ---- 片源帧率：与 starbase_rife.vpy 统一，读主进程写的 rife-config.json ----
+# 旧版这里写死 24.0，25/30fps 片源会被按 24 算倍率，FlowFPS 的 num/den
+# 就错了（25fps 片补出来仍是 24 的时间轴，音画不同步）。
+_cfg_src_fps = 0.0
+try:
+    with open(os.path.join(_here, 'rife-config.json'), 'r', encoding='utf-8') as _f:
+        _jc = json.load(_f)
+    _cfg_src_fps = float(_jc.get('srcFps') or 0)
+except Exception:
+    _cfg_src_fps = 0.0
 
 # ---- 沿 PATH 找 libmvtools.dll ----
 _dll = None
@@ -91,7 +103,7 @@ def _fps_of(clip):
 
 src_fps = _fps_of(src)
 if src_fps <= 0:
-    src_fps = 24.0
+    src_fps = _cfg_src_fps if _cfg_src_fps > 0 else 24.0
 fn, fd = _ratio(_cfg_fps or (src_fps * 2), src_fps)
 
 # `video_in` 在 mpv 里没有 fps 元数据（clip.fps is None），MVTools 的 FlowFPS
@@ -113,7 +125,7 @@ try:
 except Exception:
     _th_env = 0
 try:
-    core.num_threads = _th_env if _th_env > 0 else max(2, min(8, ((os.cpu_count() or 8) - 4) // 2))
+    core.num_threads = _th_env if _th_env > 0 else min(6, max(2, (os.cpu_count() or 8) // 3))
 except Exception:
     pass
 
@@ -159,7 +171,7 @@ _ovl = _env_int('STARBASE_MVT_OVL', _blk // 4)
 
 work = src
 if _SCALE_FLOW:
-    work = core.resize.Bilinear(src, width=_FLOW_W, height=_FLOW_H)
+    work = core.resize.Spline36(src, width=_FLOW_W, height=_FLOW_H)
 
 sup = core.mv.Super(work, pel=_pel, sharp=0)
 mv_fw = core.mv.Analyse(sup, isb=False, blksize=_blk, overlap=_ovl,
@@ -203,7 +215,7 @@ else:
 if _SCALE_FLOW and _SRC_W > 2200:
     pass  # 保持 1280 输出，让 GPU 放大
 elif _SCALE_FLOW:
-    out = core.resize.Bilinear(out, width=_SRC_W, height=_SRC_H)
+    out = core.resize.Spline36(out, width=_SRC_W, height=_SRC_H)
 try:
     out = core.std.AssumeFPS(out, fpsnum=_target, fpsden=1)
 except Exception:

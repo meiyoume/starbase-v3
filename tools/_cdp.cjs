@@ -44,13 +44,19 @@ class Cdp {
     this.ws = ws;
     this.id = 1;
     this.pending = new Map();
+    /** CDP 事件订阅（`Runtime.exceptionThrown` 等）：排查渲染层静默崩掉用 */
+    this.listeners = new Map();
     /** 已超时/作废的请求 id：迟到的响应必须丢弃，不能串到新请求上 */
     this.abandoned = new Set();
     ws.addEventListener('message', (ev) => {
       let msg;
       try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); }
       catch { return; }
-      if (!msg.id) return;
+      if (!msg.id) {
+        const arr = this.listeners.get(msg.method);
+        if (arr) for (const fn of arr) { try { fn(msg.params, msg); } catch { /* */ } }
+        return;
+      }
       if (this.abandoned.has(msg.id)) { this.abandoned.delete(msg.id); return; }
       if (this.pending.has(msg.id)) {
         const p = this.pending.get(msg.id);
@@ -69,6 +75,17 @@ class Cdp {
       ws.addEventListener('error', (e) => { clearTimeout(t); reject(new Error('WebSocket 连接失败: ' + (e.message || ''))); }, { once: true });
     });
     return new Cdp(ws);
+  }
+
+  /** 订阅 CDP 事件（返回退订函数） */
+  on(method, fn) {
+    if (!this.listeners.has(method)) this.listeners.set(method, []);
+    this.listeners.get(method).push(fn);
+    return () => {
+      const arr = this.listeners.get(method) || [];
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    };
   }
 
   send(method, params = {}, timeoutMs = 20000) {

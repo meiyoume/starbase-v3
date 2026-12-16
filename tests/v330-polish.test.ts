@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 单测：**v3.3.0 4 路并发预读 / 补帧与画质增强 / 画质档合并 / 单击暂停**。
  *
  * 这一组全是"少接一根线就静默失效"的错，只有真机才看得出来：
@@ -504,51 +504,56 @@ describe('单击画面暂停：0ms + 双击还原', () => {
   });
 
   it('actClick 立刻 togglePause（不再 setTimeout）', () => {
-    const at = stage.indexOf('actClick(): void {');
+    const at = stage.indexOf('actClick(at?: number): void {');
     expect(at).toBeGreaterThan(-1);
-    const body = stage.slice(at, at + 1400);
-    expect(body).toContain('void this.mpv.togglePause()');
+    const body = stage.slice(at, at + 3400);
+    expect(body).toContain('this.queuePause(');
+    expect(body).toContain('this.mpv.togglePause()');
     expect(body).not.toContain('setTimeout');
   });
 
-  it('actClick 记下"翻之前"的 paused 供双击还原', () => {
-    const at = stage.indexOf('actClick(): void {');
-    const body = stage.slice(at, at + 1400);
-    expect(body).toContain('this.pendingClickPaused = this.mpv.getState().paused');
+  it('actClick 在串行链里记录真实翻转（供双击还原）', () => {
+    const at = stage.indexOf('actClick(at?: number): void {');
+    const body = stage.slice(at, at + 3200);
+    expect(body).toContain('this.gestureFlips += 1');
+    expect(body).toContain('this.lastTogglePaused = r');
     expect(body).toContain('DOUBLE_CLICK_WINDOW_MS');
   });
 
   it('actDoubleClick 把单击的暂停翻回去再切全屏', () => {
-    const at = stage.indexOf('actDoubleClick(): void {');
+    const at = stage.indexOf('actDoubleClick(at?: number): void {');
     expect(at).toBeGreaterThan(-1);
-    const body = stage.slice(at, at + 2400);
-    expect(body).toContain('this.pendingClickPaused');
-    /** 奇数次翻转时**再翻一次**（等价还原，且不依赖异步缓存值） */
-    expect(body).toContain('void this.mpv.togglePause()');
+    const body = stage.slice(at, at + 4200);
+    expect(body).toContain('this.gestureFlips');
+    /** v4.2.5：直接落回点击前状态（串行化写入，不和并发 toggle 抢） */
+    expect(body).toContain('this.mpv.togglePause()');
     expect(body).toContain('this.actToggleFullscreen()');
   });
 
-  it('**按翻转次数的奇偶决定是否还原**（mpv 翻 1 次 / DOM 翻 2 次）', () => {
+  it('**按真实翻转奇偶恢复**（不依赖 paused 缓存）', () => {
     /**
-     * 真机实测两条路径的 click 次数不同：
-     *  · mpv `MBTN_LEFT_DBL`：前面只有 1 次 `MBTN_LEFT` → 翻了 1 次 → 必须还原；
-     *  · HUD / 渲染层 doubleclick：浏览器先派发 **2 次** `click` → 已自然抵消
-     *    → 再还原会把状态改坏（真机：双击前 paused=true，双击后 false）。
+     * v4.2.5 定稿：`gestureFlips` 在串行 pause 链里由**真实 toggle 结果**累加。
+     *  · 偶数翻（正常双击两下都到）→ 状态已回到点击前，不补翻；
+     *  · 奇数翻（合成器合并成一下）→ 补翻一次。
      */
-    const at = stage.indexOf('actDoubleClick(): void {');
-    const body = stage.slice(at, at + 2200);
-    expect(body).toContain('this.pendingClickFlips');
-    expect(body).toMatch(/flips\s*%\s*2\s*===\s*1/);
-    /** actClick 必须累计翻转次数 */
-    const clickAt = stage.indexOf('actClick(): void {');
-    const clickBody = stage.slice(clickAt, clickAt + 1800);
-    expect(clickBody).toContain('this.pendingClickFlips++');
+    const at = stage.indexOf('actDoubleClick(at?: number): void {');
+    const body = stage.slice(at, at + 4200);
+    expect(body).toContain('const needFlip = flips > 0 && (flips % 2) === 1');
+    expect(body).toContain('this.gestureFlips');
+    expect(body).not.toContain('this.clickHistory');
+    /** 不该再有 `await this.mpv.setPaused(before)` 这种依赖快照的恢复调用（注释里提到不算） */
+    expect(body).not.toMatch(/await this\.mpv\.setPaused\(before\)/);    /** actClick 必须在串行链里累加真实翻转次数 */
+    const clickAt = stage.indexOf('actClick(at?: number): void {');
+    const clickBody = stage.slice(clickAt, clickAt + 3600);
+    expect(clickBody).toContain('this.gestureFlips += 1');
+    expect(clickBody).toContain('this.lastTogglePaused = r');
+    expect(clickBody).toContain('this.lastClickAt = nowClick');
   });
 
   it('双击后仍然吞掉尾随单击（不误暂停）', () => {
-    const at = stage.indexOf('actDoubleClick(): void {');
-    const body = stage.slice(at, at + 2200);
-    expect(body).toContain('this.swallowClicksUntil = Date.now() + CLICK_SWALLOW_MS');
+    const at = stage.indexOf('actDoubleClick(at?: number): void {');
+    const body = stage.slice(at, at + 4200);
+    expect(body).toContain('this.swallowClicksUntil = Math.max(Date.now(), nowDbl) + CLICK_SWALLOW_MS');
   });
 
   it('全屏 HUD 透明层接单击（stage:click → actClick）', () => {
@@ -558,7 +563,7 @@ describe('单击画面暂停：0ms + 双击还原', () => {
     expect(hud).toContain('useHitLayerClicks');
     const ipc = read('src/main/ipc.ts');
     expect(ipc).toContain("handle('stage:click'");
-    expect(ipc).toContain('stage.actClick()');
+    expect(ipc).toContain('stage.actClick(');
   });
 
   it('HUD preload 暴露 sbxClick（走 stage:click）', () => {

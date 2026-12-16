@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { QuarkAccountStatus, QuarkEntry, QuarkListing, ShareEpisode, SharePlayResult } from '../../shared/ipc-contract';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
+
+/** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
+export const QuarkPageMemo = memo(QuarkPage);
 
 export interface QuarkPageProps {
   readonly onPlayed: (r: { title: string; episodes: readonly ShareEpisode[]; index: number; total: number }) => void;

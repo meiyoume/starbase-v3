@@ -17,7 +17,7 @@
  * （`yingso.fun` / `zhuiju.us` / `kkso.net` 均命中 challenge）。
  * 所以默认源只放实测可用的，扩展靠用户加自定义 PanSou 兼容源。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import type {
   PanResource, PanSearchResult, PanSourceConfig, PanSourceStat,
@@ -91,8 +91,51 @@ const MAX_TOTAL = 60;
  */
 export const PAN_MULTI_SOURCE_TARGET = 2;
 
+/**
+ * **非 JSON / 连败后的风控冷却**（ms，v4.2.3）。
+ *
+ * 真机账单：`yunso` 被风控后每次返回 462 字节 PHP 报错页，
+ * 但 `recordSpeed()` 只记成功样本 → 它靠历史旧速度一直排第一，
+ * 每轮先卡 13 秒再轮到真正能用的源，用户体感就是"搜不动"。
+ * 现在「返回非 JSON」「连续失败」都写 5 分钟冷却，直接跳过。
+ */
+export const PAN_RISK_COOLDOWN_MS = 5 * 60 * 1000;
+/**
+ * **失败源的速度惩罚分**（v4.2.3）。
+ *
+ * 写进 `speedEwma` 后它自然沉到队尾；冷却到期仍失败会继续被推到队尾，
+ * 绝不会再凭历史旧速度抢到第一顺位。
+ */
+const SPEED_PENALTY_MS = 60000;
+/**
+ * **跨域名并发的宽限窗口**（ms，v4.2.3）。
+ *
+ * 任一健康源拿到 ≥`PAN_ENOUGH_ITEMS` 条后，再等这么久看有没有更快的源
+ * 也带结果回来；窗口一到就用已到手的合并返回，不必等慢源跑完
+ * （慢源继续在后台跑，结果进缓存供下次命中）。
+ */
+export const PAN_RACE_GRACE_MS = 1500;
+
 /** 云搜（yunso）接口的解析分派判据 */
 const isYunsoEndpoint = (endpoint: string): boolean => /opensearch\.php|\/yunso\b/i.test(endpoint);
+
+/**
+ * **极速通道 / 完整通道**（v4.2.5 真机实测，api.pansou.io）。
+ *
+ * ```
+ * src=all&cloud_types=quark     200 / 284ms  / quark=52   ← 极速：先上屏
+ * src=tg&cloud_types=quark      200 / 1462ms / quark=16   （少且慢，不用）
+ * src=plugin&cloud_types=quark  200 / 4095ms / quark=39   ← 完整：后补齐
+ * ```
+ * 两条通道同一域名，必须串行（同 host 并发容易触发限流）；
+ * 极速先出、完整后补，用户 0.3 秒就能看到可点的资源。
+ * 通道间隔用 1200ms（该站实测 2s 间隔连打 3 次全部 200）。
+ */
+export const PANSOU_FAST_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=all&cloud_types=quark';
+export const PANSOU_FULL_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=plugin&cloud_types=quark';
+/** 同一域名下两条派生通道之间的等待（ms） */
+const SAME_HOST_CHANNEL_GAP_MS = 1200;
+
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -134,52 +177,67 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
  * 要更多源用「搜盘源」弹窗加自定义 PanSou 兼容接口。
  */
 export const DEFAULT_PAN_SOURCES: readonly PanSourceConfig[] = [
+  /**
+   * **v4.2.3 新主源：api.pansou.io**。
+   *
+   * 2026-12-13 真机探活（严格串行、换词验真）：
+   * ```
+   * 流浪地球  200 / 98KB / total=281 / quark=164  1.6s
+   * 黑球      200 / 49KB / total=253 / quark=164  5.0s
+   * 沙丘2     200 / 37KB / total=111 / quark= 76  4.8s
+   * 繁花      200 / 283KB/ total=1105/ quark=956  8.4s
+   * ```
+   * 换词结果真的变（每条 `note` 带真实片名）、免登录、无 Cloudflare，
+   * 返回真实 `pan.quark.cn/s/<id>`。形状是标准 PanSou
+   * `data.merged_by_type.quark[]`（`url` / `password` / `note` / `datetime` / `source`），
+   * 现有 `parsePansou` 直接吃。
+   */
   {
-    id: 'so-252035',
-    name: 'PanSou 公共盘搜',
-    endpoint: 'https://so.252035.xyz/api/search?kw={kw}&cloud_types=quark',
+    id: 'pansou-io',
+    name: 'PanSou 聚合',
+    endpoint: 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=all',
     enabled: true,
     kind: 'builtin',
   },
   /**
-   * **云搜聚合（v4.0.3 真机探活后新增的第二条真源）**。
+   * **原主源 `so.252035.xyz`：v4.2.3 降为默认关闭**。
    *
-   * 3 个片名实测（2026-12-12，免登录、无 Cloudflare）：
+   * 2026-12-13 探活结论（4 个关键词逐个打，间隔 2s）：
    * ```
-   * 流浪地球    200 / 32 行 / 30 条夸克  1.9s
-   * 突如其来    200 / 32 行 / 31 条夸克  0.9s
-   * 逃出布迪秀  200 / 31 行 / 31 条夸克  1.7s
+   * 流浪地球  20008ms timeout
+   * 黑球      1041ms HTTP 400（"plain HTTP request was sent to HTTPS port"）
+   * 沙丘2     19007ms socket timeout
+   * TCP 443 直接握手超时
    * ```
-   * 换词结果真的变、返回真实 `pan.quark.cn/s/<id>`，接口是
-   * `api/opensearch.php?wd={kw}&mode=90001`（JSON `Data[]`，见 `parseYunso`）。
+   * 站点已经不健康了：留着它每轮只会白烧 16 秒预算。**保留配置项但 `enabled:false`**，
+   * 站点恢复后用户可以在「搜盘源」弹窗里手动打开，不用等我们发新版。
+   */
+  {
+    id: 'so-252035',
+    name: 'PanSou 公共盘搜',
+    endpoint: 'https://so.252035.xyz/api/search?kw={kw}&cloud_types=quark',
+    enabled: false,
+    kind: 'builtin',
+  },
+  /**
+   * **`www.yunso.net`（云搜聚合）：v4.2.3 默认关闭**。
+   *
+   * 2026-12-13 探活：TCP 443 通（219ms），但接口恒返回
+   * ```
+   * 200 / 462 字节 / 非 JSON
+   * <b>Warning</b>: require_once(.../ApiCommon.php): failed to open stream
+   * ```
+   * 换成 `Referer: https://www.yunso.net/` + `X-Requested-With: XMLHttpRequest`
+   * 也一模一样 —— 是站点自己缺文件，不是风控能绕过的。留着它就是那个
+   * 「每轮先卡 13 秒」的元凶。
    */
   {
     id: 'yunso',
     name: '云搜聚合',
     endpoint: 'https://www.yunso.net/api/opensearch.php?wd={kw}&mode=90001',
-    enabled: true,
+    enabled: false,
     kind: 'builtin',
   },
-  /**
-   * ⚠ **v3.8.2 删掉了同站的第二条"全类型备援"源**（原来叫 `so-252035-all`，
-   * 打的是 `.../api/search?kw={kw}`）。
-   *
-   * 真机账单（3 个片名 × 3 种打法，2026-12-12 实测）：
-   * ```
-   * GET  ?cloud_types=quark  流浪地球 95 条 10.9s / 可能的爱 HTTP 502 0.3s / 繁花 81 条 5.7s
-   * GET  （不加过滤）        流浪地球 36 条 5.7s  / 可能的爱 30 条 6.4s      / 繁花 861 条 4.5s
-   * POST ?cloud_types=[quark] 流浪地球 200 但空 / 可能的爱 HTTP 400 0.2s / 繁花 861 条 7.9s
-   * ```
-   *
-   * 两条源**同域**（`so.252035.xyz`），而行级节流是**按 host 算**的
-   * （`PAN_MIN_INTERVAL_MS`）；主源一失败就 `skipThrottle: true` 打备援，
-   * 等于对同一台 nginx 在几百毫秒内连发两次重查询 —— 站点的响应是
-   * `502` / `400` / 直接挂住 12 秒超时。**用户看到的"全部无响应"就是自己打自己。**
-   *
-   * 而且这两条返回的是**同一个上游索引**（只是服务端过滤与否），
-   * 合并后 `shareId` 去重会把重复项吃掉，真正新增的极少。
-   * 结论：删掉备援，只留一条，把额度全给它、把超时放宽。
-   */
 ];
 
 export interface PanSearchOptions {
@@ -206,6 +264,33 @@ export class PanSearchService {
   private readonly queriedByQuery = new Map<string, Set<string>>();
   /** 并发去重：同一关键词在飞的请求只发一份 */
   private readonly inflight = new Map<string, Promise<PanSearchResult>>();
+  /**
+   * **在飞请求的增量订阅者**（v4.2.5）。
+   *
+   * 抽屉打开会自动搜一轮，用户再点「搜夸克片源」时命中 `inflight` 复用了
+   * 同一个 Promise —— 旧实现直接 `return flying`，**新调用方的 onPartial
+   * 永远收不到已发出的增量包**，只能干等第一轮 16 秒超时结束（实测首包 15865ms）。
+   * 现在把订阅者挂到这一轮上，重启推送时逐个转发。
+   */
+  private readonly inflightSubs = new Map<string, Set<(p: {
+    query: string;
+    items: readonly PanResource[];
+    sources: readonly PanSourceStat[];
+    done: boolean;
+    firstMs?: number;
+    cached?: boolean;
+    weak?: boolean;
+  }) => void>>();
+  /** 每个关键词**最后一次推送的包**：复用的调用方立刻补一包，不用等下一批 */
+  private readonly lastPackByQuery = new Map<string, {
+    query: string;
+    items: readonly PanResource[];
+    sources: readonly PanSourceStat[];
+    done: boolean;
+    firstMs?: number;
+    cached?: boolean;
+    weak?: boolean;
+  }>();
   /**
    * **每源独立节流时间戳**（v3.7.0）：key = 源域名，value = 上次真实请求时刻。
    * 不再用一个全局锁把多源串成一条队。
@@ -259,8 +344,8 @@ export class PanSearchService {
     } catch { /* 坏文件 = 无缓存 */ }
   }
 
-  /** 落盘：只写有结果的、未过期的，最多 200 条（同步写几十 KB，可忽略） */
-  private saveCache(): void {
+  /** 落盘（v4.2.7：异步写，主线程不碰同步磁盘 IO） */
+  private async saveCache(): Promise<void> {
     try {
       if (!this.cache.size) return;
       const now = Date.now();
@@ -269,10 +354,10 @@ export class PanSearchService {
         .sort((a, b) => b[1].at - a[1].at)
         .slice(0, 200);
       if (!entries.length) return;
-      mkdirSync(this.cacheFile.replace(/[^\\/]+$/, ''), { recursive: true });
+      await fsp.mkdir(this.cacheFile.replace(/[^\\/]+$/, ''), { recursive: true });
       const obj: Record<string, { at: number; value: PanSearchResult }> = {};
       for (const [kw, e] of entries) obj[kw] = e;
-      writeFileSync(this.cacheFile, JSON.stringify(obj), 'utf8');
+      await fsp.writeFile(this.cacheFile, JSON.stringify(obj), 'utf8');
     } catch { /* 写不进去不影响搜索 */ }
   }
 
@@ -292,14 +377,14 @@ export class PanSearchService {
     } catch { /* 坏文件 = 无冷却 */ }
   }
 
-  /** 冷却落盘（只写未到期的；同步写、几十字节，成本可忽略） */
-  private saveCooldown(): void {
+  /** 冷却落盘（v4.2.7：异步写） */
+  private async saveCooldown(): Promise<void> {
     try {
-      mkdirSync(this.cooldownFile.replace(/[^\\/]+$/, ''), { recursive: true });
+      await fsp.mkdir(this.cooldownFile.replace(/[^\\/]+$/, ''), { recursive: true });
       const now = Date.now();
       const obj: Record<string, number> = {};
       for (const [host, t] of this.cooldownUntilByHost) if (t > now) obj[host] = t;
-      writeFileSync(this.cooldownFile, JSON.stringify(obj), 'utf8');
+      await fsp.writeFile(this.cooldownFile, JSON.stringify(obj), 'utf8');
     } catch { /* 写不进去不影响搜索 */ }
   }
 
@@ -408,7 +493,22 @@ export class PanSearchService {
    * @param keyword 关键词（空白直接返回空结果，不打外网）
    * @param opts.force 跳过缓存（用户主动点搜盘/重试时传 true）
    */
-  async search(keyword: string, opts: { force?: boolean } = {}): Promise<PanSearchResult> {
+  async search(
+    keyword: string,
+    opts: {
+      force?: boolean;
+      /** 流式搜盘增量回调（v4.2.5）：每拿到一批就推一次合并后的全量 */
+      onPartial?: (p: {
+        query: string;
+        items: readonly PanResource[];
+        sources: readonly PanSourceStat[];
+        done: boolean;
+        firstMs?: number;
+        cached?: boolean;
+        weak?: boolean;
+      }) => void;
+    } = {},
+  ): Promise<PanSearchResult> {
     /** 归一化：去零宽字符、年份括号、季数、副标题（命中率实测差好几倍） */
     const q = normalizeKeyword(keyword);
     if (!q) return { query: '', items: [], sources: [], cached: false };
@@ -431,16 +531,57 @@ export class PanSearchService {
         const ttl = empty ? (allOk ? 60_000 : 0) : PAN_CACHE_TTL_MS;
         if (ttl > 0 && Date.now() - hit.at < ttl) {
           this.log(`[pan] 命中缓存：${q}（${hit.value.items.length} 条）`);
+          try {
+            opts.onPartial?.({
+              query: q, items: hit.value.items, sources: hit.value.sources,
+              done: true, firstMs: 0, cached: true, ...(hit.value.weak ? { weak: true } : {}),
+            });
+          } catch { /* 推送失败不影响结果 */ }
           return { ...hit.value, cached: true };
         }
         if (ttl === 0) this.log(`[pan] 上次 0 条且有源失败，本次不使用缓存（${q}）`);
       }
-      /** 同一关键词正在飞 → 复用，不重复打外网 */
+      /**
+       * 同一关键词正在飞 → **复用请求，但仍给新调用方补发增量包**（v4.2.5）。
+       *
+       * 抽屉自动搜一轮 + 用户手动再点一次时，旧实现只 `return flying`，
+       * 第二次调用的 `onPartial` 一包都收不到（首包实测 15865ms ≈ 干等到超时）。
+       * 这里先补一包"当前已到手的结果"（若能读到进度），再挂上后续订阅。
+       */
       const flying = this.inflight.get(q);
-      if (flying) return flying;
+      if (flying) {
+        if (opts.onPartial) {
+          const subs = this.inflightSubs.get(q) ?? new Set();
+          subs.add(opts.onPartial);
+          this.inflightSubs.set(q, subs);
+          const lastPack = this.lastPackByQuery.get(q);
+          if (lastPack) { try { opts.onPartial({ ...lastPack }); } catch { /* */ } }
+        }
+        return flying;
+      }
     }
 
-    const p = this.doSearch(q);
+    /**
+     * 把 `onPartial` 包一层 fan-out：本轮自己的调用方 + 后续复用这一轮的订阅者。
+     */
+    type Pack = {
+      query: string;
+      items: readonly PanResource[];
+      sources: readonly PanSourceStat[];
+      done: boolean;
+      firstMs?: number;
+      cached?: boolean;
+      weak?: boolean;
+    };
+    const own = opts.onPartial as ((p: Pack) => void) | undefined;
+    const fanout = (p: Pack): void => {
+      this.lastPackByQuery.set(q, p);
+      try { own?.(p); } catch { /* */ }
+      const subs = this.inflightSubs.get(q);
+      if (subs) for (const fn of subs) { try { fn(p); } catch { /* */ } }
+    };
+
+    const p = this.doSearch(q, fanout);
     this.inflight.set(q, p);
     try {
       const r = await p;
@@ -452,13 +593,15 @@ export class PanSearchService {
        */
       if (r.items.length || (r.sources.length > 0 && r.sources.every((s) => s.ok))) {
         this.cache.set(q, { at: Date.now(), value: r });
-        this.saveCache();
+        await this.saveCache();
       } else {
         this.log(`[pan] 0 条且有源失败 → 不写缓存（${q}）`);
       }
       return r;
     } finally {
       this.inflight.delete(q);
+      this.inflightSubs.delete(q);
+      this.lastPackByQuery.delete(q);
     }
   }
 
@@ -473,7 +616,18 @@ export class PanSearchService {
     return max;
   }
 
-  private async doSearch(q: string): Promise<PanSearchResult> {
+  private async doSearch(
+    q: string,
+    onPartial?: (p: {
+      query: string;
+      items: readonly PanResource[];
+      sources: readonly PanSourceStat[];
+      done: boolean;
+      firstMs?: number;
+      cached?: boolean;
+      weak?: boolean;
+    }) => void,
+  ): Promise<PanSearchResult> {
     const active = this.sources.filter((s) => s.enabled);
     if (!active.length) {
       this.log('[pan] 没有启用的搜盘源');
@@ -501,45 +655,153 @@ export class PanSearchService {
       };
     }
 
-    /**
-     * **严格串行逐源**（v4.0.0）：一次只有 1 个请求在飞。
-     * 轮与轮（首轮 / 精简词补搜）共用同一个绝对截止时间，总耗时不超过预算。
-     */
     const deadline = Date.now() + PAN_ROUND_BUDGET_MS;
     /** 记录**真正发出过请求**的源：没轮到的留给「继续从其他源搜更多」 */
     const attempted = new Set<string>();
-    let r = await this.runAll(active, q, deadline, attempted);
+    const t0 = Date.now();
+
+    /**
+     * **流式增量聚合**（v4.2.5）。
+     *
+     * 旧实现：`for ... await` 串行等所有源跑完才返回 → 用户盯着转圈 5~13 秒。
+     * 现在把内置 pansou 拆成两条通道（极速 all / 完整 plugin），再叠加所有启用源：
+     *   · **同域名串行**（仍是最不容易被 403 的形态）；
+     *   · **跨域名并发**（不同源互不拖累，任一回来立刻 merge 推送）；
+     *   · 每次推的都是合并去重后的全量，前端整表替换即可。
+     */
+    const stats: PanSourceStat[] = [];
+    const items: PanResource[] = [];
+    const seen = new Set<string>();
+    const state = { gotResults: false };
+    let firstMs: number | undefined;
+
+    const flush = (done: boolean): void => {
+      if (!onPartial) return;
+      const ranked = rankPanResources(items, [], q);
+      try {
+        onPartial({
+          query: q,
+          items: ranked.items,
+          sources: [...stats],
+          done,
+          ...(firstMs !== undefined ? { firstMs } : {}),
+          ...(ranked.weak ? { weak: true } : {}),
+        });
+      } catch { /* 推送失败不影响结果 */ }
+    };
+
+    /** 通道 = 源 + 同域名最小间隔（双通道共用 pansou 域名时用更短的 1.2s） */
+    interface Channel { readonly src: PanSourceConfig; readonly minIntervalMs: number; readonly host: string; readonly ownerId: string }
+    const channels: Channel[] = [];
+    const pansou = active.find((s) => s.id === 'pansou-io');
+    if (pansou) {
+      channels.push({
+        src: { ...pansou, id: 'pansou-io#fast', name: 'PanSou 极速', endpoint: PANSOU_FAST_ENDPOINT },
+        minIntervalMs: SAME_HOST_CHANNEL_GAP_MS,
+        host: PanSearchService.hostOf(PANSOU_FAST_ENDPOINT),
+        ownerId: pansou.id,
+      });
+      channels.push({
+        src: { ...pansou, id: 'pansou-io#full', name: 'PanSou 完整', endpoint: PANSOU_FULL_ENDPOINT },
+        minIntervalMs: SAME_HOST_CHANNEL_GAP_MS,
+        host: PanSearchService.hostOf(PANSOU_FULL_ENDPOINT),
+        ownerId: pansou.id,
+      });
+    }
+    for (const s of active) {
+      if (s.id === 'pansou-io') continue;
+      channels.push({
+        src: s, minIntervalMs: PAN_MIN_INTERVAL_MS,
+        host: PanSearchService.hostOf(s.endpoint), ownerId: s.id,
+      });
+    }
+
+    /** 按域名分组：组内串行（保网关不封），组间并发（不同站互不拖累） */
+    const groups = new Map<string, Channel[]>();
+    for (const ch of channels) {
+      const g = groups.get(ch.host);
+      if (g) g.push(ch);
+      else groups.set(ch.host, [ch]);
+    }
+
+    await Promise.all([...groups.values()].map(async (group) => {
+      for (const ch of group) {
+        const host = ch.host;
+        const cool = this.cooldownUntilByHost.get(host) ?? 0;
+        if (cool > Date.now()) {
+          const rest = cool - Date.now();
+          stats.push({
+            id: ch.src.id, name: ch.src.name, ok: false, count: 0,
+            error: `源站限流（${Math.ceil(rest / 1000)} 秒后可重试）`, ms: 0, retryAfterMs: rest,
+          });
+          flush(false);
+          continue;
+        }
+        if (deadline - Date.now() <= 800) {
+          stats.push({ id: ch.src.id, name: ch.src.name, ok: false, count: 0, error: '本轮预算用尽，未尝试（可点重试）', ms: 0 });
+          flush(false);
+          continue;
+        }
+        attempted.add(ch.ownerId);
+        const one = await this.searchOne(ch.src, q, { state, deadline, minIntervalMs: ch.minIntervalMs });
+        stats.push(one.stat);
+        /** 双通道同源：速度只记一次（用 fast 名），避免半条记录把 EWMA 弄脏 */
+        if (!ch.src.id.includes('#')) this.recordSpeed(ch.src.id, one.stat);
+        for (const it of one.items) {
+          if (seen.has(it.shareId)) continue;
+          seen.add(it.shareId);
+          items.push(it);
+        }
+        if (items.length && firstMs === undefined) {
+          firstMs = Date.now() - t0;
+          this.log(`[pan] 「${q}」首包 ${firstMs}ms（${items.length} 条，${ch.src.name}）`);
+        }
+        /** 一回来就推：慢源还在飞，用户已经能点播了 */
+        flush(false);
+      }
+    }));
+
+    const allLimited = stats.length > 0 && stats.every((s) => (s.retryAfterMs ?? 0) > 0);
+    const retryAfterMs = allLimited ? Math.max(...stats.map((s) => s.retryAfterMs ?? 0)) : undefined;
+    this.log(`[pan] 搜索「${q}」→ ${items.length} 条（${summarizeSources(stats)}）`
+      + (retryAfterMs ? ` · 全部限流，${Math.ceil(retryAfterMs / 1000)}s 后可重试` : ''));
 
     /**
      * **自动关键词降级补搜**（v3.7.0 起）。
      *
      * ⚠ **v4.0.1 收紧判据：只有「源站 200 OK 且真的 0 条」才补搜。**
-     *
-     * 真机教训：超时/403/429/网络错误之后再拿带 `(2026)` 的候选词打第二次，
-     * 除了多等 16 秒、多烧一次配额、把 IP 推到限流边缘，什么也换不来。
-     * 这种失败要**立刻结束并让用户点重试**，而不是偷偷换词。
+     * 超时/403/429/网络错误之后再换词只会多烧一次配额。
      */
-    const budgetLeftMs = deadline - Date.now();
-    const allSourcesOk = r.sources.length > 0 && r.sources.every((s) => s.ok);
-    if (!r.items.length && allSourcesOk) {
+    const allSourcesOk = stats.length > 0 && stats.every((s) => s.ok);
+    if (!items.length && allSourcesOk) {
       const alt = simplifyKeyword(q);
-      if (alt && alt !== q) {
-        if (budgetLeftMs < 2000) {
-          this.log(`[pan] 「${q}」0 条，只剩 ${Math.round(budgetLeftMs / 1000)}s 预算 → 跳过精简词补搜`);
-        } else {
-          this.log(`[pan] 「${q}」0 条（源站 200 OK）→ 用精简词「${alt}」补搜一次（剩余 ${Math.round(budgetLeftMs / 1000)}s）`);
-          const r2 = await this.runAll(active, alt, deadline, attempted);
-          if (r2.items.length) {
-            this.log(`[pan] 精简词补搜成功：${alt} → ${r2.items.length} 条`);
-            return this.withRemaining({ ...r2, query: q, usedQuery: alt }, q, active, attempted);
-          }
-          this.log(`[pan] 精简词补搜也 0 条：${alt}`);
+      if (alt && alt !== q && deadline - Date.now() >= 2000) {
+        this.log(`[pan] 「${q}」0 条（源站 200 OK）→ 用精简词「${alt}」补搜一次（剩余 ${Math.round((deadline - Date.now()) / 1000)}s）`);
+        const r2 = await this.runAll(active, alt, deadline, attempted);
+        if (r2.items.length) {
+          this.log(`[pan] 精简词补搜成功：${alt} → ${r2.items.length} 条`);
+          flush(true);
+          return this.withRemaining({ ...r2, query: q, usedQuery: alt }, q, active, attempted);
         }
+        this.log(`[pan] 精简词补搜也 0 条：${alt}`);
+      } else if (alt && alt !== q) {
+        this.log(`[pan] 「${q}」0 条，预算不足 → 跳过精简词补搜`);
       }
-    } else if (!r.items.length) {
+    } else if (!items.length) {
       this.log(`[pan] 「${q}」0 条且有源失败（超时/限流/网络）→ 不再补搜，直接如实报错`);
     }
-    return this.withRemaining(r, q, active, attempted);
+
+    const ranked = rankPanResources(items, [], q);
+    const value: PanSearchResult = {
+      query: q,
+      items: ranked.items,
+      sources: stats,
+      cached: false,
+      ...(ranked.weak ? { weak: true } : {}),
+      ...(retryAfterMs ? { retryAfterMs } : {}),
+    };
+    flush(true);
+    return this.withRemaining(value, q, active, attempted);
   }
 
   /** 把"还有几个源没查"写进结果，并登记本次已查过的源（v4.0.2） */
@@ -591,7 +853,7 @@ export class PanSearchService {
     };
     const withRest = this.withRemaining(value, q, active, attempted);
     this.cache.set(q, { at: Date.now(), value: withRest });
-    this.saveCache();
+    await this.saveCache();
     return withRest;
   }
 
@@ -703,19 +965,25 @@ export class PanSearchService {
   private async searchOne(
     src: PanSourceConfig,
     q: string,
-    opts: { state?: { gotResults: boolean }; deadline?: number } = {},
+    opts: {
+      state?: { gotResults: boolean };
+      deadline?: number;
+      /** 同域名最小间隔覆盖（流式双通道用 1.2s，默认 4s） */
+      minIntervalMs?: number;
+    } = {},
   ): Promise<{ items: PanResource[]; stat: PanSourceStat }> {
     const t0 = Date.now();
     const url = buildSearchUrl(src.endpoint, q);
     const host = PanSearchService.hostOf(src.endpoint);
     /** 剩余预算：超时与退避都不能越过整轮的绝对截止时间 */
     const remaining = (): number => (opts.deadline ?? Number.POSITIVE_INFINITY) - Date.now();
+    const minInterval = opts.minIntervalMs ?? PAN_MIN_INTERVAL_MS;
 
     /** **按源域名独立节流**：同源最小间隔 `PAN_MIN_INTERVAL_MS`，不占用整轮以外的额外等待 */
     const last = this.lastHitByHost.get(host) ?? 0;
     const since = Date.now() - last;
-    if (last > 0 && since < PAN_MIN_INTERVAL_MS) {
-      const wait = Math.min(PAN_MIN_INTERVAL_MS - since, Math.max(0, remaining()));
+    if (last > 0 && since < minInterval) {
+      const wait = Math.min(minInterval - since, Math.max(0, remaining()));
       this.log(`[pan] ${host} 距上次请求 ${since}ms，等 ${wait}ms（该源独立节流）`);
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     }
@@ -767,7 +1035,7 @@ export class PanSearchService {
           if (res.status === 403 || res.status === 429) {
             this.cooldownUntilByHost.set(host, Date.now() + PAN_COOLDOWN_MS);
             /** 落盘：重启应用也要尊重站点冷却（否则每次重开都先把额度打满） */
-            this.saveCooldown();
+            await this.saveCooldown();
             lastErr = `源站限流 HTTP ${res.status}（${Math.ceil(PAN_COOLDOWN_MS / 1000)} 秒后可重试）`;
             this.log(`[pan] ${host} 明确限流 ${res.status} → 冷却 ${PAN_COOLDOWN_MS}ms（已落盘）`);
             return {

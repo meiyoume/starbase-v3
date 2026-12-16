@@ -126,7 +126,14 @@ describe('v4.0.0 ④：搜盘严格串行', () => {
     const ps = codeOnly(read('src/main/discover/pan-search.ts'));
     expect(ps).not.toContain('Promise.allSettled');
     expect(ps).toContain('for (const src of this.orderBySpeed(active))');
-    expect((ps.match(/await this\.searchOne\(/g) || []).length).toBe(1);
+    /**
+     * v4.2.5 起 `doSearch` 用「域名分组」并发跑通道（组内仍严格串行），
+     * 所以 `searchOne` 有两个调用点：`runAll`（补搜）与 `doSearch`（流式首轮）。
+     * 断言"没有任何 `Promise.all` 之外的乱并发"：只允许按 host 分组的 Promise.all。
+     */
+    expect((ps.match(/await this\.searchOne\(/g) || []).length).toBe(2);
+    expect((ps.match(/Promise\.all\(/g) || []).length).toBe(1);
+    expect(ps).toContain('await Promise.all([...groups.values()].map(');
   });
 
   it('EWMA 速度排序 + 冷却源排最后', () => {
@@ -142,17 +149,25 @@ describe('v4.0.0 ④：搜盘严格串行', () => {
     expect(ps).not.toContain('if (aborted && attempt >= MAX_TRIES) break;');
   });
 
-  it('**真实并发数恒为 1**（三个慢源也只能一个在飞）', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'v400-serial-'));
+  it('**跨域名并发、同域名串行**（v4.2.5 流式搜盘）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v425-stream-'));
     let inFlight = 0;
     let maxInFlight = 0;
+    /** 每域名各自的在飞数（断言"同域名绝不同时两条"） */
+    const perHost = new Map<string, number>();
+    let maxPerHost = 0;
     const impl = (async (url: string | URL | Request) => {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
+      const u = String(url);
+      const host = /a\.test/.test(u) ? 'a' : /b\.test/.test(u) ? 'b' : 'c';
+      const cur = (perHost.get(host) ?? 0) + 1;
+      perHost.set(host, cur);
+      maxPerHost = Math.max(maxPerHost, cur);
       await new Promise((r) => setTimeout(r, 60));
+      perHost.set(host, (perHost.get(host) ?? 1) - 1);
       inFlight -= 1;
-      const host = String(url);
-      const n = host.includes('a.test') ? 'aaaa' : host.includes('b.test') ? 'bbbb' : 'cccc';
+      const n = host === 'a' ? 'aaaa' : host === 'b' ? 'bbbb' : 'cccc';
       return {
         ok: true,
         status: 200,
@@ -171,11 +186,18 @@ describe('v4.0.0 ④：搜盘严格串行', () => {
       { id: 'b', name: 'B源', endpoint: 'https://b.test/s?kw={kw}', enabled: true, kind: 'custom' },
       { id: 'c', name: 'C源', endpoint: 'https://c.test/s?kw={kw}', enabled: true, kind: 'custom' },
     ]);
-    const r = await svc.search('串行验证');
-    /** v4.0.3：多源时首轮查满前 2 个可用源（合并去重），第三个不再请求 */
-    expect(r.items.length).toBe(2);
-    /** 硬指标：全网在飞请求上限 = 1 */
-    expect(maxInFlight).toBe(1);
+    const packs: number[] = [];
+    const r = await svc.search('流式验证', { force: true, onPartial: (p) => { packs.push(p.items.length); } });
+    /** 三个不同域名的源自三个组 → 各自结果都进来（不再"够 2 个就停"） */
+    expect(r.items.length).toBe(3);
+    /** 跨域名真并发（3 个源同时只花一轮 60ms） */
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    /** 同域名严格串行 */
+    expect(maxPerHost).toBe(1);
+    /** 每个源一回来就推一包（+1 收尾包） */
+    expect(packs.length).toBeGreaterThanOrEqual(3);
+    /** 首包必须早于收尾（items 单调不减） */
+    expect(packs[packs.length - 1]!).toBe(3);
   }, 30000);
 
   it('**单源时 ≥6 条立刻收工**（省配额形态不变）', async () => {

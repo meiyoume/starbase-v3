@@ -44,6 +44,25 @@ import type { LiveQuality } from '../../shared/ipc-contract';
 import type { MediaEngine } from '../stage/stage-coordinator';
 import { clampEmbedRect, CHROME_DIP } from './embed-geometry';
 
+export interface EmbedSnapshot {
+  videoWidth: number; videoHeight: number;
+  muted: boolean; volume: number; qualityId: string; hasVideo: boolean;
+  qualities: LiveQuality[];
+  playing: boolean; paused: boolean; currentTime: number; readyState: number; videoCount: number;
+  loginMask: boolean;
+  hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean;
+  restricted: boolean; restrictionText: string;
+  calls: number;
+}
+
+/** 选主 <video> 的统一口径（v4.2.7）：优先正在解码推进的，再看面积 */
+const PLAY_ACTIVE_VIDEO_JS = `(function(){try{var vs=document.querySelectorAll('video');`
+  + `var e=null,bs=-1,ba=-1;for(var i=0;i<vs.length;i++){var v=vs[i];`
+  + `var sc=(v.readyState>=2&&v.videoWidth>0&&!v.paused)?2:((v.readyState>=2||v.videoWidth>0)?1:0);`
+  + `var r=v.getBoundingClientRect();var a=r.width*r.height||v.videoWidth*v.videoHeight||1;`
+  + `if(sc>bs||(sc===bs&&a>ba)){bs=sc;ba=a;e=v;}}`
+  + `if(!e)return false;var p=e.play();if(p&&p.catch)p.catch(function(){});return true;}catch(err){return false;}})()`;
+
 /** 隔离脚本在页面里暴露的 API（对应 page-isolator.ts 的 `window.__SBX__`） */
 interface IsolatorApi {
   isolate(): unknown;
@@ -173,6 +192,13 @@ export class EmbedEngine implements MediaEngine {
   private lastCurTime: number | null = null;
   /** 已经上报过"无帧不可播"，避免每 1.5s 重复弹卡（v4.1.0） */
   private noFrameReported = false;
+  /** 用户通过底栏暂停键主动暂停（v4.2.7）：此时绝不自动踢活/恢复 */
+  private userPaused = false;
+  /** 连续采样到纯黑帧的次数（v4.2.7 黑帧巡检） */
+  private blackStreak = 0;
+  /** 本代文档已尝试过恢复的次数 / 已弹过恢复失败卡 */
+  private recoverTried = 0;
+  private recoverCardShown = false;
   private disposed = false;
   /**
    * 主世界 Flash 伪装（CDP `addScriptToEvaluateOnNewDocument`）的注册 Promise。
@@ -337,6 +363,13 @@ export class EmbedEngine implements MediaEngine {
       this.docSeq++;
       this.injectedDocSeq = -1;
       this.blackoutDocSeq = -1;
+      this.loadedAtMs = 0;
+      this.lastCurTime = null;
+      this.noFrameReported = false;
+      this.blackStreak = 0;
+      this.recoverTried = 0;
+      this.recoverCardShown = false;
+      this.userPaused = false;
       /**
        * 这一代文档刚起步：先把手上的黑底 CSS 打进去。
        * Chromium 会在提交时清掉旧文档的 `insertCSS`，所以真正的兜底在下面
@@ -447,6 +480,10 @@ export class EmbedEngine implements MediaEngine {
     this.loadedAtMs = 0;
     this.lastCurTime = null;
     this.noFrameReported = false;
+    this.blackStreak = 0;
+    this.recoverTried = 0;
+    this.recoverCardShown = false;
+    this.userPaused = false;
     /** 重置跳转纠正计数（换台是新的加载，允许重新纠正一次） */
     this.expectedLiveUrl = url;
     this.lastLandedUrl = '';
@@ -848,7 +885,8 @@ export class EmbedEngine implements MediaEngine {
       void this.callIsolator<{
         hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
         restricted?: boolean; restrictionText?: string;
-      }>('stats').then(async (s) => {
+        videoWidth: number; paused: boolean; currentTime: number; readyState: number; loginMask: boolean;
+      }>('snapshot').then(async (s) => {
         if (!s) return;
         if (seq !== this.docSeq) return;
         if (s.restricted && s.restrictionText) {
@@ -862,16 +900,9 @@ export class EmbedEngine implements MediaEngine {
          * `hasVideo` 是 true（video 元素在，只是没数据），两轮就清锁了 ——
          * 于是 `restricted` 又是 false。必须要求**有解码数据**。
          */
-        const v0 = this.view;
-        if (this.restrictedLatch && v0 && !v0.webContents.isDestroyed()) {
-          try {
-            const st = await v0.webContents.executeJavaScript(
-              `(function(){try{var x=document.querySelector('video');if(!x)return false;`
-              + `return x.readyState>=2&&x.currentTime>0.5&&x.buffered.length>0;}catch(e){return false;}})()`,
-              true,
-            ) as boolean;
-            if (st === true) this.restrictedLatch = '';
-          } catch { /* 导航中 */ }
+        if (this.restrictedLatch) {
+          const st = s.hasVideo && s.videoWidth > 0 && (s.readyState>=2) && s.currentTime > 0.5;
+          if (st === true) this.restrictedLatch = '';
         }
         const latchedText = this.restrictedLatch;
         const restricted = !!s.restricted || !!latchedText;
@@ -880,75 +911,90 @@ export class EmbedEngine implements MediaEngine {
           s.hiddenSiblings, s.hiddenOverlays, s.softKept, s.hasVideo ? 1 : 0,
           restricted ? 1 : 0, text ?? '',
         ].join('|');
-        if (key === lastKey) return;
-        lastKey = key;
-        this.opts.onReady?.({
-          hasVideo: !!s.hasVideo,
-          hiddenOverlays: s.hiddenOverlays ?? 0,
-          hiddenSiblings: s.hiddenSiblings ?? 0,
-          softKept: s.softKept ?? 0,
-          restricted,
-          ...(text ? { restrictionText: text } : {}),
-        });
+        if (key !== lastKey) {
+          lastKey = key;
+          this.opts.onReady?.({
+            hasVideo: !!s.hasVideo,
+            hiddenOverlays: s.hiddenOverlays ?? 0,
+            hiddenSiblings: s.hiddenSiblings ?? 0,
+            softKept: s.softKept ?? 0,
+            restricted,
+            ...(text ? { restrictionText: text } : {}),
+          });
+        }
 
         /**
-         * **卡死踢活 + 无帧告警**（v4.1.0，都在同一个 1.5s tick 里做，
-         * 不额外增加 IPC 往返）。
-         *
-         * ① **踢活**：`videoWidth > 0` 但 `paused === true` 或
-         *    `currentTime` 连续两轮不推进 → 主动 `play()`。
-         *    央视某些频道首帧后会因为自动播放策略/切换画质停在 paused。
-         * ② **无帧告警**：起播超过 10 秒仍 `videoWidth === 0`（解码不出帧，
-         *    通常是要登录的加密流/当段不可播）→ 上报 `restricted` + 白话文案，
-         *    让界面弹状态卡，**绝不让用户干看纯黑框**。
+         * **卡死踢活 + 黑帧巡检**（v4.2.7：彻底移出 lastKey 早退之外，每 1.5s 必跑）。
+         * 旧版放在 `if (key === lastKey) return;` 后面，状态不变时整段是死代码。
          */
         if (!this.loadedAtMs) this.loadedAtMs = Date.now();
-        void (async () => {
-          const v2 = this.view;
-          if (!v2 || v2.webContents.isDestroyed()) return;
-          try {
-            const st2 = await v2.webContents.executeJavaScript(
-              `(function(){
-                try{
-                  var vs=document.querySelectorAll('video');
-                  var e=null;
-                  for(var i=0;i<vs.length;i++){ if(vs[i].videoWidth>0||vs[i].readyState>=2){e=vs[i];break;} }
-                  if(!e) return { has:false, vw:0, paused:false, cur:0 };
-                  return { has:true, vw:e.videoWidth, paused:!!e.paused, cur:e.currentTime };
-                }catch(err){ return { has:false, vw:0, paused:false, cur:0 }; }
-              })()`, true,
-            ) as { has: boolean; vw: number; paused: boolean; cur: number } | null;
-            if (!st2) return;
-            /** ① 踢活 */
-            if (st2.has && st2.vw > 0) {
-              const stuck = st2.paused || (this.lastCurTime !== null && Math.abs(st2.cur - this.lastCurTime) < 0.05);
-              if (stuck) {
-                void v2.webContents.executeJavaScript(
-                  `(function(){try{var vs=document.querySelectorAll('video');`
-                  + `for(var i=0;i<vs.length;i++){var e=vs[i];`
-                  + `if(e.videoWidth>0){var p=e.play();if(p&&p.catch)p.catch(function(){});return true;}}}`
-                  + `catch(err){}return false;})()`, true,
-                ).catch(() => { /* */ });
+        try {
+          const prevCur = this.lastCurTime;
+          const advancing = prevCur !== null && s.currentTime > prevCur + 0.05;
+          /** ① 踢活：只有不是用户主动暂停时才自动 play() */
+          if (s.hasVideo && s.videoWidth > 0) {
+            const stuck = !!s.paused || (prevCur !== null && Math.abs(s.currentTime - prevCur) < 0.05);
+            if (!this.userPaused && stuck) {
+              const v2 = this.view;
+              if (v2 && !v2.webContents.isDestroyed()) {
+                await v2.webContents.executeJavaScript(PLAY_ACTIVE_VIDEO_JS, true).catch(() => { /* */ });
                 this.log('[embed] 踢活：检测到暂停/进度停滞，已重新 play()');
               }
-              this.lastCurTime = st2.cur;
             }
-            /** ② 10 秒仍无帧 → 白话状态卡 */
-            const ms = Date.now() - this.loadedAtMs;
-            if (!st2.has && ms > 10000 && !this.noFrameReported) {
-              this.noFrameReported = true;
-              this.log(`[embed] ${Math.round(ms / 1000)}s 仍无解码帧 → 上报不可播`);
+            this.lastCurTime = s.currentTime;
+          }
+          /** ② 黑帧采样：连续 3 轮纯黑且进度不推进 → 视为画面异常 */
+          const fr = s.hasVideo && s.videoWidth > 0
+            ? await this.callIsolator<{ ok: boolean; nonBlackRatio: number }>('probeFrame')
+            : null;
+          if (fr && fr.ok) {
+            if (fr.nonBlackRatio < 0.01) this.blackStreak++;
+            else this.blackStreak = 0;
+          }
+          const ms = Date.now() - this.loadedAtMs;
+          const zeroStuck = s.hasVideo && s.videoWidth > 0 && !s.paused && s.currentTime < 0.05 && ms > 8000 && !advancing;
+          const blackStuck = this.blackStreak >= 3 && !advancing;
+          if (s.hasVideo && s.videoWidth > 0 && advancing && this.blackStreak === 0) {
+            this.recoverTried = 0;
+            this.recoverCardShown = false;
+          }
+          if (!this.userPaused && (zeroStuck || blackStuck)) {
+            if (this.recoverTried < 1) {
+              this.recoverTried++;
+              this.blackStreak = 0;
+              this.log(`[embed] 画面异常（${zeroStuck ? '8s 进度停在 0' : '连续纯黑帧'}）→ 切回免登录画质并重播`);
+              await this.autoUpgradeQuality(false).catch(() => null);
+              const v3 = this.view;
+              if (v3 && !v3.webContents.isDestroyed()) {
+                await v3.webContents.executeJavaScript(PLAY_ACTIVE_VIDEO_JS, true).catch(() => { /* */ });
+              }
+            } else if (!this.recoverCardShown) {
+              this.recoverCardShown = true;
+              this.log('[embed] 画面仍未恢复 → 弹出状态卡');
               this.opts.onReady?.({
-                hasVideo: false,
+                hasVideo: true,
                 hiddenOverlays: s.hiddenOverlays ?? 0,
                 hiddenSiblings: s.hiddenSiblings ?? 0,
                 softKept: s.softKept ?? 0,
                 restricted: true,
-                restrictionText: '当前频道需要登录央视账号，或这个时段暂不可播',
+                restrictionText: '当前频道画面无法恢复（持续黑屏或进度停滞），请切台重试或登录央视账号',
               });
             }
-          } catch { /* 导航中 */ }
-        })();
+          }
+          /** ③ 10 秒仍无解码帧 → 白话状态卡 */
+          if (!s.hasVideo && ms > 10000 && !this.noFrameReported) {
+            this.noFrameReported = true;
+            this.log(`[embed] ${Math.round(ms / 1000)}s 仍无解码帧 → 上报不可播`);
+            this.opts.onReady?.({
+              hasVideo: false,
+              hiddenOverlays: s.hiddenOverlays ?? 0,
+              hiddenSiblings: s.hiddenSiblings ?? 0,
+              softKept: s.softKept ?? 0,
+              restricted: true,
+              restrictionText: '当前频道需要登录央视账号，或这个时段暂不可播',
+            });
+          }
+        } catch { /* 导航中 */ }
       }).catch(() => { /* 视图正在销毁 */ });
       /**
        * **状态守卫兜底**（v4.0.4）—— 每轮只在需要时才发请求。
@@ -1369,6 +1415,11 @@ export class EmbedEngine implements MediaEngine {
     return this.callIsolator('stats');
   }
 
+  /** 合并快照（v4.2.7）：一次 executeJavaScript 拿全清晰度/分辨率/音量/播放推进 */
+  async snapshot(): Promise<EmbedSnapshot | null> {
+    return this.callIsolator<EmbedSnapshot>('snapshot');
+  }
+
   /**
    * **暂停 / 继续播放页面里的主 video**（v4.0.4）。
    *
@@ -1385,10 +1436,11 @@ export class EmbedEngine implements MediaEngine {
       const r = await v.webContents.executeJavaScript(
         `(function(){
           try{
-            var vs=document.querySelectorAll('video');
-            var e=null;
-            for(var i=0;i<vs.length;i++){ if(vs[i].videoWidth>0||vs[i].readyState>=2){ e=vs[i]; break; } }
-            if(!e) e=vs[0];
+            var vs=document.querySelectorAll('video');var e=null,bs=-1,ba=-1;
+            for(var i=0;i<vs.length;i++){var x=vs[i];
+              var sc=(x.readyState>=2&&x.videoWidth>0&&!x.paused)?2:((x.readyState>=2||x.videoWidth>0)?1:0);
+              var rc=x.getBoundingClientRect();var a=rc.width*rc.height||x.videoWidth*x.videoHeight||1;
+              if(sc>bs||(sc===bs&&a>ba)){bs=sc;ba=a;e=x;}}
             if(!e) return null;
             if(e.paused){ var p=e.play(); if(p&&p.catch) p.catch(function(){}); return false; }
             e.pause(); return true;
@@ -1396,6 +1448,8 @@ export class EmbedEngine implements MediaEngine {
         })()`, true,
       ) as boolean | null;
       if (r === true || r === false) {
+        this.userPaused = r;
+        void this.callIsolator('setUserPaused', r).catch(() => { /* */ });
         this.log('[embed] 暂停键：' + (r ? '已暂停' : '已继续'));
       }
       return r ?? null;
@@ -1411,10 +1465,12 @@ export class EmbedEngine implements MediaEngine {
     if (!v || v.webContents.isDestroyed()) return null;
     try {
       return await v.webContents.executeJavaScript(
-        `(function(){try{var vs=document.querySelectorAll('video');`
-        + `for(var i=0;i<vs.length;i++){var e=vs[i];`
-        + `if(e.videoWidth>0||e.readyState>=2)return !!e.paused;}`
-        + `var f=vs[0];return f?!!f.paused:null;}catch(err){return null;}})()`,
+        `(function(){try{var vs=document.querySelectorAll('video');var e=null,bs=-1,ba=-1;`
+        + `for(var i=0;i<vs.length;i++){var x=vs[i];`
+        + `var sc=(x.readyState>=2&&x.videoWidth>0&&!x.paused)?2:((x.readyState>=2||x.videoWidth>0)?1:0);`
+        + `var r=x.getBoundingClientRect();var a=r.width*r.height||x.videoWidth*x.videoHeight||1;`
+        + `if(sc>bs||(sc===bs&&a>ba)){bs=sc;ba=a;e=x;}}`
+        + `return e?!!e.paused:null;}catch(err){return null;}})()`,
         true,
       ) as boolean | null;
     } catch { return null; }
