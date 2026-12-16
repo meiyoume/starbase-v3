@@ -55,14 +55,6 @@ export interface EmbedSnapshot {
   calls: number;
 }
 
-/** 选主 <video> 的统一口径（v4.2.7）：优先正在解码推进的，再看面积 */
-const PLAY_ACTIVE_VIDEO_JS = `(function(){try{var vs=document.querySelectorAll('video');`
-  + `var e=null,bs=-1,ba=-1;for(var i=0;i<vs.length;i++){var v=vs[i];`
-  + `var sc=(v.readyState>=2&&v.videoWidth>0&&!v.paused)?2:((v.readyState>=2||v.videoWidth>0)?1:0);`
-  + `var r=v.getBoundingClientRect();var a=r.width*r.height||v.videoWidth*v.videoHeight||1;`
-  + `if(sc>bs||(sc===bs&&a>ba)){bs=sc;ba=a;e=v;}}`
-  + `if(!e)return false;var p=e.play();if(p&&p.catch)p.catch(function(){});return true;}catch(err){return false;}})()`;
-
 /** 隔离脚本在页面里暴露的 API（对应 page-isolator.ts 的 `window.__SBX__`） */
 interface IsolatorApi {
   isolate(): unknown;
@@ -75,6 +67,11 @@ interface IsolatorApi {
   status(): { videoWidth: number; videoHeight: number; muted: boolean; volume: number; qualityId: string; hasVideo: boolean };
   setVolume(v: number): number;
   unmute(): boolean;
+  playActive(): boolean;
+  togglePause(): boolean | null;
+  isPaused(): boolean | null;
+  toggleMute(): boolean | null;
+  hasDecodedFrame(): boolean;
 }
 
 /**
@@ -159,6 +156,10 @@ export class EmbedEngine implements MediaEngine {
    */
   private docSeq = 0;
   private injectedDocSeq = -1;
+  /** 同文档在途注入去重锁：防止 dom-ready / after-load / did-finish-load 并发重复灌 50KB 脚本 */
+  private injectInflightDocSeq = -1;
+  private injectInflight: Promise<void> | null = null;
+  private lastMainIsolateAt = 0;
   /** 黑底 CSS 注入过的文档序号（`&&` 语义：同一个文档只注一次） */
   private blackoutDocSeq = -1;
   /**
@@ -200,14 +201,11 @@ export class EmbedEngine implements MediaEngine {
   private recoverTried = 0;
   private recoverCardShown = false;
   private disposed = false;
-  /**
-   * 主世界 Flash 伪装（CDP `addScriptToEvaluateOnNewDocument`）的注册 Promise。
-   * `load()` 在 `loadURL` 之前必须 `await` 它，否则脚本会晚于文档提交送达，
-   * 被 Chromium 静默丢弃（v3.2.0 真机实测）。
-   */
-  private flashKillReady: Promise<void> = Promise.resolve();
-  /** 页面内隔离状态的低频同步定时器（见 `startStatsWatch`） */
+  /** 页面内隔离状态的低频同步定时器与防重入标记（见 `startStatsWatch`） */
   private statsTimer: NodeJS.Timeout | null = null;
+  private statsBusy = false;
+  /** 上一次推送给 `onReady` 的状态指纹（换台时必须重置，否则同数字不刷新） */
+  private lastStatsKey = '';
   /**
    * **限播卡死的跨文档粘滞文本**（v3.2.0）。
    *
@@ -336,33 +334,17 @@ export class EmbedEngine implements MediaEngine {
       this.log('[embed] 设 UA 失败：' + (e instanceof Error ? e.message : String(e)));
     }
     wc.setAudioMuted(false);
-    /**
-     * **Flash 探测禁用：preload 的版本在 `contextIsolation` 下无效**（v3.2.0 真机实测）。
-     *
-     * 现场证据（`tmp/probe32/report.json`）：
-     * ```
-     * isFlashPlayer: true      ← 页面脚本看到的仍是 true
-     * flashKilled: false       ← preload 里写的哨兵，页面世界看不到
-     * readyState: 0  networkState: 0  videoWidth: 0
-     * m3u8 → 200，但所有 .ts 分片状态 0（分片在下、播放器不解）
-     * ```
-     *
-     * 根因：`contextIsolation: true` 时 preload 跑在**隔离世界**，
-     * 它改的 `globalThis.isFlashPlayer` 只在隔离世界里是 false，
-     * 页面自己的脚本读到的还是 `true` → 走 Flash 分支 → 永不初始化 MSE。
-     *
-     * 唯一能在**主世界、且早于页面任何脚本**生效的通道是 CDP：
-     * `Page.addScriptToEvaluateOnNewDocument`。这里在首次 `loadURL` 之前注册，
-     * 每次新文档都会先跑这段再跑页面 JS。
-     */
-    this.installMainWorldFlashKill(wc);
 
     /* ---------------- 文档序号：每次主框架提交导航就换一"代" ---------------- */
     wc.on('did-start-navigation', (details) => {
       if (!details.isMainFrame || details.isSameDocument) return;
       this.docSeq++;
       this.injectedDocSeq = -1;
+      this.injectInflightDocSeq = -1;
+      this.injectInflight = null;
+      this.lastMainIsolateAt = 0;
       this.blackoutDocSeq = -1;
+      this.lastStatsKey = '';
       this.loadedAtMs = 0;
       this.lastCurTime = null;
       this.noFrameReported = false;
@@ -370,21 +352,17 @@ export class EmbedEngine implements MediaEngine {
       this.recoverTried = 0;
       this.recoverCardShown = false;
       this.userPaused = false;
-      /**
-       * 这一代文档刚起步：先把手上的黑底 CSS 打进去。
-       * Chromium 会在提交时清掉旧文档的 `insertCSS`，所以真正的兜底在下面
-       * `dom-ready` / `did-finish-load` 两处，这里只是把"最早能黑"的窗口抓住。
-       */
       this.injectBlackoutCss('did-start-navigation');
     });
 
-    // 键位透传（全屏时焦点在视图里，Esc 必须能出去）
+    // 键位透传：仅处理 keyDown 且无修饰键，避免 keyUp 重复触发与吞掉 Alt+F4 / Ctrl+K
     wc.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      if (input.alt || input.control || input.meta) return;
       const key = input.key;
       const interesting = key === 'Escape' || key === ' ' || key === 'f' || key === 'F'
         || key === 'm' || key === 'M' || key.startsWith('Arrow');
       if (!interesting) return;
-      // 不 preventDefault：让页面也能收到（某些播放器自己处理空格暂停）
       try { this.opts.onKey?.({ key, type: input.type }); } catch { /* */ }
       event.preventDefault?.();
     });
@@ -489,23 +467,16 @@ export class EmbedEngine implements MediaEngine {
     this.lastLandedUrl = '';
     this.redirectRetries = 0;
     this.injectedDocSeq = -1;
+    this.injectInflightDocSeq = -1;
+    this.injectInflight = null;
+    this.lastMainIsolateAt = 0;
     this.blackoutDocSeq = -1;
+    this.lastStatsKey = '';
     /**
      * **换台必须清粘滞**：`restrictedLatch` 是"当前这个文档不可播"的证据，
-     * 留着会让下一个台（比如能播的 CCTV-2）一上来就被判成限播 ——
-     * 顺延逻辑会误以为它也播不了，继续往后跳。
+     * 留着会让下一个台（比如能播的 CCTV-2）一上来就被判成限播。
      */
     this.restrictedLatch = '';
-    /**
-     * **不再在这里注入黑底**（v4.0.4）。
-     *
-     * 旧实现会 `injectBlackoutCss('before-load')`，但目标文档马上要被
-     * `loadURL` 换掉，这份异步 `insertCSS` 的 key 会悬在**旧文档**上：
-     * resolve 时 `this.view` 没变、`blackoutRemoved` 已被新一轮重置为 false，
-     * 于是被写进 Set —— 变成了删不掉的孤儿护罩（正是"有流却纯黑"的帮凶）。
-     * 统一只在 `did-start-navigation` 注一次即可（Chromium 在文档提交时
-     * 会自动清掉旧文档的 insertCSS）。这里只需把代数重置 + 清空 key 集合。
-     */
     const oldView = this.view;
     if (oldView && !oldView.webContents.isDestroyed()) {
       const stale = [...this.blackoutKeys];
@@ -514,74 +485,60 @@ export class EmbedEngine implements MediaEngine {
         void oldView.webContents.removeInsertedCSS(k).catch(() => { /* 旧文档已卸载 */ });
       }
     }
-    /**
-     * **等主世界 Flash 伪装注册完成再导航**（v3.2.0 关键顺序）。
-     * 抢跑一次的代价是：脚本被静默丢弃 → 页面走 Flash 分支 → CCTV 永久黑屏。
-     * 最多等 1.5 秒（正常情况下 enable 在 10ms 级完成），绝不把起播卡死。
-     */
-    try { await Promise.race([this.flashKillReady, new Promise<void>((r) => setTimeout(r, 1500))]); } catch { /* */ }
-    /**
-     * **先中止上一轮导航**（v3.2.0 真机日志里的监听器泄漏）。
-     *
-     * 换台时会复用同一个 `WebContentsView`。直播页长时间停在 loading 态，
-     * `loadURL()` 内部挂的 `did-stop-loading` 监听（返回 Promise 用的）
-     * 迟迟等不到事件 → 每换一台就积一个。实测连换 11 次后
-     * `MaxListenersExceededWarning` 就出现在日志里。
-     * 先 `stop()` 让上一轮导航正常收尾（触发 did-stop-loading），监听随即释放。
-     */
+    /** 先中止上一轮导航，释放挂起的 did-stop-loading 监听 */
     try { v.webContents.stop(); } catch { /* 没有在途导航 */ }
+    let cleanupCommit: () => void = () => { /* noop */ };
     try {
-      /**
-       * **不再死等整张门户页**（v4.1.0 切台提速）。
-       *
-       * 旧实现 `await loadURL()` —— 那要等**所有外链广告**都 `did-finish-load`
-       * 才 resolve，央视首页几十个广告位，实测能拖 3~8 秒。用户连点三台时
-       * 每台都要走满这段，体感就是"点了没反应"。
-       *
-       * 现在：`loadURL` 照常发起（不 await），竞速等三种信号任一个：
-       *   · `did-commit-navigation`（文档提交，页面骨架已在）
-       *   · `dom-ready`（DOM 可操作）
-       *   · 1.5 秒兜底超时
-       * 谁先到就立刻返回 `ok`，让 UI 切台并显示缓冲态；隔离脚本、
-       * 黑罩与出画继续在后台事件流里完成（它们本来就不依赖这个返回值）。
-       */
       const committed = new Promise<void>((resolve) => {
         const wc2 = v.webContents;
         let done = false;
+        let timer: NodeJS.Timeout | null = null;
         const finish = (): void => {
           if (done) return;
           done = true;
-          /** `did-frame-finish-load` 带 isMainFrame 判定 = 主框架文档已就绪 */
+          if (timer) { clearTimeout(timer); timer = null; }
           try { wc2.off('dom-ready', finish as never); } catch { /* */ }
           try { wc2.off('did-navigate', finish as never); } catch { /* */ }
           resolve();
         };
+        cleanupCommit = finish;
         wc2.once('did-navigate', finish);
         wc2.once('dom-ready', finish);
-        setTimeout(finish, 1500).unref?.();
+        timer = setTimeout(finish, 1500);
+        timer.unref?.();
       });
-      /** 导航失败要能感知：单独挂一个 error 监听给 loadURL 的 promise */
-      const navPromise = v.webContents.loadURL(url).catch(() => undefined);
+      /** 捕获真实导航失败（仅忽略切台/重定向导致的 ERR_ABORTED = -3） */
+      let navError: Error | null = null;
+      const navPromise = v.webContents.loadURL(url).catch((err: unknown) => {
+        const code = (err as { errno?: number; code?: string } | null)?.errno;
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (code === -3 || /ERR_ABORTED/i.test(msg)) return;
+        navError = err instanceof Error ? err : new Error(msg || '页面加载失败');
+      });
       await Promise.race([committed, navPromise]);
+      cleanupCommit();
+      if (navError) throw navError;
       this.loaded = true;
       this.state = {
         ...this.state, playing: true, ready: true, paused: false,
-        positionSec: 0, durationSec: 0, // 直播没有时长
+        positionSec: 0, durationSec: 0,
       };
       this.applyVolume();
       this.startUnmuteGuard();
-      // 导航后立刻再注一次（事件偶发早于 listener 注册）
       void this.injectAll('after-load', { includeFrames: true });
       return { ok: true };
     } catch (e) {
+      cleanupCommit();
       return { ok: false, error: `央视页面加载失败：${e instanceof Error ? e.message : String(e)}` };
     }
   }
 
-  /** 停止（静音 → stop → 隐藏并移除视图；不 destroy，留给 dispose） */
+  /** 停止（对称停止所有定时器 → 静音 → stop → 隐藏并移除视图；不 destroy，留给 dispose） */
   async stop(): Promise<void> {
     this.stopUnmuteGuard();
     this.stopBlackoutFuse();
+    this.stopStatsWatch();
+    this.lastStatsKey = '';
     this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0 };
     const v = this.view;
     if (!v) return;
@@ -594,15 +551,14 @@ export class EmbedEngine implements MediaEngine {
   }
 
   /**
-   * 彻底释放。
-   *
-   * **必须 close（destroy）**：只 removeChildView 的话，央视页面还在后台跑解码和动画，
-   * 任务管理器里能看到一个核被吃掉、还有声音。
+   * 彻底释放（对称清理所有定时器并关闭 `webContents`，防止后台解码吃 CPU）。
    */
   async dispose(): Promise<void> {
     this.disposed = true;
     this.stopUnmuteGuard();
-    if (this.statsTimer) { clearInterval(this.statsTimer); this.statsTimer = null; }
+    this.stopBlackoutFuse();
+    this.stopStatsWatch();
+    this.lastStatsKey = '';
     const v = this.view;
     this.view = null;
     this.hasValidRect = false;
@@ -610,13 +566,6 @@ export class EmbedEngine implements MediaEngine {
     if (!v) return;
     this.setViewVisible(v, false);
     try { v.webContents.setAudioMuted(true); } catch { /* */ }
-    /**
-     * **必须先 detach debugger**（v3.2.0）：CDP 附挂是进程级独占的，
-     * 不 detach 就销毁 webContents，下一轮 `start()` 建新视图后
-     * 再 `attach()` 会报 "Another debugger is already attached"，
-     * Flash 伪装静默失效 → CCTV 又变黑屏（正是本轮要根治的症状）。
-     */
-    try { if (v.webContents.debugger.isAttached()) v.webContents.debugger.detach(); } catch { /* */ }
     try { v.webContents.stop(); } catch { /* */ }
     try { this.main.contentView.removeChildView(v); } catch { /* */ }
     try { if (!v.webContents.isDestroyed()) v.webContents.close(); } catch { /* */ }
@@ -786,244 +735,155 @@ export class EmbedEngine implements MediaEngine {
    * 结果就是"隔离成功、画面全黑"。用默认的 `author` 级即可，
    * 反正我们会显式移除它。
    */
-  /**
-   * **在主世界、文档最早期禁用 Flash 探测**（v3.2.0）。
-   *
-   * 为什么必须走 CDP：`contextIsolation: true` 时 preload 改的 `globalThis`
-   * 只在隔离世界可见；`executeJavaScript` 又太晚（页面分支已选完）。
-   * `debugger` 附上后 `Page.addScriptToEvaluateOnNewDocument` 能让这段
-   * 代码在**每个新文档的页面脚本之前**、在**主世界**执行。
-   *
-   * 内容与 preload 里那段保持一致（那边保留作双保险：某些 Chromium 版本
-   * 对沙箱 preload 的隔离世界仍有旧行为），但真正的效果来自这里。
-   */
-  private installMainWorldFlashKill(wc: Electron.WebContents): void {
-    const SRC = `(() => {
-      try {
-        try {
-          Object.defineProperty(navigator, 'mimeTypes', {
-            get: function () { return { length: 0, item: function () { return null; }, namedItem: function () { return null; } }; },
-            configurable: true
-          });
-        } catch (e) {}
-        try {
-          Object.defineProperty(navigator, 'plugins', {
-            get: function () { return { length: 0, item: function () { return null; }, namedItem: function () { return null; } }; },
-            configurable: true
-          });
-        } catch (e) {}
-        var names = ['isFlashPlayer', 'isFlashPlayerForLive', 'hasFlashPlayer', 'hasFlash'];
-        for (var i = 0; i < names.length; i++) {
-          try {
-            Object.defineProperty(window, names[i], {
-              get: function () { return false; },
-              set: function () {},
-              configurable: true
-            });
-          } catch (e) {}
-        }
-        window.__sbxFlashKilled = true;
-        window.__SBX_FLASH_GUARD__ = true;
-      } catch (e) {}
-    })();`;
+  /** 探测页面内任意 <video> 是否已解出帧（优先走隔离脚本，未注入时安全回退直查） */
+  private async hasDecodedFrame(): Promise<boolean> {
+    const viaIso = await this.callIsolator<boolean>('hasDecodedFrame');
+    if (viaIso !== null) return viaIso;
+    const v = this.view;
+    if (!v || v.webContents.isDestroyed()) return false;
     try {
-      const dbg = wc.debugger;
-      if (!dbg.isAttached()) dbg.attach('1.3');
-      /**
-       * ⚠ **必须严格串行 await**（v3.2.0 真机踩到）。
-       *
-       * 第一版写成 `void sendCommand('Page.enable')` + `void sendCommand('addScript…')`
-       * 并发发出，日志显示"已注册"但页面里 `__sbxFlashKilled` 始终不存在 ——
-       * `addScriptToEvaluateOnNewDocument` 在 `Page.enable` 生效前送达时
-       * Chromium 会**静默丢弃**（仍返回成功），脚本永远不执行。
-       * 现在先 await enable，再 await addScript；并把 Promise 存起来，
-       * 让 `load()` 在 `loadURL` 前 `await` 它，绝不抢跑。
-       */
-      this.flashKillReady = (async () => {
-        try {
-          await dbg.sendCommand('Page.enable');
-          await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: SRC });
-          this.log('[embed] 主世界 Flash 伪装已注册（CDP，Page.enable 已确认）');
-        } catch (e) {
-          this.log('[embed] 主世界 Flash 伪装注册失败：' + (e instanceof Error ? e.message : String(e)));
-        }
-      })();
-    } catch (e) {
-      this.log('[embed] debugger 附挂失败（Flash 伪装退化到 preload）：' + (e instanceof Error ? e.message : String(e)));
-      this.flashKillReady = Promise.resolve();
-    }
+      const hit = await v.webContents.executeJavaScript(
+        '(function(){try{var vs=document.querySelectorAll("video");'
+        + 'for(var i=0;i<vs.length;i++){var e=vs[i];if(e.videoWidth>0||e.readyState>=2)return true;}'
+        + '}catch(err){}return false;})()',
+        true,
+      ) as boolean;
+      return hit === true;
+    } catch { return false; }
+  }
+
+  private stopStatsWatch(): void {
+    if (this.statsTimer) { clearInterval(this.statsTimer); this.statsTimer = null; }
+    this.statsBusy = false;
   }
 
   /**
-   * **低频同步页面内的隔离状态**（v3.2.0）。
-   *
-   * 为什么必须：`injectAll` 只在导航/复检时跑；页面里的 "静默卡死/限播"
-   * 判定由它自己的 2.5s 心跳更新到 `lastStats`，不主动读就永远拿不到。
-   * 真机症状：页面内 `__SBX__.stats().restricted === true`，而主进程
-   * `live:embedDiag().restricted === false` —— 状态卡永远不出现。
+   * 低频同步页面内的隔离状态 + 卡死踢活 + 黑帧巡检（1.5s，带重入保护与实例级 lastStatsKey）。
    */
   private startStatsWatch(): void {
     if (this.statsTimer) return;
-    let lastKey = '';
-    /**
-     * **每次轮询都从实例变量起算**（v3.2.0）。
-     *
-     * `injectAll` 会写 `this.restrictedLatch`，而这里原来用局部副本
-     * `latchedText`，两边不同步 → 注入时抓到的证据对轮询不可见。
-     * 现在只把 `restrictedLatch` 当唯一真值，`latchedText` 只是本轮读到的快照。
-     *
-     * 真机症状（v3.2.0 复测）：页面内 `__SBX__.stats().restricted === true`
-     * 连续 40 秒，而 `live:embedDiag().restricted` 全程 false ——
-     * 轮询恰好每次都撞在旧/空快照上，限播判定整段丢失，
-     * 自动顺延与状态卡都不触发，用户对着黑屏。
-     */
     this.statsTimer = setInterval(() => {
+      if (this.statsBusy) return;
       const v = this.view;
       if (!v || v.webContents.isDestroyed()) return;
-      /** ⚠ 记下代次：换台后旧文档的在途回调不能把粘滞写回来 */
+      this.statsBusy = true;
       const seq = this.docSeq;
-      void this.callIsolator<{
-        hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
-        restricted?: boolean; restrictionText?: string;
-        videoWidth: number; paused: boolean; currentTime: number; readyState: number; loginMask: boolean;
-      }>('snapshot').then(async (s) => {
-        if (!s) return;
-        if (seq !== this.docSeq) return;
-        if (s.restricted && s.restrictionText) {
-          this.restrictedLatch = s.restrictionText;
-        }
-        /**
-         * **只有"真的在播"才清锁**（v3.2.0 最终口径）。
-         *
-         * 之前用"连续两次 hasVideo && !restricted"清锁是错的：
-         * 央视页面二次导航后隔离脚本的新文档里 `restricted` 立刻是 false、
-         * `hasVideo` 是 true（video 元素在，只是没数据），两轮就清锁了 ——
-         * 于是 `restricted` 又是 false。必须要求**有解码数据**。
-         */
-        if (this.restrictedLatch) {
-          const st = s.hasVideo && s.videoWidth > 0 && (s.readyState>=2) && s.currentTime > 0.5;
-          if (st === true) this.restrictedLatch = '';
-        }
-        const latchedText = this.restrictedLatch;
-        const restricted = !!s.restricted || !!latchedText;
-        const text = s.restrictionText || latchedText;
-        const key = [
-          s.hiddenSiblings, s.hiddenOverlays, s.softKept, s.hasVideo ? 1 : 0,
-          restricted ? 1 : 0, text ?? '',
-        ].join('|');
-        if (key !== lastKey) {
-          lastKey = key;
-          this.opts.onReady?.({
-            hasVideo: !!s.hasVideo,
-            hiddenOverlays: s.hiddenOverlays ?? 0,
-            hiddenSiblings: s.hiddenSiblings ?? 0,
-            softKept: s.softKept ?? 0,
-            restricted,
-            ...(text ? { restrictionText: text } : {}),
-          });
-        }
-
-        /**
-         * **卡死踢活 + 黑帧巡检**（v4.2.7：彻底移出 lastKey 早退之外，每 1.5s 必跑）。
-         * 旧版放在 `if (key === lastKey) return;` 后面，状态不变时整段是死代码。
-         */
-        if (!this.loadedAtMs) this.loadedAtMs = Date.now();
+      void (async () => {
         try {
-          const prevCur = this.lastCurTime;
-          const advancing = prevCur !== null && s.currentTime > prevCur + 0.05;
-          /** ① 踢活：只有不是用户主动暂停时才自动 play() */
-          if (s.hasVideo && s.videoWidth > 0) {
-            const stuck = !!s.paused || (prevCur !== null && Math.abs(s.currentTime - prevCur) < 0.05);
-            if (!this.userPaused && stuck) {
-              const v2 = this.view;
-              if (v2 && !v2.webContents.isDestroyed()) {
-                await v2.webContents.executeJavaScript(PLAY_ACTIVE_VIDEO_JS, true).catch(() => { /* */ });
+          const s = await this.callIsolator<{
+            hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
+            restricted?: boolean; restrictionText?: string;
+            videoWidth: number; paused: boolean; currentTime: number; readyState: number; loginMask: boolean;
+          }>('snapshot');
+          if (!s || seq !== this.docSeq) return;
+          if (s.restricted && s.restrictionText) {
+            this.restrictedLatch = s.restrictionText;
+          }
+          if (this.restrictedLatch) {
+            const st = s.hasVideo && s.videoWidth > 0 && (s.readyState>=2) && s.currentTime > 0.5;
+            if (st === true) this.restrictedLatch = '';
+          }
+          const latchedText = this.restrictedLatch;
+          const restricted = !!s.restricted || !!latchedText;
+          const text = s.restrictionText || latchedText;
+          const key = [
+            s.hiddenSiblings, s.hiddenOverlays, s.softKept, s.hasVideo ? 1 : 0,
+            restricted ? 1 : 0, text ?? '',
+          ].join('|');
+          if (key !== this.lastStatsKey) {
+            this.lastStatsKey = key;
+            this.opts.onReady?.({
+              hasVideo: !!s.hasVideo,
+              hiddenOverlays: s.hiddenOverlays ?? 0,
+              hiddenSiblings: s.hiddenSiblings ?? 0,
+              softKept: s.softKept ?? 0,
+              restricted,
+              ...(text ? { restrictionText: text } : {}),
+            });
+          }
+
+          if (!this.loadedAtMs) this.loadedAtMs = Date.now();
+          try {
+            const prevCur = this.lastCurTime;
+            const advancing = prevCur !== null && s.currentTime > prevCur + 0.05;
+            if (s.hasVideo && s.videoWidth > 0) {
+              const stuck = !!s.paused || (prevCur !== null && Math.abs(s.currentTime - prevCur) < 0.05);
+              if (!this.userPaused && stuck) {
+                await this.callIsolator<boolean>('playActive');
                 this.log('[embed] 踢活：检测到暂停/进度停滞，已重新 play()');
               }
+              this.lastCurTime = s.currentTime;
             }
-            this.lastCurTime = s.currentTime;
-          }
-          /** ② 黑帧采样：连续 3 轮纯黑且进度不推进 → 视为画面异常 */
-          const fr = s.hasVideo && s.videoWidth > 0
-            ? await this.callIsolator<{ ok: boolean; nonBlackRatio: number }>('probeFrame')
-            : null;
-          if (fr && fr.ok) {
-            if (fr.nonBlackRatio < 0.01) this.blackStreak++;
-            else this.blackStreak = 0;
-          }
-          const ms = Date.now() - this.loadedAtMs;
-          const zeroStuck = s.hasVideo && s.videoWidth > 0 && !s.paused && s.currentTime < 0.05 && ms > 8000 && !advancing;
-          const blackStuck = this.blackStreak >= 3 && !advancing;
-          if (s.hasVideo && s.videoWidth > 0 && advancing && this.blackStreak === 0) {
-            this.recoverTried = 0;
-            this.recoverCardShown = false;
-          }
-          if (!this.userPaused && (zeroStuck || blackStuck)) {
-            if (this.recoverTried < 1) {
-              this.recoverTried++;
-              this.blackStreak = 0;
-              this.log(`[embed] 画面异常（${zeroStuck ? '8s 进度停在 0' : '连续纯黑帧'}）→ 切回免登录画质并重播`);
-              await this.autoUpgradeQuality(false).catch(() => null);
-              const v3 = this.view;
-              if (v3 && !v3.webContents.isDestroyed()) {
-                await v3.webContents.executeJavaScript(PLAY_ACTIVE_VIDEO_JS, true).catch(() => { /* */ });
+            const fr = s.hasVideo && s.videoWidth > 0
+              ? await this.callIsolator<{ ok: boolean; nonBlackRatio: number }>('probeFrame')
+              : null;
+            if (seq !== this.docSeq) return;
+            if (fr && fr.ok) {
+              if (fr.nonBlackRatio < 0.01) this.blackStreak++;
+              else this.blackStreak = 0;
+            }
+            const ms = Date.now() - this.loadedAtMs;
+            const zeroStuck = s.hasVideo && s.videoWidth > 0 && !s.paused && s.currentTime < 0.05 && ms > 8000 && !advancing;
+            const blackStuck = this.blackStreak >= 3 && !advancing;
+            if (s.hasVideo && s.videoWidth > 0 && advancing && this.blackStreak === 0) {
+              this.recoverTried = 0;
+              this.recoverCardShown = false;
+            }
+            if (!this.userPaused && (zeroStuck || blackStuck)) {
+              if (this.recoverTried < 1) {
+                this.recoverTried++;
+                this.blackStreak = 0;
+                this.log(`[embed] 画面异常（${zeroStuck ? '8s 进度停在 0' : '连续纯黑帧'}）→ 切回免登录画质并重播`);
+                await this.autoUpgradeQuality(false).catch(() => null);
+                if (seq !== this.docSeq) return;
+                await this.callIsolator<boolean>('playActive');
+              } else if (!this.recoverCardShown) {
+                this.recoverCardShown = true;
+                const msg = '当前频道画面无法恢复（持续黑屏或进度停滞），请切台重试或登录央视账号';
+                /** 写入粘滞，防止下一轮 1.5s 轮询把 restricted 冲回 false */
+                this.restrictedLatch = msg;
+                this.log('[embed] 画面仍未恢复 → 弹出状态卡');
+                this.opts.onReady?.({
+                  hasVideo: true,
+                  hiddenOverlays: s.hiddenOverlays ?? 0,
+                  hiddenSiblings: s.hiddenSiblings ?? 0,
+                  softKept: s.softKept ?? 0,
+                  restricted: true,
+                  restrictionText: msg,
+                });
               }
-            } else if (!this.recoverCardShown) {
-              this.recoverCardShown = true;
-              this.log('[embed] 画面仍未恢复 → 弹出状态卡');
+            }
+            if (!s.hasVideo && ms > 10000 && !this.noFrameReported) {
+              this.noFrameReported = true;
+              const msg = '当前频道需要登录央视账号，或这个时段暂不可播';
+              /** 写入粘滞，防止下一轮 1.5s 轮询把 restricted 冲回 false */
+              this.restrictedLatch = msg;
+              this.log(`[embed] ${Math.round(ms / 1000)}s 仍无解码帧 → 上报不可播`);
               this.opts.onReady?.({
-                hasVideo: true,
+                hasVideo: false,
                 hiddenOverlays: s.hiddenOverlays ?? 0,
                 hiddenSiblings: s.hiddenSiblings ?? 0,
                 softKept: s.softKept ?? 0,
                 restricted: true,
-                restrictionText: '当前频道画面无法恢复（持续黑屏或进度停滞），请切台重试或登录央视账号',
+                restrictionText: msg,
               });
             }
-          }
-          /** ③ 10 秒仍无解码帧 → 白话状态卡 */
-          if (!s.hasVideo && ms > 10000 && !this.noFrameReported) {
-            this.noFrameReported = true;
-            this.log(`[embed] ${Math.round(ms / 1000)}s 仍无解码帧 → 上报不可播`);
-            this.opts.onReady?.({
-              hasVideo: false,
-              hiddenOverlays: s.hiddenOverlays ?? 0,
-              hiddenSiblings: s.hiddenSiblings ?? 0,
-              softKept: s.softKept ?? 0,
-              restricted: true,
-              restrictionText: '当前频道需要登录央视账号，或这个时段暂不可播',
-            });
-          }
-        } catch { /* 导航中 */ }
-      }).catch(() => { /* 视图正在销毁 */ });
-      /**
-       * **状态守卫兜底**（v4.0.4）—— 每轮只在需要时才发请求。
-       *
-       * 只要 video 已经有解码数据（`videoWidth > 0 || readyState >= 2`），
-       * 而这一代还没撤干净（`!blackoutRemoved || blackoutKeys.size > 0`），
-       * 立刻强制撤护罩 —— 不依赖隔离脚本上报、不依赖保险丝还在跑。
-       * **护罩已撤时这一轮直接早退，不产生任何 IPC 往返**（v4.1.0 降开销）。
-       */
-      if (!this.blackoutRemoved || this.blackoutKeys.size > 0) {
-        void (async () => {
-          const v1 = this.view;
-          if (!v1 || v1.webContents.isDestroyed()) return;
-          try {
-            const live = await v1.webContents.executeJavaScript(
-              `(function(){try{var vs=document.querySelectorAll('video');`
-              + `for(var i=0;i<vs.length;i++){var e=vs[i];`
-              + `if(e.videoWidth>0||e.readyState>=2)return true;}`
-              + `}catch(err){}return false;})()`,
-              true,
-            ) as boolean;
-            if (live === true) {
+          } catch { /* 导航中 */ }
+
+          /** 状态守卫兜底：仅在护罩未撤干净时检查是否有解码帧，已撤时零 IPC */
+          if (!this.blackoutRemoved || this.blackoutKeys.size > 0) {
+            const live = await this.hasDecodedFrame();
+            if (live && seq === this.docSeq) {
               this.log('[embed] 状态守卫：视频已解码但护罩仍在（removed=' + this.blackoutRemoved
                 + '，keys=' + this.blackoutKeys.size + '）→ 强制撤除');
               void this.liftBlackout('状态守卫兜底');
             }
-          } catch { /* 导航中 */ }
-        })();
-      }
+          }
+        } catch { /* 视图正在销毁 */ }
+        finally {
+          this.statsBusy = false;
+        }
+      })();
     }, 1500);
     this.statsTimer.unref?.();
   }
@@ -1168,16 +1028,7 @@ export class EmbedEngine implements MediaEngine {
       if (this.disposed || !this.view || this.blackoutRemoved) return;
       const v = this.view;
       if (v.webContents.isDestroyed()) return;
-      void v.webContents.executeJavaScript(`(function(){
-        try{
-          var vs=document.querySelectorAll('video');
-          for(var i=0;i<vs.length;i++){
-            var e=vs[i];
-            if((e.videoWidth>0)||(e.readyState>=2)) return true;
-          }
-        }catch(err){}
-        return false;
-      })()`, true).then((hit: unknown) => {
+      void this.hasDecodedFrame().then((hit) => {
         if (hit === true) {
           void this.liftBlackout('保险丝：检测到视频已出画面');
           return;
@@ -1250,88 +1101,81 @@ export class EmbedEngine implements MediaEngine {
   private async injectAll(why: string, o: { includeFrames: boolean }): Promise<void> {
     const v = this.view;
     if (!v || v.webContents.isDestroyed()) return;
-    /**
-     * **诊断逃生舱**：`STARBASE_CCTV_NO_ISOLATE=1` 时完全不注入 DOM 手术。
-     *
-     * 用于区分"播放器被我们的隔离脚本搞坏"与"官网自己起不来"：
-     * 关掉后如果画面正常出，就说明问题在隔离逻辑（黑屏时可这样排除）；
-     * 如果照样黑，那是网络/播放器本身，与隔离无关。
-     * 只在排障时用，绝不默认开启。
-     */
     if (process.env['STARBASE_CCTV_NO_ISOLATE'] === '1') return;
     const src = this.loadIsolatorSource();
     if (!src) return;
 
-    const fresh = this.injectedDocSeq !== this.docSeq;
-    try {
-      if (fresh) {
-        await v.webContents.executeJavaScript(src, true);
-        this.injectedDocSeq = this.docSeq;
-      }
-      // 脚本已在（或刚装好）：立刻隔离一次，别等下个事件
-      const st = await this.callIsolator<{ hiddenSiblings: number; hiddenOverlays: number; pinned: boolean; hasVideo: boolean }>('stats');
-      if (fresh || !st?.hasVideo) {
-        await this.callIsolator('isolate');
-      }
-      const after = await this.callIsolator<{
-        hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
-        restricted?: boolean; restrictionText?: string;
-      }>('stats');
-      this.log(`[embed] 隔离脚本注入完成（${why}，doc#${this.docSeq}${fresh ? ' 首次' : ' 复检'}）：`
-        + `video=${after?.hasVideo ? 'Y' : 'n'} 隐藏兄弟=${after?.hiddenSiblings ?? '?'} `
-        + `浮层=${after?.hiddenOverlays ?? '?'} 软保留=${after?.softKept ?? '?'}`
-        + (after?.restricted ? ` 限播=${after.restrictionText ?? 'Y'}` : ''));
-      /**
-       * ⚠ **这里仍然可以上报 `restricted` —— 但只能"只增不减"**（v3.2.0）。
-       *
-       * `injectAll` 在每次导航/复检都会跑，拿到的是一次性快照：
-       * 央视页面加载后**自己再导航一次**，第二次快照里可能还没有限播判定，
-       * 直接把 `restricted:false` 上报就会覆盖掉正确判定
-       * （实测：6s/9s 正确，12s 起被覆盖成 false 直到超时）。
-       *
-       * 所以口径是：**快照里有限播 → 立刻写入粘滞并上报 true**；
-       * 快照里没有 → **什么也不说**（不覆盖），交给 1.5s 轮询与粘滞决定。
-       * 真机事故：只依赖轮询时，轮询正撞上页面自导航就整段丢失，
-       * 40 秒里一次都没判出限播（顺延与状态卡都不触发）。
-       */
-      if (after?.restricted && after.restrictionText) {
-        this.restrictedLatch = after.restrictionText;
-      }
-      this.opts.onReady?.({
-        hasVideo: !!after?.hasVideo,
-        hiddenOverlays: after?.hiddenOverlays ?? 0,
-        hiddenSiblings: after?.hiddenSiblings ?? 0,
-        softKept: after?.softKept ?? 0,
-        ...(after?.restricted ? { restricted: true } : {}),
-        ...(after?.restricted && after.restrictionText ? { restrictionText: after.restrictionText } : {}),
-      });
-      /**
-       * **页面内的隔离脚本状态会随时间变化**（v3.2.0 真机实锤）。
-       *
-       * `injectAll` 只在导航/复检时跑几次，但页面里的 `startHealWatch`
-       * 每 2.5 秒会重新判定"静默卡死 / 限播"，把结果写进它的 `lastStats`。
-       * 那份最新状态**只有主动去读**才拿得到 —— 不读的话 `live:embedDiag`
-       * 永远停在这几帧的旧快照上（实测：页面内 `restricted=true`，
-       * 主进程 `embedDiag.restricted` 却是 false）。
-       *
-       * 这里起一个低频影子轮询（1.5s），把最新 stats 同步给 `onReady`。
-       * 只在"值真的变了"时回调，避免刷屏。
-       */
-      this.startStatsWatch();
-      /**
-       * **隔离脚本确认有 video → 立刻撤黑底护罩**。
-       * 这是"有流却纯黑"的主修复点：护罩撤不掉，画面永远是黑的。
-       */
-      if (after?.hasVideo) {
-        void this.liftBlackout(`隔离脚本确认有 video（${why}）`);
-      }
-    } catch (e) {
-      /** ⚠ **绝不静默吞错**：注入失败必须留在主进程日志里，否则只有"黑屏"没有线索 */
-      this.log('[embed] 注入隔离脚本失败（' + why + '）：' + (e instanceof Error ? e.message : String(e)));
+    const myDoc = this.docSeq;
+    /** 同文档首次注入去重：等待在途注入完成，避免 dom-ready / after-load / did-finish-load 并发重复灌脚本 */
+    if (this.injectInflight && this.injectInflightDocSeq === myDoc) {
+      await this.injectInflight.catch(() => { /* */ });
+      if (myDoc !== this.docSeq) return;
+      if (!o.includeFrames) return;
     }
 
-    if (!o.includeFrames) return;
-    /** 子帧：真实央视页把 `<video>` 放进 iframe 的情况必须有这一条 */
+    const fresh = this.injectedDocSeq !== myDoc;
+    const now = Date.now();
+    /** 已注入的同文档 250ms 内不重复刷主框架 isolate（子帧注入照常放行） */
+    const skipMain = !fresh && (now - this.lastMainIsolateAt) < 250;
+
+    if (!skipMain) {
+      const runMain = async (): Promise<void> => {
+        try {
+          if (fresh) {
+            await v.webContents.executeJavaScript(src, true);
+            if (myDoc !== this.docSeq) return;
+            this.injectedDocSeq = myDoc;
+          }
+          const st = await this.callIsolator<{ hiddenSiblings: number; hiddenOverlays: number; pinned: boolean; hasVideo: boolean }>('stats');
+          if (fresh || !st?.hasVideo) {
+            await this.callIsolator('isolate');
+          }
+          this.lastMainIsolateAt = Date.now();
+          const after = await this.callIsolator<{
+            hiddenSiblings: number; hiddenOverlays: number; softKept: number; pinned: boolean; hasVideo: boolean;
+            restricted?: boolean; restrictionText?: string;
+          }>('stats');
+          if (myDoc !== this.docSeq) return;
+          this.log(`[embed] 隔离脚本注入完成（${why}，doc#${myDoc}${fresh ? ' 首次' : ' 复检'}）：`
+            + `video=${after?.hasVideo ? 'Y' : 'n'} 隐藏兄弟=${after?.hiddenSiblings ?? '?'} `
+            + `浮层=${after?.hiddenOverlays ?? '?'} 软保留=${after?.softKept ?? '?'}`
+            + (after?.restricted ? ` 限播=${after.restrictionText ?? 'Y'}` : ''));
+          if (after?.restricted && after.restrictionText) {
+            this.restrictedLatch = after.restrictionText;
+          }
+          this.opts.onReady?.({
+            hasVideo: !!after?.hasVideo,
+            hiddenOverlays: after?.hiddenOverlays ?? 0,
+            hiddenSiblings: after?.hiddenSiblings ?? 0,
+            softKept: after?.softKept ?? 0,
+            ...(after?.restricted ? { restricted: true } : {}),
+            ...(after?.restricted && after.restrictionText ? { restrictionText: after.restrictionText } : {}),
+          });
+          this.startStatsWatch();
+          if (after?.hasVideo) {
+            void this.liftBlackout(`隔离脚本确认有 video（${why}）`);
+          }
+        } catch (e) {
+          this.log('[embed] 注入隔离脚本失败（' + why + '）：' + (e instanceof Error ? e.message : String(e)));
+        }
+      };
+
+      const p = runMain();
+      if (fresh) {
+        this.injectInflightDocSeq = myDoc;
+        this.injectInflight = p;
+        try { await p; } finally {
+          if (this.injectInflight === p) {
+            this.injectInflight = null;
+            this.injectInflightDocSeq = -1;
+          }
+        }
+      } else {
+        await p;
+      }
+    }
+
+    if (!o.includeFrames || myDoc !== this.docSeq) return;
     let frames: WebFrameMain[] = [];
     try { frames = v.webContents.mainFrame.framesInSubtree ?? []; } catch { frames = []; }
     for (const f of frames) {
@@ -1410,9 +1254,9 @@ export class EmbedEngine implements MediaEngine {
     return this.callIsolator<{ muted: boolean; volume: number; qualityId: string; hasVideo: boolean }>('status');
   }
 
-  /** 手动跑一次隔离（诊断/验收用） */
+  /** 手动跑一次隔离（诊断/验收用：修复旧版误调 stats 的缺陷） */
   async forceIsolate(): Promise<{ hiddenSiblings: number; hiddenOverlays: number; hasVideo: boolean } | null> {
-    return this.callIsolator('stats');
+    return this.callIsolator('isolate');
   }
 
   /** 合并快照（v4.2.7）：一次 executeJavaScript 拿全清晰度/分辨率/音量/播放推进 */
@@ -1420,60 +1264,29 @@ export class EmbedEngine implements MediaEngine {
     return this.callIsolator<EmbedSnapshot>('snapshot');
   }
 
-  /**
-   * **暂停 / 继续播放页面里的主 video**（v4.0.4）。
-   *
-   * 直播底栏的暂停键此前只对 mpv（本地/卫视）生效，点央视时按了没反应 ——
-   * 央视是 `WebContentsView` 里的真实 `<video>`，mpv 那条通道管不到它。
-   *
-   * 返回**切换之后**是否处于暂停态（`true` = 现在暂停了），
-   * 调用方据此更新按钮图标；页面里没有 video 时返回 null。
-   */
+  /** 暂停 / 继续播放页面里的主 video（统一收口到 window.__SBX__.togglePause） */
   async togglePause(): Promise<boolean | null> {
-    const v = this.view;
-    if (!v || v.webContents.isDestroyed()) return null;
-    try {
-      const r = await v.webContents.executeJavaScript(
-        `(function(){
-          try{
-            var vs=document.querySelectorAll('video');var e=null,bs=-1,ba=-1;
-            for(var i=0;i<vs.length;i++){var x=vs[i];
-              var sc=(x.readyState>=2&&x.videoWidth>0&&!x.paused)?2:((x.readyState>=2||x.videoWidth>0)?1:0);
-              var rc=x.getBoundingClientRect();var a=rc.width*rc.height||x.videoWidth*x.videoHeight||1;
-              if(sc>bs||(sc===bs&&a>ba)){bs=sc;ba=a;e=x;}}
-            if(!e) return null;
-            if(e.paused){ var p=e.play(); if(p&&p.catch) p.catch(function(){}); return false; }
-            e.pause(); return true;
-          }catch(err){ return null; }
-        })()`, true,
-      ) as boolean | null;
-      if (r === true || r === false) {
-        this.userPaused = r;
-        void this.callIsolator('setUserPaused', r).catch(() => { /* */ });
-        this.log('[embed] 暂停键：' + (r ? '已暂停' : '已继续'));
-      }
-      return r ?? null;
-    } catch (e) {
-      this.log('[embed] 切换暂停失败：' + (e instanceof Error ? e.message : String(e)));
-      return null;
+    const r = await this.callIsolator<boolean | null>('togglePause');
+    if (r === true || r === false) {
+      this.userPaused = r;
+      this.log('[embed] 暂停键：' + (r ? '已暂停' : '已继续'));
     }
+    return r;
   }
 
   /** 当前是否处于暂停态（底栏按钮图标初始化用） */
   async isPaused(): Promise<boolean | null> {
-    const v = this.view;
-    if (!v || v.webContents.isDestroyed()) return null;
-    try {
-      return await v.webContents.executeJavaScript(
-        `(function(){try{var vs=document.querySelectorAll('video');var e=null,bs=-1,ba=-1;`
-        + `for(var i=0;i<vs.length;i++){var x=vs[i];`
-        + `var sc=(x.readyState>=2&&x.videoWidth>0&&!x.paused)?2:((x.readyState>=2||x.videoWidth>0)?1:0);`
-        + `var r=x.getBoundingClientRect();var a=r.width*r.height||x.videoWidth*x.videoHeight||1;`
-        + `if(sc>bs||(sc===bs&&a>ba)){bs=sc;ba=a;e=x;}}`
-        + `return e?!!e.paused:null;}catch(err){return null;}})()`,
-        true,
-      ) as boolean | null;
-    } catch { return null; }
+    return this.callIsolator<boolean | null>('isPaused');
+  }
+
+  /** 切换页面主 video 静音状态（供 StageCoordinator M 键调用） */
+  async toggleMute(): Promise<boolean | null> {
+    const r = await this.callIsolator<boolean | null>('toggleMute');
+    if (r === true || r === false) {
+      this.state = { ...this.state, muted: r };
+      this.log('[embed] 静音键：' + (r ? '已静音' : '已恢复声音'));
+    }
+    return r;
   }
 
   /* ============================================================

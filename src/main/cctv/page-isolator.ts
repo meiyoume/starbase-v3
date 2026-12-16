@@ -506,30 +506,22 @@
   function hideFloatingOverlays(keep: Set<Element>, qPath: Set<Element>, doc: Document): number {
     var all = doc.querySelectorAll('*');
     var hidden = 0;
+    /** 预先定位主 video 一次，避免在全树循环内反复执行 querySelectorAll('video') */
+    var mainVid = findMainVideo(doc);
+    var win = doc.defaultView || window;
     for (var i = 0; i < all.length; i++) {
       var el = all[i] as HTMLElement;
       if (keep.has(el)) continue;
       if (qPath.has(el)) continue;           // 画质控件容器交给软保留
       if (el.hasAttribute(KEEP_ATTR)) continue;
       var pos = '';
-      try { pos = (el.ownerDocument.defaultView || window).getComputedStyle(el).position; } catch (e) { pos = ''; }
+      try { pos = win.getComputedStyle(el).position; } catch (e) { pos = ''; }
       if (!pos) pos = el.style && el.style.position ? el.style.position : '';
       if (pos === 'fixed' || pos === 'sticky') {
-        /**
-         * ⚠ **绝不允许隐藏 `<video>` 自己或它的祖先**（黑屏根因之二）。
-         *
-         * `pinVideo()` 会把 video 改成 `position:fixed; inset:0`，
-         * 于是它在这一轮扫描里**长得就像一个全屏浮层**。
-         * 更糟的是：播放器容器（`#player` / `.playingVideo`）本身也可能是
-         * `position:fixed` —— 一旦被当作浮层隐藏，整条链都不可见，
-         * Chromium 会挂起媒体管线（`networkState` 2→0，永远 readyState=0）。
-         */
         try {
           if (el.tagName === 'VIDEO') continue;
+          if (mainVid && (el === mainVid || (el.contains && el.contains(mainVid)))) continue;
           if (el.querySelector && el.querySelector('video')) continue;
-          /** 是 video 的祖先 → 不动 */
-          var vid2 = findMainVideo(doc);
-          if (vid2 && el.contains(vid2)) continue;
         } catch (e) { /* ignore */ }
         forceHide(el);
         hidden++;
@@ -644,21 +636,21 @@
    * 同样会劫持 `position:fixed` 的 containing block。
    */
   function freeAncestors(chain: HTMLElement[], doc: Document): void {
-    for (var i = 0; i < chain.length; i++) {
-      var el = chain[i];
+    var isRoot = function (el: HTMLElement): boolean {
+      return el === doc.body || el === (doc.documentElement as unknown as HTMLElement);
+    };
+    var resetEl = function (el: HTMLElement): void {
+      var root = isRoot(el);
       for (var p = 0; p < ANCESTOR_RESET.length; p++) {
-        setImportant(el, ANCESTOR_RESET[p][0], ANCESTOR_RESET[p][1]);
+        var prop = ANCESTOR_RESET[p][0];
+        /** html/body 保持 overflow:hidden（与 ensureNoScroll 一致，不冒白滚动条）；中间祖先照常放开 overflow:visible */
+        if (root && (prop === 'overflow' || prop === 'overflow-x' || prop === 'overflow-y')) continue;
+        setImportant(el, prop, ANCESTOR_RESET[p][1]);
       }
-    }
-    // html / body 也必须清（顺序上它们不在 chain 里）
-    var roots: HTMLElement[] = [];
-    if (doc.body) roots.push(doc.body);
-    if (doc.documentElement) roots.push(doc.documentElement as HTMLElement);
-    for (var r = 0; r < roots.length; r++) {
-      for (var q = 0; q < ANCESTOR_RESET.length; q++) {
-        setImportant(roots[r], ANCESTOR_RESET[q][0], ANCESTOR_RESET[q][1]);
-      }
-    }
+    };
+    for (var i = 0; i < chain.length; i++) resetEl(chain[i]);
+    if (doc.body) resetEl(doc.body);
+    if (doc.documentElement) resetEl(doc.documentElement as HTMLElement);
   }
 
   /**
@@ -760,19 +752,25 @@
        就不再自动起播 —— 否则用户暂停后画面自己动起来，那是更严重的 bug。
      ============================================================ */
 
-  /** 用户主动暂停（只在"有过真实交互"之后才置位） */
+  /** 用户主动暂停（显式控制或近期交互触发，避免一次全屏双击永久锁死自愈） */
   var userPaused = false;
   var kickTries = 0;
   var lastTime = 0;
   var lastProgressAt = 0;
   var healTimer: ReturnType<typeof setInterval> | null = null;
-  /** 页面里有真实用户交互（点击/触摸/按键）—— 之后的 pause 才算"用户暂停" */
-  var hadUserGesture = false;
+  var lastGestureAt = 0;
+  var lastDblAt = 0;
 
   try {
-    var markGesture = function (): void { hadUserGesture = true; };
+    var markGesture = function (e: Event): void {
+      var t = e && (e.target as HTMLElement | null);
+      /** 仅控件交互或键盘操作记录近期手势，避免在 video 画面上双击全屏误触发「用户暂停」 */
+      if (e.type === 'pointerdown' && t && t.tagName === 'VIDEO') return;
+      lastGestureAt = Date.now();
+    };
     document.addEventListener('pointerdown', markGesture, true);
     document.addEventListener('keydown', markGesture, true);
+    document.addEventListener('dblclick', function () { lastDblAt = Date.now(); }, true);
   } catch (e) { /* ignore */ }
 
   /**
@@ -824,11 +822,12 @@
           lastStats.restrictionText = st.text;
         }
       } catch (e) { /* */ }
-      /** 记录"用户暂停"（仅在有真实交互后） */
-      if (v.paused && hadUserGesture && !userPaused && kickTries === 0) {
+      var now = Date.now();
+      /** 仅在近期有真实控件/键盘交互（且非双击全屏）时，才把自发 paused 记为「用户暂停」 */
+      var recentGesture = lastGestureAt > 0 && (now - lastGestureAt) < 1500 && (now - lastDblAt) > 1500;
+      if (v.paused && recentGesture && !userPaused && kickTries === 0) {
         userPaused = true;
       }
-      var now = Date.now();
       if (v.paused) {
         if (!userPaused) kickPlay(v, 'paused');
         lastProgressAt = 0;
@@ -1078,13 +1077,13 @@
      ⑤ 状态（真实分辨率 / 静音 / 音量）
      ============================================================ */
 
-  function statusOf(doc: Document): {
+  function statusOf(doc: Document, preloaded?: QualityLike[]): {
     videoWidth: number; videoHeight: number;
     muted: boolean; volume: number;
     qualityId: string; hasVideo: boolean;
   } {
     var v = findMainVideo(doc);
-    var qs = readQualities(doc);
+    var qs = preloaded || readQualities(doc);
     var sel = '';
     for (var i = 0; i < qs.length; i++) { if (qs[i].selected) { sel = qs[i].id; break; } }
     if (!sel && qs.length) sel = qs[0].id;
@@ -1096,6 +1095,62 @@
       qualityId: sel,
       hasVideo: !!v
     };
+  }
+
+  /** 播放主 <video>（供主进程踢活/恢复统一调用） */
+  function playActive(doc: Document): boolean {
+    var v = findMainVideo(doc);
+    if (!v) return false;
+    try {
+      var p = v.play();
+      if (p && typeof p.catch === 'function') p.catch(function () { /* ignore */ });
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /** 切换主 <video> 暂停/播放，同步 userPaused 标记 */
+  function togglePause(doc: Document): boolean | null {
+    var v = findMainVideo(doc);
+    if (!v) return null;
+    try {
+      if (v.paused) {
+        userPaused = false;
+        var p = v.play();
+        if (p && typeof p.catch === 'function') p.catch(function () { /* ignore */ });
+        return false;
+      }
+      userPaused = true;
+      v.pause();
+      return true;
+    } catch (e) { return null; }
+  }
+
+  /** 主 <video> 是否暂停 */
+  function isPaused(doc: Document): boolean | null {
+    var v = findMainVideo(doc);
+    return v ? !!v.paused : null;
+  }
+
+  /** 切换主 <video> 静音状态 */
+  function toggleMute(doc: Document): boolean | null {
+    var v = findMainVideo(doc);
+    if (!v) return null;
+    try {
+      v.muted = !v.muted;
+      return !!v.muted;
+    } catch (e) { return null; }
+  }
+
+  /** 任意 <video> 已解出画面或就绪帧 */
+  function hasDecodedFrame(doc: Document): boolean {
+    try {
+      var vs = doc.querySelectorAll('video');
+      for (var i = 0; i < vs.length; i++) {
+        var e = vs[i] as HTMLVideoElement;
+        if ((e.videoWidth || 0) > 0 || e.readyState >= 2) return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
   }
 
   /** 音量：入参 0~100（全工程统一单位），在最底层转 0~1 */
@@ -1526,8 +1581,10 @@
    */
   function snapshot() {
     var v = findMainVideo(document);
-    var st = statusOf(document);
-    var qs = readQualities(document).map(function (q) {
+    /** 只扫一次画质列表并复用给 statusOf，消除单次 snapshot 内双倍 DOM 扫描 */
+    var rawQs = readQualities(document);
+    var st = statusOf(document, rawQs);
+    var qs = rawQs.map(function (q) {
       return { id: q.id, label: q.label, height: q.height, requiresLogin: q.requiresLogin, selected: q.selected };
     });
     var s = lastStats;
@@ -1548,13 +1605,13 @@
     };
   }
 
-  /** 采样主 <video> 当前帧的纯黑占比（v4.2.7 黑帧巡检，160x90 小画布） */
+  /** 采样主 <video> 当前帧的纯黑占比（160px 宽等比缩放，修复旧版 90*aspect 高度算错） */
   function probeFrame(): { ok: boolean; nonBlackRatio: number } {
     try {
       var v = findMainVideo(document);
       if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return { ok: false, nonBlackRatio: 0 };
       var w = 160;
-      var h = Math.max(1, Math.round(90 * (v.videoHeight / v.videoWidth)));
+      var h = Math.max(1, Math.round(w * (v.videoHeight / v.videoWidth)));
       var c = document.createElement('canvas');
       c.width = w; c.height = h;
       var ctx = c.getContext('2d');
@@ -1587,6 +1644,11 @@
     status: function () { return statusOf(document); },
     setVolume: function (v: number) { return setVolume(document, v); },
     unmute: function () { return unmute(document); },
+    playActive: function () { return playActive(document); },
+    togglePause: function () { return togglePause(document); },
+    isPaused: function () { return isPaused(document); },
+    toggleMute: function () { return toggleMute(document); },
+    hasDecodedFrame: function () { return hasDecodedFrame(document); },
     /** 诊断：护罩是否仍开启（没有 video 时必须一直开着） */
     shielded: function () { return shieldOn; },
     calls: function () { return isolateCalls; },

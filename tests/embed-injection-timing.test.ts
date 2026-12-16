@@ -114,7 +114,7 @@ describe('隔离脚本的注入时机', () => {
     // injectAll 的 catch 要 log
     const at = code.indexOf('private async injectAll');
     expect(at).toBeGreaterThan(-1);
-    const body = code.slice(at, at + 2600);
+    const body = code.slice(at, at + 3400);
     expect(body).toMatch(/catch \(e\)[\s\S]{0,300}this\.log\(/);
     expect(body).toMatch(/注入隔离脚本失败/);
     // callIsolator 也一样

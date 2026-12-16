@@ -57,8 +57,8 @@ export class LiveService {
   private disposeNetFilter: (() => void) | null = null;
   /** 当前频道 + 全量清单（上/下一台要用） */
   private current: { channel: LiveChannel; list: LiveChannel[]; index: number } | null = null;
-  /** 央视登录后自动升档的进行中标记（防并发重入） */
-  private upgrading = false;
+  /** 央视登录后自动升档代次令牌：切台或停播递增，立即作废旧频道的升档循环 */
+  private upgradeSeq = 0;
   /** 最近一次隔离统计（诊断/验收用；由 embed 的 onReady 回调回填） */
   private lastIsolateStats = {
     hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, softKept: 0,
@@ -102,18 +102,13 @@ export class LiveService {
     this.start();
   }
 
-  /** 启动：重解析本地文件源（用户可能改过文件）+ 装上网络层拦截 */
+  /** 启动（严格幂等）：重解析本地文件源 + 装上网络层拦截 */
   start(): void {
+    if (this.started) return;
     this.started = true;
     try { this.store.rehydrate(); } catch (e) {
       this.log('[live] 重解析本地源失败：' + (e instanceof Error ? e.message : String(e)));
     }
-    /**
-     * **网络层拦截**（双层清障的第一层）。
-     *
-     * 只装在 `persist:cctv-auth` 这一个分区上：主界面、夸克、HUD 都不受影响。
-     * 返回的 disposer 目前不主动调 —— 分区是进程级的，随进程退出即失效。
-     */
     try {
       this.disposeNetFilter = installCctvNetworkFilter(this.auth.ses(), this.log);
       this.log('[live] 央视分区网络拦截已装');
@@ -220,6 +215,7 @@ export class LiveService {
       }
     }
 
+    this.upgradeSeq++;
     const r = await this.opts.stage.play({ url, isLive: true });
     if (!r.ok) return fail(appError('ENGINE', r.error ?? '播放器起不来'));
     this.current = { channel: ch, list, index };
@@ -233,6 +229,7 @@ export class LiveService {
    * 只 stop 的话央视页面还在后台解码，CPU 烧一个核、还有声音（实测）。
    */
   async stop(): Promise<Result<void>> {
+    this.upgradeSeq++;
     const cur = this.current;
     this.current = null;
     // 两种引擎都清一遍（幂等）
@@ -353,54 +350,52 @@ export class LiveService {
   }
 
   /**
-   * 开播后自动升档（这是「未登录也不卡在标清」的落地）。
-   *
-   * 加 `upgrading` 闸：页面刚 load 时 `autoUpgrade` 可能连续被调多次
-   * （dom-ready + did-finish-load 各一次），并发点档位会让播放器抖。
+   * 开播后自动升档（带 `upgradeSeq` 代次取消令牌：切台立即作废旧台升档循环并启动新台升档）。
    */
   private async autoUpgradeAfterPlay(): Promise<void> {
-    if (this.upgrading) return;
-    this.upgrading = true;
-    try {
-      const st = await this.auth.status();
-      // 播放器列表可能还没渲染出来 → 有限次重试
-      for (let i = 0; i < 8; i++) {
-        let qs = await this.opts.embed.qualities();
-        if (qs.length === 0) {
-          /**
-           * 档位菜单多半是"点了开关才渲染"。
-           * 前两次先试着展开它；点了还是空就继续等（官网可能要等播放器初始化完）。
-           */
-          if (i < 4) await this.opts.embed.openQualityMenu();
-          await sleep(600);
-          qs = await this.opts.embed.qualities();
-        }
-        if (qs.length > 0) {
-          /** v4.2.7：未登录升档后核验；若登录罩/暂停/无画面 → 立刻回退原档 */
-          let prevId = '';
-          for (const q of qs) { if (q.selected) { prevId = q.id; break; } }
-          const r = await this.opts.embed.autoUpgradeQuality(st.loggedIn);
-          this.log(`[live] 自动升档：${r.ok ? r.label : (r.error ?? '失败')}（登录=${st.loggedIn ? 'Y' : 'n'}）`);
-          if (r.ok && !st.loggedIn && r.qualityId && r.qualityId !== prevId) {
-            let snap = null;
-            for (let k = 0; k < 4; k++) {
-              await sleep(800);
-              snap = await this.opts.embed.snapshot();
-              if (snap && snap.playing && !snap.loginMask) break;
-            }
-            if (snap && (snap.loginMask || !snap.playing)) {
-              this.log('[live] 未登录升档后出现登录罩/暂停 → 回退原档 ' + (prevId || '(免登录最高)'));
-              if (prevId) { await this.opts.embed.setQuality(prevId); }
-              else { await this.opts.embed.autoUpgradeQuality(false); }
-            }
-          }
-          return;
-        }
+    const seq = ++this.upgradeSeq;
+    const stale = (): boolean => seq !== this.upgradeSeq || !this.current || this.current.channel.kind !== 'cctv';
+    const st = await this.auth.status();
+    if (stale()) return;
+    for (let i = 0; i < 8; i++) {
+      if (stale()) return;
+      let qs = await this.opts.embed.qualities();
+      if (stale()) return;
+      if (qs.length === 0) {
+        if (i < 4) await this.opts.embed.openQualityMenu();
+        if (stale()) return;
         await sleep(600);
+        if (stale()) return;
+        qs = await this.opts.embed.qualities();
+        if (stale()) return;
       }
+      if (qs.length > 0) {
+        let prevId = '';
+        for (const q of qs) { if (q.selected) { prevId = q.id; break; } }
+        const r = await this.opts.embed.autoUpgradeQuality(st.loggedIn);
+        if (stale()) return;
+        this.log(`[live] 自动升档：${r.ok ? r.label : (r.error ?? '失败')}（登录=${st.loggedIn ? 'Y' : 'n'}）`);
+        if (r.ok && !st.loggedIn && r.qualityId && r.qualityId !== prevId) {
+          let snap = null;
+          for (let k = 0; k < 4; k++) {
+            await sleep(800);
+            if (stale()) return;
+            snap = await this.opts.embed.snapshot();
+            if (stale()) return;
+            if (snap && snap.playing && !snap.loginMask) break;
+          }
+          if (!stale() && snap && (snap.loginMask || !snap.playing)) {
+            this.log('[live] 未登录升档后出现登录罩/暂停 → 回退原档 ' + (prevId || '(免登录最高)'));
+            if (prevId) { await this.opts.embed.setQuality(prevId); }
+            else { await this.opts.embed.autoUpgradeQuality(false); }
+          }
+        }
+        return;
+      }
+      await sleep(600);
+    }
+    if (!stale()) {
       this.log('[live] 一直没读到清晰度列表（播放器可能没起来）');
-    } finally {
-      this.upgrading = false;
     }
   }
 

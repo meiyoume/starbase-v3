@@ -79,8 +79,12 @@ describe('3 秒防卡黑保险丝（「有流却纯黑」根因②）', () => {
     const at = src.indexOf('private startBlackoutFuse');
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, at + 2000);
-    expect(body).toMatch(/readyState\s*>=\s*2/);
-    expect(body).toMatch(/videoWidth\s*>\s*0/);
+    expect(body).toContain('this.hasDecodedFrame()');
+    const probeAt = src.indexOf('private async hasDecodedFrame');
+    expect(probeAt).toBeGreaterThan(-1);
+    const probeBody = src.slice(probeAt, probeAt + 800);
+    expect(probeBody).toMatch(/readyState\s*>=\s*2/);
+    expect(probeBody).toMatch(/videoWidth\s*>\s*0/);
   });
 
   it('15 秒窗口 / 400ms 轮询（v4.0.4：弱势网络首帧可能要 10s+）', () => {

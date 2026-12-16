@@ -392,9 +392,9 @@ describe('v4.1.0 ⑦：央视黑屏根治（祖先链 / 踢活 / 10s 状态卡�
     const body = embed.slice(at, at + 6000);
     expect(body).toContain('this.lastCurTime');
     expect(body).toContain('stuck');
-    /** v4.2.7：踢活脚本抽到 PLAY_ACTIVE_VIDEO_JS 常量（仍含 .play()） */
-    expect(body).toContain('PLAY_ACTIVE_VIDEO_JS');
-    expect(embed).toContain('.play()');
+    /** Phase 5：统一收口到隔离脚本 window.__SBX__.playActive()（内部调 v.play()） */
+    expect(body).toContain("this.callIsolator<boolean>('playActive')");
+    expect(read('src/main/cctv/page-isolator.ts')).toContain('function playActive(');
     expect(body).toContain('踢活');
   });
 

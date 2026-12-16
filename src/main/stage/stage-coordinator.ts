@@ -242,6 +242,8 @@ export class StageCoordinator {
   private mpvHiddenByMinimize = false;
   /** 状态切换代次：切引擎 / 进退全屏 / 停播时自增，作废一切过期延迟摆位回调 */
   private transitionEpoch = 0;
+  /** 全屏切换专用代次：只由 setFullscreen / dispose 自增，防止 play() / scheduleBoundsCheck() 误中止进行中的退全屏 */
+  private fsEpoch = 0;
   private readonly layoutTimers = new Set<NodeJS.Timeout>();
 
   /* ---------------- 双击 / 单击手势串行状态机（Phase 3） ---------------- */
@@ -1762,6 +1764,7 @@ export class StageCoordinator {
     }
 
     const epoch = this.bumpEpoch();
+    const myFsEpoch = ++this.fsEpoch;
     this.fullscreen = on;
     if (on) {
       /**
@@ -1778,6 +1781,8 @@ export class StageCoordinator {
       }
       this.log(`[stage] 全屏 → 关（缓存=${this.fullscreen} 实际=${actual}）`);
     }
+    /** 立刻同步全屏标志给渲染层，避免异步动画/层级重排窗口期内渲染层滞留在旧全屏态 */
+    this.onFullscreen?.(this.fullscreen, this.hud.isVisible());
 
     /**
      * v4.2.2：**静默模式不调系统 `setFullScreen`**。
@@ -1797,7 +1802,7 @@ export class StageCoordinator {
 
     // 等 Electron 把窗口尺寸真正切过去（全屏是异步的）
     await sleep(on ? 320 : 220);
-    if (this.disposed || this.transitionEpoch !== epoch) return this.getGeometry();
+    if (this.disposed || this.fsEpoch !== myFsEpoch) return this.getGeometry();
 
     /**
      * 两种引擎分别摆位：
@@ -1821,8 +1826,8 @@ export class StageCoordinator {
         placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysicalOf(this.safeMpvDip()));
       }
     }
-    await this.applyLayerOrder();
-    if (this.disposed || this.transitionEpoch !== epoch) return this.getGeometry();
+    await this.applyLayerOrder(HIDE_WINDOWS ? { claimWindow: 'quick' } : {});
+    if (this.disposed || this.fsEpoch !== myFsEpoch) return this.getGeometry();
     this.layoutHud();
 
     if (on) {
@@ -2569,6 +2574,7 @@ export class StageCoordinator {
   disposeForExitSync(reason: string): void {
     const t0 = Date.now();
     this.disposed = true;
+    this.fsEpoch++;
     this.bumpEpoch();
     try { this.stopClaimGuard(); } catch { /* */ }
     try { this.disarmMenuZGuard(); } catch { /* */ }
@@ -2659,6 +2665,7 @@ export class StageCoordinator {
       return;
     }
     this.disposed = true;
+    this.fsEpoch++;
     this.bumpEpoch();
     this.stopClaimGuard();
     this.disarmMenuZGuard();

@@ -305,9 +305,9 @@ describe('② 进直播页自动播 CCTV-1 卡首帧', () => {
     expect(body).toContain('vjs-big-play-button');
   });
 
-  it('用户主动暂停后绝不自动踢回来（区分"暂停"与"卡住"）', () => {
+  it('用户主动暂停后绝不自动踢回来（区分"暂停"与"卡住"，且限时窗口防全屏双击误锁）', () => {
     expect(isolator).toContain('var userPaused = false');
-    expect(isolator).toContain('var hadUserGesture = false');
+    expect(isolator).toContain('var lastGestureAt = 0');
     const at = isolator.indexOf('function kickPlay');
     const body = isolator.slice(at, at + 400);
     expect(body).toContain('if (userPaused');

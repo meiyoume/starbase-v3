@@ -253,6 +253,35 @@ describe('Phase 3 · StageCoordinator 串行手势、FSM 与退全屏恢复', ()
     expect(sc.getGeometry().videoDip.width).toBe(beforeFs.width);
     expect(sc.getGeometry().videoDip.height).toBe(beforeFs.height);
   });
+
+  it('退全屏期间并发触发 play()/scheduleBoundsCheck 绝不中断退全屏回调与 HUD 隐藏', async () => {
+    const { StageCoordinator } = await loadStage();
+    const onFullscreen = vi.fn();
+    const hud = fakeHud();
+    const sc = new StageCoordinator({
+      mainWindow: fakeMainWindow() as never,
+      mpv: makeSlowMpv(5) as never,
+      hud: hud as never,
+      onFullscreen,
+    });
+    await sc.setEngine('mpv');
+    await sc.setFullscreen(true);
+    expect(hud.isVisible()).toBe(true);
+    onFullscreen.mockClear();
+
+    // 发起退全屏，在 220ms 过渡中途立刻并发起播另一部片（会调用 scheduleBoundsCheck → bumpEpoch）
+    const exitP = sc.setFullscreen(false);
+    // 立刻就应该把 fullscreen=false 通知给渲染层，避免渲染层滞留在旧全屏态
+    expect(onFullscreen).toHaveBeenCalledWith(false, expect.any(Boolean));
+    await new Promise((r) => setTimeout(r, 40));
+    await sc.play({ source: 'file:///b.mp4' } as never);
+    await exitP;
+
+    expect(sc.getStageMode()).toBe('mpv-windowed');
+    expect(hud.isVisible()).toBe(false);
+    // 最终 HUD 收起后的状态也必须送达渲染层
+    expect(onFullscreen).toHaveBeenLastCalledWith(false, false);
+  });
 });
 
 describe('Phase 3 · 混 DPI 多屏几何、Job Object 与 mpv/HUD 修复', () => {
