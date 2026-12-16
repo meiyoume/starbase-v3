@@ -385,9 +385,10 @@ export class LiveService {
             if (snap && snap.playing && !snap.loginMask) break;
           }
           if (!stale() && snap && (snap.loginMask || !snap.playing)) {
-            this.log('[live] 未登录升档后出现登录罩/暂停 → 回退原档 ' + (prevId || '(免登录最高)'));
+            this.log('[live] 未登录升档后出现登录罩/暂停 → 拉黑该档并回退 ' + (prevId || '(≤720P 安全档)'));
+            await this.opts.embed.markQualityFailed(r.qualityId).catch(() => { /* */ });
             if (prevId) { await this.opts.embed.setQuality(prevId); }
-            else { await this.opts.embed.autoUpgradeQuality(false); }
+            else { await this.opts.embed.fallbackSafeQuality(720); }
           }
         }
         return;

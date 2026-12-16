@@ -300,7 +300,7 @@ export function isAllowedDownloadUrl(url: string): boolean {
 function sniffLang(text: string): '简体' | '繁体' | '双语' | '英文' | null {
   const s = String(text || '');
   if (!s) return null;
-  const hasSimple = /简|簡|chi|简体|簡體|中字|中文字幕|国语|國語|汉语|漢語|\bchs\b|\bzh-?cn\b|\bzh-?hans\b|\bzh\b/i.test(s);
+  const hasSimple = /简|簡|简体|簡體|中字|中文字幕|国语|國語|汉语|漢語|\bchi\b|\bchs\b|\bzh-?cn\b|\bzh-?hans\b|\bzh\b/i.test(s);
   const hasTrad = /繁|繁體|繁体|\bcht\b|\bzh-?tw\b|\bzh-?hk\b|\bzh-?hant\b/i.test(s);
   const hasBilingual = /双语|雙語|中英|简英|簡英|中英双语/i.test(s);
   if (hasBilingual) return '双语';

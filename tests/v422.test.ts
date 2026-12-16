@@ -177,7 +177,7 @@ describe('v4.2.2 ③：字幕中字优先与完整交互', () => {
      */
     const x = read('src/main/subtitle/xunlei.ts');
     const im = read('src/main/subtitle/imdb.ts');
-    expect(x).toMatch(/简\|簡\|chi/i);
+    expect(x).toMatch(/简\|簡\|.*\\bchi\\b/i);
     expect(x).toContain('chs');
     expect(im).toContain('chs|sc|zh-cn');
   });

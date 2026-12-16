@@ -82,9 +82,11 @@ export function isImdbId(s: string): boolean {
   return /^tt\d{6,9}$/i.test(String(s || '').trim());
 }
 
-/** 片名归一化（去标点、小写、压空格）—— 比较用 */
+/** 片名归一化（先 NFD 保留法/德/西语变音字母基础字母，再去标点、小写、压空格）—— 比较用 */
 export function normalizeTitle(s: string): string {
   return String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[\u2018\u2019\u201c\u201d]/g, '')
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
@@ -186,10 +188,12 @@ export function pickBestSuggestion(
     score += Math.max(0, 20 - kindRank(String(s.q || s.qid || '')) * 6);
 
     const y = String(s.y ?? '').trim();
-    if (yr) {
-      if (y === yr) score += 30;
-      else if (y && Math.abs(Number(y) - Number(yr)) === 1) score += 12;
-      else if (y) score -= 25;
+    if (yr && y) {
+      const diff = Math.abs(Number(y) - Number(yr));
+      /** 年份差 > 2 年直接淘汰：防止 2026 新片误锁定几十年前的同名老片 */
+      if (Number.isFinite(diff) && diff > 2) continue;
+      if (diff === 0) score += 30;
+      else if (diff === 1) score += 12;
     }
 
     scored.push({
@@ -239,10 +243,11 @@ export function stremioLangLabel(lang: string, fileName: string): string {
   const k = String(lang || '').toLowerCase();
   const name = String(fileName || '').toLowerCase();
   const simple = k === 'zho' || k === 'chi' || k === 'zh' || k === 'zh-cn'
-    || /(chs|sc|zh-cn|简|简中)/i.test(name);
-  const trad = k === 'zht' || k === 'zh-tw' || /(cht|tc|zh-tw|繁|繁中)/i.test(name);
+    || /(?<![a-z])(chs|sc|zh-cn)(?![a-z])|简|简中/i.test(name);
+  const trad = k === 'zht' || k === 'zh-tw' || /(?<![a-z])(cht|tc|zh-tw)(?![a-z])|繁|繁中/i.test(name);
   if (simple && trad) return '双语';
   if (trad) return '繁体';
   if (simple) return '简体';
+  if (k === 'eng' || k === 'en' || /(?<![a-z])(eng|english)(?![a-z])/i.test(name)) return '英文';
   return '未知';
 }

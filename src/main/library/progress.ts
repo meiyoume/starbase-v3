@@ -39,6 +39,8 @@ export class ProgressTracker {
   private current: (NowPlaying & { readonly id: string }) | null = null;
   private lastSavedAt = 0;
   private lastPaused: boolean | null = null;
+  /** 缓存最近一次收到播放状态的实时位置/总长，确保 flush() 落盘最新位置而非 10s 前旧值 */
+  private lastSample: { positionSec: number; durationSec: number } | null = null;
 
   constructor(opts: {
     store: LibraryStore;
@@ -62,6 +64,7 @@ export class ProgressTracker {
     this.current = { ...np, id };
     this.lastSavedAt = 0;
     this.lastPaused = null;
+    this.lastSample = null;
     this.log(`[progress] 开始追踪 ${np.title}（${id}）`);
     return id;
   }
@@ -78,6 +81,9 @@ export class ProgressTracker {
    */
   onState(s: PlaybackState): boolean {
     if (!this.current) return false;
+    if (s.durationSec > 0 && s.positionSec > 0) {
+      this.lastSample = { positionSec: s.positionSec, durationSec: s.durationSec };
+    }
     const now = this.now();
     /** **暂停必须立刻存**：暂停是"我要离开一会儿"的强信号，
      *  等 10 秒节流到点才存，用户这时候关软件就丢了。 */
@@ -89,9 +95,12 @@ export class ProgressTracker {
     return this.write(s, '周期');
   }
 
-  /** 强制落盘（关闭播放 / 切集 / 退出软件） */
+  /** 强制落盘（关闭播放 / 切集 / 退出软件）：优先写最近实时进度，避免丢掉最后 10s */
   flush(reason: string): boolean {
     if (!this.current) return false;
+    if (this.lastSample && this.lastSample.durationSec > 0 && this.lastSample.positionSec > 0) {
+      return this.write(this.lastSample, reason);
+    }
     /** 没有新的状态就用库里现有的进度（避免把 0 写回去冲掉记录） */
     const existing = this.store.getHistory(this.current.id);
     if (!existing) return false;
@@ -105,6 +114,7 @@ export class ProgressTracker {
     this.current = null;
     this.lastSavedAt = 0;
     this.lastPaused = null;
+    this.lastSample = null;
   }
 
   private write(s: { positionSec: number; durationSec: number; paused?: boolean }, reason: string): boolean {

@@ -2,6 +2,7 @@
 import type { JSX } from 'react';
 import type { DiscoverItem } from '../../shared/discover';
 import { bridge } from './bridge';
+import { posterSrc } from './poster-src';
 
 /* ============================================================
    图标
@@ -200,10 +201,12 @@ export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
       try { text = await navigator.clipboard.readText(); } catch { text = ''; }
       const m = text.match(/https?:\/\/pan\.quark\.cn\/s\/[^\s"'，。<>()【】]+/);
       if (m) {
-        props.onChange(m[0]);
+        const pwdM = text.match(/(?:提取码|提取碼|密码|密碼|访问码|口令)\s*[:：=]?\s*([0-9a-zA-Z]{4})(?![0-9a-zA-Z])/);
+        const payload = pwdM ? `${m[0]} 提取码：${pwdM[1]}` : m[0];
+        props.onChange(payload);
         setPasteHint('');
         setFocus(false);
-        window.setTimeout(() => submit(m[0]), 0);
+        window.setTimeout(() => submit(payload), 0);
         return;
       }
       setPasteHint('剪贴板里没有夸克分享链接 · 按 Ctrl+V 粘贴到输入框');
@@ -344,7 +347,7 @@ export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
                   >
                     <span className="pi-ic" style={{ width: 30, height: 44, borderRadius: 6, padding: 0, overflow: 'hidden' }}>
                       {r.poster ? (
-                        <img src={r.poster} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        <img src={posterSrc(r.poster)} alt="" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                       ) : null}
                     </span>
                     <span style={{ minWidth: 0, flex: 1 }}>

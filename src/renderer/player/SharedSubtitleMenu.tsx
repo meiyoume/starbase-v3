@@ -6,7 +6,7 @@
  *  - 0 结果时优先展示 `noResultNote || fallbackNote`；
  *  - 聚焦/失焦/提交/Esc/卸载严格成对恢复 `hudTypingFocus(false)`。
  */
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import type { MediaTrack } from '../../shared/types';
 import type { SubtitleCandidate } from '../../shared/subtitle';
 
@@ -27,17 +27,33 @@ export function SharedSubtitleMenu(props: SharedSubtitleMenuProps): JSX.Element 
   const [subDelay, setSubDelay] = useState(0);
   const [subLastLabel, setSubLastLabel] = useState('');
   const [subFallback, setSubFallback] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
+  /** 换片时立刻清空旧片搜索词与结果，防止在片 2 里残存片 1 的关键词 */
   useEffect(() => {
+    setSubKeyword('');
+    setSubResults([]);
+    setSubSearchMsg('');
+    setSubFallback('');
     let alive = true;
     void window.hud.subtitleState()
       .then((s) => { if (alive) { setSubDelay(s.delaySec); setSubLastLabel(s.lastLabel); } })
       .catch(() => { /* 读不到就保持 0 */ });
-    return () => {
-      alive = false;
-      void window.hud.hudTypingFocus(false).catch(() => { /* */ });
-    };
+    return () => { alive = false; };
+  }, [title]);
+
+  useEffect(() => () => {
+    void window.hud.hudTypingFocus(false).catch(() => { /* */ });
   }, []);
+
+  /** 打破全屏 HUD WS_EX_NOACTIVATE 焦点死锁：先请主进程放开焦点，再下一帧显式聚焦输入框 */
+  const focusSearchInput = (): void => {
+    void window.hud.hudTypingFocus(true)
+      .then(() => {
+        window.requestAnimationFrame(() => { inputRef.current?.focus(); });
+      })
+      .catch(() => { /* */ });
+  };
 
   const runSubSearch = async (): Promise<void> => {
     let kw = subKeyword.trim() || title.trim();
@@ -161,12 +177,14 @@ export function SharedSubtitleMenu(props: SharedSubtitleMenuProps): JSX.Element 
         <div data-role="sub-search-box" style={{ marginTop: 6 }}>
           <div style={{ display: 'flex', gap: 6 }}>
             <input
+              ref={inputRef}
               data-role="sub-search-input"
               className="hud-sub-input"
               placeholder="片名（中文也行，会自动换英文原名）"
               value={subKeyword}
               spellCheck={false}
               autoComplete="off"
+              onPointerDown={() => { focusSearchInput(); }}
               onChange={(e) => setSubKeyword(e.currentTarget.value)}
               onFocus={() => { void window.hud.hudTypingFocus(true); }}
               onBlur={() => { void window.hud.hudTypingFocus(false); }}
@@ -193,6 +211,7 @@ export function SharedSubtitleMenu(props: SharedSubtitleMenuProps): JSX.Element 
               data-role="sub-search-go"
               style={{ flexShrink: 0, fontSize: 11.5, whiteSpace: 'nowrap' }}
               disabled={subSearching}
+              onPointerDown={(e) => { e.preventDefault(); }}
               onClick={() => {
                 void runSubSearch();
                 void window.hud.hudTypingFocus(false);

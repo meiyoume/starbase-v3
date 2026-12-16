@@ -37,17 +37,29 @@ export function buildShareLink(shareId: string, passcode?: string): string {
 }
 
 /**
+ * 拆出多集分享历史键里的 `#ep=<N>` 后缀（纯函数）。
+ * 单集或旧数据没有后缀时 `episodeIndex` 为 `undefined`，行为 100% 兼容。
+ */
+export function splitShareKeyEpisode(key: string): { cleanKey: string; episodeIndex: number | undefined } {
+  const raw = String(key ?? '').trim();
+  const m = raw.match(/^(.*?)#ep=(\d+)$/);
+  if (!m) return { cleanKey: raw, episodeIndex: undefined };
+  return { cleanKey: m[1]!.trim(), episodeIndex: Number(m[2]) };
+}
+
+/**
  * **把任意历史的 `shareKey` 规整成可解析的分享链接**。
  *
  *  ① 新格式完整链接 → 原样返回；
  *  ② 旧格式裸 shareId → 补成 `https://pan.quark.cn/s/<id>`；
- *  ③ 其他形态 → 原样返回，交给解析器报错。
+ *  ③ 带 `#ep=N` 的多集历史键 → 先剥后缀规整再还回（不污染链接解析）；
+ *  ④ 其他形态 → 原样返回，交给解析器报错。
  */
 export function normalizeShareKey(key: string, passcode?: string): string {
-  const raw = String(key ?? '').trim();
-  if (!raw) return '';
-  if (isBareShareId(raw)) return buildShareLink(raw, passcode);
-  return raw;
+  const { cleanKey, episodeIndex } = splitShareKeyEpisode(key);
+  if (!cleanKey) return '';
+  const base = isBareShareId(cleanKey) ? buildShareLink(cleanKey, passcode) : cleanKey;
+  return episodeIndex !== undefined ? `${base}#ep=${episodeIndex}` : base;
 }
 
 /** 判断一个 shareKey 是不是已经是夸克分享链接（而不是裸 id） */
@@ -65,17 +77,19 @@ export function isShareLink(key: string): boolean {
  * 所以键一律用裸 id，落盘展示值才用完整链接。
  */
 export function shareIdOf(key: string): string {
-  const raw = String(key ?? '').trim();
-  if (!raw) return '';
-  if (isBareShareId(raw)) return raw;
-  const m = raw.match(/pan\.quark\.cn\/s\/([0-9a-zA-Z]{6,32})/);
+  const { cleanKey } = splitShareKeyEpisode(key);
+  if (!cleanKey) return '';
+  if (isBareShareId(cleanKey)) return cleanKey;
+  const m = cleanKey.match(/pan\.quark\.cn\/s\/([0-9a-zA-Z]{6,32})/);
   return m && m[1] ? m[1] : '';
 }
 
 /**
- * **续播去重用的稳定键**：能取出裸 id 就用裸 id，否则退回原串。
+ * **续播去重用的稳定键**：能取出裸 id 就用裸 id，多集时保留 `#ep=N`，否则退回原串。
  * （原串兜底是为了不让"奇形怪状的旧数据"从列表里消失。）
  */
 export function shareKeyId(key: string): string {
-  return shareIdOf(key) || String(key ?? '').trim();
+  const { cleanKey, episodeIndex } = splitShareKeyEpisode(key);
+  const base = shareIdOf(cleanKey) || cleanKey;
+  return episodeIndex !== undefined && base ? `${base}#ep=${episodeIndex}` : base;
 }

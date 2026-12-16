@@ -1127,6 +1127,10 @@ export interface SharePlayRequest {
    * 真机实测 2 分钟还没出画。快速模式下拿到第一个可播视频就停（1~2 次请求）。
    */
   readonly fast?: boolean;
+  /** 上层已知的权威片名（发现页豆瓣片名 / 观影历史片名），防止 `2026.2160p...mkv` 覆盖展示名与字幕检索词 */
+  readonly titleHint?: string;
+  /** 多集分享续播时指定目标集下标 */
+  readonly episodeIndex?: number;
 }
 
 export interface SharePlayResult {

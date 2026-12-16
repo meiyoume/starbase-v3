@@ -280,9 +280,9 @@ describe('v4.0.1 ④：RIFE 运行时接入', () => {
       sourceFps: 24, width: 3840, height: 2160, drops: 0, hasRife: true,
     });
     expect(disc.engine).toBe('rife');
-    /** v4.0.2：4K 只跑 2× 48fps（60 帧负载过高），且强制 uhd 半分辨率流场 */
-    expect(disc.targetFps).toBe(48);
-    expect(disc.downgraded).toBe(true);
+    /** v4.3.1：独显 + RIFE 用户明选 60fps 时按 60fps 运行（uhd 半分辨率流场） */
+    expect(disc.targetFps).toBe(60);
+    expect(disc.downgraded).toBe(false);
   });
 
   it('vf 串只给带帧率的脚本名（参数会 fatal，帧率写文件名）', () => {

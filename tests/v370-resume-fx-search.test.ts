@@ -247,7 +247,8 @@ describe('⑤ 首页继续观看 → 分享续播', () => {
     const at = app.indexOf('const resumeFromHistory = useCallback');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 4000);
-    expect(body).toContain("{ rawText: shareKey, fast: true }");
+    expect(body).toContain('rawText: shareKey');
+    expect(body).toContain('fast: true');
     /** 不允许再出现漏传 fast 的旧调用 */
     expect(body).not.toContain("{ rawText: shareKey }");
   });

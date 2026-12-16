@@ -35,6 +35,7 @@ import { CloudCleaner } from './cloud-cleaner';
 import { isFileNotFound } from './error-body';
 import { resolveShare, pickFidsToSave } from './share-resolver';
 import { buildShareLink, normalizeShareKey, parseShareText } from './share-parser';
+import { splitShareKeyEpisode } from '../../shared/share-link';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
 import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
@@ -112,6 +113,8 @@ export interface MyPlayState {
   readonly selectedQuality: string;
   /** 转码档的直链（id → url），切档时用 */
   readonly transcodeUrls: ReadonlyMap<string, string>;
+  /** 随正片一起转存到 `/星幕缓存/` 的伴随字幕等附带云端 fid，停播/切集一并清理 */
+  readonly extraCloudFids?: readonly string[];
 }
 
 export class QuarkService {
@@ -135,6 +138,10 @@ export class QuarkService {
    * IPC 层再 `mpv sub-add`。**不阻塞起播**（首帧优先）。
    */
   private pendingSubtitle: { fid: string; name: string } | null = null;
+  /** 60s 转存复用表对应的伴随字幕（避免复用时丢失同目录字幕） */
+  private readonly bundledSubByOrigin = new Map<string, { fid: string; name: string }>();
+  /** `status()` 内存 TTL 缓存（避免侧栏定时拉取每 30s 触发夸克双接口 + 双写 DPAPI 落盘） */
+  private statusCache: { at: number; value: QuarkAccountStatus } | null = null;
   /** 最近一次解析结果（切集时复用，避免重复解析） */
   private lastResolution: { pwdId: string; stoken: string; res: ShareResolution; fidTokens: Map<string, string> } | null = null;
   /**
@@ -273,7 +280,8 @@ export class QuarkService {
        */
       onCookieRefresh: (cookie: string) => {
         const cur = this.auth.current();
-        this.auth.persist(cookie, cur?.userAgent ?? '');
+        /** 必须把已有 nickname 原样带回，否则会把昵称置空导致下一次 status() 重复加密落盘 */
+        this.auth.persist(cookie, cur?.userAgent ?? '', cur?.nickname);
       },
     });
 
@@ -373,6 +381,7 @@ export class QuarkService {
 
   async login(parent: import('electron').BrowserWindow | null): Promise<Result<QuarkAccountStatus>> {
     const st = await this.auth.login(parent);
+    this.statusCache = null;
     if (!st) return fail(appError('AUTH', '登录没有完成（窗口被关闭或超时），请重试'));
     const s = this.auth.current();
     if (s) this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
@@ -381,37 +390,29 @@ export class QuarkService {
     return ok(st);
   }
 
-  async status(): Promise<QuarkAccountStatus> {
+  async status(force = false): Promise<QuarkAccountStatus> {
     await this.ensureStarted();
     const s = this.auth.current();
     if (!s) {
+      this.statusCache = null;
       // 没凭证也返回结构化状态（界面据此显示"扫码登录"引导）
       return await this.auth.status();
     }
     this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
+    /** 已登录且非 stale 时缓存 3 分钟，杜绝侧栏轮询每 30s 打远端 + 刷盘 */
+    if (!force && this.statusCache && this.statusCache.value.loggedIn && !this.statusCache.value.stale
+      && Date.now() - this.statusCache.at < 180_000) {
+      return this.statusCache.value;
+    }
     const st = await this.auth.status();
-    /**
-     * **补一次 member 接口拿 VIP 与容量**。
-     *
-     * account/info 只回答"这是谁"，容量与会员身份在独立接口里。
-     * 拿不到不影响登录结论（宁可用"—"显示未知容量，也不能因为
-     * 一个附属接口失败就让用户以为掉登录了）。
-     */
+    let finalSt: QuarkAccountStatus = st;
     if (st.loggedIn && (st.usedBytes < 0 || st.totalBytes < 0 || !st.vip)) {
       try {
         const m = await this.api.fetchMember();
         if (m) {
-          /**
-           * **member 成功就等于"状态已确认"，必须清掉 `stale`**。
-           *
-           * 用户实测：状态栏已经显示 `VIP · 447 GB / 6.0 TB`，
-           * 旁边却还挂着「状态刷新中」—— 因为 `stale` 是 `account/info`
-           * 那一次失败留下的，member 拿回真数据后没人清它。
-           * 判据：只要有**任一**远端接口给出了有效数据，就不是"刷新中"。
-           */
           const { stale: _drop, reason: _drop2, ...rest } = st;
           void _drop; void _drop2;
-          return {
+          finalSt = {
             ...rest,
             vip: st.vip || m.vip,
             usedBytes: m.usedBytes >= 0 ? m.usedBytes : st.usedBytes,
@@ -422,10 +423,14 @@ export class QuarkService {
         }
       } catch { /* 附属接口失败不影响登录结论 */ }
     }
-    return st;
+    if (finalSt.loggedIn && !finalSt.stale) {
+      this.statusCache = { at: Date.now(), value: finalSt };
+    }
+    return finalSt;
   }
 
   async logout(): Promise<void> {
+    this.statusCache = null;
     await this.stopPlayback();
     await this.auth.logout();
     this.api.setSession(null);
@@ -542,28 +547,30 @@ export class QuarkService {
    * 而重复展开超大分享（600 条上限）还会白烧几十次请求 —— 风控最敏感的地方。
    * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
    */
-  async playShare(rawText: string, opts: { fast?: boolean } = {}): Promise<Result<SharePlayResult>> {
+  async playShare(rawText: string, opts: { fast?: boolean; episodeIndex?: number } = {}): Promise<Result<SharePlayResult>> {
     await this.ensureStarted();
     /**
-     * **历史记录里的裸 `shareId` 也要能播**（v3.3.1）。
-     *
-     * v3.3.0 把 `res.shareId`（如 `0123456789ab`）直接写进了 `shareKey`，
-     * 而解析器只认 `pan.quark.cn/s/<id>` → 首页「继续观看」点进去 100% 失败。
-     * 这里补一层：裸 id 自动拼成完整链接（解析器内部也有兜底，双保险）。
+     * **历史记录里的裸 `shareId` 也要能播**（v3.3.1），多集历史带 `#ep=N` 也要直达对应集。
      */
-    const normalized = normalizeShareKey(rawText);
-    if (normalized !== rawText.trim()) {
+    const { cleanKey, episodeIndex: keyEp } = splitShareKeyEpisode(rawText);
+    const wantIdx = typeof opts.episodeIndex === 'number' && Number.isFinite(opts.episodeIndex) && opts.episodeIndex >= 0
+      ? Math.floor(opts.episodeIndex)
+      : (keyEp ?? 0);
+    const normalized = normalizeShareKey(cleanKey);
+    if (normalized !== cleanKey.trim()) {
       this.log(`[quark] shareKey 是裸 id，已补全为完整链接（${normalized.length} 字符）`);
     }
     const parsed = parseShareText(normalized);
     const lr = this.lastResolution;
-    if (parsed && lr && parsed.shareId === lr.pwdId) {
+    if (parsed && lr && parsed.shareId === lr.pwdId && wantIdx < lr.res.episodes.length) {
       this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
-      return this.playResolved(lr.res, 0);
+      return this.playResolved(lr.res, wantIdx);
     }
-    const res = await this.resolve(normalized, opts);
+    /** 需要直达非首集时，必须做完整解析（不能 stopAtFirstVideo） */
+    const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 });
     if (!res.ok) return res;
-    return this.playResolved(res.data, 0);
+    const safeIdx = Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
+    return this.playResolved(res.data, safeIdx);
   }
 
   /** 切集（用最近一次解析结果；没有就报错让界面重新粘贴） */
@@ -734,6 +741,8 @@ export class QuarkService {
      * （实测：转存了第 2 集，播的却是第 1 集）。
      */
     const mySeq = ++this.playSeq;
+    /** 每次新起播立刻清空上一部遗留的伴随字幕，防止失败/抢占时串片挂载 */
+    this.pendingSubtitle = null;
     const stale = (): boolean => mySeq !== this.playSeq;
     const STALE = (): Result<SharePlayResult> => {
       this.log('[quark] 这次起播已被更晚的选择取代，放弃（已转存的文件交给清理账本）');
@@ -743,6 +752,7 @@ export class QuarkService {
     // ---- ① 60 秒内复用：直接拿现成 fid，不转存 ----
     const reused = opts.skipReuse ? null : this.cleaner.tryReuse(originKey);
     let cloudFid = reused?.fid ?? '';
+    const extraCloudFids: string[] = [];
 
     if (!cloudFid) {
       // ---- ② 只转存**这一集** ----
@@ -811,7 +821,12 @@ export class QuarkService {
        * 转存回来后按文件名找回它的云盘 fid，交给 `pendingSubtitle`，
        * 起播完成后由 `mountBundledSubtitle()` 静默下载 + 挂载。
        */
-      const wantSubFid = ep.subtitleFid && !pick.fids.includes(ep.subtitleFid) ? ep.subtitleFid : '';
+      /** 仅在同目录字幕也有合法 share_fid_token 时一并转存，避免缺 token 拖垮整次正片转存 */
+      const wantSubFid = ep.subtitleFid
+        && !pick.fids.includes(ep.subtitleFid)
+        && !!lr.fidTokens.get(ep.subtitleFid)
+        ? ep.subtitleFid
+        : '';
       if (wantSubFid) {
         pick = { ...pick, fids: [...pick.fids, wantSubFid] };
         this.log(`[quark] 同目录字幕一并转存：${ep.subtitleName || wantSubFid.slice(0, 8)}`);
@@ -841,36 +856,33 @@ export class QuarkService {
         saved = await saveOnce(dir2.data);
       }
       if (!saved.ok) return saved;
-      const first = saved.data[0];
+      const isSubExt = (n: string): boolean => /\.(srt|ass|ssa|vtt|sub)$/i.test(n);
+      /** 避免夸克返回数组把伴随字幕排在第 0 位导致拿字幕当视频起播 */
+      const first = saved.data.find((x) => x.fid && (!x.name || !isSubExt(x.name))) ?? saved.data[0];
       if (!first || !first.fid) {
         return fail(appError('NETWORK', '转存似乎成功了，但没拿到文件 id，请再点一次试播'));
       }
       cloudFid = first.fid;
       // ---- ③ 记账（白名单的唯一来源）----
-      // **先记账再做任何 await**：即使这次起播被后来的点击取代，
-      // 这个云端文件也一定有人负责清理（否则会在 /星幕缓存/ 里越积越多）。
       this.cleaner.recordSaved({
         fid: cloudFid,
         name: first.name || ep.name,
         dirFid: dir.data,
         originKey,
       });
-      /**
-       * **记下同目录字幕的云盘 fid**（v4.2.0）。
-       *
-       * 字幕是跟正片一起转存的，所以它一定在 `saved.data` 里 ——
-       * 按文件名找回真实 fid（夸克转存后 fid 会变，必须用回来的那个）。
-       * 起播成功后由 `mountBundledSubtitle()` 静默下载 + 挂载，不阻塞首帧。
-       */
       if (wantSubFid && ep.subtitleName) {
         const subSaved = saved.data.find((x) => x.fid !== cloudFid && x.name === ep.subtitleName)
+          ?? saved.data.find((x) => x.fid !== cloudFid && (!x.name || isSubExt(x.name)))
           ?? saved.data.find((x) => x.fid !== cloudFid);
         if (subSaved?.fid) {
-          this.pendingSubtitle = { fid: subSaved.fid, name: subSaved.name || ep.subtitleName };
+          const subInfo = { fid: subSaved.fid, name: subSaved.name || ep.subtitleName };
+          this.pendingSubtitle = subInfo;
+          this.bundledSubByOrigin.set(originKey, subInfo);
+          extraCloudFids.push(subSaved.fid);
           /** 字幕也进清理账本，停播后跟正片一起清掉 */
           this.cleaner.recordSaved({
             fid: subSaved.fid,
-            name: subSaved.name || ep.subtitleName,
+            name: subInfo.name,
             dirFid: dir.data,
             originKey: `${originKey}:sub`,
           });
@@ -878,6 +890,11 @@ export class QuarkService {
       }
     } else {
       this.log('[quark] 复用 60 秒内已转存的文件，跳过转存');
+      const reusedSub = this.bundledSubByOrigin.get(originKey);
+      if (reusedSub) {
+        this.pendingSubtitle = reusedSub;
+        extraCloudFids.push(reusedSub.fid);
+      }
     }
     if (stale()) return STALE();
 
@@ -964,6 +981,7 @@ export class QuarkService {
       streamToken: token, directUrl: dl.data.link.url, originalDirectUrl: dl.data.link.url, originKey,
       qualities, selectedQuality: 'original',
       transcodeUrls: new Map(dl.data.link.transcode.map((t) => [t.id, t.url])),
+      ...(extraCloudFids.length ? { extraCloudFids } : {}),
     };
 
     // 外挂字幕：下载到会话临时目录（由上层调 mpv.addSubtitle）
@@ -1017,32 +1035,30 @@ export class QuarkService {
     return r.data;
   }
 
-  /** 切集/退播时把上一集放进清理队列（60s 防抖） */
-  private async enqueuePrevious(newFid: string): Promise<void> {    const cur = this.current;    if (!cur || !cur.cloudFid || cur.cloudFid === newFid) return;
+  /** 切集/退播时把上一集（含同目录字幕 fid）放进清理队列（60s 防抖） */
+  private async enqueuePrevious(newFid: string): Promise<void> {
+    const cur = this.current;
+    if (!cur || !cur.cloudFid || cur.cloudFid === newFid) return;
     if (!cur.pwdId) return;              // 自己网盘的文件不删
     if (!this.autoCleanCloud) return;    // 用户关了自动清理就不入队（账本仍留着）
-    this.cleaner.schedule([cur.cloudFid]);
-    this.log(`[cloud] 上一集入队待清（60s 防抖）：${cur.cloudFid.slice(0, 8)}…`);
+    const fids = [cur.cloudFid, ...(cur.extraCloudFids ?? [])];
+    this.cleaner.schedule(fids);
+    this.log(`[cloud] 上一集入队待清（60s 防抖，${fids.length} 项）：${cur.cloudFid.slice(0, 8)}…`);
   }
 
   /**
-   * 停止播放：abort 流、删本地会话缓存、把云端 fid 入队。
+   * 停止播放：abort 流、删本地会话缓存、把云端 fid（含伴随字幕）入队。
    * **本地是"秒删"**（强保证零残留）。
    */
   async stopPlayback(): Promise<void> {
     const cur = this.current;
     this.current = null;
+    this.pendingSubtitle = null;
     if (!cur) return;
     try { await this.proxy.destroySession(cur.streamToken); } catch { /* */ }
-    /**
-     * 清掉这一集的直链缓存。
-     *
-     * 注意**要放在 destroySession 之后**：销毁过程中旧连接可能还在拉，
-     * 那时还需要这张表里的直链；提前清会让它 404（画面最后的尾巴断掉）。
-     */
     this.directUrls.delete(cur.cloudFid);
     if (this.autoCleanCloud && cur.pwdId && cur.cloudFid) {
-      this.cleaner.schedule([cur.cloudFid]);
+      this.cleaner.schedule([cur.cloudFid, ...(cur.extraCloudFids ?? [])]);
     }
   }
 
@@ -1233,6 +1249,9 @@ export class QuarkService {
           return matched.url;
         }
       }
+      /** 正在播转码档但续签未命中时绝不退回原画 MKV 直链，避免把 MKV 字节流硬塞进 fmp4 解码器 */
+      this.log(`[quark] 转码档(${wantId})续签未命中，放弃跨编码回落`);
+      return null;
     }
 
     const r = await this.resolveStreamFor(fid);
@@ -1425,10 +1444,20 @@ export class QuarkService {
     // 换会话（旧会话立刻销毁：abort 上游 + 删本地块），令牌换新
     void this.proxy.destroySession(c.streamToken).catch(() => { /* */ });
 
+    /** 转码档多为 fmp4，扩展名用 .mp4 避免把 fmp4 标成 video/x-matroska；HLS .m3u8 则直接交给 mpv */
+    const isHls = /\.m3u8(\?|$)/i.test(url);
+    if (isHls) {
+      this.directUrls.set(c.cloudFid, url);
+      this.current = { ...c, directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
+      this.speedSample = null;
+      this.log(`[quark] 画质切到 ${next}（HLS 直出）`);
+      return ok({ streamUrl: url, quality: next });
+    }
+    const baseName = next === 'original' ? c.title : `${c.title.replace(/\.[^.]+$/, '')}.mp4`;
     const s = this.proxy.createSession({
       fid: c.cloudFid,
-      fileName: c.title,
-      totalBytes: 0,     // 让上游 Content-Range 告诉我们
+      fileName: baseName,
+      totalBytes: 0,     // 让上游 Content-Range 告诉我们，openEnd 自动扩展到真实总长
       cacheDir: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
     });

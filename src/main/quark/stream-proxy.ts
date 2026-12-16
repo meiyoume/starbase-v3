@@ -143,10 +143,11 @@ export class StreamProxy {
   /** 可运行时切换缓存上限（同步给活动会话与预读判断） */
   private maxCacheBytes: number;
 
-  /** 并发信号量（自实现，零依赖） */
+  /** 并发信号量（自实现，双优先级队列：pump/首块永远优先于后台预读，杜绝 Seek 被预读饿死） */
   private active = 0;
   private maxObserved = 0;
-  private readonly waiters: (() => void)[] = [];
+  private readonly pumpWaiters: (() => void)[] = [];
+  private readonly prefetchWaiters: (() => void)[] = [];
 
   /* ---------------- v3.3.0：4 路并发预读 ---------------- */
   /**
@@ -293,8 +294,8 @@ export class StreamProxy {
       this.effectiveMax = QUARK_MAX_CONCURRENCY;
       this.throttledUntil = 0;
       this.log('[stream] 限流冷却结束 → 并发恢复 4 路');
-      /** 唤醒被压住的等待者，让它们按新上限重新排队 */
-      const w = this.waiters.splice(0);
+      /** 唤醒被压住的等待者（pump 优先，再唤醒预读），让它们按新上限重新排队 */
+      const w = [...this.pumpWaiters.splice(0), ...this.prefetchWaiters.splice(0)];
       for (const fn of w) { try { fn(); } catch { /* */ } }
     }
   }
@@ -366,7 +367,7 @@ export class StreamProxy {
       const range = this.parseRange(req.headers.range, total);
       if (!range) { this.fail(res, 416, 'Range 无效'); return; }
 
-      const { start, end } = range;   // end exclusive
+      const { start, end, openEnd } = range;   // end exclusive
       const len = Math.max(0, end - start);
       if (len <= 0) { this.fail(res, 416, 'Range 为空'); return; }
 
@@ -421,14 +422,16 @@ export class StreamProxy {
 
       // 上游可能刚告诉我们真实总长度（prepareFirstChunk 里已 setTotalBytes）
       const realTotal = s.cache.totalBytes > 0 ? s.cache.totalBytes : total;
+      /** 开放 Range（如换画质 totalBytes=0 时 mpv 发 bytes=0-）：学到真实总长后扩展到片尾，避免被截断成 4MiB */
+      const effEnd = openEnd && realTotal > 0 ? realTotal : (realTotal > 0 ? Math.min(end, realTotal) : end);
       const headers: Record<string, string> = {
         'Content-Type': guessContentType(s.fileName),
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-store',
       };
-      if (realTotal > 0 && (hasRangeHeader || start > 0 || end < realTotal)) {
-        headers['Content-Range'] = `bytes ${start}-${Math.min(end, realTotal) - 1}/${realTotal}`;
-        headers['Content-Length'] = String(Math.min(end, realTotal) - start);
+      if (realTotal > 0 && (hasRangeHeader || start > 0 || effEnd < realTotal)) {
+        headers['Content-Range'] = `bytes ${start}-${effEnd - 1}/${realTotal}`;
+        headers['Content-Length'] = String(Math.max(0, effEnd - start));
         res.writeHead(206, headers);
       } else {
         headers['Content-Length'] = String(realTotal > 0 ? realTotal : len);
@@ -436,7 +439,7 @@ export class StreamProxy {
       }
       if (req.method === 'HEAD') { res.end(); return; }
 
-      await this.pump(s, start, realTotal > 0 && !hasRangeHeader ? realTotal : end, res, ctl);
+      await this.pump(s, start, effEnd, res, ctl);
     } catch (e) {
       this.log('[stream] handle 异常: ' + (e instanceof Error ? e.message : String(e)));
       try { if (!res.headersSent) this.fail(res, 500, '本地流服务出错'); else res.end(); } catch { /* */ }
@@ -466,7 +469,7 @@ export class StreamProxy {
       if (signal.aborted) return { ok: false, status: 499, message: '客户端已取消' };
       return { ok: false, status: 502, message: '拿不到视频数据（可能触发夸克频控，请稍后再试）' };
     }
-    if (got.totalBytes > 0) s.cache.setTotalBytes(got.totalBytes);
+    if (got.totalBytes > 0 && got.totalBytes !== s.cache.totalBytes) s.cache.setTotalBytes(got.totalBytes);
     if (got.body.length > 0) await s.cache.writeChunkAsync(chunkIndex, got.body);
     void end;
     return { ok: true, data: Buffer.alloc(0) };
@@ -533,14 +536,15 @@ export class StreamProxy {
         if (got.totalBytes > 0 && got.totalBytes !== s.cache.totalBytes) {
           s.cache.setTotalBytes(got.totalBytes);
         }
-        if (got.body.length > 0) await s.cache.writeChunkAsync(chunkIndex, got.body);
         if (got.body.length === 0) {          // 真的没数据了（EOF）
           if (!res.writableEnded) res.end();
           return;
         }
+        /** 先立刻把字节吐给 mpv，同时异步写盘，避免 Windows NTFS 写盘延迟拖慢 Seek 首帧 */
+        const writeP = s.cache.writeChunkAsync(chunkIndex, got.body).catch(() => { /* 缓存写盘失败不影响直吐 */ });
 
         const readWant = Math.min(Math.max(0, got.start + got.body.length - pos), end - pos);
-        if (readWant <= 0) { if (!res.writableEnded) res.end(); return; }
+        if (readWant <= 0) { await writeP; if (!res.writableEnded) res.end(); return; }
 
         const off = pos - got.start;
         const direct = got.body.subarray(off, off + readWant);
@@ -549,7 +553,9 @@ export class StreamProxy {
           if (!res.write(direct)) await onceDrain(res);
           pos += direct.length;
           s.cache.setPlayhead(pos);
+          void writeP;
         } else {
+          await writeP;
           if (!res.writableEnded) res.end();
           return;
         }
@@ -645,7 +651,7 @@ export class StreamProxy {
     signal.addEventListener('abort', onAbortFirst, { once: true });
     if (signal.aborted) onAbortFirst();
 
-    const task = this.fetchWithConcurrencyInner(s, start, end, ref.ctl.signal);
+    const task = this.fetchWithConcurrencyInner(s, start, end, ref.ctl.signal, isPrefetch);
     s.inflightFetches.set(key, task);
     s.inflightRefs.set(key, ref);
     try {
@@ -664,6 +670,7 @@ export class StreamProxy {
     start: number,
     end: number,
     signal: AbortSignal,
+    isPrefetch = false,
   ): Promise<UpstreamFetchResult | null> {
     for (let attempt = 0; attempt <= STREAM_REFRESH_LIMIT; attempt++) {
       if (signal.aborted) return null;
@@ -680,7 +687,7 @@ export class StreamProxy {
         this.log('[stream] 直链已续签，续传中');
       }
 
-      const release = await this.acquire(signal);
+      const release = await this.acquire(signal, isPrefetch);
       if (!release) return null;
       let r: UpstreamFetchResult;
       try {
@@ -744,10 +751,13 @@ export class StreamProxy {
   private restartPrefetch(s: Session, fromByte: number): void {
     const prev = this.prefetchers.get(s.token);
     /**
-     * **位置没怎么动就别动预读**：差值在一个预读窗口（16×8=128 MiB）内，
-     * 说明是顺播的正常 Range，正在跑的预读全都有用。
+     * **顺播不重启，但任意向后 Seek（超过 1 块）或大幅前跳必须立刻改道**：
+     * 顺播 Range 永远向前落在 [prefetchFrom, prefetchFrom + 128MiB) 内；
+     * 若用户往回拖进度条（fromByte < prefetchFrom - CACHE_CHUNK_BYTES），必须立刻 abort 旧预读。
      */
-    if (prev && !prev.signal.aborted && Math.abs(fromByte - s.prefetchFrom) < STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES) {
+    const forwardInWindow = fromByte >= s.prefetchFrom - CACHE_CHUNK_BYTES
+      && (fromByte - s.prefetchFrom) < STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+    if (prev && !prev.signal.aborted && forwardInWindow) {
       return;
     }
     if (prev) { try { prev.abort(); } catch { /* */ } }
@@ -808,7 +818,7 @@ export class StreamProxy {
         continue;
       }
 
-      const tasks: Promise<void>[] = [];
+      const queue: Array<{ start: number; end: number }> = [];
       for (let i = 0; i < STREAM_PREFETCH_CHUNKS; i++) {
         const start = cursor + i * STREAM_PREFETCH_CHUNK_BYTES;
         if (total > 0 && start >= total) break;
@@ -822,9 +832,24 @@ export class StreamProxy {
          */
         const failedAt = s.prefetchFailed.get(start);
         if (failedAt !== undefined && Date.now() - failedAt < STREAM_THROTTLE_COOLDOWN_MS) continue;
-        tasks.push(this.prefetchOne(s, start, end, signal));
+        queue.push({ start, end });
       }
-      if (tasks.length > 0) await Promise.allSettled(tasks);
+      if (queue.length > 0) {
+        /** 受控并发池：最多与 effectiveMax 等宽，不再一口气灌 32 个 waiter 堵死信号量 */
+        let qi = 0;
+        const lanes = Math.min(queue.length, Math.max(1, this.effectiveMax));
+        const workers: Promise<void>[] = [];
+        for (let w = 0; w < lanes; w++) {
+          workers.push((async () => {
+            while (!signal.aborted) {
+              const item = queue[qi++];
+              if (!item) break;
+              await this.prefetchOne(s, item.start, item.end, signal);
+            }
+          })());
+        }
+        await Promise.allSettled(workers);
+      }
       if (signal.aborted) return;
       const next = cursor + STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
       if (total > 0 && next >= total) {
@@ -835,7 +860,7 @@ export class StreamProxy {
         continue;
       }
       cursor = next;
-      await sleepAbortable(tasks.length > 0 ? 60 : 250, signal);
+      await sleepAbortable(queue.length > 0 ? 60 : 250, signal);
     }
   }
 
@@ -867,12 +892,14 @@ export class StreamProxy {
     }
   }
 
-  /** 获取一个并发名额（上限随限流状态在 4 / 2 之间切换；严格清理定时器/waiter/abort 监听防泄漏） */
-  private async acquire(signal: AbortSignal): Promise<(() => void) | null> {
+  /** 获取一个并发名额（上限随限流状态在 4 / 2 之间切换；pump 永远优先于后台预读） */
+  private async acquire(signal: AbortSignal, isPrefetch = false): Promise<(() => void) | null> {
+    const q = isPrefetch ? this.prefetchWaiters : this.pumpWaiters;
     for (;;) {
       this.refreshThrottle();
       if (signal.aborted) return null;
-      if (this.active < this.effectiveMax) break;
+      const yieldToPump = isPrefetch && this.pumpWaiters.length > 0;
+      if (this.active < this.effectiveMax && !yieldToPump) break;
       await new Promise<void>((resolve) => {
         let done = false;
         const finish = (): void => {
@@ -880,12 +907,12 @@ export class StreamProxy {
           done = true;
           clearTimeout(t);
           signal.removeEventListener('abort', finish);
-          const idx = this.waiters.indexOf(finish);
-          if (idx >= 0) this.waiters.splice(idx, 1);
+          const idx = q.indexOf(finish);
+          if (idx >= 0) q.splice(idx, 1);
           resolve();
         };
-        const t = setTimeout(finish, 50);
-        this.waiters.push(finish);
+        const t = setTimeout(finish, 80);
+        q.push(finish);
         signal.addEventListener('abort', finish, { once: true });
       });
     }
@@ -896,7 +923,7 @@ export class StreamProxy {
       if (released) return;
       released = true;
       this.active = Math.max(0, this.active - 1);
-      const next = this.waiters.shift();
+      const next = this.pumpWaiters.shift() ?? this.prefetchWaiters.shift();
       if (next) next();
     };
   }
@@ -905,10 +932,10 @@ export class StreamProxy {
      小工具
      ============================================================ */
 
-  private parseRange(header: string | undefined, total: number): { start: number; end: number } | null {
+  private parseRange(header: string | undefined, total: number): { start: number; end: number; openEnd: boolean } | null {
     if (!header) {
-      if (total > 0) return { start: 0, end: total };
-      return { start: 0, end: CACHE_CHUNK_BYTES };
+      if (total > 0) return { start: 0, end: total, openEnd: true };
+      return { start: 0, end: CACHE_CHUNK_BYTES, openEnd: true };
     }
     const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
     if (!m) return null;
@@ -919,14 +946,15 @@ export class StreamProxy {
       const n = parseInt(eRaw ?? '0', 10);
       if (!Number.isFinite(n) || n <= 0 || total <= 0) return null;
       const start = Math.max(0, total - n);
-      return { start, end: total };
+      return { start, end: total, openEnd: false };
     }
     const start = parseInt(sRaw ?? '0', 10);
-    let end = eRaw === '' || eRaw === undefined ? (total > 0 ? total : start + CACHE_CHUNK_BYTES) : parseInt(eRaw, 10) + 1;
+    const openEnd = eRaw === '' || eRaw === undefined;
+    let end = openEnd ? (total > 0 ? total : start + CACHE_CHUNK_BYTES) : parseInt(eRaw, 10) + 1;
     if (!Number.isFinite(start) || start < 0) return null;
     if (!Number.isFinite(end) || end <= start) return null;
     if (total > 0 && end > total) end = total;
-    return { start, end };
+    return { start, end, openEnd };
   }
 
   private fail(res: ServerResponse, code: number, msg: string): void {

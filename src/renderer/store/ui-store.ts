@@ -139,6 +139,7 @@ export const uiActions = {
     kind: 'info' | 'error' = 'info',
     action?: ToastItem['action'],
   ): void {
+    if (!action) toastActionHandler = null;
     const prev = uiStore.getState().toasts;
     const next = pushToastState(prev, text, kind, Date.now(), action);
     const aliveId = next.items[0]!.id;

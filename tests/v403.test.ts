@@ -313,11 +313,11 @@ describe('v4.0.3 ⑤：MVTools 多线程 CPU 补帧', () => {
 
 /* ============================================================ */
 describe('v4.0.3 ⑥：六个隐藏 Bug', () => {
-  it('记录页/收藏页豆瓣海报走 discover:posters 代理', () => {
+  it('记录页/收藏页豆瓣海报走零拷贝 posterSrc 协议（不再走 base64 批量 IPC）', () => {
     const hp = read('src/renderer/app/HistoryPage.tsx');
-    expect(hp).toContain("bridge().invoke('discover:posters', urls)");
-    expect(hp).toContain('posterMap[h.poster]');
-    expect(hp).toContain('posterMap[f.poster]');
+    expect(hp).toContain('posterSrc(h.poster)');
+    expect(hp).toContain('posterSrc(f.poster)');
+    expect(hp).not.toContain("bridge().invoke('discover:posters'");
   });
 
   it('QuarkService 防启动竞态：readyPromise + ensureStarted', () => {

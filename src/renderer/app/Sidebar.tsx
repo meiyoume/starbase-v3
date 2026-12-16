@@ -130,21 +130,23 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps): JSX.Element {
     };
   }, [props.onWidthChange]);
 
-  /** 账号卡：真实读 `quark:status`（未登录就显示引导） */
+  /** 账号卡：真实读 `quark:status`（未登录时 30s 轮询以捕捉扫码完成；已登录降低到 3 分钟防频繁打接口） */
   useEffect(() => {
     let alive = true;
+    let timer: number | null = null;
     const pull = (): void => {
       bridge().invoke('quark:status').then((s) => {
-        if (alive) setAcct(s);
-      }).catch(() => { if (alive) setAcct(null); });
+        if (!alive) return;
+        setAcct(s);
+        timer = window.setTimeout(pull, s?.loggedIn ? 180_000 : 30_000);
+      }).catch(() => {
+        if (!alive) return;
+        setAcct(null);
+        timer = window.setTimeout(pull, 30_000);
+      });
     };
     pull();
-    /**
-     * 30 秒轮询：扫码登录完成后主进程不会主动推账号变更，
-     * 靠这一条让侧栏的昵称/容量在登录后自行长出来。
-     */
-    const t = window.setInterval(pull, 30_000);
-    return () => { alive = false; window.clearInterval(t); };
+    return () => { alive = false; if (timer !== null) window.clearTimeout(timer); };
   }, []);
 
   const logged = !!acct?.loggedIn;

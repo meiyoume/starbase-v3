@@ -160,6 +160,10 @@ export class EmbedEngine implements MediaEngine {
   private injectInflightDocSeq = -1;
   private injectInflight: Promise<void> | null = null;
   private lastMainIsolateAt = 0;
+  /** 本代文档已隔离的子帧集合（防 did-frame-finish-load 每加载一帧都全量重注子帧） */
+  private readonly isolatedSubframes = new Set<string>();
+  /** 本代文档已拉黑的画质档（登录罩/黑屏回退后绝不反复重选同一失败档） */
+  private readonly failedQualityIds = new Set<string>();
   /** 黑底 CSS 注入过的文档序号（`&&` 语义：同一个文档只注一次） */
   private blackoutDocSeq = -1;
   /**
@@ -343,6 +347,8 @@ export class EmbedEngine implements MediaEngine {
       this.injectInflightDocSeq = -1;
       this.injectInflight = null;
       this.lastMainIsolateAt = 0;
+      this.isolatedSubframes.clear();
+      this.failedQualityIds.clear();
       this.blackoutDocSeq = -1;
       this.lastStatsKey = '';
       this.loadedAtMs = 0;
@@ -470,6 +476,8 @@ export class EmbedEngine implements MediaEngine {
     this.injectInflightDocSeq = -1;
     this.injectInflight = null;
     this.lastMainIsolateAt = 0;
+    this.isolatedSubframes.clear();
+    this.failedQualityIds.clear();
     this.blackoutDocSeq = -1;
     this.lastStatsKey = '';
     /**
@@ -833,8 +841,8 @@ export class EmbedEngine implements MediaEngine {
               if (this.recoverTried < 1) {
                 this.recoverTried++;
                 this.blackStreak = 0;
-                this.log(`[embed] 画面异常（${zeroStuck ? '8s 进度停在 0' : '连续纯黑帧'}）→ 切回免登录画质并重播`);
-                await this.autoUpgradeQuality(false).catch(() => null);
+                this.log(`[embed] 画面异常（${zeroStuck ? '8s 进度停在 0' : '连续纯黑帧'}）→ 拉黑当前档并回退 ≤720P 安全画质重播`);
+                await this.fallbackSafeQuality(720).catch(() => null);
                 if (seq !== this.docSeq) return;
                 await this.callIsolator<boolean>('playActive');
               } else if (!this.recoverCardShown) {
@@ -1180,11 +1188,15 @@ export class EmbedEngine implements MediaEngine {
     try { frames = v.webContents.mainFrame.framesInSubtree ?? []; } catch { frames = []; }
     for (const f of frames) {
       if (!f || f === v.webContents.mainFrame) continue;
+      const fKey = `${f.routingId}|${String(f.url || '')}`;
+      if (this.isolatedSubframes.has(fKey)) continue;
+      this.isolatedSubframes.add(fKey);
       try {
         await f.executeJavaScript(src, true);
         await f.executeJavaScript('try{window.__SBX__&&window.__SBX__.isolate()}catch(e){}', true);
         this.log('[embed] 子帧隔离完成：' + String(f.url).slice(0, 120));
       } catch (e) {
+        this.isolatedSubframes.delete(fKey);
         this.log('[embed] 子帧隔离失败：' + (e instanceof Error ? e.message : String(e)));
       }
     }
@@ -1226,14 +1238,34 @@ export class EmbedEngine implements MediaEngine {
     return r === true;
   }
 
+  /** 记录本代文档失败的画质档（登录墙或黑屏后不再重试） */
+  async markQualityFailed(id: string): Promise<void> {
+    if (!id) return;
+    this.failedQualityIds.add(id);
+    await this.callIsolator('markQualityFailed', id);
+  }
+
   /**
-   * 按登录态自动升档（已登录→最高清；未登录→跳过需登录档取最高免登录档）。
+   * 按登录态自动升档（已登录→最高清；未登录→跳过需登录档与 4K 盲升，取最高免登录档）。
    * 返回实际切到的档 label，供 HUD 显示。
    */
   async autoUpgradeQuality(loggedIn: boolean): Promise<{ ok: boolean; qualityId: string; label: string; error?: string }> {
-    const r = await this.callIsolator<{ ok: boolean; qualityId: string; label: string; error?: string }>('autoUpgrade', loggedIn);
+    const exclude = [...this.failedQualityIds];
+    const r = await this.callIsolator<{ ok: boolean; qualityId: string; label: string; error?: string }>(
+      'autoUpgrade', loggedIn, exclude,
+    );
     if (!r) return { ok: false, qualityId: '', label: '', error: '播放器还没准备好（隔离脚本没注入）' };
     if (r.ok) this.log(`[embed] 自动升档 → ${r.label}（${loggedIn ? '已登录' : '未登录'}）`);
+    return r;
+  }
+
+  /** 黑屏/登录墙回退：跳过已拉黑档，降回 ≤720P 免登录安全档 */
+  async fallbackSafeQuality(maxHeight = 720): Promise<{ ok: boolean; qualityId: string; label: string; error?: string }> {
+    const r = await this.callIsolator<{ ok: boolean; qualityId: string; label: string; error?: string }>(
+      'fallbackQuality', maxHeight,
+    );
+    if (!r) return { ok: false, qualityId: '', label: '', error: '播放器还没准备好' };
+    if (r.ok) this.log(`[embed] 已回退安全画质 → ${r.label}`);
     return r;
   }
 

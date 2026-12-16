@@ -208,7 +208,7 @@ export function writeRifeConfigAsync(targetFps: number, srcFps?: number, gpuId?:
       const gpu = gpuId ?? rifeGpuId ?? old.gpuId ?? -1;
       const cfg = {
         fps: targetFps > 0 ? fps : (old.fps ?? 0),
-        srcFps: Number(srcFps) > 0 ? Number(srcFps) : (old.srcFps ?? 0),
+        srcFps: typeof srcFps === 'number' && Number.isFinite(srcFps) && srcFps > 0 ? srcFps : 0,
         gpuId: gpu,
       };
       await atomicWriteJson(join(workDir, 'rife-config.json'), cfg);

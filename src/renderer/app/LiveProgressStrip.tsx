@@ -50,7 +50,8 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     const r = c.dur > 0 ? Math.min(1, Math.max(0, clamped / c.dur)) : 0;
     barApi.current?.setRatio(r);
     const sec = Math.floor(clamped);
-    if (timeRef.current && (forceText || sec !== lastSec.current)) {
+    /** 悬停/拖动预览期间由 React 预览值接管时间文本，paint 绝不覆写 DOM（治 4Hz 闪烁） */
+    if (c.preview === null && timeRef.current && (forceText || sec !== lastSec.current)) {
       lastSec.current = sec;
       timeRef.current.textContent = `${fmtClock(clamped)} / ${c.dur > 0 ? fmtClock(c.dur) : '--:--'}`;
     }

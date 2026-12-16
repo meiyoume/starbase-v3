@@ -111,6 +111,7 @@ export function registerIpc(ctx: IpcContext): void {
     live,
     library,
     progress,
+    hud: ctx.hud,
     ensureHud: ctx.ensureHud,
     log,
   });
@@ -308,7 +309,7 @@ export function registerIpc(ctx: IpcContext): void {
     catch (e) { return fail(appError('ENGINE', `切换轨道失败：${e instanceof Error ? e.message : String(e)}`)); }
   });
   handle('mpv:addSubtitle', async (filePath: string) => {
-    try { await mpv.addSubtitle(filePath); return ok(undefined); }
+    try { await mpv.addSubtitle(filePath); playback.pushHudSnapshot(); return ok(undefined); }
     catch (e) { return fail(appError('ENGINE', `加载字幕失败：${e instanceof Error ? e.message : String(e)}`)); }
   });
   handle('mpv:diagProps', async (names: string[]) => mpv.diagGetProps(Array.isArray(names) ? names : []));
@@ -324,13 +325,37 @@ export function registerIpc(ctx: IpcContext): void {
     const kw = String(keyword || '').trim();
     const lookup = discover
       ? async (q: string) => {
+        const pickBest = (list: readonly { title: string; year?: string; originalTitle?: string }[], want: string) => {
+          const wNorm = want.replace(/[\s：:·•・\-–—()（）[\]【】]/g, '').toLowerCase();
+          let best = list[0]!;
+          let bestScore = -999;
+          for (const x of list) {
+            const tNorm = String(x.title || '').replace(/[\s：:·•・\-–—()（）[\]【】]/g, '').toLowerCase();
+            let s = 0;
+            if (tNorm === wNorm) s += 100;
+            else if (tNorm.startsWith(wNorm) || wNorm.startsWith(tNorm)) s += 60;
+            else if (tNorm.includes(wNorm) || wNorm.includes(tNorm)) s += 30;
+            else s -= 40;
+            if (x.originalTitle && /[A-Za-z]{3}/.test(x.originalTitle)) s += 15;
+            if (s > bestScore) { bestScore = s; best = x; }
+          }
+          return bestScore >= 0 ? best : null;
+        };
         const r = await discover.search(q);
-        if (!r.ok || !r.data.length) return null;
-        const withOrig = r.data.find((x) => !!x.originalTitle) ?? r.data[0]!;
+        let hit = r.ok && r.data.length ? pickBest(r.data, q) : null;
+        /** 完整副标题搜不到时（如《戴高乐之战：淬炼时代》vs 豆瓣译名），退主标题补查一次 */
+        if (!hit && /[：:·\-–—]/.test(q)) {
+          const mainPart = q.split(/[：:·\-–—]/)[0]!.trim();
+          if (mainPart.length >= 2) {
+            const r2 = await discover.search(mainPart);
+            if (r2.ok && r2.data.length) hit = pickBest(r2.data, mainPart);
+          }
+        }
+        if (!hit) return null;
         return {
-          title: withOrig.title,
-          ...(withOrig.year ? { year: withOrig.year } : {}),
-          ...(withOrig.originalTitle ? { originalTitle: withOrig.originalTitle } : {}),
+          title: hit.title,
+          ...(hit.year ? { year: hit.year } : {}),
+          ...(hit.originalTitle ? { originalTitle: hit.originalTitle } : {}),
         };
       }
       : null;
@@ -456,8 +481,8 @@ export function registerIpc(ctx: IpcContext): void {
     try { ctx.setTypingFocus?.(!!typing); } catch { /* */ }
   });
 
-  handle('hud:attach', () => playback.snapshot());
-  handle('hud:state', () => playback.snapshot());
+  handle('hud:attach', () => playback.snapshotHud());
+  handle('hud:state', () => playback.snapshotHud());
   handle('hud:menuChanged', (open: boolean) => {
     if (!open) openMenuKind = null;
     stage.setMenuOpen(!!open);
@@ -482,13 +507,18 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playShare', async (req) => {
     if (!quark) return noQuark();
     log(`[play] 分享起播 → fast=${req.fast === true ? '是' : '否'}`);
-    const prep = await quark.playShare(req.rawText, { fast: req.fast === true });
+    const prep = await quark.playShare(req.rawText, {
+      fast: req.fast === true,
+      ...(typeof req.episodeIndex === 'number' ? { episodeIndex: req.episodeIndex } : {}),
+    });
     if (!prep.ok) {
       log(`[play] 分享起播准备失败：${prep.error.code}/${prep.error.message}`
         + (prep.error.detail ? `（${prep.error.detail}）` : ''));
       return prep;
     }
-    return playback.playPrepared(prep.data);
+    const hint = String(req.titleHint || '').trim();
+    const data = hint ? { ...prep.data, title: hint } : prep.data;
+    return playback.playPrepared(data);
   });
 
   handle('quark:playFile', async (fid: string) => {

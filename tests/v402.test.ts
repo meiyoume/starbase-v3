@@ -134,19 +134,26 @@ describe('v4.0.2 ③：RIFE 吞吐（独显 + 低分辨率流场 + 并发管线�
     expect(vfFor('rife', 48, 1920, 1080)).toContain('starbase_rife_48.vpy');
   });
 
-  it('1080P 60 帧不锁档；4K 只给 2× 48fps 并标降档', () => {
+  it('1080P 与独显 RIFE 4K 均放行 60 帧；核显无 RIFE 4K 锁 2× 48fps 并标降档', () => {
     const hd = decideEngine({
       mode: 'fps60', prefer: 'auto', tier: 'discrete', sourceFps: 24, width: 1920, height: 1080,
       drops: 0, hasRife: true,
     });
     expect(hd.engine).toBe('rife');
     expect(hd.targetFps).toBe(60);
-    const uhd = decideEngine({
+    const uhdRife = decideEngine({
       mode: 'fps60', prefer: 'auto', tier: 'discrete', sourceFps: 24, width: 3840, height: 2160,
       drops: 0, hasRife: true,
     });
-    expect(uhd.targetFps).toBe(48);
-    expect(uhd.downgraded).toBe(true);
+    expect(uhdRife.engine).toBe('rife');
+    expect(uhdRife.targetFps).toBe(60);
+    expect(uhdRife.downgraded).toBe(false);
+    const uhdIgpu = decideEngine({
+      mode: 'fps60', prefer: 'auto', tier: 'integrated', sourceFps: 24, width: 3840, height: 2160,
+      drops: 0, hasRife: false, hasVs: true,
+    });
+    expect(uhdIgpu.targetFps).toBe(48);
+    expect(uhdIgpu.downgraded).toBe(true);
   });
 
   it('vpy：显式 gpu_id（核显陷阱）+ 按片源查表的流场 + gpu_thread 3 + sc', () => {
@@ -211,10 +218,10 @@ describe('v4.0.2 ④：实时帧率（realFps = 标称 − 每秒丢帧）', () 
     expect(ipc).toContain("'drops-per-sec': effectiveDropsPerSec");
   });
 
-  it('OSD 500ms、增强面板 1000ms', () => {
+  it('OSD 1000ms、增强面板 1000ms', () => {
     const ipc = read('src/main/ipc.ts');
     const osdAt = ipc.indexOf('private startFpsOsd(');
-    expect(ipc.slice(osdAt, osdAt + 2200)).toContain('}, 500);');
+    expect(ipc.slice(osdAt, osdAt + 2200)).toContain('}, 1000);');
     expect(read('src/renderer/app/EnhancePanel.tsx')).toContain('refreshFps(); }, 1000)');
   });
 

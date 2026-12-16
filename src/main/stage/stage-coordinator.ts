@@ -356,7 +356,10 @@ export class StageCoordinator {
        * 所以在这个事件上**主动重算一次**（`syncMpvBounds`），不等渲染层。
        */
       if (e.kind === 'video-reconfig' || e.kind === 'file-loaded') {
-        this.syncMpvBounds(e.kind);
+        /** 停播 / 切央视 / 最小化期间忽略残留 mpv 的 video-reconfig，避免误摆或弹回桌面 */
+        if (this.active?.kind === 'mpv' && !this.mpvHiddenByMinimize) {
+          this.syncMpvBounds(e.kind);
+        }
         if (e.kind === 'file-loaded') void this.mpv.getTracks().catch(() => { /* 轨道可选 */ });
       }
       if (e.kind === 'script-message') this.handleScriptMessage(e.args);
@@ -1197,25 +1200,21 @@ export class StageCoordinator {
       this.layoutHud();
       return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
     }
-    /**
-     * **mpv 的物理目标要再裁一次**（幂等）：`videoDip` 可能来自
-     * `setVideoRect` 之前的旧值，或者频道栏刚切换而这一帧还没重算。
-     */
+    if (this.mpvHiddenByMinimize || (typeof this.main.isMinimized === 'function' && this.main.isMinimized())) {
+      return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+    }
     let target: PhysicalRect;
     if (this.fullscreen) {
       target = this.fullscreenPhysical();
     } else {
       const safe = this.clampForMpv(this.videoDip);
-      /** 裁不出安全矩形时退回 `safeMpvDip()`（会再让开 44px 标题栏），绝不裸用 videoPhysical */
-      target = safe
-        ? this.videoPhysicalOf(safe)
-        : this.videoPhysicalOf(this.safeMpvDip());
+      target = safe ? this.videoPhysicalOf(safe) : this.videoPhysical();
     }
-    if (this.mpvHwnd) {
+    if (this.active?.kind === 'mpv' && this.mpvHwnd) {
       const got = placeWindow(this.mpvHwnd, target);
       if (got) this.log(`[stage] mpv → ${got.x},${got.y} ${got.width}x${got.height}`);
     }
-    this.layoutHud();
+    this.hud.place(target);
     return target;
   }
 
@@ -1391,15 +1390,24 @@ export class StageCoordinator {
    *    主窗客户区做一次溢出检查并写日志，用于 `video-reconfig` / 主窗
    *    move/resize/maximize/restore 这些"必须立刻对齐"的时刻。
    */
+  /** 按当前活跃引擎分流同步几何（mpv / embed 各走各路，空闲与最小化静默跳过） */
+  private syncActiveBounds(why = ''): void {
+    if (this.disposed || this.mpvHiddenByMinimize) return;
+    try { if (typeof this.main.isMinimized === 'function' && this.main.isMinimized()) return; } catch { /* */ }
+    if (this.active?.kind === 'embed') {
+      this.applyEmbedBounds();
+      this.layoutHud();
+      return;
+    }
+    if (this.active?.kind === 'mpv') {
+      this.syncMpvBounds(why);
+    }
+  }
+
   syncMpvBounds(why = ''): void {
-    /**
-     * **零延迟认领句柄**（v3.4.0 防闪跳的最后一道）。
-     *
-     * `video-reconfig` / `file-loaded` 到达时正是 **mpv 刚把窗口建出来**的时刻：
-     * mpv 按自己的默认几何（视频原分辨率、屏幕居中）摆了一个大窗，
-     * 而我们下一次摆位要等渲染层 ResizeObserver —— 那中间的每一帧
-     * 用户都看得见。所以这里第一件事就是"认领 + 摆位"，绝不跳过。
-     */
+    /** 停播 / 切到内嵌 / 主窗最小化时绝不触发 SetWindowPos（否则 SWP_SHOWWINDOW 会把隐藏的 mpv 弹回桌面！） */
+    if (this.active?.kind !== 'mpv' || this.mpvHiddenByMinimize) return;
+    try { if (typeof this.main.isMinimized === 'function' && this.main.isMinimized()) return; } catch { /* */ }
     this.claimMpvWindowIfNeeded();
     if (this.fullscreen) {
       const target = this.fullscreenPhysical();
@@ -1464,7 +1472,7 @@ export class StageCoordinator {
        */
       this.syncTimer = setTimeout(() => {
         this.syncTimer = null;
-        try { this.syncMpvBounds(why); } catch { /* 窗口正在销毁时忽略 */ }
+        try { this.syncActiveBounds(why); } catch { /* 窗口正在销毁时忽略 */ }
       }, 16);
     };
 
@@ -1511,11 +1519,18 @@ export class StageCoordinator {
      */
     this.main.on('enter-full-screen', () => {
       if (!this.fullscreen) { this.fullscreen = true; }
-      this.syncMpvBounds('main-enter-full-screen');
+      this.syncActiveBounds('main-enter-full-screen');
     });
     this.main.on('leave-full-screen', () => {
       if (this.fullscreen) { this.fullscreen = false; }
-      this.syncMpvBounds('main-leave-full-screen');
+      /**
+       * 若主窗刚离开全屏但 Windows 尚未把客户区缩回普通窗口尺寸（client.width 仍等于整屏宽），
+       * 此时摆位会把 mpv 错放到 client.x=0 坐标闪一帧 → 留给紧随的 move/resize 与退全屏补刷摆正。
+       */
+      const client = this.mainHwnd ? getClientBounds(this.mainHwnd) : null;
+      const fs = this.fullscreenPhysical();
+      const stillFullClient = client && client.width >= fs.width - 2;
+      if (!stillFullClient) this.syncActiveBounds('main-leave-full-screen');
       this.setHudVisible(this.menuOpen);
       this.onFullscreen?.(false, this.hud.isVisible());
     });
@@ -1765,6 +1780,7 @@ export class StageCoordinator {
 
     const epoch = this.bumpEpoch();
     const myFsEpoch = ++this.fsEpoch;
+    const prevFs = this.fullscreen;
     this.fullscreen = on;
     if (on) {
       /**
@@ -1779,7 +1795,7 @@ export class StageCoordinator {
         this.videoDip = this.windowedVideoDip;
         this.videoRectValid = true;
       }
-      this.log(`[stage] 全屏 → 关（缓存=${this.fullscreen} 实际=${actual}）`);
+      this.log(`[stage] 全屏 → 关（缓存=${prevFs} 实际=${actual}）`);
     }
     /** 立刻同步全屏标志给渲染层，避免异步动画/层级重排窗口期内渲染层滞留在旧全屏态 */
     this.onFullscreen?.(this.fullscreen, this.hud.isVisible());
@@ -2186,7 +2202,7 @@ export class StageCoordinator {
     }
     this.layoutHud();
     this.hud.showNoActivate();
-    this.hud.setVisible(true);
+    if (!this.hud.isVisible()) this.hud.setVisible(true);
     const hudHwnd = this.hud.getHwnd();
     if (hudHwnd && this.mpvHwnd && this.active?.kind === 'mpv') {
       try { raiseWindowAbove(hudHwnd, this.mpvHwnd); } catch { /* */ }
@@ -2271,11 +2287,27 @@ export class StageCoordinator {
     if (this.menuZTimer) { clearInterval(this.menuZTimer); this.menuZTimer = null; }
   }
 
+  /** 正在全屏输入框打字或鼠标停留在顶/底控制栏区域时推迟 HUD 自动隐藏 */
+  private shouldDeferHudHide(): boolean {
+    try {
+      const typing = typeof (this.hud as unknown as { isTypingFocusable?: () => boolean }).isTypingFocusable === 'function'
+        && (this.hud as unknown as { isTypingFocusable: () => boolean }).isTypingFocusable();
+      if (typing) return true;
+      const cur = getCursorPos();
+      const fs = this.fullscreenPhysical();
+      const scale = Math.max(1, Number(this.currentDisplay().scaleFactor) || 1);
+      const inTopBar = cur.x >= fs.x && cur.x <= fs.x + fs.width && cur.y >= fs.y && cur.y <= fs.y + Math.round(72 * scale);
+      const inBottomBar = cur.x >= fs.x && cur.x <= fs.x + fs.width && cur.y >= fs.y + fs.height - Math.round(115 * scale) && cur.y <= fs.y + fs.height;
+      return inTopBar || inBottomBar;
+    } catch { return false; }
+  }
+
   private armIdleTimer(): void {
     this.clearIdleTimer();
     this.hudTimer = setTimeout(() => {
-      if (this.menuOpen) return;          // 有菜单绝不隐藏
+      if (this.menuOpen) return;
       if (!this.fullscreen) return;
+      if (this.shouldDeferHudHide()) { this.armIdleTimer(); return; }
       this.hideHudHard();
     }, HUD_IDLE_HIDE_MS);
   }

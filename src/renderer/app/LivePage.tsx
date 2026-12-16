@@ -118,6 +118,11 @@ export function LivePage(props: LivePageProps): JSX.Element {
    * 渲染一张清晰的中文状态卡，并给「一键切到下一可播频道」按钮。
    */
   const [restrictedCh, setRestrictedCh] = useState<{ id: string; name: string; text: string } | null>(null);
+  /** Airspace 防遮挡：显示限播状态卡时立刻藏起原生 WebContentsView，避免盖住"下一台/去登录"按钮 */
+  useEffect(() => {
+    if (!restrictedCh) return;
+    void bridge().invoke('live:hideNow').catch(() => { /* */ });
+  }, [restrictedCh]);
   /**
    * **直播暂停态**（v4.0.4）：`null` = 未知/跟随 mpv，`true/false` = 央视
    * 内嵌 `<video>` 的实时状态。切台时重置成 null，避免上一个台的暂停态
@@ -282,6 +287,17 @@ export function LivePage(props: LivePageProps): JSX.Element {
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
       lastMetaFpRef.current = liveMetaFingerprint(r.data);
       props.onState(r.data);
+      if (r.data.kind === 'cctv') {
+        void (async () => {
+          const lim = await (waitRestrictionRef.current?.(r.data.channelId, 9000, seq) ?? Promise.resolve({ restricted: false, text: '' }));
+          if (seq !== playSeqRef.current || !visibleRef.current) return;
+          if (lim.restricted) {
+            setRestrictedCh({ id: r.data.channelId, name: r.data.channelName, text: lim.text });
+          } else {
+            setRestrictedCh(null);
+          }
+        })();
+      }
     } catch (e) {
       if (seq !== playSeqRef.current) return;
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
@@ -312,8 +328,13 @@ export function LivePage(props: LivePageProps): JSX.Element {
     setBusy('正在退出央视登录…');
     try {
       await bridge().invoke('cctv:logout');
-      const st = await bridge().invoke('cctv:status');
+      const [st, m] = await Promise.all([
+        bridge().invoke('cctv:status'),
+        bridge().invoke('live:playMeta').catch(() => null),
+      ]);
       setCctv(st);
+      lastMetaFpRef.current = liveMetaFingerprint(m);
+      props.onState(m);
       props.onToast('已退出央视登录');
     } finally {
       setBusy('');

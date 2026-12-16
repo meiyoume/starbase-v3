@@ -227,6 +227,7 @@ let typingInInput = false;
 let fx: FxStore | null = null;
 /** v4.2.7：退出前同步 flush 记录/收藏的防抖写盘 */
 let libraryStoreForExit: LibraryStore | null = null;
+let progressForExit: ProgressTracker | null = null;
 /**
  * 应用内更新引擎（v3.5.0）。
  *
@@ -744,6 +745,7 @@ app.whenReady().then(async () => {
     library = new LibraryStore({ userDataDir: app.getPath('userData'), log: logLine });
     libraryStoreForExit = library;
     progress = new ProgressTracker({ store: library, log: logLine });
+    progressForExit = progress;
     fx = new FxStore({ userDataDir: app.getPath('userData'), log: logLine });
     logLine(`[main] 观影记录目录：${library.stats().dir}`);
     logLine(`[main] 画面增强配置：${fx.path}`);
@@ -940,17 +942,34 @@ app.whenReady().then(async () => {
 
   const stopPump = startStatePump(ipcCtx);
   /**
-   * **HUD 唤醒补偿**（v4.2.0）：`evt:state` 只发给可见 HUD，
-   * 所以亮起来的那一刻要补推一份最新状态，否则 HUD 首帧挂着旧的进度。
+   * **HUD 唤醒补偿**（v4.2.0 / v4.3.1）：`evt:state` 只发给可见 HUD，
+   * 亮起来时同步补推最新进度 + 最新快照（防止全屏 HUD 停留在上一部片的标题/轨道/搜字幕词）。
    */
-  try { hud.onShown = () => { try { pushState(ipcCtx); } catch { /* */ } }; } catch { /* 容错 */ }
-  /**
-   * **HUD 页面加载完成 → 按权威状态补推**（v4.2.5）。
-   *
-   * HUD 常在与全屏信号并发时创建：`evt:hudVisible(true)` 可能早于 preload
-   * 订阅而丢失，之后没人再发 —— HUD 永远 `visible=false`，全屏控制条整块消失。
-   * 这里用主进程的真实状态补一次，与事件丢失与否无关。
-   */
+  const pushHudSnapNow = (): void => {
+    void (async () => {
+      try {
+        const snap = await ipcCtx.mpv.getTracks().catch(() => []);
+        const liveMeta = live ? await live.playMeta().catch(() => null) : null;
+        const meta = quark ? quark.playMeta() : null;
+        const g = stage?.getGeometry();
+        if (!g) return;
+        const rawTitle = (meta?.title || mpv.getTitle() || '').trim();
+        const title = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTitle) ? '' : rawTitle;
+        hud.send('evt:snapshot', {
+          state: mpv.getState(),
+          tracks: snap,
+          title,
+          fullscreen: g.fullscreen,
+          menuOpen: stage?.getFullscreenState().menuOpen ?? false,
+          rect: g.displayPhysical,
+          engine: stage?.activeKind() ?? (mpv.getState().ready ? 'mpv' : null),
+          ...(meta ? { quark: meta } : {}),
+          ...(liveMeta ? { live: liveMeta } : {}),
+        });
+      } catch { /* */ }
+    })();
+  };
+  try { hud.onShown = () => { try { pushState(ipcCtx); pushHudSnapNow(); } catch { /* */ } }; } catch { /* 容错 */ }
   try {
     hud.onLoaded = () => {
       try {
@@ -958,6 +977,7 @@ app.whenReady().then(async () => {
         pushFullscreen(ipcCtx, vis);
         pushHudVisible(ipcCtx, vis);
         pushState(ipcCtx);
+        pushHudSnapNow();
       } catch { /* 窗口还没完全就绪 */ }
     };
   } catch { /* 容错 */ }
@@ -1079,6 +1099,7 @@ app.on('before-quit', (event) => {
    * **第一行同步清 mpv + HUD**（v3.8.2）。
    */
   try { stage?.disposeForExitSync('before-quit'); } catch { /* 退出路径不抛 */ }
+  try { progressForExit?.flush('退出'); } catch { /* 退出路径不抛 */ }
   try { libraryStoreForExit?.flushSync(); } catch { /* 退出路径不抛 */ }
   rlog('main', '=== 退出 ===');
   try { flushRuntimeLogSync(); } catch { /* */ }
@@ -1090,10 +1111,13 @@ app.on('before-quit', (event) => {
     const cleanup = quark.disposeForExit().catch((e) => {
       if (IS_DEV) console.log('[main] 夸克退出清理异常: ' + (e instanceof Error ? e.message : String(e)));
     });
-    const budget = new Promise<void>((r) => setTimeout(r, 1500));
+    const budget = new Promise<void>((r) => setTimeout(r, 3200));
     void Promise.race([cleanup, budget]).finally(() => {
+      try { flushRuntimeLogSync(); } catch { /* */ }
       app.exit(0);
     });
+  } else {
+    try { flushRuntimeLogSync(); } catch { /* */ }
   }
 });
 

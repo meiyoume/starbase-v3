@@ -999,20 +999,37 @@
     return out;
   }
 
+  var failedQualities: Record<string, boolean> = {};
+
   /**
    * 按登录态选档（**纯函数语义，单测直接覆盖**）。
-   *  · 已登录：选最高（含 requiresLogin 档）；
-   *  · 未登录：**跳过 requiresLogin**，选免登录里最高的；
+   *  · 已登录：选最高（含 requiresLogin 档），跳过本次文档已拉黑的失败档；
+   *  · 未登录：**跳过 requiresLogin**，且有更低免登录档时不盲升 4K（央视常把 4K 锁图标藏在 SVG 里）；
    *  · 全都 requiresLogin（罕见）→ null，调用方保留现状并提示登录。
    */
   function chooseQuality(
     list: Array<{ id: string; height: number; requiresLogin: boolean }>,
-    loggedIn: boolean
+    loggedIn: boolean,
+    excludeIds?: string[]
   ): { id: string } | null {
     if (!list || !list.length) return null;
+    var ex: Record<string, boolean> = {};
+    for (var k in failedQualities) { if (failedQualities[k]) ex[k] = true; }
+    if (excludeIds && excludeIds.length) {
+      for (var j = 0; j < excludeIds.length; j++) ex[excludeIds[j]] = true;
+    }
+    var hasSub4kFree = false;
+    if (!loggedIn) {
+      for (var m = 0; m < list.length; m++) {
+        var qm = list[m];
+        if (!qm.requiresLogin && !ex[qm.id] && qm.height < 2160) { hasSub4kFree = true; break; }
+      }
+    }
     for (var i = 0; i < list.length; i++) {
       var q = list[i];
+      if (ex[q.id]) continue;
       if (!loggedIn && q.requiresLogin) continue;
+      if (!loggedIn && hasSub4kFree && q.height >= 2160) continue;
       return { id: q.id };
     }
     return null;
@@ -1549,11 +1566,11 @@
     return { ok: true, qualityId: target.id, label: target.label };
   }
 
-  /** 按登录态自动升到最高清（已登录含 VIP 档；未登录跳过需登录档） */
-  function autoUpgrade(loggedIn: boolean): { ok: boolean; qualityId: string; label: string; error?: string } {
+  /** 按登录态自动升到最高清（已登录含 VIP 档；未登录跳过需登录档与盲升 4K） */
+  function autoUpgrade(loggedIn: boolean, excludeIds?: string[]): { ok: boolean; qualityId: string; label: string; error?: string } {
     var qs = readQualities(document);
     if (!qs.length) return { ok: false, qualityId: '', label: '', error: '还没读到清晰度列表' };
-    var pick = chooseQuality(qs, loggedIn);
+    var pick = chooseQuality(qs, loggedIn, excludeIds);
     if (!pick) return { ok: false, qualityId: '', label: '', error: '所有清晰度都需要登录' };
     var cur = '';
     var curEl: HTMLElement | null = null;
@@ -1564,14 +1581,42 @@
       return { ok: true, qualityId: pick.id, label: lab };
     }
     var res = setQuality(pick.id);
-    /** 未登录态点了某档后弹登录罩/会员遮罩 → 立刻点回原档并报错 */
+    /** 未登录态点了某档后弹登录罩/会员遮罩 → 记入黑名单并立刻点回原档 */
     if (res.ok && !loggedIn && detectLoginMask(document)) {
+      failedQualities[pick.id] = true;
       var pickLabel = '';
       for (var k = 0; k < qs.length; k++) { if (qs[k].id === pick.id) { pickLabel = qs[k].label; break; } }
       if (curEl) { try { curEl.click(); } catch (e) { /* ignore */ } }
       return { ok: false, qualityId: pick.id, label: pickLabel, error: '该清晰度需要登录，已回退原档' };
     }
     return res;
+  }
+
+  /** 将黑屏/登录墙失败档记入本代黑名单，并回退到安全的 ≤720P 档 */
+  function markQualityFailed(id: string): void {
+    if (id) failedQualities[id] = true;
+  }
+
+  function fallbackQuality(maxHeight?: number): { ok: boolean; qualityId: string; label: string; error?: string } {
+    var limit = typeof maxHeight === 'number' && maxHeight > 0 ? maxHeight : 720;
+    var qs = readQualities(document);
+    if (!qs.length) return { ok: false, qualityId: '', label: '', error: '还没读到清晰度列表' };
+    var cur = '';
+    for (var i = 0; i < qs.length; i++) { if (qs[i].selected) { cur = qs[i].id; break; } }
+    if (cur) failedQualities[cur] = true;
+    var safe: QualityLike | null = null;
+    for (var j = 0; j < qs.length; j++) {
+      var q = qs[j];
+      if (q.requiresLogin || failedQualities[q.id]) continue;
+      if (q.height <= limit) { safe = q; break; }
+    }
+    if (!safe) {
+      for (var k = qs.length - 1; k >= 0; k--) {
+        if (!qs[k].requiresLogin && !failedQualities[qs[k].id]) { safe = qs[k]; break; }
+      }
+    }
+    if (!safe) return { ok: false, qualityId: '', label: '', error: '没有可回退的免登录清晰度' };
+    return setQuality(safe.id);
   }
 
   /**
@@ -1639,6 +1684,8 @@
     },
     chooseQuality: chooseQuality,
     autoUpgrade: autoUpgrade,
+    markQualityFailed: markQualityFailed,
+    fallbackQuality: fallbackQuality,
     setQuality: setQuality,
     openQualityMenu: function () { return openQualityMenu(document); },
     status: function () { return statusOf(document); },

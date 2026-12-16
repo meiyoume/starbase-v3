@@ -205,6 +205,17 @@ export function Hud(): JSX.Element {
     return () => { alive = false; };
   }, []);
 
+  const pullFreshSnapshot = useCallback((): void => {
+    void window.hud.snapshot().then((s) => {
+      if (!s) return;
+      setSnap(s);
+      if (s.state) { posRef.current = s.state.positionSec; posAtRef.current = performance.now(); }
+      setState(s.state);
+      setTracks(s.tracks);
+      setLive(s.live ?? null);
+    }).catch(() => { /* */ });
+  }, []);
+
   /* ---------------- 事件订阅 ---------------- */
   useEffect(() => {
     const offState = window.hud.onState((s) => {
@@ -224,20 +235,14 @@ export function Hud(): JSX.Element {
       setVisible(f.hudVisible);
       setFsState({ fullscreen: f.fullscreen, menuOpen: f.menuOpen });
       setSnap((old) => (old ? { ...old, fullscreen: f.fullscreen, menuOpen: f.menuOpen } : old));
-      if (f.fullscreen && !snapRef.current) {
-        void window.hud.snapshot().then((s) => {
-          if (!s) return;
-          setSnap(s);
-          if (s.state) { posRef.current = s.state.positionSec; posAtRef.current = performance.now(); }
-          setState(s.state);
-          setTracks(s.tracks);
-          setLive(s.live ?? null);
-        }).catch(() => { /* */ });
-      }
+      /** 每次进入全屏都强制刷新快照（根治切第 2 部片进全屏时标题/轨道/搜字幕词滞留在第 1 部片） */
+      if (f.fullscreen && !snapRef.current) pullFreshSnapshot();
+      else if (f.fullscreen) pullFreshSnapshot();
     });
     const offVis = window.hud.onHudVisible((v) => {
       setVisible(v);
       if (v) {
+        pullFreshSnapshot();
         void window.hud.fullscreen().then((f) => {
           if (f) setFsState({ fullscreen: !!f.fullscreen, menuOpen: !!f.menuOpen });
         }).catch(() => { /* */ });
@@ -261,7 +266,7 @@ export function Hud(): JSX.Element {
     });
     const offFx = window.hud.onFx((s) => { setFxState(s); });
     return () => { offState(); offFs(); offVis(); offOpen(); offClose(); offSnap(); offQ(); offFx(); };
-  }, []);
+  }, [pullFreshSnapshot]);
 
   /** 夸克画质档兜底自愈 */
   useEffect(() => {
@@ -299,12 +304,15 @@ export function Hud(): JSX.Element {
   const isFullscreen = fsState?.fullscreen ?? snap?.fullscreen ?? false;
   const hitClicks = useHitLayerClicks(isFullscreen && !menu);
 
-  /** 中央瞬态播放/暂停图标（修复旧版 flashTimers 数组无限增长泄漏） */
+  /** 中央瞬态播放/暂停图标：只在 paused 真实变化时闪烁（进全屏或初始挂载不误闪） */
+  const prevPausedRef = useRef<boolean | null>(null);
   useEffect(() => {
-    if (!isFullscreen) return;
+    const paused = !!state?.paused;
+    const prev = prevPausedRef.current;
+    prevPausedRef.current = paused;
+    if (!isFullscreen || prev === null || prev === paused) return;
     for (const id of flashTimers.current) window.clearTimeout(id);
     flashTimers.current = [];
-    const paused = !!state?.paused;
     setFlash({ paused, on: true });
     const t1 = window.setTimeout(() => setFlash((f) => (f ? { ...f, on: false } : f)), 320);
     const t2 = window.setTimeout(() => setFlash(null), 520);
@@ -314,19 +322,25 @@ export function Hud(): JSX.Element {
       window.clearTimeout(t2);
       flashTimers.current = [];
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state?.paused, isFullscreen]);
 
-  /** HUD 键盘兜底：正在输入框内打字时绝对不劫持按键 */
+  /** HUD 键盘兜底：正在输入框内打字时绝对不劫持按键；直播态按 live 分发 */
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
       const k = e.key;
-      if (k === ' ') { e.preventDefault(); void window.hud.togglePause(); return; }
+      const inLive = isFullscreen && !!live;
       if (k === 'Escape') { e.preventDefault(); void window.hud.escape(); return; }
       if (k === 'f' || k === 'F') { e.preventDefault(); window.sbxToggleFullscreen?.(); return; }
+      if (inLive) {
+        if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.liveVolume((live?.volume ?? 70) === 0 ? 70 : 0); return; }
+        if (k === 'ArrowUp') { e.preventDefault(); void window.hud.liveVolume(Math.min(100, (live?.volume ?? 70) + 5)); return; }
+        if (k === 'ArrowDown') { e.preventDefault(); void window.hud.liveVolume(Math.max(0, (live?.volume ?? 70) - 5)); return; }
+        return;
+      }
+      if (k === ' ') { e.preventDefault(); void window.hud.togglePause(); return; }
       if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.setMuted(!(state?.muted ?? false)); return; }
       if (k === 'ArrowLeft') { e.preventDefault(); void window.hud.seekBy(-10); return; }
       if (k === 'ArrowRight') { e.preventDefault(); void window.hud.seekBy(10); return; }
@@ -335,7 +349,7 @@ export function Hud(): JSX.Element {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [state?.muted, state?.volume, changeVodVolume]);
+  }, [state?.muted, state?.volume, changeVodVolume, isFullscreen, live]);
 
   /* ---------------- 直播动作 ---------------- */
   const stepLive = useCallback(async (delta: number) => {
@@ -387,6 +401,19 @@ export function Hud(): JSX.Element {
     return { left: box.left, right: 'auto' };
   })();
 
+  const openMenu = (kind: MenuKind, triggerEl?: HTMLElement | null): void => {
+    const btn = triggerEl ?? (document.activeElement as HTMLElement | null);
+    const r = btn && btn !== document.body ? btn.getBoundingClientRect() : null;
+    setAnchor(r && r.width > 0
+      ? { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+      : null);
+    setMenu((cur) => {
+      const next = cur === kind ? null : kind;
+      if (next) pullFreshSnapshot();
+      return next;
+    });
+  };
+
   if (!visible) return <></>;
 
   if (isFullscreen && live) {
@@ -397,12 +424,13 @@ export function Hud(): JSX.Element {
         isFullscreen={isFullscreen}
         menuStyle={menuStyle}
         menuAnchor={menuAnchor}
+        menuEl={menuEl}
         qualityError={qualityError}
         onStepLive={(d) => void stepLive(d)}
-        onToggleQualityMenu={() => setMenu((cur) => (cur === 'quality' ? null : 'quality'))}
+        onToggleQualityMenu={(el) => openMenu('quality', el)}
         onDoCctvLogin={() => void doCctvLogin()}
         onPickLiveQuality={(q) => void pickLiveQuality(q)}
-        onCloseMenu={() => setMenu(null)}
+        onCloseMenu={() => { setMenu(null); setAnchor(null); }}
       />
     );
   }
@@ -433,15 +461,6 @@ export function Hud(): JSX.Element {
     const laneText = q.throttled ? `上游 ${lanes} 路 · 限流降速中` : `上游 ${lanes} 路`;
     return `本地缓存 ${fmtBytes(q.cacheBytes)} / ${cap} · 速度 ${speed} · 缓存命中 ${hit} · ${laneText}`;
   })();
-
-  const openMenu = (kind: MenuKind): void => {
-    const btn = document.activeElement as HTMLElement | null;
-    const r = btn && btn !== document.body ? btn.getBoundingClientRect() : null;
-    setAnchor(r && r.width > 0
-      ? { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
-      : null);
-    setMenu((cur) => (cur === kind ? null : kind));
-  };
 
   return (
     <div
@@ -581,14 +600,14 @@ export function Hud(): JSX.Element {
               aria-label="音量"
             />
 
-            <button className="hud-btn" data-role="hud-speed-btn" data-on={menu === 'speed'} onClick={() => openMenu('speed')} title="倍速">
+            <button className="hud-btn" data-role="hud-speed-btn" data-on={menu === 'speed'} onClick={(e) => openMenu('speed', e.currentTarget)} title="倍速">
               {fmtSpeed(state?.speed ?? 1)}
             </button>
             <button
               className="hud-btn"
               data-role="hud-quality-btn"
               data-on={menu === 'quality'}
-              onClick={() => openMenu('quality')}
+              onClick={(e) => openMenu('quality', e.currentTarget)}
               title={quarkQualityLabel ? `当前 ${quarkQualityLabel}（共 ${quarkQualityList.length} 档）` : '画质'}
             >
               {qualityBtnText}
@@ -597,16 +616,16 @@ export function Hud(): JSX.Element {
               className="hud-btn"
               data-on={menu === 'enhance'}
               data-role="hud-enhance-btn"
-              onClick={() => openMenu('enhance')}
+              onClick={(e) => openMenu('enhance', e.currentTarget)}
               title="画面增强（补帧 / 锐化 / 超分 / 去色带 / 色彩）"
             >
               增强
               {fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
             </button>
-            <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={() => openMenu('audio')} title="音轨">
+            <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={(e) => openMenu('audio', e.currentTarget)} title="音轨">
               音轨
             </button>
-            <button className="hud-btn" data-role="hud-subtitle-btn" data-on={menu === 'subtitle'} onClick={() => openMenu('subtitle')} title="字幕">
+            <button className="hud-btn" data-role="hud-subtitle-btn" data-on={menu === 'subtitle'} onClick={(e) => openMenu('subtitle', e.currentTarget)} title="字幕">
               字幕
             </button>
             <button className="hud-btn" data-role="hud-exit-fs" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">

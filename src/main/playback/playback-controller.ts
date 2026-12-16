@@ -21,7 +21,8 @@ import type { LiveService } from '../cctv/live-service';
 import type { LibraryStore } from '../library/store';
 import { historyId } from '../library/store';
 import type { ProgressTracker } from '../library/progress';
-import { getDelay as getSubtitleDelay, prepareBundled } from '../subtitle/service';
+import { getDelay as getSubtitleDelay, prepareBundled, resetLast as resetSubtitleLast } from '../subtitle/service';
+import type { HudWindow } from '../stage/hud-window';
 import type { FxController } from '../fx/fx-controller';
 import { rlog } from '../log/runtime-log';
 
@@ -45,6 +46,7 @@ export interface PlaybackControllerOptions {
   readonly live?: LiveService;
   readonly library?: LibraryStore;
   readonly progress?: ProgressTracker;
+  readonly hud?: HudWindow;
   readonly ensureHud?: () => Promise<boolean>;
   readonly log: (msg: string) => void;
 }
@@ -58,6 +60,7 @@ export class PlaybackController {
   private readonly live?: LiveService;
   private readonly library?: LibraryStore;
   private readonly progress?: ProgressTracker;
+  private readonly hud?: HudWindow;
   private readonly ensureHud?: () => Promise<boolean>;
   private readonly log: (msg: string) => void;
 
@@ -79,11 +82,29 @@ export class PlaybackController {
     this.live = opts.live;
     this.library = opts.library;
     this.progress = opts.progress;
+    this.hud = opts.hud;
     this.ensureHud = opts.ensureHud;
     this.log = opts.log;
 
     const raw = Number(process.env['STARBASE_MPV_IDLE_MS'] || 0);
     this.mpvIdleRecycleMs = Number.isFinite(raw) && raw >= 1000 ? Math.round(raw) : 2 * 60 * 1000;
+
+    /** file-loaded 到达后主动补推一次完整 HUD 快照，确保内封音轨/字幕轨与真实片名立刻送达全屏 HUD */
+    if (typeof this.mpv.onEvent === 'function') {
+      this.mpv.onEvent((ev) => {
+        if (ev.kind !== 'file-loaded') return;
+        const t = setTimeout(() => { this.pushHudSnapshot(); }, 180);
+        t.unref?.();
+      });
+    }
+  }
+
+  /** 向全屏 HUD 推送最新权威快照（换片 / 停播 / 切台 / 切画质 / 挂字幕后必须调用） */
+  pushHudSnapshot(): void {
+    if (!this.hud) return;
+    void this.snapshotHud()
+      .then((snap) => { this.hud?.send('evt:snapshot', snap); })
+      .catch(() => { /* HUD 未创建或已销毁 */ });
   }
 
   get currentSessionSeq(): number {
@@ -143,10 +164,24 @@ export class PlaybackController {
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
     this.playbackSessionSeq++;
+    resetSubtitleLast();
     const r = await this.stage.play(opts);
     if (r.ok) {
       this.fxController.resetMediaSizeCache();
+      /** 本地视频同样接入观影进度追踪 */
+      const u = String(opts.url || '').trim();
+      const isLocal = /^file:\/\//i.test(u) || /^[a-z]:[\\/]/i.test(u);
+      if (isLocal) {
+        try {
+          const fp = /^file:\/\//i.test(u)
+            ? decodeURIComponent(u.replace(/^file:\/\/\/?/i, '')).replace(/\//g, '\\')
+            : u;
+          const title = displayTitleOf(opts.title, fp.replace(/^.*[\\/]/, ''));
+          this.progress?.begin({ title: title || '本地视频', sourceType: 'local', filePath: fp });
+        } catch { /* */ }
+      }
       await this.afterLiveStarted();
+      this.pushHudSnapshot();
       void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
         rlog('fx', `重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
       });
@@ -158,6 +193,10 @@ export class PlaybackController {
     const mySeq = ++this.mpvStopSeq;
     const mySession = ++this.playbackSessionSeq;
     const tStop0 = Date.now();
+
+    /** 停播前同步 flush 并结束当前进度追踪，避免丢失最后 10 秒进度 */
+    try { this.progress?.stop('停止播放'); } catch { /* */ }
+    resetSubtitleLast();
 
     // 停播即停掉补帧丢帧监视与 OSD 定时器，杜绝热待命期间每秒 14+ 次 IPC 空转
     this.fxController.stopAllWatches();
@@ -185,6 +224,7 @@ export class PlaybackController {
     }
 
     if (mySeq === this.mpvStopSeq) this.armMpvIdleRecycle();
+    this.pushHudSnapshot();
     rlog('mpv', `mpv:stop 完成 ${Date.now() - tStop0}ms（隐窗 ${tHide}ms）`);
   }
 
@@ -205,6 +245,7 @@ export class PlaybackController {
     const label = String(r.label || '').trim();
     const trackId = await this.addSubtitleAndSelect(r.path, label);
     const delaySec = await getSubtitleDelay(this.mpv);
+    this.pushHudSnapshot();
     return { ...r, trackId, delaySec };
   }
 
@@ -256,6 +297,8 @@ export class PlaybackController {
     }
 
     await this.stage.relayoutActive();
+    this.fxController.resetMediaSizeCache();
+    this.pushHudSnapshot();
     void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
       rlog('fx', `换档后重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
     });
@@ -270,13 +313,18 @@ export class PlaybackController {
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
     const sessionSeq = ++this.playbackSessionSeq;
+    resetSubtitleLast();
     const t0 = Date.now();
 
     const sourceType = prep.shareKey ? 'quark-share' : 'quark';
+    /** 多集分享按集区分 historyId，防止看第 5 集的进度把第 1 集 seek 到第 5 集位置 */
+    const shareKeyForHistory = prep.shareKey
+      ? (prep.total > 1 ? `${prep.shareKey}#ep=${prep.index}` : prep.shareKey)
+      : undefined;
     const hId = historyId({
       sourceType,
       fid: prep.fid,
-      shareKey: prep.shareKey,
+      shareKey: shareKeyForHistory,
     });
     let startSec = 0;
     let resumeHint: {
@@ -321,11 +369,13 @@ export class PlaybackController {
         title: prep.title,
         sourceType,
         fid: prep.fid,
-        shareKey: prep.shareKey ?? '',
+        shareKey: shareKeyForHistory ?? '',
       });
     } catch { /* */ }
 
     await this.stage.relayoutActive();
+    this.fxController.resetMediaSizeCache();
+    this.pushHudSnapshot();
     void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
       rlog('fx', `夸克起播后重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
     });
@@ -341,8 +391,8 @@ export class PlaybackController {
             const m = prepareBundled(bytes);
             if ('error' in m) { rlog('subtitle', `分享包内字幕不可用：${m.error}`); return; }
             if (this.playbackSessionSeq !== sessionSeq) return;
-            const trackId = await this.addSubtitleAndSelect(m.path);
-            rlog('subtitle', `分享包内字幕已挂载：${pending.name} → 轨道 ${trackId}（${Date.now() - t1}ms，${m.encoding}${m.converted ? ' → UTF-8' : ''}）`);
+            const mounted = await this.applySubtitleMount(m);
+            rlog('subtitle', `分享包内字幕已挂载：${pending.name} → 轨道 ${mounted.trackId}（${Date.now() - t1}ms，${m.encoding}${m.converted ? ' → UTF-8' : ''}）`);
           } catch (e) {
             rlog('subtitle', `分享包内字幕挂载失败：${e instanceof Error ? e.message : String(e)}`);
           }
@@ -378,7 +428,10 @@ export class PlaybackController {
     const myReq = ++this.liveReqSeq;
     try { this.live.abortPendingLoad(); } catch { /* */ }
     if (this.live.channelKindOf(String(id || '')) === 'cctv') {
-      this.reapMpvNow('切央视内嵌互斥', true);
+      /** 仅当 mpv 仍在跑或为当前活跃引擎时才执行回收，避免 CCTV 内部切台误清空 embed 布局代次 */
+      if (this.mpv.getPid() !== null || this.stage.activeKind() === 'mpv') {
+        this.reapMpvNow('切央视内嵌互斥', true);
+      }
     }
     return this.liveSerial(async () => {
       if (myReq !== this.liveReqSeq) {
@@ -394,6 +447,7 @@ export class PlaybackController {
         if (r.ok) {
           rlog('live', `起播成功：${r.data.channelName}（${Date.now() - t0}ms，共 ${r.data.total} 台）`);
           await this.afterLiveStarted();
+          this.pushHudSnapshot();
         } else {
           rlog('live', `起播失败：${r.error.message}（${Date.now() - t0}ms）`);
           try { this.mainWindow.webContents.send('evt:error', `频道打不开：${r.error.message}`); } catch { /* */ }
@@ -421,7 +475,10 @@ export class PlaybackController {
         return fail(appError('UNKNOWN', '已被更新的切台请求取代'));
       }
       const r = await this.live!.stepChannel(Number(delta) || 1);
-      if (r.ok) await this.afterLiveStarted();
+      if (r.ok) {
+        await this.afterLiveStarted();
+        this.pushHudSnapshot();
+      }
       return r;
     });
   }
@@ -444,6 +501,7 @@ export class PlaybackController {
       }
       try { this.stage.forgetMpvWindow(); } catch { /* */ }
       try { this.stage.hideHudForIdle('live:stop 收尾'); } catch { /* */ }
+      this.pushHudSnapshot();
       return r;
     });
   }

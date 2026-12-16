@@ -59,7 +59,7 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
 
   it('App.startPanPlayback 第一件事就是同步入舞台（保证 PlayerStage 立刻挂载）', () => {
     const body = bodyOf(app, 'const startPanPlayback = useCallback', 1200);
-    expect(body).toContain("playbackActions.enterPending(item.title, 'discover')");
+    expect(body).toContain("playbackActions.enterPending(titleHint || item.title, 'discover')");
     expect(body).toContain("uiActions.setNav('quark')");
     /** 顺序要求：切舞台必须在起播 await 之前 */
     const navIdx = body.indexOf("uiActions.setNav('quark')");

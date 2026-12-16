@@ -13,7 +13,7 @@ import type { ShareEpisode } from '../../shared/ipc-contract';
 import { volume as mkVolume } from '../../shared/types';
 import { isRealDeadShare, type PanResource } from '../../shared/discover';
 import { decideResume, explainResumeFailure, formatClock, type FavoriteEntry, type HistoryEntry } from '../../shared/library';
-import { normalizeShareKey } from '../../shared/share-link';
+import { normalizeShareKey, splitShareKeyEpisode } from '../../shared/share-link';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
 import type { NavKey } from './Sidebar';
@@ -262,8 +262,9 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
    * 任何时候退出播放/切换新片，`playSessionSeq` 递增 → 循环立即终止，不再后台偷跑换源。
    */
   const startPanPlayback = useCallback(async (req: PlayPanRequest) => {
-    const { item, pool, knownDead } = req;
-    const seq = playbackActions.enterPending(item.title, 'discover');
+    const { item, pool, knownDead, mediaTitle } = req;
+    const titleHint = String(mediaTitle || '').trim();
+    const seq = playbackActions.enterPending(titleHint || item.title, 'discover');
     uiActions.setNav('quark');
     uiActions.clearToasts();
     scheduleRectSync(seq, [60, 200]);
@@ -285,28 +286,41 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       if (tried.length > 1) uiActions.pushToast(`这条片源用不了，正在换第 ${tried.length} 条…`);
       try {
         const rawText = cand.password ? `${cand.url} 提取码：${cand.password}` : cand.url;
-        const r = await bridge().invoke('quark:playShare', { rawText, fast: true });
+        const r = await bridge().invoke('quark:playShare', {
+          rawText,
+          fast: true,
+          ...(titleHint ? { titleHint } : {}),
+        });
         if (seq !== playbackActions.currentPlaySession()) {
           if (dead.length) libraryActions.markPanDead(dead);
           return;
         }
         if (r.ok) {
           playbackActions.setActiveVod({
-            title: r.data.title || cand.title,
+            title: titleHint || r.data.title || cand.title,
             episodes: r.data.episodes,
             index: r.data.index,
             origin: 'discover',
           });
           scheduleRectSync(seq, [260, 700]);
-          uiActions.pushToast('已开始播放');
+          const rh = r.data.resumeHint;
+          if (rh?.resume && rh.atSec > 0) {
+            const mm = Math.floor(rh.atSec / 60);
+            const ss = String(Math.floor(rh.atSec % 60)).padStart(2, '0');
+            uiActions.pushToast(`已从 ${mm}:${ss} 继续播放（${rh.percent}%）`);
+          } else {
+            uiActions.pushToast('已开始播放');
+          }
           libraryActions.bumpLibrary();
           libraryActions.markPanDead(dead);
           return;
         }
-        if (r.error.code !== 'BAD_INPUT') {
+        /** 除 AUTH/离线外，单条片源失效/无流/file not found 均自动顺延尝试下一条候选 */
+        if (r.error.code === 'AUTH') {
           lastErr = r.error.message;
           break;
         }
+        lastErr = r.error.message;
         if (isRealDeadShare(r.error)) dead.push(cand.shareId);
       } catch (e) {
         if (seq !== playbackActions.currentPlaySession()) return;
@@ -404,7 +418,8 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       uiActions.setNav('quark');
       const seq = playbackActions.enterPending(h.title, from);
       scheduleRectSync(seq, [120]);
-      const shareKey = h.shareKey ? normalizeShareKey(h.shareKey) : '';
+      const parsedKey = h.shareKey ? splitShareKeyEpisode(h.shareKey) : { cleanKey: '', episodeIndex: undefined };
+      const shareKey = parsedKey.cleanKey ? normalizeShareKey(parsedKey.cleanKey) : '';
       const useShare = h.sourceType === 'quark-share' && Boolean(shareKey);
       if (!useShare && !h.fid) {
         playbackActions.leavePending();
@@ -413,7 +428,12 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         return;
       }
       let r = useShare
-        ? await bridge().invoke('quark:playShare', { rawText: shareKey, fast: true })
+        ? await bridge().invoke('quark:playShare', {
+          rawText: shareKey,
+          fast: true,
+          ...(h.title ? { titleHint: h.title } : {}),
+          ...(parsedKey.episodeIndex !== undefined ? { episodeIndex: parsedKey.episodeIndex } : {}),
+        })
         : await bridge().invoke('quark:playFile', h.fid);
       if (seq !== playbackActions.currentPlaySession()) return;
       if (!r.ok && useShare && h.fid && !/41012|41031|41008|41010|41011/.test(`${r.error?.detail ?? ''} ${r.error?.message ?? ''}`)) {
@@ -432,7 +452,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       }
       playbackActions.settlePending();
       onQuarkPlayed({
-        title: r.data.title,
+        title: h.title || r.data.title,
         episodes: r.data.episodes,
         index: r.data.index,
         total: r.data.total,

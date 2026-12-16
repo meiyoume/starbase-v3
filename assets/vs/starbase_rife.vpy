@@ -117,12 +117,14 @@ def _ratio(target, src_fps):
 
 
 def _fps_of(clip):
-    """片源帧率：VS 的 clip.fps 是 Fraction；拿不到就用 mpv 注入的 container_fps。"""
+    """片源帧率：VS 的 clip.fps 在 VFR 下为 Fraction(0,1)，只有 >0 才采纳；否则优先读 mpv 注入的 container_fps。"""
     try:
         f = clip.fps
         if f is not None:
             try:
-                return float(f.numerator) / float(f.denominator)
+                v = float(f.numerator) / float(f.denominator)
+                if v > 0:
+                    return v
             except Exception:
                 v = float(f)
                 if v > 0:
@@ -134,6 +136,22 @@ def _fps_of(clip):
         return v if v > 0 else 0.0
     except Exception:
         return 0.0
+
+
+def _exact_fps_frac(fps):
+    """还原精确有理数帧率（23.976→24000/1001，29.97→30000/1001），避免 AssumeFPS 四舍五入破坏 _Duration 导致音画漂移。"""
+    if not fps or fps <= 0:
+        return (24, 1)
+    if abs(fps - 24000.0 / 1001.0) < 0.025:
+        return (24000, 1001)
+    if abs(fps - 30000.0 / 1001.0) < 0.025:
+        return (30000, 1001)
+    if abs(fps - 60000.0 / 1001.0) < 0.05:
+        return (60000, 1001)
+    if abs(fps - round(fps)) < 0.01:
+        return (max(1, int(round(fps))), 1)
+    f = Fraction(float(fps)).limit_denominator(10000)
+    return (max(1, f.numerator), max(1, f.denominator))
 
 
 src_fps = _fps_of(src)
@@ -274,7 +292,24 @@ if _gpu_id == -9999:
 # `Spline36` 取代 `Bilinear`：Bilinear 是三重揉糊里最伤细节的一环，
 # 一次 1920→960 的 Bilinear 降采样就能把字幕边缘糊成灰边。
 # 只做格式转换（不缩放）时 zimg 不走缩放核，Spline36 与 Bilinear 等价成本。
-_rgb_kwargs = {'format': vs.RGBS, 'matrix_in_s': '709'}
+# ---- 动态跟随源片色彩矩阵（修复 4K HDR BT.2020 被硬写 709 导致偏色/发灰）----
+_matrix_s = '709'
+try:
+    _m_prop = src.get_frame(0).props.get('_Matrix', None)
+    if _m_prop == 9:
+        _matrix_s = '2020ncl'
+    elif _m_prop == 10:
+        _matrix_s = '2020cl'
+    elif _m_prop == 5:
+        _matrix_s = '470bg'
+    elif _m_prop == 6:
+        _matrix_s = '170m'
+    elif _m_prop == 1:
+        _matrix_s = '709'
+except Exception:
+    _matrix_s = '709'
+
+_rgb_kwargs = {'format': vs.RGBS, 'matrix_in_s': _matrix_s}
 # 4K 10-bit 真机：Spline36 降采样在拷贝回 GPU 前极吃 CPU（48fps 下掉到 30 帧），
 # Bicubic 成本约一半且 4K→1280 的肉眼差异远小于帧率收益。
 # **只有 4K 级降采样才降级**（1080P→1536 仍是 Spline36，实测零丢帧）。
@@ -313,21 +348,18 @@ if _SCALE_FLOW:
     # ---- 降采样管线：**以流场尺寸输出**，放大交给 mpv 的 GPU 着色器 ----
     # 旧实现用 CPU 把 540p 拉到 1080p（48fps 下搬 ~25MB/帧，realFps 只剩 16）；
     # 现在只做同尺寸的格式转换（RGBS → 原格式），零缩放、零大块内存搬运。
-    out = core.resize.Spline36(interp, format=src.format.id, matrix_s='709')
+    out = core.resize.Spline36(interp, format=src.format.id, matrix_s=_matrix_s)
 else:
     # ---- 原生 1:1 管线 ----
-    interp_yuv = core.resize.Spline36(interp, format=src.format.id, matrix_s='709')
-    # 2× 整数倍：**偶数原片帧无损直通**。
-    #
-    # RIFE 以 factor 2 输出时 `interp[2i]` 就是原片第 i 帧（只经过一次
-    # YUV→RGB→YUV 往返，已经软了一层）。换成 `std.Interleave([src, interp[1::2]])`
-    # 后，偶数位直接取 `video_in` 的原始帧 —— **一次转换都不做**，原片帧
-    # 像素级锐利；奇数位才是 RIFE 插出来的帧。
-    if fn == 2 and fd == 1:
+    interp_yuv = core.resize.Spline36(interp, format=src.format.id, matrix_s=_matrix_s)
+    # 2× 整数倍：**偶数原片帧无损直通**（仅当 src_fps > 0 有可靠 AssumeFPS 时启用，
+    # 否则偶数原帧保留原 _Duration、奇数帧为半时长会导致总时长拉长 50%）。
+    if fn == 2 and fd == 1 and src_fps > 0:
         out = core.std.Interleave([src, interp_yuv[1::2]])
     else:
         out = interp_yuv
 
 if src_fps > 0:
-    out = core.std.AssumeFPS(out, fpsnum=int(round(src_fps * fn)), fpsden=fd)
+    _in_num, _in_den = _exact_fps_frac(src_fps)
+    out = core.std.AssumeFPS(out, fpsnum=_in_num * fn, fpsden=_in_den * fd)
 out.set_output()

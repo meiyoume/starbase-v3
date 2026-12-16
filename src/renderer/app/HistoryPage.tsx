@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import type { FavoriteEntry, HistoryEntry } from '../../shared/library';
 import { SOURCE_LABEL, formatClock, formatWatchedAt } from '../../shared/library';
 import { formatErrorMessage } from '../../shared/format-error';
@@ -37,14 +37,6 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
   const [loading, setLoading] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState('');
-  /**
-   * **豆瓣海报代理缓存**（v4.0.3）。
-   *
-   * 记录页/收藏页直接 `<img src={豆瓣图床}>` 会被 Referer 校验打成 418 裂图；
-   * 走 `discover:posters` 批量代理（主进程带正确的 Referer 取回并转 data: URL）。
-   */
-  const [posterMap, setPosterMap] = useState<Readonly<Record<string, string>>>({});
-  const posterReq = useRef(new Set<string>());
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -64,22 +56,6 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
   }, []);
 
   useEffect(() => { void reload(); }, [reload, props.reloadSeed]);
-
-  /** 批量代理豆瓣海报（挂载/换页/记录变化时只补没拉过的） */
-  useEffect(() => {
-    const urls = [...new Set([
-      ...history.map((h) => h.poster),
-      ...favorites.map((f) => f.poster),
-    ].filter((u): u is string => !!u && !posterReq.current.has(u)))].slice(0, 80);
-    if (!urls.length) return;
-    for (const u of urls) posterReq.current.add(u);
-    void (async () => {
-      try {
-        const map = await bridge().invoke('discover:posters', urls);
-        if (map && typeof map === 'object') setPosterMap((prev) => ({ ...prev, ...map }));
-      } catch { /* 代理失败就保持占位，不弹错 */ }
-    })();
-  }, [history, favorites]);
 
   const clearAll = useCallback(async () => {
     try {
@@ -175,7 +151,7 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
         ) : tab === 'history' ? (
           <div className="hist-list">
             {history.map((h) => (
-              <HistoryRow key={h.id} entry={{ ...h, poster: posterSrc(posterMap[h.poster] || h.poster) }}
+              <HistoryRow key={h.id} entry={{ ...h, poster: posterSrc(h.poster) }}
                 onResume={() => props.onResume(h)}
                 onRemove={(ev) => void removeOne(h.id, ev)} />
             ))}
@@ -183,7 +159,7 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
         ) : (
           <div className="posters">
             {favorites.map((f) => (
-              <FavCard key={f.id} fav={{ ...f, poster: posterSrc(posterMap[f.poster] || f.poster) }}
+              <FavCard key={f.id} fav={{ ...f, poster: posterSrc(f.poster) }}
                 onOpen={() => props.onResumeFavorite(f)}
                 onFind={() => props.onFindInQuark(f.title)}
                 onUnfav={(ev) => void unfav(f.id, f.title, ev)} />

@@ -546,14 +546,9 @@ export class MpvEngine {
       '--hdr-compute-peak=no',
       '--video-sync=audio',
       '--interpolation=no',
-      /**
-       * **`--video-sync=audio` 的漂移容差**（v3.3.1）。
-       *
-       * 跟随音频时钟时，音视频时钟之间的微小漂移由 demuxer 的重采样吸收；
-       * 这两个上限只决定"漂多少才允许动时钟"，给足 5% / 0.1% 是为了
-       * 网络片源（夸克直链）码率抖动时**不触发丢帧**，而是轻微拉伸。
-       */
-      '--video-sync-max-video-change=5',
+      /** VapourSynth 滤镜链下必须关闭 hr-seek-framedrop，否则 Seek 丢帧会打坏 VS out_pts 锚点导致立即音画不同步 */
+      '--hr-seek-framedrop=no',
+      '--video-sync-max-video-change=1',
       '--video-sync-max-audio-change=0.1',
       /**
        * ============ 网络大码率缓冲（v3.2.0） ============
@@ -1127,7 +1122,7 @@ export class MpvEngine {
        */
       try { await this.setProp('pause', false); } catch { /* 老 mpv 不支持就靠状态兜底 */ }
 
-      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0 };
+      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, width: 0, height: 0 };
       /**
        * **片名优先用调用方显式传的**（v4.2.1）。
        *
@@ -1271,7 +1266,7 @@ export class MpvEngine {
         try {
           const pos = Number(await this.getProp('time-pos'));
           if (stale()) return false;
-          if (Number.isFinite(pos) && Math.abs(pos - targetSec) <= 3) return true;
+          if (Number.isFinite(pos) && Math.abs(pos - targetSec) <= 10) return true;
         } catch { /* 读到瞬时失败就再试 */ }
       }
       if (stale()) return false;
@@ -1281,7 +1276,7 @@ export class MpvEngine {
   }
 
   async stop(): Promise<void> {
-    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0 };
+    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, width: 0, height: 0 };
     try { await this.command(['stop']); } catch { /* 已停 */ }
   }
 
@@ -1308,10 +1303,12 @@ export class MpvEngine {
     return next;
   }
 
-  async seek(sec: number): Promise<void> {
+  async seek(sec: number, opts?: { exact?: boolean }): Promise<void> {
     const n = Number(sec);
     if (!Number.isFinite(n)) return;
-    await this.command(['seek', n, 'absolute']);
+    /** 交互拖动/点击默认走关键帧落点（absolute+keyframes），避免 4K HEVC 解码 200+ 废帧造成 10s+ 冻结与音画脱轨 */
+    const mode = opts?.exact ? 'absolute' : 'absolute+keyframes';
+    await this.command(['seek', n, mode]);
     this.state = { ...this.state, positionSec: Math.max(0, n) };
   }
 

@@ -135,7 +135,14 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     const t = String(props.title || '').trim();
     if (!t) return;
     if (autoTriggeredForRef.current === t) return;
-    if (tracks.some((x) => x.type === 'sub' && x.selected)) return;
+    /** 仅当已选中外挂轨或明确中文轨时才跳过自动搜中字（AMZN/iTunes MKV 默认选中内封英字时照常自动搜中字） */
+    const hasChineseOrExtSub = tracks.some((x) => {
+      if (x.type !== 'sub' || !x.selected) return false;
+      if (x.external) return true;
+      const meta = `${x.lang || ''} ${x.title || ''}`.toLowerCase();
+      return /chi|zho|zh|chs|cht|中文|简|繁|双语/.test(meta);
+    });
+    if (hasChineseOrExtSub) return;
     if (autoSearched.has(t)) return;
     autoTriggeredForRef.current = t;
     void runSearch(t);
@@ -200,10 +207,10 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     let s = decodeHtmlEntities(String(props.title || '')).trim();
     s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^.*[\\/]/, '');
     s = s.replace(/\.(mp4|mkv|avi|mov|webm|ts|m2ts|flv|wmv|m4v)$/i, '');
-    /** 年份之后的全是技术尾巴 */
+    s = s.replace(/[(\[（【]\s*(?:19|20)\d{2}\s*[)\]）】][\s\S]*$/, '');
     s = s.replace(/\b(?:19|20)\d{2}\b[\s\S]*$/, '');
-    s = s.replace(/\b(?:4k|8k|2160p|1080p|720p|uhd|hdr\w*|dolby|dv|bluray|blu-ray|webrip|web-dl|webdl|hdtv|dvdrip|remux|x26[45]|h26[45]|hevc|aac|ac3|dts|atmos)\b[\s\S]*$/i, '');
-    return s.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+    s = s.replace(/\b(?:4k|8k|2160p|1080p|720p|uhd|hdr\w*|dolby|dv|bluray|blu-ray|webrip|web-dl|webdl|hdtv|dvdrip|remux|x26[45]|h\.?26[45]|hevc|aac|ac3|dts|atmos)\b[\s\S]*$/i, '');
+    return s.replace(/[._]+/g, ' ').replace(/[\s\-–—:|｜/／(\[（【]+$/g, '').replace(/\s+/g, ' ').trim();
   }, [props.title]);
 
   /**
@@ -225,7 +232,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
         ? `https://zimuku.org/search?q=${enc}`
         : `https://assrt.net/sub/?searchword=${enc}`;
     void bridge().invoke('app:openExternal', url).catch(() => { /* 浏览器没起来就算了 */ });
-    setMsg(`已在浏览器打开 ${site === 'subhd' ? 'SubHD' : site === 'zimuku' ? '字幕库' : 'A4K'} 搜索「${q}」`);
+    setMsg(`已在浏览器打开 ${site === 'subhd' ? 'SubHD' : site === 'zimuku' ? '字幕库' : '伪射手 (Assrt)'} 搜索「${q}」`);
   }, [cleanName, props.title]);
 
   /**

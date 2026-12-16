@@ -372,7 +372,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
           ref={knobRef}
           style={{
             width: 12, height: 12,
-            left: 0,
+            left: -6,
             transform: 'translate3d(0,0,0)',
             top: (trackH - 12) / 2,
             background: '#fff',

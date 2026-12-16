@@ -12,16 +12,17 @@ export interface HudLiveViewProps {
   readonly isFullscreen: boolean;
   readonly menuStyle: CSSProperties;
   readonly menuAnchor: RefObject<HTMLDivElement>;
+  readonly menuEl: RefObject<HTMLDivElement>;
   readonly qualityError: string;
   readonly onStepLive: (delta: number) => void;
-  readonly onToggleQualityMenu: () => void;
+  readonly onToggleQualityMenu: (el: HTMLElement | null) => void;
   readonly onDoCctvLogin: () => void;
   readonly onPickLiveQuality: (q: LiveQuality) => void;
   readonly onCloseMenu: () => void;
 }
 
 export function HudLiveView(props: HudLiveViewProps): JSX.Element {
-  const { live, menu, isFullscreen, menuStyle, menuAnchor, qualityError } = props;
+  const { live, menu, isFullscreen, menuStyle, menuAnchor, menuEl, qualityError } = props;
   const [localVol, setLocalVol] = useState(live.volume);
   const lastSendAt = useRef(0);
   const pendingVolTimer = useRef<number | null>(null);
@@ -55,7 +56,15 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
     ?? live.qualities.find((q) => q.selected);
 
   return (
-    <div style={{ position: 'absolute', inset: 0, background: HUD_HIT_LAYER_BG }}>
+    <div
+      style={{ position: 'absolute', inset: 0, background: HUD_HIT_LAYER_BG }}
+      onPointerDownCapture={(e) => {
+        if (!menu) return;
+        const t = e.target as HTMLElement | null;
+        if (t && t.closest('[data-menu-keep]')) return;
+        props.onCloseMenu();
+      }}
+    >
       <div
         className="hud-top"
         data-menu-keep="1"
@@ -124,7 +133,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
             <button
               className="hud-btn"
               data-on={menu === 'quality'}
-              onClick={props.onToggleQualityMenu}
+              onClick={(e) => props.onToggleQualityMenu(e.currentTarget)}
               title="画质"
             >
               画质{liveQuality ? ` · ${liveQuality.label}` : ''}
@@ -150,6 +159,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
 
       {menu === 'quality' ? (
         <div
+          ref={menuEl}
           className="hud-menu"
           data-fs={isFullscreen}
           data-role="hud-menu"

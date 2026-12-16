@@ -181,7 +181,7 @@ export async function searchOpenSubtitles(
    *   /search/query-<词>/movieyear-<年>/sublanguageid-chi/zht
    * 语言段用**斜杠**分隔；逗号会 400。
    */
-  const segs = [`query-${encodeURIComponent(q.replace(/\s+/g, '+'))}`];
+  const segs = [`query-${encodeURIComponent(q)}`];
   if (/^\d{4}$/.test(year)) segs.push(`movieyear-${year}`);
   segs.push(`sublanguageid-${langs}`);
   const url = `${REST_ROOT}/search/${segs.join('/')}`;

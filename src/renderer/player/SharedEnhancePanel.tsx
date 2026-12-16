@@ -156,6 +156,7 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
   const comparingRef = useRef(false);
   const compareSeqRef = useRef(0);
   const optimisticUntil = useRef(0);
+  const inflightFxRef = useRef(0);
   const fxRef = useRef<FxSettings | null>(null);
   fxRef.current = fx;
 
@@ -184,6 +185,8 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
     })();
     const off = api.onFx((s) => {
       if (!alive) return;
+      /** 仍有更晚的 fxSet 在途时，忽略前一次的异步回声，防止连点 48→60 时 UI 回弹闪烁 */
+      if (inflightFxRef.current > 0 && Date.now() < optimisticUntil.current) return;
       optimisticUntil.current = 0;
       setFx(s);
       onFxChange?.(s);
@@ -233,6 +236,7 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
       return next;
     });
     optimisticUntil.current = Date.now() + 3000;
+    inflightFxRef.current += 1;
     setBusy(label);
     void (async () => {
       try {
@@ -260,7 +264,8 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
           optimisticUntil.current = 0;
         } catch { /* */ }
       } finally {
-        setBusy('');
+        inflightFxRef.current = Math.max(0, inflightFxRef.current - 1);
+        if (inflightFxRef.current === 0) setBusy('');
       }
     })();
   }, [api, isHud, onFxChange, onToast, refreshFps]);

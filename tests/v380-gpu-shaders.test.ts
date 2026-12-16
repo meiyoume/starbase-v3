@@ -316,16 +316,15 @@ describe('双轨补帧引擎自动路由（v3.8.1 诚实版）', () => {
     }
   });
 
-  it('decideEngine：4K + 有 RIFE 运行时 → 走 rife，但**锁 2× 48fps**（v4.0.2）', () => {
+  it('decideEngine：4K + 独显 + 有 RIFE 运行时 + 60 帧 → 放行 60fps（v4.3.1）', () => {
     const d = decideEngine({
       mode: 'fps60', prefer: 'auto', tier: 'discrete',
       sourceFps: 24, width: 3840, height: 2072, drops: 0, hasRife: true,
     });
     expect(d.engine).toBe('rife');
-    /** 4K 跑 60 帧负载过高：只给 48fps（并强制 uhd 半分辨率流场），降档原因要说明 */
-    expect(d.targetFps).toBe(48);
-    expect(d.downgraded).toBe(true);
-    expect(String(d.reason)).toContain('1080P');
+    /** v4.3.1：独显 RIFE 开启 60 帧时直接跑 60fps（uhd 半分辨率光流），不再锁死 48fps */
+    expect(d.targetFps).toBe(60);
+    expect(d.downgraded).toBe(false);
   });
 
   it('decideEngine：1080P + cpu-mci 正常真补帧 60', () => {
@@ -951,7 +950,7 @@ describe('主进程接线（v3.8.0）', () => {
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, at + 3500);
     /** 轮询等尺寸（最多 6 秒），不能一 loadfile 就立刻读 */
-    expect(body).toContain("readProps(['container-fps', 'width', 'height']");
+    expect(body).toContain("readProps(['container-fps', 'width', 'height'");
     expect(body).toContain('Date.now() - t0 < 6000');
   });
 });

@@ -45,14 +45,21 @@ export function physicalToDip(rect: PhysicalRect, scale: number): DipRect {
   return dipRect(rect.x / s, rect.y / s, rect.width / s, rect.height / s);
 }
 
+/** 消除 150%/125% DPI 下 1707*1.5=2560.5→2561 这类 1px 奇数舍入溢出（避免 DWM 钳回 2560 引发反复重摆） */
+function snapEvenPhysical(px: number, scale: number): number {
+  const r = Math.round(px);
+  if (scale !== 1 && r > 100 && r % 2 === 1 && Math.abs(px - (r - 1)) <= 0.55) return r - 1;
+  return r;
+}
+
 /** 显示器的物理矩形（整块屏，用于真全屏铺满） */
 export function displayPhysical(d: DisplayLike): PhysicalRect {
   const s = Number.isFinite(d.scaleFactor) && d.scaleFactor > 0 ? d.scaleFactor : 1;
   return physicalRect(
     Math.round(d.bounds.x * s),
     Math.round(d.bounds.y * s),
-    Math.round(d.bounds.width * s),
-    Math.round(d.bounds.height * s),
+    snapEvenPhysical(d.bounds.width * s, s),
+    snapEvenPhysical(d.bounds.height * s, s),
   );
 }
 

@@ -292,11 +292,31 @@ export function cleanKeyword(raw: string, seriesName = ''): string {
   s = s.replace(/^.*[\\/]/, '');
   s = s.replace(/\.(mp4|mkv|avi|mov|webm|ts|m2ts|rmvb|flv|wmv|m4v|srt|ass|ssa|vtt)$/i, '');
 
-  /** 年份之后的全部技术垃圾先切掉（保留年份本身） */
+  /**
+   * 年份之后的全部技术垃圾先切掉（保留年份本身）。
+   * 必须优先匹配带括号年份 `(2026)` / `[2026]` / `（2026）`，避免切完在末尾留下残缺未闭合的 `(`！
+   */
   let year = '';
+  const bracketYear = /[(\[（【]\s*((?:19|20)\d{2})\s*[)\]）】][\s\S]*$/;
   const tech = /\b((?:19|20)\d{2})\b[\s\S]*$/;
-  const m = tech.exec(s);
-  if (m) { year = m[1]!; s = s.slice(0, m.index); }
+  const bm = bracketYear.exec(s);
+  if (bm) {
+    year = bm[1]!;
+    s = s.slice(0, bm.index);
+  } else {
+    const m = tech.exec(s);
+    if (m) { year = m[1]!; s = s.slice(0, m.index); }
+  }
+
+  /** 先剥复合编码/音轨/中文标注词，避免 `H.264` 拆成孤立字母 `H`、`DDP5.1` 拆成 `DDP5` */
+  s = s
+    .replace(/\bH\.?26[45]\b/gi, ' ')
+    .replace(/\bDDP?\s*5\.1\b/gi, ' ')
+    .replace(/\bDD\+\b/gi, ' ')
+    .replace(/\bDTS-?HD(?:\s*MA)?\b/gi, ' ')
+    .replace(/\bWEB-?DL\b/gi, ' ')
+    .replace(/\bBlu-?Ray\b/gi, ' ')
+    .replace(/最新\d*K?高清完整版|高清完整版|国语中字|中英双字|内嵌中字|内封中字|高码率|无水印/g, ' ');
 
   /** 集号 */
   s = s
@@ -305,35 +325,37 @@ export function cleanKeyword(raw: string, seriesName = ''): string {
     .replace(/第\s*\d{1,3}\s*[集话話期]/g, ' ')
     .replace(/(^|[\s._-])\d{1,3}(?:v\d)?($|[\s._-])/g, ' ');
 
-  s = s.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+  s = s
+    .replace(/[._]+/g, ' ')
+    .replace(/\(\s*\)|（\s*）|\[\s*\]|【\s*】/g, ' ')
+    .replace(/[\s\-–—:|｜/／(\[（【]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   /**
    * **画质/编码/发布组尾巴必须再洗一遍**（v4.2.0）。
-   *
-   * 上面只切了「年份之后」的部分，但真实文件名有两种排列：
-   *  · `The.Movie.2026.2160p.WEB-DL`       → 年份在后，已被 tech regex 切掉；
-   *  · `Breaking.Bad.S01E05.1080p.mkv`     → **没有年份**，`1080p/CAM/BluRay`
-   *    这些词全留了下来，拿去检索必然跑偏（实测搜不到东西）。
-   * 所以这里再按"技术词"逐段剔除，不管它出现在哪。
    */
   s = s
     .split(/\s+/)
     .filter((tok) => {
       const t = tok.toLowerCase();
       if (!t) return false;
+      if (/^[(\[（【)\]）】\-–—:|｜/／]+$/.test(t)) return false;       // 孤立括号/分隔符
       if (/^\d{3,4}[pi]$/.test(t)) return false;                       // 1080p / 2160i
-      if (/^(4k|8k|uhd|hdr|hdr10|dv|dovi|sdr|3d|imax)$/.test(t)) return false;
-      if (/^(bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|hdtv|dvdrip|dvdscr|remux|cam|ts|tc|hdrip)$/.test(t)) return false;
-      if (/^(x264|x265|h264|h265|hevc|avc|av1|10bit|8bit|hq)$/.test(t)) return false;
-      if (/^(aac|ac3|dts|ddp?5?1|truehd|atmos|flac|mp3|dd5?1|ddp)$/.test(t)) return false;
+      if (/^(4k|8k|uhd|hdr|hdr10|hdr10\+|dv|dovi|sdr|3d|imax)$/.test(t)) return false;
+      if (/^(bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|web|hdtv|dvdrip|dvdscr|remux|cam|ts|tc|hdrip)$/.test(t)) return false;
+      if (/^(x264|x265|h264|h265|hevc|avc|av1|10bit|8bit|hq|h)$/.test(t)) return false;
+      if (/^(aac|ac3|eac3|dts|dtshd|hdma|ddp?5?1?|truehd|atmos|flac|mp3|dd5?1|ddp|2audios|3audios)$/.test(t)) return false;
+      if (/^(amzn|nf|netflix|dsnp|atvp|hmax|it|itunes|ma|hulu|pcok)$/.test(t)) return false;
       if (/^(proper|repack|remastered|internal|limited|extended|unrated|directors?\.?cut)$/.test(t)) return false;
-      if (/^(yts|yify|rarbg|flux|ntg|framestor|sm737|intent|tgv)$/.test(t)) return false;
+      if (/^(yts|yify|rarbg|flux|ntg|framestor|sm737|intent|tgv|qshan)$/.test(t)) return false;
       if (/^\[/.test(t) || /^\]/.test(t)) return false;                // [YTS.GG - YTS.BZ] 这类
       if (/^-/.test(t)) return false;                                  // -GROUP 尾巴
       if (/^\d{1,3}$/.test(t)) return false;                           // 裸数字（集号残留）
       return true;
     })
     .join(' ')
+    .replace(/[\s\-–—:|｜/／(\[（【]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -391,9 +413,10 @@ export function extractLatinTitle(raw: string): string {
    * 法语片名 `J'écris` 里的 é 必须保住。
    */
   const segs = s.split(/[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/);
-  const TECH = /^(?:\d{3,4}[pi]|4k|8k|uhd|hdr\w*|dv|dovi|sdr|3d|imax|bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|hdtv|dvdrip|dvdscr|remux|cam|ts|tc|hdrip|x264|x265|h264|h265|hevc|avc|av1|10bit|8bit|aac|ac3|dts|ddp?\d?|truehd|atmos|flac|mp3|proper|repack|remastered|internal|extended|unrated|yts|yify|rarbg|flux|ntg)$/i;
+  const TECH = /^(?:\d{3,4}[pi]|4k|8k|uhd|hdr\w*|dv|dovi|sdr|3d|imax|bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|web|hdtv|dvdrip|dvdscr|remux|cam|ts|tc|hdrip|x264|x265|h264|h265|hevc|avc|av1|10bit|8bit|aac|ac3|eac3|dts|dtshd|hdma|ddp?\d?|truehd|atmos|flac|mp3|amzn|nf|netflix|dsnp|atvp|hmax|itunes|proper|repack|remastered|internal|extended|unrated|yts|yify|rarbg|flux|ntg|qshan|2audios|audios)$/i;
 
-  let best = '';
+  let bestMulti = '';
+  let bestSingle = '';
   for (const seg0 of segs) {
     const seg = seg0
       .replace(/[._]+/g, ' ')
@@ -404,18 +427,19 @@ export function extractLatinTitle(raw: string): string {
     /** 必须含连续 ≥4 个拉丁字母（排除 `II` / `vs` / 纯数字） */
     if (!/[A-Za-z\u00c0-\u024f]{4,}/.test(seg)) continue;
     const words = seg.split(' ').filter((w) => w && !TECH.test(w) && !/^\[|\]$|^-/.test(w));
-    /**
-     * ⚠ **首尾的纯数字必须剪掉**：`流浪地球2.The.Wandering.Earth.II` 按 CJK 段
-     * 切分后第一段是 `2.The.Wandering.Earth.II` —— 那个 `2` 是中文片名的一部分
-     * （"流浪地球2"），带进检索词会变成 `2 The Wandering Earth II`，实测 0 条。
-     */
     while (words.length && /^\d+$/.test(words[0]!)) words.shift();
-    /** 至少 2 个词才算"片名"，单词多半是发布组/编码（`DTSHD`） */
-    if (words.length < 2) continue;
-    const cleaned = words.join(' ').trim();
-    if (cleaned.length > best.length) best = cleaned;
+    if (words.length >= 2) {
+      const cleaned = words.join(' ').trim();
+      if (cleaned.length > bestMulti.length) bestMulti = cleaned;
+    } else if (words.length === 1) {
+      /** 允许高辨识度单词英文片名（如 Wicker / Whalefall / Dune），排除全大写缩写/发布组词 */
+      const w = words[0]!.trim();
+      if (w.length >= 4 && /^[A-Za-z\u00c0-\u024f'’-]+$/.test(w) && !/^[A-Z]{2,}$/.test(w)) {
+        if (w.length > bestSingle.length) bestSingle = w;
+      }
+    }
   }
-  return best;
+  return bestMulti || bestSingle;
 }
 
 /* ============================================================
@@ -634,16 +658,31 @@ export function passesRelevanceGate(
   const cjkWords = (target.cjkWords ?? []).filter((w) => w.length >= 2);
   const latinWords = (target.latinWords ?? []).filter((w) => w.length >= 3);
 
-  /** ① 核心词命中：中文与拉丁各算一条通路 */
+  /** ① 核心词命中：中文走子串，拉丁词必须按词边界匹配且多词片名要求命中 ≥2 词（防止 `sun` 匹配 `Sunset`） */
   let wordHit = false;
   let hitWord = '';
   for (const w of cjkWords) {
     /** 中文词直接子串判断（`流浪地球` 命中 `流浪地球2`） */
     if (hayRaw.includes(w)) { wordHit = true; hitWord = w; break; }
   }
-  if (!wordHit) {
-    for (const w of latinWords) {
-      if (hay.includes(squash(w))) { wordHit = true; hitWord = w; break; }
+  if (!wordHit && latinWords.length > 0) {
+    const hayTokens = new Set(
+      hayRaw
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .split(' ')
+        .filter(Boolean),
+    );
+    const matchedLatin = latinWords.filter((w) => {
+      const nw = w.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return nw.length >= 3 && hayTokens.has(nw);
+    });
+    const need = latinWords.length >= 2 ? Math.min(2, Math.ceil(latinWords.length * 0.6)) : 1;
+    if (matchedLatin.length >= need) {
+      wordHit = true;
+      hitWord = matchedLatin[0]!;
     }
   }
 
@@ -1025,7 +1064,8 @@ export async function searchOnline(
 
   const d = opts.deps ?? {};
   const c = d.client ?? httpClient(false);
-  const resolved = await resolveEnglishName(opts.lookup ?? null, cleaned);
+  /** 传原始 keyword 给 resolveEnglishName，避免 `中文 (2026) English Title` 在 cleanKeyword 时先丢失外文名 */
+  const resolved = await resolveEnglishName(opts.lookup ?? null, keyword);
   const episode = extractEpisode(keyword);
 
   /**
@@ -1058,7 +1098,12 @@ export async function searchOnline(
    * 同域请求仍由各源自己的串行队列/限速器保证（不并发打同一个站）。
    */
   const imdbP = (async () => {
-    const out = { stats: [] as SubtitleSourceStat[], items: [] as SubtitleCandidate[], entries: new Map<string, OsEntry>() };
+    const out = {
+      stats: [] as SubtitleSourceStat[],
+      items: [] as SubtitleCandidate[],
+      enFallback: [] as SubtitleCandidate[],
+      entries: new Map<string, OsEntry>(),
+    };
     const imdbRes = await runResolve(c, resolved.query, resolved.year).catch(() => null);
     if (!imdbRes) return out;
     out.stats.push(imdbRes.stat);
@@ -1068,24 +1113,43 @@ export async function searchOnline(
     ]);
     out.stats.push(stremio.stat, osImdb.stat);
     /** 精确通道：已按 ttId 锁片，只剔花絮/预告/哈希名 */
-    out.items.push(...stremio.items.filter((x) => /简体|繁体|双语/.test(x.lang) && !isDerivativeOrHash(x.title)));
-    out.items.push(...osImdb.items.filter((x) => /简体|繁体|双语/.test(x.lang) && !isDerivativeOrHash(x.title)));
+    const cleanAll = [...stremio.items, ...osImdb.items].filter((x) => !isDerivativeOrHash(x.title));
+    out.items.push(...cleanAll.filter((x) => /简体|繁体|双语/.test(x.lang)));
+    out.enFallback.push(...cleanAll.filter((x) => x.lang === '英文'));
     for (const e of osImdb.entries) out.entries.set(String(e.IDSubtitleFile || ''), e);
     return out;
   })();
 
   const kwP = (async () => {
-    const out = { stats: [] as SubtitleSourceStat[], items: [] as SubtitleCandidate[], entries: new Map<string, OsEntry>(), note: '' };
-    const r = await runOs(c, resolved.query, {
-      ...(resolved.year ? { year: resolved.year } : {}),
-      extraNames: resolved.translated ? [cleaned] : [],
-      offline,
-    }).catch(() => ({
+    const out = {
+      stats: [] as SubtitleSourceStat[],
+      items: [] as SubtitleCandidate[],
+      enFallback: [] as SubtitleCandidate[],
+      entries: new Map<string, OsEntry>(),
+      note: '',
+    };
+    const emptyOs = {
       items: [] as SubtitleCandidate[],
       stat: { id: 'opensubtitles', name: 'OpenSubtitles', ok: false, count: 0, elapsedMs: 0, error: '通道异常' } as SubtitleSourceStat,
       entries: [] as OsEntry[],
-    }));
+    };
+    let r = await runOs(c, resolved.query, {
+      ...(resolved.year ? { year: resolved.year } : {}),
+      extraNames: resolved.translated ? [cleaned] : [],
+      offline,
+    }).catch(() => emptyOs);
     out.stats.push(r.stat);
+    /** 2026 新片在 OpenSubtitles 常挂电影节前一年份：带 movieyear 0 条时自动去年份补查一次（仍过相关性硬闸） */
+    if (!r.items.length && resolved.year && !offline) {
+      const r2 = await runOs(c, resolved.query, {
+        extraNames: resolved.translated ? [cleaned] : [],
+        offline,
+      }).catch(() => emptyOs);
+      if (r2.items.length) {
+        r = r2;
+        out.stats.push(r2.stat);
+      }
+    }
     /**
      * **硬闸**：逐条证明"是不是这部片"。
      * 这是「搜出来全是错片」的根治点 —— 没过闸的一条都不留。
@@ -1101,6 +1165,7 @@ export async function searchOnline(
     }
     if (rejected) rlog('subtitle', `OpenSubtitles 关键词源：${rejected} 条因相关性不符被丢弃`);
     out.items.push(...passed.filter((x) => /简体|繁体|双语/.test(x.lang)));
+    out.enFallback.push(...passed.filter((x) => x.lang === '英文'));
     for (const e of r.entries) out.entries.set(String(e.IDSubtitleFile || ''), e);
     if (!passed.length && r.items.length) out.note = `已过滤 ${rejected} 条无关影片的字幕`;
     return out;
@@ -1108,6 +1173,7 @@ export async function searchOnline(
 
   /** ① 迅雷（中文第一源） */
   let xunleiEntries: XunleiEntry[] = [];
+  const xunleiEnFallback: SubtitleCandidate[] = [];
   {
     const perQuery: SubtitleCandidate[] = [];
     let okAny = false;
@@ -1130,22 +1196,16 @@ export async function searchOnline(
       }
       perQuery.push(...r.items);
     }
-    /**
-     * **迅雷也必须过硬闸**（v4.2.3 实测补上）。
-     *
-     * 旧实现只按语言过滤 —— 于是 `流浪地球2` 搜出 `流浪地球.2019`、
-     * `混剪《流浪地球》`、纯哈希名也全被留下，这就是真机上"搜出来全是
-     * 无关错片"的另一半根因。迅雷的接口是模糊检索，**不保证**同片。
-     */
     let xlRejected = 0;
-    const cn = perQuery.filter((x) => {
-      if (!/简体|繁体|双语/.test(x.lang)) return false;
+    const cn: SubtitleCandidate[] = [];
+    for (const x of perQuery) {
       const e = byId.get(x.id);
       const hay = [x.title, String(e?.name || '')];
       const v = passesRelevanceGate(target, hay);
-      if (!v.ok) xlRejected++;
-      return v.ok;
-    });
+      if (!v.ok) { xlRejected++; continue; }
+      if (/简体|繁体|双语/.test(x.lang)) cn.push(x);
+      else if (x.lang === '英文') xunleiEnFallback.push(x);
+    }
     if (xlRejected) rlog('subtitle', `迅雷字幕：${xlRejected} 条因相关性不符被丢弃`);
     collected.push(...cn);
     if (!okAny) {
@@ -1166,15 +1226,25 @@ export async function searchOnline(
 
   rememberXunleiEntries(xunleiEntries);
 
-  /** ④ 合并 → 去重 → 排序 */
+  /** ④ 合并 → 去重 → 排序；若 0 条中字，用同片英文字幕兜底（2026 新片实用救场） */
   let items = dedupeCandidates(collected);
+  let fallbackEnUsed = false;
+  if (!items.length) {
+    const enAll = dedupeCandidates([...imdbPart.enFallback, ...kwPart.enFallback, ...xunleiEnFallback]);
+    if (enAll.length) {
+      items = enAll;
+      fallbackEnUsed = true;
+    }
+  }
   items = sortCandidates(items);
 
   const okSources = [...new Set(stats.filter((s) => s.ok && s.count > 0).map((s) => s.name))];
   const totalRaw = stats.reduce((n, s) => n + s.count, 0);
 
   let note = '';
-  if (!items.length) {
+  if (fallbackEnUsed) {
+    note = `暂未找到《${cleaned}》的在线中文字幕，已为你列出同片英文字幕（也可点下方「去中文站」手动下载）。`;
+  } else if (!items.length) {
     note = keywordFallbackNote
       ? `未找到《${cleaned}》的在线中文字幕（${keywordFallbackNote}）。可修改关键词，或点下方「去中文站」下载后直接把字幕文件拖进窗口。`
       : `未找到《${cleaned}》的在线中文字幕。可修改关键词（试试英文原名），或点下方「去中文站」下载后直接把字幕文件拖进窗口。`;
@@ -1239,7 +1309,13 @@ export async function mountOnline(id: string): Promise<SubtitleMountResult | { e
       try { rawBytes = new Uint8Array(gunzipSync(rawBytes)); } catch { /* 保持原文 */ }
     }
     const extMatch = /\.(srt|ass|ssa|vtt)(?:\?|$)/i.exec(url);
-    const ext = extMatch ? extMatch[1]!.toLowerCase() : 'srt';
+    let ext = extMatch ? extMatch[1]!.toLowerCase() : '';
+    if (!ext) {
+      const head = new TextDecoder('utf-8').decode(rawBytes.subarray(0, 256)).trimStart();
+      if (/^\[Script Info\]/i.test(head)) ext = 'ass';
+      else if (/^WEBVTT\b/i.test(head)) ext = 'vtt';
+      else ext = 'srt';
+    }
     return prepareFromBytes(`stremio-${key.slice(8)}.${ext}`, rawBytes, '在线 · IMDb');
   }
 

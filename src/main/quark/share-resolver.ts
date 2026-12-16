@@ -59,7 +59,7 @@ export interface ResolvedShare {
 
 /** 解析过程中的内部累积 */
 interface Accum {
-  videos: { entry: QuarkEntry; depth: number }[];
+  videos: { entry: QuarkEntry; depth: number; dirName: string }[];
   subs: QuarkEntry[];
   filtered: string[];
   entriesSeen: number;
@@ -99,7 +99,7 @@ export async function resolveShare(
   const fidTokens = new Map<string, string>();
   const walked = new Set<string>();     // 防同一目录重复展开（死循环/互链）
 
-  const walk = async (pdirFid: string, depth: number): Promise<Result<void>> => {
+  const walk = async (pdirFid: string, depth: number, dirName = ''): Promise<Result<void>> => {
     if (depth > maxDepth) {
       log(`[share] 达到深度上限 ${maxDepth}，停止展开`);
       return ok(undefined);
@@ -126,7 +126,7 @@ export async function resolveShare(
 
     // 本层清洗（广告过滤/字幕识别都只在同一目录内比较，跨目录不比较体积）
     const cleaned = cleanDirectoryEntries(entries);
-    for (const v of cleaned.videos) acc.videos.push({ entry: v, depth });
+    for (const v of cleaned.videos) acc.videos.push({ entry: v, depth, dirName });
     acc.subs.push(...cleaned.subtitles);
     acc.filtered.push(...cleaned.filtered);
 
@@ -147,7 +147,7 @@ export async function resolveShare(
     // 递归子目录（顺序执行，靠 RateLimitedHttpClient 保证间隔）
     for (const d of subdirs) {
       if (acc.entriesSeen >= maxEntries) break;
-      const r = await walk(d.fid, depth + 1);
+      const r = await walk(d.fid, depth + 1, d.name || dirName);
       if (!r.ok) return r;
       /** 快速模式：子目录里拿到视频就立刻收手，不再遍历后面的兄弟目录 */
       if (opts.stopAtFirstVideo && acc.videos.length > 0) {
@@ -158,7 +158,7 @@ export async function resolveShare(
     return ok(undefined);
   };
 
-  const walked0 = await walk('0', 0);
+  const walked0 = await walk('0', 0, '');
   if (!walked0.ok) return walked0;
 
   // ---- 4. 组集 + 排序 ----
@@ -166,7 +166,23 @@ export async function resolveShare(
   const episodes: ShareEpisode[] = buildEpisodes(videos, acc.subs);
   const kind = classifyResolution(episodes);
 
-  const title = parsed.title || guessTitle(episodes.map((e) => e.name), '夸克分享');
+  const guessed = guessTitle(episodes.map((e) => e.name), '');
+  const isWeakTitle = (t: string): boolean => {
+    const s = String(t || '').trim();
+    if (!s) return true;
+    const stripped = s
+      .replace(/\.[^.]{2,5}$/, '')
+      .replace(/\b(?:19|20)\d{2}\b[\s\S]*$/, '')
+      .replace(/\b(?:S\d{1,2}E\d{1,3}|E(?:P)?\d{1,3}|2160p|1080p|720p|4k|uhd|hdr\w*|dv|web-?dl|h\.?26[45]|hevc|ddp\d?\.?\d?)\b/gi, '')
+      .replace(/[^\p{L}\p{N}]/gu, '');
+    return stripped.length < 2;
+  };
+  const dirFallback = acc.videos.find((v) => v.dirName && !isWeakTitle(v.dirName))?.dirName ?? '';
+  const title = parsed.title
+    || (guessed && !isWeakTitle(guessed) ? guessed : '')
+    || dirFallback
+    || guessed
+    || '夸克分享';
 
   if (kind === 'empty') {
     return ok({

@@ -30,7 +30,7 @@ describe('v4.0.0 ①：增强链统一入口', () => {
     const ipc = read('src/main/ipc.ts');
     const at = ipc.indexOf('private async syncFxForCurrentMediaInner(');
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, at + 4200);
+    const body = ipc.slice(at, at + 5600);
     expect(body).toContain('this.pushFxToUi()');
     expect(body).toContain('armFxDropWatch');
     expect(body).toMatch(/if \(cur0\.fpsOsd\) this\.startFpsOsd\(\); else this\.stopFpsOsd\(\);/);

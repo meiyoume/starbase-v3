@@ -142,6 +142,16 @@ export interface ZipEntry {
  * 只支持**标准 zip**（method 0 = stored / 8 = deflate），这正是字幕包的全部现实情况。
  * 加密 zip（flag bit 0）一律跳过 —— 那不是我们要处理的。
  */
+function decodeZipName(raw: Uint8Array, flags: number): string {
+  /** ZIP 规范 bit 11 (0x0800) = UTF-8；国内字幕 ZIP 包常为 GBK/CP936，按位标志精准解码避免中文名乱码 */
+  if ((flags & 0x0800) !== 0) return new TextDecoder('utf-8').decode(raw);
+  try {
+    return new TextDecoder('gb18030').decode(raw);
+  } catch {
+    return new TextDecoder('utf-8').decode(raw);
+  }
+}
+
 export function listZipEntries(buf: Uint8Array): ZipEntry[] {
   const out: ZipEntry[] = [];
   // EOCD: 0x06054b50，从尾部往前找（注释最长 64KB）
@@ -163,7 +173,7 @@ export function listZipEntries(buf: Uint8Array): ZipEntry[] {
     const nlen = view.getUint16(p + 28, true);
     const elen = view.getUint16(p + 30, true);
     const clen = view.getUint16(p + 32, true);
-    const name = new TextDecoder('utf-8').decode(buf.subarray(p + 46, p + 46 + nlen));
+    const name = decodeZipName(buf.subarray(p + 46, p + 46 + nlen), flags);
     // bit 0 = 加密；跳
     if ((flags & 0x1) === 0) out.push({ name, size: usize, method });
     p += 46 + nlen + elen + clen;
@@ -192,7 +202,7 @@ export function extractZipEntry(buf: Uint8Array, wantName: string): Uint8Array |
     const elen = view.getUint16(p + 30, true);
     const clen = view.getUint16(p + 32, true);
     const lho = view.getUint32(p + 42, true);
-    const name = new TextDecoder('utf-8').decode(buf.subarray(p + 46, p + 46 + nlen));
+    const name = decodeZipName(buf.subarray(p + 46, p + 46 + nlen), flags);
     if (name === wantName && (flags & 0x1) === 0) {
       // 从 local header 算数据起点
       if (lho + 30 > buf.length) return null;

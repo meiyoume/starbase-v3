@@ -476,7 +476,7 @@ describe('v4.2.0 ②：夸克同目录外挂字幕自动挂载', () => {
     expect(body).toContain('void (async () => {');
     expect(body).toContain('downloadOwnFile');
     expect(body).toContain('prepareBundled');
-    expect(body).toContain('addSubtitleAndSelect');
+    expect(body).toContain('applySubtitleMount');
     /** 不能出现 await takeBundledSubtitle 这种把首帧一起拖住的写法 */
     expect(body).not.toContain('await quark.takeBundledSubtitle');
   });

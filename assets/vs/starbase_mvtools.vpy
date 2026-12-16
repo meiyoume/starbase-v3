@@ -87,7 +87,9 @@ def _fps_of(clip):
         f = clip.fps
         if f is not None:
             try:
-                return float(f.numerator) / float(f.denominator)
+                v = float(f.numerator) / float(f.denominator)
+                if v > 0:
+                    return v
             except Exception:
                 v = float(f)
                 if v > 0:
@@ -101,20 +103,35 @@ def _fps_of(clip):
         return 0.0
 
 
+def _exact_fps_frac(fps):
+    """把浮点帧率还原为精确有理数（23.976→24000/1001，29.97→30000/1001），杜绝 PTS 累积漂移。"""
+    if not fps or fps <= 0:
+        return (24, 1)
+    if abs(fps - 24000.0 / 1001.0) < 0.025:
+        return (24000, 1001)
+    if abs(fps - 30000.0 / 1001.0) < 0.025:
+        return (30000, 1001)
+    if abs(fps - 60000.0 / 1001.0) < 0.05:
+        return (60000, 1001)
+    if abs(fps - round(fps)) < 0.01:
+        return (max(1, int(round(fps))), 1)
+    f = Fraction(float(fps)).limit_denominator(10000)
+    return (max(1, f.numerator), max(1, f.denominator))
+
+
 src_fps = _fps_of(src)
 if src_fps <= 0:
     src_fps = _cfg_src_fps if _cfg_src_fps > 0 else 24.0
+_in_num, _in_den = _exact_fps_frac(src_fps)
 fn, fd = _ratio(_cfg_fps or (src_fps * 2), src_fps)
 
-# `video_in` 在 mpv 里没有 fps 元数据（clip.fps is None），MVTools 的 FlowFPS
-# 要求输入带帧率 —— 用容器帧率补一个 AssumeFPS（真机踩过：
-# "The input clip must have a frame rate. Invoke AssumeFPS if necessary."）
+# `video_in` 在 mpv 里没有 fps 元数据（clip.fps 为 Fraction(0,1)），MVTools 的 FlowFPS
+# 要求输入带精确帧率 —— 用精确有理数补一个 AssumeFPS（避免 23.976 被误写成 24 导致音画漂移）
 try:
     _cf = src.fps
     _has_fps = _cf is not None and float(_cf) > 0
     if not _has_fps:
-        _num = int(round(src_fps * 1000))
-        src = core.std.AssumeFPS(src, fpsnum=_num, fpsden=1000)
+        src = core.std.AssumeFPS(src, fpsnum=_in_num, fpsden=_in_den)
 except Exception:
     pass
 
@@ -142,6 +159,8 @@ try:
         _FLOW_W = int(os.environ.get('STARBASE_MVT_FLOW_W'))
     elif _SRC_W > 2200:
         _FLOW_W = 1280
+        if _cfg_fps > 48:
+            _FLOW_W = 960
 except Exception:
     _FLOW_W = _SRC_W
 _FLOW_W = max(320, min(_FLOW_W, _SRC_W))
@@ -179,13 +198,11 @@ mv_fw = core.mv.Analyse(sup, isb=False, blksize=_blk, overlap=_ovl,
 mv_bw = core.mv.Analyse(sup, isb=True, blksize=_blk, overlap=_ovl,
                         search=_search, searchparam=_searchparam, dct=_dct)
 
-# 目标帧率：按倍率算出来但**不超过文件名里的档位**（48 / 60）
-try:
-    _target = int(round(src_fps * fn / fd))
-except Exception:
-    _target = 48
-if _cfg_fps > 0:
-    _target = int(round(_cfg_fps))
+# 目标帧率：使用输入精确有理数 × 整数倍率（24000/1001 × 2 = 48000/1001，5/2 = 60000/1001），
+# 彻底杜绝 23.976→48 整数四舍五入造成的 0.1% PTS 漂移与偶数帧相位错位。
+_out_num = _in_num * fn
+_out_den = _in_den * fd
+_target = int(round(_out_num / float(_out_den)))
 # 24→60 实测 vo=null 吞吐 ~113fps（1080P，14 线程），60 档留得住；
 # 真机若掉帧，主进程的熔断会自动降档（60 → 2× → 关），这里不预先封顶。
 
@@ -203,10 +220,10 @@ _mask = _env_int('STARBASE_MVT_MASK', 0)
 _ml = _env_int('STARBASE_MVT_ML', 80)
 
 if _algo == 'block':
-    out = core.mv.BlockFPS(work, sup, mv_bw, mv_fw, num=_target, den=1,
+    out = core.mv.BlockFPS(work, sup, mv_bw, mv_fw, num=_out_num, den=_out_den,
                            mask=_mask, ml=_ml)
 else:
-    out = core.mv.FlowFPS(work, sup, mv_bw, mv_fw, num=_target, den=1, mask=0, ml=80)
+    out = core.mv.FlowFPS(work, sup, mv_bw, mv_fw, num=_out_num, den=_out_den, mask=0, ml=80)
 # ---- 输出尺寸（v4.0.4）----
 # 1080P：全分辨率进出，画质无损。
 # 4K：**直接输出 1280 宽，交给 mpv 的 GPU 缩放器全屏上屏**。
@@ -217,7 +234,7 @@ if _SCALE_FLOW and _SRC_W > 2200:
 elif _SCALE_FLOW:
     out = core.resize.Spline36(out, width=_SRC_W, height=_SRC_H)
 try:
-    out = core.std.AssumeFPS(out, fpsnum=_target, fpsden=1)
+    out = core.std.AssumeFPS(out, fpsnum=_out_num, fpsden=_out_den)
 except Exception:
     pass
 

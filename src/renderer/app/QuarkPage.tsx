@@ -89,6 +89,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   const [busy, setBusy] = useState('');
   const [kw, setKw] = useState('');
   const [listing, setListing] = useState<QuarkListing | null>(null);
+  const [crumbStack, setCrumbStack] = useState<readonly { fid: string; name: string }[]>([{ fid: '0', name: '我的网盘' }]);
   const [searchHits, setSearchHits] = useState<QuarkEntry[] | null>(null);
   const forceRefreshRef = useRef(false);
   const dirSeqRef = useRef(0);
@@ -156,12 +157,18 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         if (seq !== dirSeqRef.current) return;
         if (r.ok) {
           setListing(r.data);
+          setCrumbStack(r.data.crumbs);
           return;
         }
         if (startFid !== '0') {
           const root = await bridge().invoke('quark:list', '0');
           if (seq !== dirSeqRef.current) return;
-          if (root.ok) { setListing(root.data); return; }
+          if (root.ok) {
+            try { window.sessionStorage.setItem(LAST_DIR_KEY, '0'); } catch { /* */ }
+            setListing(root.data);
+            setCrumbStack(root.data.crumbs);
+            return;
+          }
         }
         if (props.onError) { props.onError({ message: r.error.message, code: r.error.code }, '夸克登录已失效，请重新扫码'); return; }
         props.onToast(r.error.message, 'error');
@@ -209,7 +216,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
     }
   }
 
-  async function openDir(fid: string): Promise<void> {
+  async function openDir(fid: string, folderName?: string): Promise<void> {
     const seq = ++dirSeqRef.current;
     setListing(null);
     setSearchHits(null);
@@ -224,7 +231,14 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         return;
       }
       setListing(r.data);
-      try { window.sessionStorage.setItem(LAST_DIR_KEY, fid || '0'); } catch { /* */ }
+      const targetFid = fid || '0';
+      setCrumbStack((prev) => {
+        if (targetFid === '0') return [{ fid: '0', name: '我的网盘' }];
+        const existing = prev.findIndex((c) => c.fid === targetFid);
+        if (existing >= 0) return prev.slice(0, existing + 1);
+        return [...prev, { fid: targetFid, name: folderName || '当前目录' }];
+      });
+      try { window.sessionStorage.setItem(LAST_DIR_KEY, targetFid); } catch { /* */ }
       setBusy('');
     } catch (e) {
       if (seq !== dirSeqRef.current) return;
@@ -268,7 +282,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   }
 
   async function playEntry(e: QuarkEntry): Promise<void> {
-    if (e.isDir) { await openDir(e.fid); return; }
+    if (e.isDir) { await openDir(e.fid, e.name); return; }
     if (!e.isVideo) { props.onToast('这个文件不是视频', 'error'); return; }
     if (openingRef.current) return;
     openingRef.current = true;
@@ -436,7 +450,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   const total = status.totalBytes >= 0 ? fmtBytes(status.totalBytes) : '—';
   const pct = status.totalBytes > 0 ? Math.min(100, (status.usedBytes / status.totalBytes) * 100) : 0;
   const entries = searchHits ?? listing?.entries ?? [];
-  const crumbs = listing?.crumbs ?? [{ fid: '0', name: '我的网盘' }];
+  const crumbs = crumbStack.length ? crumbStack : (listing?.crumbs ?? [{ fid: '0', name: '我的网盘' }]);
 
   return (
     <div className="app-scroll h-full overflow-y-auto" data-role="quark-panel">

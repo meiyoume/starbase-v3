@@ -227,20 +227,24 @@ export function decideEngine(opts: {
     reason = '核显跑 60 帧吃力，已降为 2× 影院档（48fps）保流畅';
   }
   /**
-   * **4K 片源一律锁 2×（48fps）**（v4.0.2 真机）。
+   * **4K 60 帧策略**（v4.3.1 解除无条件锁 48）：
    *
-   * 4K 强跑 5/2 分数倍（60fps）在 rife-v4.6 上是"能出数但稳不住"：
-   * 真机 4K60 曲线冲到 60 后持续掉帧。48fps + `uhd=True` 半分辨率流场
-   * 才是 RTX 4060 的稳态；要 60 帧请切 1080P 画质档。
+   * 独显 RIFE 已实测标定 4K@60fps（流场宽 896 → 61.3fps），独显机上 MVTools 4K@60fps
+   * 也会自动降到 960 流场宽。用户主动选「丝滑 60 帧」时放行真正 60fps；
+   * 若具体高码率片源扛不住，由主进程 `fxDropWatch`（丢帧 + `avsync` 音画同步双判据）
+   * 自动降档 60 → 48 → 平滑，绝不再出现“点 60 帧毫无反应被硬锁 48”。
+   * 仅无独显核显机 + 无 RIFE 时仍保留 4K 锁 48 保护。
    */
   const finalRaw = targetFpsFor(mode2, sourceFps);
-  if (uhd && finalRaw > 48 && isRealInterpolation(engine)) {
+  const lockUhd48 = uhd && finalRaw > 48 && isRealInterpolation(engine)
+    && engine !== 'rife' && !(engine === 'cpu-mci' && hasVs && tier === 'discrete');
+  if (lockUhd48) {
     downgraded = true;
     reason = UHD_LOCK_REASON;
   }
   /**
    * **熔断**：只按"本次开关后的新增丢帧"判，且不改变用户的持久化选择
-   * （由 `ipc.ts` 的 `tripFxBreaker` 负责同步落盘 + 通知界面）。
+   * （由 `fx-controller.ts` 的 `tripFxBreaker` 负责同步落盘 + 通知界面）。
    */
   if (drops > DROP_BUDGET) {
     return {
@@ -251,7 +255,7 @@ export function decideEngine(opts: {
     };
   }
 
-  return { engine, targetFps: uhd && finalRaw > 48 ? 48 : finalRaw, downgraded, reason };
+  return { engine, targetFps: lockUhd48 ? 48 : finalRaw, downgraded, reason };
 }
 
 /**

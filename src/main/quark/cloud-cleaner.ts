@@ -78,6 +78,8 @@ export class CloudCleaner {
   private timer: NodeJS.Timeout | null = null;
   /** 清理进行中的标志（防重入） */
   private running = false;
+  /** 瞬态失败退避重试计数（成功后归零） */
+  private retryCount = 0;
 
   constructor(opts: CloudCleanerOptions) {
     this.opts = opts;
@@ -331,6 +333,7 @@ export class CloudCleaner {
           t.unref?.();
         }),
       ]);      if (r.ok) {
+        this.retryCount = 0;
         deleted = r.data;
         // 从账本删掉（只删这批，且必须 fid 精确匹配）
         const set = new Set(batch);
@@ -340,10 +343,34 @@ export class CloudCleaner {
         this.log(`[cloud] 清理完成：删除 ${deleted} 项`);
       } else {
         failed = batch.length;
-        // 删除失败：状态退回 pending，保留在账本里等下次
-        for (const f of batch) this.setDeleting(f, false);
-        this.save();
-        this.log(`[cloud] 清理失败（${r.error.message}），${failed} 项留待下次`);
+        const detail = r.error.detail ? ` | ${r.error.detail}` : '';
+        // 若云盘已报 file not found（文件早已不存在），直接摘除账本避免永久重试
+        const notFound = /not.?found|21001|不存在/i.test(`${r.error.message} ${r.error.detail ?? ''}`);
+        if (notFound) {
+          const set = new Set(batch);
+          this.ledger.entries = this.ledger.entries.filter((e) => !set.has(e.fid));
+          for (const f of batch) this.queueRemove(f);
+          this.save();
+          this.log(`[cloud] 远端已不存在（${r.error.message}），已从账本摘除 ${batch.length} 项`);
+          deleted = batch.length;
+          failed = 0;
+        } else {
+          // 删除失败：状态退回 pending，保留在账本里并排一次退避重试
+          for (const f of batch) this.setDeleting(f, false);
+          this.save();
+          this.log(`[cloud] 清理失败（${r.error.message}${detail}），${failed} 项留待重试`);
+          if (why !== 'exit' && this.retryCount < 3) {
+            this.retryCount += 1;
+            const backoffMs = Math.min(180_000, this.debounceMs * this.retryCount);
+            if (!this.timer) {
+              this.timer = setTimeout(() => {
+                this.timer = null;
+                void this.flushNow('debounce');
+              }, backoffMs);
+              this.timer.unref?.();
+            }
+          }
+        }
       }
     } catch (e) {
       failed = batch.length;

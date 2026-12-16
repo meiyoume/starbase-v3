@@ -153,9 +153,10 @@ describe('接线：resumeFromHistory 与继续观看卡片', () => {
   const discover = read('src/renderer/app/DiscoverPage.tsx');
   const service = read('src/main/quark/service.ts');
 
-  it('App 续播前把裸 id 补成完整链接', () => {
-    expect(app).toContain("import { normalizeShareKey } from '../../shared/share-link'");
-    expect(app).toContain('normalizeShareKey(h.shareKey)');
+  it('App 续播前把裸 id 补成完整链接（并兼容多集 #ep=N 后缀）', () => {
+    expect(app).toContain("normalizeShareKey");
+    expect(app).toContain("from '../../shared/share-link'");
+    expect(app).toContain('normalizeShareKey(parsedKey.cleanKey)');
   });
 
   it('App 失败时回源页 + 白话提示（不再干停在播放页）', () => {
@@ -163,9 +164,9 @@ describe('接线：resumeFromHistory 与继续观看卡片', () => {
     expect(app).toContain("setNav(from === 'discover' ? 'discover'");
   });
 
-  it('service.playShare 也兼容裸 id（双保险）', () => {
-    expect(service).toContain('normalizeShareKey(rawText)');
-    expect(service).toContain('this.resolve(normalized, opts)');
+  it('service.playShare 也兼容裸 id（双保险，并解析多集 #ep=N）', () => {
+    expect(service).toContain('normalizeShareKey(cleanKey)');
+    expect(service).toContain('this.resolve(normalized,');
   });
 
   it('service 落盘存完整链接', () => {

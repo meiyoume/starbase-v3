@@ -32,7 +32,10 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
   const [stats, setStats] = useState<QuarkCacheStats | null>(null);
   const [dirDraft, setDirDraft] = useState('');
   const [busy, setBusy] = useState('');
+  const [updBusy, setUpdBusy] = useState('');
   const [autoSaved, setAutoSaved] = useState('');
+  const onToastRef = useRef(props.onToast);
+  onToastRef.current = props.onToast;
   const [upd, setUpd] = useState<UpdateState>({
     phase: 'idle', currentVersion: '', latestVersion: '', releaseTitle: '',
     releaseNotes: '', releaseUrl: '', publishedAt: '', assetSize: 0,
@@ -50,7 +53,7 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
         setInfo({ version: i.version, electron: i.electron, platform: i.platform });
         setMpvOk(i.mpv.ok);
       } catch {
-        if (alive) props.onToast('拿不到应用信息', 'error');
+        if (alive) onToastRef.current('拿不到应用信息', 'error');
       }
       try {
         const c = await bridge().invoke('quark:cacheConfig');
@@ -60,7 +63,7 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
       } catch { /* 夸克没起来时静默 */ }
     })();
     return () => { alive = false; };
-  }, [props]);
+  }, []);
 
   /**
    * **更新状态订阅**（v3.5.0）。
@@ -76,47 +79,47 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
   }, []);
 
   const onCheck = useCallback(async () => {
-    setBusy('check');
+    setUpdBusy('check');
     try {
       const r = await bridge().invoke('updater:check', false);
-      setUpd(r.ok ? r.data : { ...upd, phase: 'error', message: r.error.message });
+      setUpd((prev) => (r.ok ? r.data : { ...prev, phase: 'error', message: r.error.message }));
       if (r.ok) {
-        if (r.data.phase === 'uptodate') props.onToast('已经是最新版本了');
-        else if (r.data.phase === 'available') props.onToast(`发现新版本 v${r.data.latestVersion}`);
+        if (r.data.phase === 'uptodate') onToastRef.current('已经是最新版本了');
+        else if (r.data.phase === 'available') onToastRef.current(`发现新版本 v${r.data.latestVersion}`);
       } else {
-        props.onToast(r.error.message, 'error');
+        onToastRef.current(r.error.message, 'error');
       }
     } catch (e) {
-      props.onToast(e instanceof Error ? e.message : '检查更新失败', 'error');
-    } finally { setBusy(''); }
-  }, [props, upd]);
+      onToastRef.current(e instanceof Error ? e.message : '检查更新失败', 'error');
+    } finally { setUpdBusy(''); }
+  }, []);
 
   const onDownload = useCallback(async () => {
-    setBusy('download');
+    setUpdBusy('download');
     try {
       const r = await bridge().invoke('updater:download');
-      if (!r.ok) { setUpd((s) => ({ ...s, phase: 'error', message: r.error.message })); props.onToast(r.error.message, 'error'); }
-      else props.onToast('下载完成，校验通过');
+      if (!r.ok) { setUpd((s) => ({ ...s, phase: 'error', message: r.error.message })); onToastRef.current(r.error.message, 'error'); }
+      else onToastRef.current('下载完成，校验通过');
     } catch (e) {
-      props.onToast(e instanceof Error ? e.message : '下载失败', 'error');
-    } finally { setBusy(''); }
-  }, [props]);
+      onToastRef.current(e instanceof Error ? e.message : '下载失败', 'error');
+    } finally { setUpdBusy(''); }
+  }, []);
 
   const onCancelDownload = useCallback(async () => {
     try { await bridge().invoke('updater:cancel'); } catch { /* 幂等 */ }
   }, []);
 
   const onInstall = useCallback(async () => {
-    setBusy('install');
+    setUpdBusy('install');
     try {
       const r = await bridge().invoke('updater:install');
-      if (!r.ok) { props.onToast(r.error.message, 'error'); setBusy(''); return; }
-      props.onToast('正在启动安装程序，应用即将退出…');
+      if (!r.ok) { onToastRef.current(r.error.message, 'error'); setUpdBusy(''); return; }
+      onToastRef.current('正在启动安装程序，应用即将退出…');
     } catch (e) {
-      props.onToast(e instanceof Error ? e.message : '启动安装程序失败', 'error');
-      setBusy('');
+      onToastRef.current(e instanceof Error ? e.message : '启动安装程序失败', 'error');
+      setUpdBusy('');
     }
-  }, [props]);
+  }, []);
 
   /** 手动下载兜底：用系统浏览器打开 release 页 */
   const openManual = useCallback(async () => {
@@ -455,25 +458,25 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
               <div className="upd-sub">{updSub(upd, info?.version)}</div>
             </div>
             {upd.phase === 'downloading' ? (
-              <button className="btn ghost" type="button" onClick={() => { void onCancelDownload(); }}>
+              <button className="btn btn-ghost" type="button" onClick={() => { void onCancelDownload(); }}>
                 取消
               </button>
             ) : upd.phase === 'downloaded' ? (
-              <button className="btn primary" type="button" disabled={busy === 'install'} onClick={() => { void onInstall(); }}>
-                {busy === 'install' ? '正在启动…' : '立即重启并安装'}
+              <button className="btn btn-primary" type="button" disabled={updBusy === 'install'} onClick={() => { void onInstall(); }}>
+                {updBusy === 'install' ? '正在启动…' : '立即重启并安装'}
               </button>
             ) : upd.phase === 'available' ? (
-              <button className="btn primary" type="button" disabled={busy === 'download'} onClick={() => { void onDownload(); }}>
+              <button className="btn btn-primary" type="button" disabled={updBusy === 'download'} onClick={() => { void onDownload(); }}>
                 立即下载更新
               </button>
             ) : (
               <button
-                className="btn ghost"
+                className="btn btn-ghost"
                 type="button"
-                disabled={upd.phase === 'checking' || busy === 'check'}
+                disabled={upd.phase === 'checking' || updBusy === 'check'}
                 onClick={() => { void onCheck(); }}
               >
-                {upd.phase === 'checking' || busy === 'check' ? '检查中…' : '检查更新'}
+                {upd.phase === 'checking' || updBusy === 'check' ? '检查中…' : '检查更新'}
               </button>
             )}
           </div>

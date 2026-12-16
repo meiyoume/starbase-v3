@@ -67,10 +67,10 @@ export function isVfMatching(curVf: unknown, wantVf: string): boolean {
       const wantGraph = norm(want.replace(/^lavfi=\[/, '').replace(/\]$/, ''));
       return !!wantGraph && curNorm.includes(wantGraph);
     }
-    // vapoursynth=file=...:buffered-frames=... → 核对 file 路径
-    const fileMatch = /file=([^:]+)/i.exec(want);
-    if (fileMatch && fileMatch[1]) {
-      const wantFile = norm(fileMatch[1]);
+    // vapoursynth=starbase_rife_60.vpy:buffered-frames=... 或 vapoursynth=file=...:buffered-frames=...
+    const vsMatch = /vapoursynth=(?:file=)?((?:[a-z]:)?[^:]+)/i.exec(want);
+    if (vsMatch && vsMatch[1]) {
+      const wantFile = norm(vsMatch[1]);
       return curNorm.includes('vapoursynth:') && curNorm.includes(wantFile);
     }
     return curNorm.includes(norm(want));
@@ -116,7 +116,11 @@ export class FxController {
   private fxDropArmAt = 0;
   private fxProgressAt: number | null = null;
   private fxProgressWallAt = 0;
+  private fxAvSyncBadStreak = 0;
+  private fxLowFpsStreak = 0;
   private fxBreakerTripped = false;
+  private fileLoadedSyncTimer: NodeJS.Timeout | null = null;
+  private unsubMpvEvents: (() => void) | null = null;
 
   private lastKnownSize: { w: number; h: number } | null = null;
   private lastEngine: ReturnType<typeof decideEngine> | null = null;
@@ -143,6 +147,23 @@ export class FxController {
     this.setRifeTargetFps = opts.setRifeTargetFps;
 
     if (this.getSettings().fpsOsd) this.startFpsOsd();
+    /**
+     * 监听 mpv `file-loaded`：大体积夸克 4K 片首次探测常需 8~14 秒，
+     * 远超起播时的短轮询窗口。在 `file-loaded` 到达后自动重算真实分辨率与帧率，
+     * 彻底杜绝 1080P 被误判为 4K、或以 `srcFps=0` 盲挂补帧导致音画漂移。
+     */
+    if (typeof this.mpv.onEvent === 'function') {
+      this.unsubMpvEvents = this.mpv.onEvent((ev) => {
+        if (ev.kind !== 'file-loaded') return;
+        if (this.fileLoadedSyncTimer) clearTimeout(this.fileLoadedSyncTimer);
+        this.fileLoadedSyncTimer = setTimeout(() => {
+          this.fileLoadedSyncTimer = null;
+          if (!this.mpv.isReady()) return;
+          void this.syncForCurrentMedia();
+        }, 120);
+        this.fileLoadedSyncTimer.unref?.();
+      });
+    }
   }
 
   getSettings(): FxSettings {
@@ -152,11 +173,17 @@ export class FxController {
   /** 换片时作废上一部的尺寸缓存，防止 1080P → 4K 切换时读超时误判 1080P */
   resetMediaSizeCache(): void {
     this.lastKnownSize = null;
+    this.lastAppliedProps = null;
+    this.lastEngine = null;
   }
 
   /** 停播/回收时同步停掉所有定时采样，杜绝热待命期间每秒 14+ 次 mpv IPC 空转 */
   stopAllWatches(): void {
     this.stopFxDropWatch();
+    if (this.fileLoadedSyncTimer) {
+      clearTimeout(this.fileLoadedSyncTimer);
+      this.fileLoadedSyncTimer = null;
+    }
     if (this.osdTimer) {
       clearInterval(this.osdTimer);
       this.osdTimer = null;
@@ -164,6 +191,9 @@ export class FxController {
     this.fpsDropSample = null;
     this.fpsCached = null;
     this.fpsCachedAt = 0;
+    this.lastKnownSize = null;
+    this.lastAppliedProps = null;
+    this.lastEngine = null;
   }
 
   /** 排进统一串行链（链自身永不 reject） */
@@ -500,17 +530,18 @@ export class FxController {
   private async syncFxForCurrentMediaInner(): Promise<void> {
     if (!this.mpv.isReady()) return;
     const cur0 = this.getSettings();
-    let sFps = 0; let vw = 0; let vh = 0;
+    let sFps = 0; let vw = 0; let vh = 0; let colorMatrix = '';
 
     const t0 = Date.now();
     while (Date.now() - t0 < 6000) {
       if (!this.mpv.isReady()) return;
       try {
-        const p = await this.mpv.readProps(['container-fps', 'width', 'height'], 1500);
+        const p = await this.mpv.readProps(['container-fps', 'width', 'height', 'video-params/colormatrix'], 1500);
         const w = Number(p['width']); const h = Number(p['height']);
         if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
           sFps = Number(p['container-fps']) || 0;
           vw = w; vh = h;
+          colorMatrix = String(p['video-params/colormatrix'] ?? '').toLowerCase();
           this.lastKnownSize = { w, h };
           break;
         }
@@ -519,15 +550,34 @@ export class FxController {
     }
 
     const sizeKnown = vw > 0 && vh > 0;
+    /**
+     * 若流尚未加载完成（width/height 或 container-fps 未知），绝不再拿假 3840x2160 + srcFps=0
+     * 盲目挂载 vapoursynth（会污染 1080P 为 4K、并在 `file-loaded` 前以错误帧率引发音画漂移）；
+     * 等 `file-loaded` 事件到来时自动重进本流程一次挂载到位。
+     */
+    if (!sizeKnown && cur0.smoothMotion !== 'off') {
+      rlog('fx', '片源尚未完成探测（width/fps 未知），延后至 file-loaded 后再挂载补帧链');
+      return;
+    }
     const effW = sizeKnown ? vw : 3840;
     const effH = sizeKnown ? vh : 2160;
     const hwI = await detectGpu();
     const hasVs = mvtoolsRuntimeAvailable();
-    const dec = decideEngine({
+    let dec = decideEngine({
       mode: cur0.smoothMotion, prefer: cur0.engine, tier: hwI.tier,
       sourceFps: sFps, width: effW, height: effH, drops: 0,
       hasRife: rifeRuntimeAvailable(), hasVs,
     });
+    /** Dolby Vision Profile 5 经 VapourSynth 会丢 RPU 变紫绿 → 自动退回 gpu-smooth 保护色彩 */
+    if (colorMatrix === 'dolbyvision' && isRealInterpolation(dec.engine)) {
+      dec = {
+        engine: 'gpu-smooth',
+        targetFps: 0,
+        downgraded: true,
+        reason: 'Dolby Vision Profile 5 片源经插帧会丢失 RPU 色彩，自动切 GPU 防抖平滑',
+      };
+      rlog('fx', dec.reason);
+    }
     this.lastEngine = dec;
     if (dec.engine === 'rife' || (dec.engine === 'cpu-mci' && dec.targetFps > 0)) {
       try { await this.setRifeTargetFps?.(dec.targetFps, sFps); } catch { /* */ }
@@ -579,7 +629,8 @@ export class FxController {
     try {
       if (!this.mpv.isReady()) return;
       const st = this.getSettings();
-      if (st.smoothMotion === 'off') {
+      /** 关补帧或走真插帧（RIFE / MVTools，video-sync=audio）时绝不覆盖 display-fps-override，避免扰乱 VSync 时钟 */
+      if (st.smoothMotion === 'off' || (this.lastEngine && isRealInterpolation(this.lastEngine.engine))) {
         await this.mpv.applyProps({ 'display-fps-override': 0 });
         return;
       }
@@ -617,6 +668,8 @@ export class FxController {
     this.fxDropBaseAt = 0;
     this.fxProgressAt = null;
     this.fxProgressWallAt = 0;
+    this.fxAvSyncBadStreak = 0;
+    this.fxLowFpsStreak = 0;
   }
 
   private armFxDropWatch(smoothOn: boolean): void {
@@ -626,6 +679,8 @@ export class FxController {
       this.fxDropBaseAt = 0;
       this.fxProgressAt = null;
       this.fxProgressWallAt = 0;
+      this.fxAvSyncBadStreak = 0;
+      this.fxLowFpsStreak = 0;
       this.fxDropArmAt = Date.now();
       this.startFxDropWatch();
     } else {
@@ -641,7 +696,10 @@ export class FxController {
       this.fxDropBusy = true;
       try {
         if (!this.mpv.isReady()) { this.stopFxDropWatch(); return; }
-        const p = await this.mpv.readProps(['interpolation', 'frame-drop-count', 'container-fps', 'vf', 'estimated-vf-fps', 'playback-time']);
+        const p = await this.mpv.readProps([
+          'interpolation', 'frame-drop-count', 'container-fps', 'vf',
+          'estimated-vf-fps', 'playback-time', 'avsync', 'pause', 'paused-for-cache', 'seeking',
+        ]);
         const interpOn = p['interpolation'] === true || String(p['interpolation']) === 'true';
         const rawVf = p['vf'];
         const vfStr = typeof rawVf === 'string' ? rawVf : JSON.stringify(rawVf ?? '');
@@ -649,8 +707,22 @@ export class FxController {
         if (!interpOn && !vfOn) {
           this.fxDropBase = null;
           this.fxProgressAt = null;
+          this.fxAvSyncBadStreak = 0;
+          this.fxLowFpsStreak = 0;
           return;
         }
+        /** 暂停 / 网络缓冲 / Seek 期间暂停统计并重置基线，防止误熔断 */
+        const isPaused = p['pause'] === true || String(p['pause']) === 'true';
+        const isCaching = p['paused-for-cache'] === true || String(p['paused-for-cache']) === 'true';
+        const isSeeking = p['seeking'] === true || String(p['seeking']) === 'true';
+        if (isPaused || isCaching || isSeeking) {
+          this.fxDropBase = null;
+          this.fxProgressAt = null;
+          this.fxAvSyncBadStreak = 0;
+          this.fxLowFpsStreak = 0;
+          return;
+        }
+
         const dropped = Number(p['frame-drop-count']);
         if (!Number.isFinite(dropped)) return;
         const now = Date.now();
@@ -658,17 +730,59 @@ export class FxController {
           this.fxDropArmAt = this.fxDropArmAt || now;
           this.fxDropBase = null;
           this.fxProgressAt = null;
+          this.fxAvSyncBadStreak = 0;
+          this.fxLowFpsStreak = 0;
           return;
         }
+
+        let presenting = true;
+        try { presenting = this.stage.isMpvPresenting(); } catch { presenting = true; }
+
+        /**
+         * 1) 真实音画不同步检测（avsync 连续 ≥ 250ms 超过 3 秒）：
+         * 在 video-sync=audio 下，VapourSynth 算力不足时音频仍以 1.0× 推进导致 playback-time 看似正常，
+         * 旧版只看 frame-drop-count 会完全漏掉音画脱轨；此处直接盯住 avsync 及时降档保同步。
+         */
+        const avsync = Number(p['avsync']);
+        if (presenting && Number.isFinite(avsync) && Math.abs(avsync) >= 0.25) {
+          this.fxAvSyncBadStreak += 1;
+          if (this.fxAvSyncBadStreak >= 3) {
+            rlog('fx', `⚠ 持续音画不同步 avsync=${avsync.toFixed(3)}s（连续 ${this.fxAvSyncBadStreak}s）→ 触发补帧降档`);
+            this.fxAvSyncBadStreak = 0;
+            await this.enqueue(() => this.tripFxBreaker(FX_DROP_THRESHOLD));
+            if (this.fxBreakerTripped) this.stopFxDropWatch();
+            return;
+          }
+        } else {
+          this.fxAvSyncBadStreak = 0;
+        }
+
+        /**
+         * 2) 预热宽限（前 12s 内允许 estimated-vf-fps 爬坡），但超过 12s 仍持续跑不到目标 80%
+         * （连续 6 秒）属于真实算力过载，不再无限跳过而是主动降档（修复旧版 < 0.92 永久跳过导致越卡越不熔断）。
+         */
         const le = this.lastEngine;
         if (le && isRealInterpolation(le.engine) && le.targetFps > 0) {
           const outFps = Number(p['estimated-vf-fps']);
-          if (!Number.isFinite(outFps) || outFps < le.targetFps * 0.92) {
+          if (now - this.fxDropArmAt < 12000 && (!Number.isFinite(outFps) || outFps < le.targetFps * 0.92)) {
             this.fxDropBase = null;
             this.fxProgressAt = null;
             return;
           }
+          if (presenting && Number.isFinite(outFps) && outFps > 1 && outFps < le.targetFps * 0.80) {
+            this.fxLowFpsStreak += 1;
+            if (this.fxLowFpsStreak >= 6) {
+              rlog('fx', `⚠ 补帧吞吐持续不足（${outFps.toFixed(1)}fps < 目标 ${le.targetFps}fps × 80%，连续 6s）→ 触发降档`);
+              this.fxLowFpsStreak = 0;
+              await this.enqueue(() => this.tripFxBreaker(FX_DROP_THRESHOLD));
+              if (this.fxBreakerTripped) this.stopFxDropWatch();
+              return;
+            }
+          } else {
+            this.fxLowFpsStreak = 0;
+          }
         }
+
         const tNow = Number(p['playback-time']);
         /** 窗口起点：只在首次建基线时记录 playback-time 锚点（绝不在每轮判断前覆写） */
         if (this.fxDropBase === null) {
@@ -695,7 +809,8 @@ export class FxController {
         }
 
         if (delta >= FX_DROP_THRESHOLD) {
-          const realBehind = isRealDropOverload({
+          const avDrifting = presenting && Number.isFinite(avsync) && Math.abs(avsync) >= 0.12;
+          const realBehind = avDrifting || isRealDropOverload({
             nowMs: now,
             windowStartWallMs: prevProgressWallAt,
             windowStartPlaybackSec: prevProgressAt,
@@ -878,7 +993,7 @@ export class FxController {
           await this.mpv.diagShowText(text);
         } catch { /* 播放停止时忽略 */ }
       })();
-    }, 500);
+    }, 1000);
     this.osdTimer.unref?.();
   }
 }

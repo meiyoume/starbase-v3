@@ -335,16 +335,19 @@ export class HudWindow {
     }
     const want = !!visible;
     if (this.visible === want) {
-      // 状态没变也要保证原生侧一致（可能被外部改过）
+      // 状态没变也要保证原生侧一致（但正在输入打字且已可见时绝不再发 SW_SHOWNOACTIVATE 打断输入法焦点）
       if (want) {
         try {
           const wasEL = this.win.isVisible();
+          if (this.typingFocusable && wasEL) return;
           /** v4.2.2：静默验收**绝不**调 showInactive（会把隐藏窗硬拽上屏成白板） */
           if (!wasEL && !HIDE_WINDOWS) this.win.showInactive();
           const elAfter = this.win.isVisible();
-          if (this.hwnd) setWindowVisible(this.hwnd, true);
+          if (this.hwnd && !HIDE_WINDOWS) setWindowVisible(this.hwnd, true);
           const winVis = this.hwnd ? isWindowVisible(this.hwnd) : null;
-          this.log(`[hud] setVisible(keep,true) electron ${wasEL}→${elAfter} win32Visible=${winVis}`);
+          if (wasEL !== elAfter || !winVis) {
+            this.log(`[hud] setVisible(keep,true) electron ${wasEL}→${elAfter} win32Visible=${winVis}`);
+          }
         } catch (e) { this.log('[hud] setVisible(keep) 失败: ' + (e as Error).message); }
       } else if (this.hwnd) setWindowVisible(this.hwnd, want);
       return;
@@ -457,29 +460,37 @@ export class HudWindow {
    *
    * 返回 HUD 当前是否处于可聚焦态（验收可断言）。
    */
+  isTypingFocusable(): boolean {
+    return this.typingFocusable;
+  }
+
   setTypingFocusable(on: boolean): boolean {
     if (!this.win || this.win.isDestroyed()) return false;
+    const want = !!on;
+    /** 幂等守卫：已是目标状态时直接返回，根治 typingFocus=off 双发刷屏与多余 blur() */
+    if (this.typingFocusable === want) return want;
     const hwnd = this.hwnd;
     try {
-      this.typingFocusable = !!on;
+      this.typingFocusable = want;
+      /**
+       * **顺序不能反**：开启时先摘 `WS_EX_NOACTIVATE` → 再 `setFocusable(true)` → 最后 `focus()`，
+       * 不调 `setWindowVisible(hwnd, true)`（SW_SHOWNOACTIVATE 会抑制激活导致打不了字）。
+       */
+      if (want && hwnd) { try { setNoActivate(hwnd, false); } catch { /* */ } }
       this.win.setFocusable(!!on);
-      if (on) {
-        /**
-         * **顺序不能反**：`WS_EX_NOACTIVATE` 先摘掉，`focus()` 才真的拿到
-         * 键盘（带 NOACTIVATE 的窗口 `SetForegroundWindow` 会被系统拒绝）。
-         */
-        if (hwnd) { try { setNoActivate(hwnd, false); } catch { /* */ } }
+      if (want) {
         /** v4.2.2：静默模式不亮窗、不 focus（会把隐藏窗拽上屏并抢前台） */
         if (!HIDE_WINDOWS) {
-          if (hwnd) { try { setWindowVisible(hwnd, true); } catch { /* */ } }
+          try { if (!this.win.isVisible()) this.win.show(); } catch { /* */ }
           try { this.win.focus(); } catch { /* */ }
+          try { this.win.webContents.focus(); } catch { /* */ }
         }
       } else {
         try { this.win.blur(); } catch { /* */ }
         if (hwnd) { try { setNoActivate(hwnd, true); } catch { /* */ } }
       }
-      this.log(`[hud] typingFocus=${on ? 'on' : 'off'}`);
-      return !!on;
+      this.log(`[hud] typingFocus=${want ? 'on' : 'off'}`);
+      return want;
     } catch { return false; }
   }
 

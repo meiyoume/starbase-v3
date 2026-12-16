@@ -11,7 +11,7 @@ const ROOT = join(__dirname, '..');
 
 function readIfExists(rel: string): string {
   const full = join(ROOT, rel);
-  return existsSync(full) ? readFileSync(full, 'utf8') : '';
+  return existsSync(full) ? readFileSync(full, 'utf8').replace(/\r\n/g, '\n') : '';
 }
 
 export function readSourceCluster(relPath: string): string {

@@ -143,6 +143,17 @@ export function App(): JSX.Element {
   } = actions;
 
   closePlaybackRef.current = () => { void exitPlaybackToOrigin(); };
+  openCctvLoginRef.current = async () => {
+    try {
+      const r = await bridge().invoke('cctv:login');
+      if (!r.ok) { uiActions.pushToast(r.error.message, 'error'); return; }
+      uiActions.pushToast(`已登录央视：${r.data.nickname || '已登录'}，正在刷新画质`);
+      const m = await bridge().invoke('live:playMeta').catch(() => null);
+      if (m) playbackActions.setLiveMeta(m);
+    } catch (e) {
+      uiActions.pushError(e);
+    }
+  };
 
   /* ---------------- 主题同步 ---------------- */
   useEffect(() => {
@@ -259,15 +270,26 @@ export function App(): JSX.Element {
 
       const b = bridge();
       const k = e.key;
-      if (k === ' ') { e.preventDefault(); void b.invoke('mpv:togglePause'); return; }
       if (k === 'Escape') { e.preventDefault(); void b.invoke('stage:escape'); return; }
       if (k === 'f' || k === 'F') { e.preventDefault(); void b.invoke('stage:setFullscreen', !fullscreen); return; }
-      if (k === 'm' || k === 'M') {
-        e.preventDefault();
-        const cur = playbackStore.getState().mpvState?.muted ?? false;
-        void b.invoke('mpv:setMuted', !cur);
+      if (nav === 'live' && !playing) {
+        if (k === ' ') { e.preventDefault(); void b.invoke('live:togglePause'); return; }
+        if (k === 'm' || k === 'M') {
+          e.preventDefault();
+          const lm = playbackStore.getState().liveMeta;
+          void b.invoke('live:setVolume', (lm?.muted || (lm?.volume ?? 100) === 0) ? 100 : 0);
+          return;
+        }
+        if (k === 'ArrowUp' || k === 'ArrowDown') {
+          e.preventDefault();
+          const cur = playbackStore.getState().liveMeta?.volume ?? 100;
+          void b.invoke('live:setVolume', Math.max(0, Math.min(100, cur + (k === 'ArrowUp' ? 5 : -5))));
+          return;
+        }
         return;
       }
+      if (k === ' ') { e.preventDefault(); void b.invoke('mpv:togglePause'); return; }
+      if (k === 'm' || k === 'M') { e.preventDefault(); void b.invoke('mpv:setMuted', !(playbackStore.getState().mpvState?.muted ?? false)); return; }
       if (k === 'ArrowLeft') { e.preventDefault(); void b.invoke('mpv:seekBy', -10); return; }
       if (k === 'ArrowRight') { e.preventDefault(); void b.invoke('mpv:seekBy', 10); return; }
       if (k === 'ArrowUp') { e.preventDefault(); void nudgeVolume(5); return; }
@@ -290,6 +312,8 @@ export function App(): JSX.Element {
       e.preventDefault();
       const f = e.dataTransfer?.files?.[0];
       if (!f) return;
+      /** 拖入字幕文件由播放舞台挂载处理，绝不当成本地视频覆盖当前播放 */
+      if (/\.(srt|ass|ssa|vtt|zip)$/i.test(f.name)) return;
       const p = bridge().pathForFile(f) || (f as File & { path?: string }).path || '';
       if (!p) {
         uiActions.pushToast('拖进来的文件拿不到路径，请改用「选择本地视频」按钮', 'error');
@@ -322,16 +346,17 @@ export function App(): JSX.Element {
         try {
           const text = await navigator.clipboard.readText();
           if (!text || !/pan\.quark\.cn\/s\//.test(text)) return;
-          const m = text.match(/https?:\/\/pan\.quark\.cn\/s\/[^\s"'，。]+/);
+          const m = text.match(/https?:\/\/pan\.quark\.cn\/s\/[^\s"'，。<>()【】]+/);
           if (!m) return;
-          const link = m[0];
-          if (link === lastClipboardRef.current) return;
-          lastClipboardRef.current = link;
+          const pwdM = text.match(/(?:提取码|提取碼|密码|密碼|访问码|口令)\s*[:：=]?\s*([0-9a-zA-Z]{4})(?![0-9a-zA-Z])/);
+          const payload = pwdM ? `${m[0]} 提取码：${pwdM[1]}` : m[0];
+          if (payload === lastClipboardRef.current) return;
+          lastClipboardRef.current = payload;
           uiActions.pushToast('检测到夸克分享链接', 'info', {
             label: '立即播放',
             kind: 'resume-restart',
           });
-          uiActions.setToastAction(() => { void runCommand(link); });
+          uiActions.setToastAction(() => { void runCommand(payload); });
         } catch { /* 无权限时静默 */ }
       })();
     };

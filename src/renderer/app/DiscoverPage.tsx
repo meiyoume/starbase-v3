@@ -72,6 +72,8 @@ export interface PlayPanRequest {
   readonly pool: readonly PanResource[];
   readonly knownDead: readonly string[];
   readonly origin: 'discover';
+  /** 发现页权威片名（豆瓣详情名 / 当前搜索词），防止分享包内 `2026.2160p...mkv` 覆盖片名 */
+  readonly mediaTitle?: string;
 }
 
 const posterOf = (it: DiscoverItem): string => posterSrc(it.poster);
@@ -389,13 +391,15 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       onToast('播放舞台未就绪，请重开应用再试', 'error');
       return;
     }
+    const hint = cleanDoubanTitle(detail?.title || '') || cleanDoubanTitle(panKw || '') || undefined;
     onPlayPan({
       item,
       pool: list,
       knownDead: panDead,
       origin: 'discover',
+      ...(hint ? { mediaTitle: hint } : {}),
     });
-  }, [onPlayPan, onToast, panDead]);
+  }, [onPlayPan, onToast, panDead, detail?.title, panKw]);
 
   /* ============================================================
      Hero 轮播

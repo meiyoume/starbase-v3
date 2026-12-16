@@ -188,20 +188,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   }>({ qualities: [], selected: 'original' });
   useEffect(() => {
     let alive = true;
-    /**
-     * **v4.2.0：彻底删掉 2500ms 轮询**。
-     *
-     * 旧实现初读一次，再挂 `setInterval(2500)` 兜底 —— 但夸克转码档是在
-     * 起播后由主进程异步补齐并通过 `evt:quarkQuality` 主动推过来的
-     * （`supplementTranscode()` 完成后 `pushQuarkQuality()`）。也就是说
-     * **事件一定会到**，定时器只是纯浪费：每部片多打 6 次 IPC、每个 tick
-     * 都触发一次 state 比较。
-     *
-     * 现在：初读 1 次 + 订阅事件。事件到了就一定是真数据。
-     */
     void bridge().invoke('quark:playMeta')
-      .then((m) => { if (alive && m) setQc({ qualities: m.qualities, selected: m.selectedQuality }); })
-      .catch(() => { /* 没在播夸克 */ });
+      .then((m) => {
+        if (!alive) return;
+        if (m) setQc({ qualities: m.qualities, selected: m.selectedQuality });
+        else setQc({ qualities: [], selected: 'original' });
+      })
+      .catch(() => { if (alive) setQc({ qualities: [], selected: 'original' }); });
     const off = bridge().on('evt:quarkQuality', (u) => {
       if (!alive) return;
       setQc({ qualities: u.qualities, selected: u.selectedQuality });
@@ -210,8 +203,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
       alive = false;
       try { off(); } catch { /* */ }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [props.title, props.epIndex, props.parsing]);
 
   /** 当前档的中文名（原画就显示「原画」） */
   const curQualityLabel = (() => {
@@ -268,13 +260,16 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * 每次点击画面 / 按空格 / 点底栏按钮都会有反馈。
    */
   const [pauseFlash, setPauseFlash] = useState<{ paused: boolean; on: boolean } | null>(null);
+  const prevPausedRef = useRef<boolean | null>(null);
   useEffect(() => {
     const paused = !!state?.paused;
+    const prev = prevPausedRef.current;
+    prevPausedRef.current = paused;
+    if (prev === null || prev === paused) return;
     setPauseFlash({ paused, on: true });
     const t1 = window.setTimeout(() => setPauseFlash((f) => (f ? { ...f, on: false } : f)), 320);
     const t2 = window.setTimeout(() => setPauseFlash(null), 520);
     return () => { window.clearTimeout(t1); window.clearTimeout(t2); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state?.paused]);
 
   const switchQuality = async (id: string, label: string): Promise<void> => {
@@ -343,13 +338,17 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
       toggleMenu('enhance', el);
       return;
     }
+    if (activeMenu) {
+      setActiveMenu(null);
+      void bridge().invoke('ui:closeMenus');
+    }
     if (panel === 'enhance') {
       void bridge().invoke('ui:closeMenus');
       props.onSetRightPanel('none');
       return;
     }
     props.onSetRightPanel('enhance');
-  }, [panel, props, toggleMenu]);
+  }, [activeMenu, panel, props, toggleMenu]);
 
   /**
    * **字幕按钮（v4.2.1）**：窗口态切原生右侧抽屉，全屏态才走 HUD 浮层。
@@ -363,13 +362,17 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
       toggleMenu('subtitle', el);
       return;
     }
+    if (activeMenu) {
+      setActiveMenu(null);
+      void bridge().invoke('ui:closeMenus');
+    }
     if (panel === 'subtitle') {
       void bridge().invoke('ui:closeMenus');
       props.onSetRightPanel('none');
       return;
     }
     props.onSetRightPanel('subtitle');
-  }, [panel, props, toggleMenu]);
+  }, [activeMenu, panel, props, toggleMenu]);
 
   /**
    * **点底栏空白 / 顶栏 / 侧栏 → 秒关菜单**。
@@ -400,11 +403,15 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
     return () => document.removeEventListener('pointerdown', onDown, true);
   }, [activeMenu, panel, props.onSetRightPanel]);
 
-  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白 / 点视频画面）→ 窗口态高亮与增强面板一起落下 */
+  const panelRef = useRef(panel);
+  panelRef.current = panel;
+  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白 / 点视频画面）→ 窗口态高亮与增强/字幕抽屉一起落下（保留选集栏） */
   useEffect(() => {
     const off = bridge().on('evt:closeMenu', () => {
       setActiveMenu(null);
-      props.onSetRightPanel('none');
+      if (panelRef.current === 'enhance' || panelRef.current === 'subtitle') {
+        props.onSetRightPanel('none');
+      }
     });
     return () => { try { off(); } catch { /* */ } };
   }, [props.onSetRightPanel]);
@@ -532,9 +539,10 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           const files = Array.from(e.dataTransfer?.files ?? []);
           if (!files.length) return;
           e.preventDefault();
-          /** 有字幕类文件才接管（拖视频进来是另一条路，不抢） */
+          /** 有字幕类文件才接管（拖视频进来是另一条路，不抢）；必须阻止冒泡避免 window 监听把它当视频打开 */
           const sub = files.find((f) => /\.(srt|ass|ssa|vtt|zip)$/i.test(f.name));
           if (!sub) return;
+          e.stopPropagation();
           /** 抽屉没开就先开：用户拖进来就是想让字幕生效 */
           if (panel !== 'subtitle') props.onSetRightPanel('subtitle');
           /** 交给抽屉自己处理（它在挂载后要刷新轨道列表与延迟读数） */

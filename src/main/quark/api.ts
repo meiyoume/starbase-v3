@@ -595,12 +595,20 @@ export class QuarkApi {
     if (!dl.ok) return dl;
     const size = dl.data.sizeBytes;
     if (size > maxBytes) return fail(appError('BAD_INPUT', `文件太大（${Math.round(size / 1024)}KB），不像字幕`));
+    const headers: Record<string, string> = {
+      'User-Agent': QUARK_PC_CLIENT_UA,
+      Referer: 'https://pan.quark.cn/',
+      Origin: 'https://pan.quark.cn',
+      Accept: '*/*',
+    };
+    if (this.session?.cookie) headers['Cookie'] = this.session.cookie;
     const r = await this.client.request(dl.data.url, {
-      headers: { 'User-Agent': QUARK_PC_CLIENT_UA, Referer: 'https://pan.quark.cn/', Accept: '*/*' },
+      headers,
       /** CDN 域与 API 域分开限流，避免互相拖慢 */
       hostKey: 'quark-cdn',
     });
     if (!r.ok) return fail(r.error);
+    this.absorbSetCookies(r.data.headers);
     if (r.data.status !== 200) return fail(appError('NETWORK', `字幕下载返回 ${r.data.status}`));
     if (!r.data.rawBytes.length) return fail(appError('NETWORK', '字幕下载到 0 字节'));
     if (r.data.rawBytes.length > maxBytes) return fail(appError('BAD_INPUT', '字幕文件超过大小上限'));
