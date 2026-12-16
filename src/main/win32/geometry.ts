@@ -78,6 +78,26 @@ export function pickDisplayForDip<T extends DisplayLike>(rect: DipRect, displays
 }
 
 /**
+ * 从一组显示器里找出"和给定物理矩形重叠面积最大"的那块（混 DPI 多屏专用）。
+ * 避免把物理像素坐标错传给只收 DIP 的 `screen.getDisplayNearestPoint`。
+ */
+export function pickDisplayForPhysical<T extends DisplayLike>(rect: PhysicalRect, displays: readonly T[]): T | null {
+  if (!displays.length) return null;
+  let best: T | null = null;
+  let bestArea = 0;
+  for (const d of displays) {
+    const p = displayPhysical(d);
+    const ox = Math.max(rect.x, p.x);
+    const oy = Math.max(rect.y, p.y);
+    const ox2 = Math.min(rect.x + rect.width, p.x + p.width);
+    const oy2 = Math.min(rect.y + rect.height, p.y + p.height);
+    const area = Math.max(0, ox2 - ox) * Math.max(0, oy2 - oy);
+    if (area > bestArea) { bestArea = area; best = d; }
+  }
+  return best ?? (displays[0] as T);
+}
+
+/**
  * 全屏时视频区该铺到哪：**当前显示器的整块物理矩形**。
  * 注意这里不做"减去任务栏"之类的操作 —— 真全屏必须 100% 铺满，
  * 否则用户会看到一条黑边（旧项目报的"四周大黑边"就是这个）。

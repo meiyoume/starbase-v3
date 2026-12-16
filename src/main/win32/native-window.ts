@@ -166,6 +166,10 @@ interface NativeBindings {
     OpenProcess: (access: number, inherit: boolean, pid: number) => bigint;
     TerminateProcess: (h: bigint, code: number) => boolean;
     CloseHandle: (h: bigint) => boolean;
+    /** Job Object（Phase 3）：主进程异常退出时由内核自动回收 mpv.exe，零孤儿/零紫图标 */
+    CreateJobObjectW: (attr: unknown, name: unknown) => bigint;
+    SetInformationJobObject: (job: bigint, infoClass: number, info: Buffer, len: number) => boolean;
+    AssignProcessToJobObject: (job: bigint, proc: bigint) => boolean;
   };
 }
 
@@ -291,6 +295,10 @@ export function initNative(): boolean {
       OpenProcess: kernel32.func('OpenProcess', 'void*', ['uint32', 'bool', 'uint32']) as unknown as NativeBindings['fns']['OpenProcess'],
       TerminateProcess: kernel32.func('TerminateProcess', 'bool', ['void*', 'uint32']) as unknown as NativeBindings['fns']['TerminateProcess'],
       CloseHandle: kernel32.func('CloseHandle', 'bool', ['void*']) as unknown as NativeBindings['fns']['CloseHandle'],
+      /** Job Object（Phase 3）：KILL_ON_JOB_CLOSE 兜底 */
+      CreateJobObjectW: kernel32.func('CreateJobObjectW', 'void*', ['void*', 'void*']) as unknown as NativeBindings['fns']['CreateJobObjectW'],
+      SetInformationJobObject: kernel32.func('SetInformationJobObject', 'bool', ['void*', 'uint32', 'void*', 'uint32']) as unknown as NativeBindings['fns']['SetInformationJobObject'],
+      AssignProcessToJobObject: kernel32.func('AssignProcessToJobObject', 'bool', ['void*', 'void*']) as unknown as NativeBindings['fns']['AssignProcessToJobObject'],
     };
 
     // Per-Monitor V2 = -4。必须在建窗口前调用。
@@ -716,6 +724,63 @@ export function terminateProcessSync(pid: number, exitCode = 1): boolean {
     if (!h || h === 0n) return false;
     const okTerm = b.fns.TerminateProcess(h, exitCode);
     return okTerm;
+  } catch {
+    return false;
+  } finally {
+    if (h && h !== 0n) { try { b.fns.CloseHandle(h); } catch { /* */ } }
+  }
+}
+
+/**
+ * **Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）**（Phase 3）。
+ *
+ * 将外部子进程（如 `mpv.exe`）绑定到本进程持有的内核 Job 对象上：
+ * 即使 Electron 主进程遭遇崩溃、被任务管理器强杀或异常终止，
+ * Windows 内核也会在句柄关闭瞬间同步销毁所有归属子进程 ——
+ * 从操作系统层面杜绝孤儿 `mpv.exe` 与任务栏紫色残留图标。
+ */
+let sharedKillOnCloseJob: bigint | null = null;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+function ensureKillOnCloseJob(b: NativeBindings): bigint | null {
+  if (sharedKillOnCloseJob && sharedKillOnCloseJob !== 0n) return sharedKillOnCloseJob;
+  try {
+    const job = asHwnd(b.fns.CreateJobObjectW(null, null));
+    if (!job || job === 0n) return null;
+    /**
+     * JOBOBJECT_EXTENDED_LIMIT_INFORMATION:
+     *  - x64 / arm64: sizeof = 144 字节；BasicLimitInformation.LimitFlags (DWORD) 位于偏移 16
+     *  - ia32:        sizeof = 112 字节；BasicLimitInformation.LimitFlags (DWORD) 位于偏移 16
+     */
+    const structSize = process.arch === 'ia32' ? 112 : 144;
+    const info = Buffer.alloc(structSize, 0);
+    info.writeUInt32LE(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 16);
+    if (!b.fns.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, info, structSize)) {
+      try { b.fns.CloseHandle(job); } catch { /* */ }
+      return null;
+    }
+    sharedKillOnCloseJob = job;
+    return job;
+  } catch {
+    return null;
+  }
+}
+
+/** 把目标子进程加入 `KILL_ON_JOB_CLOSE` Job（失败静默降级，不阻断起播） */
+export function assignProcessToKillOnCloseJob(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  let b: NativeBindings;
+  try { b = need(); } catch { return false; }
+  const job = ensureKillOnCloseJob(b);
+  if (!job) return false;
+  /** PROCESS_SET_QUOTA(0x0100) | PROCESS_TERMINATE(0x0001) */
+  const ACCESS = 0x0100 | 0x0001;
+  let h: bigint | null = null;
+  try {
+    h = asHwnd(b.fns.OpenProcess(ACCESS, false, pid));
+    if (!h || h === 0n) return false;
+    return !!b.fns.AssignProcessToJobObject(job, h);
   } catch {
     return false;
   } finally {

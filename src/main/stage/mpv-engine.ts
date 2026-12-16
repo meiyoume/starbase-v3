@@ -26,7 +26,7 @@ import type {
 } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import { DOUBLE_CLICK_WINDOW_MS } from '../../shared/constants';
-import { terminateProcessSync } from '../win32/native-window';
+import { assignProcessToKillOnCloseJob, findWindowByPid, terminateProcessSync } from '../win32/native-window';
 
 /* ============================================================
    类型
@@ -284,6 +284,7 @@ export class MpvEngine {
   private nextPropId = 1;
   private disposed = false;
   private ready = false;
+  private startInflight: Promise<{ ok: boolean; version: string; reason?: string }> | null = null;
   private readonly opts: MpvEngineOptions;
   private readonly log: (msg: string) => void;
 
@@ -338,6 +339,13 @@ export class MpvEngine {
     return this.proc?.pid ?? null;
   }
 
+  /** MediaEngine 接口：查询当前 mpv 原生窗口句柄 */
+  resolveNativeWindow(): bigint | null {
+    const pid = this.getPid();
+    if (pid === null) return null;
+    try { return findWindowByPid(pid); } catch { return null; }
+  }
+
   onEvent(fn: MpvEventListener): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
@@ -346,6 +354,16 @@ export class MpvEngine {
   /* ---------------- 生命周期 ---------------- */
 
   async start(): Promise<{ ok: boolean; version: string; reason?: string }> {
+    if (this.isReady()) return { ok: true, version: await this.version() };
+    if (this.startInflight) return this.startInflight;
+    const run = this.startInner().finally(() => {
+      if (this.startInflight === run) this.startInflight = null;
+    });
+    this.startInflight = run;
+    return run;
+  }
+
+  private async startInner(): Promise<{ ok: boolean; version: string; reason?: string }> {
     if (this.isReady()) return { ok: true, version: await this.version() };
     if (!existsSync(this.opts.exePath)) {
       return { ok: false, version: '', reason: `找不到 mpv.exe：${this.opts.exePath}` };
@@ -611,15 +629,28 @@ export class MpvEngine {
     });
     this.proc = proc;
     this.disposed = false;
+    if (proc.pid) {
+      const bound = assignProcessToKillOnCloseJob(proc.pid);
+      if (bound) this.log(`[mpv] 已绑定 Windows Job Object（pid=${proc.pid}，主进程崩溃自动回收）`);
+    }
 
     proc.stderr?.on('data', (b: Buffer) => {
       const s = b.toString('utf8').trim();
       if (s) this.log('[mpv] ' + s.split('\n').slice(-1)[0]);
     });
     proc.on('exit', () => {
+      /** 仅清理当前活跃进程，避免旧退出事件误伤新 spawn 的进程 */
+      if (this.proc !== proc) return;
+      this.proc = null;
       this.ready = false;
       this.sock?.destroy();
       this.sock = null;
+      this.lines.reset();
+      for (const [, p] of this.pendingById) {
+        clearTimeout(p.timer);
+        p.reject(new Error('mpv 进程已退出'));
+      }
+      this.pendingById.clear();
       this.emit({ kind: 'shutdown' });
     });
 
@@ -638,12 +669,6 @@ export class MpvEngine {
     return { ok: true, version: v };
   }
 
-  /** 不再需要自建管道服务（方向反转的原因见 start() 里那段注释） */
-  private createPipeServer(_path: string): boolean {
-    void _path;
-    return false;
-  }
-
   /**
    * 反复尝试连到 mpv 的命名管道，直到超时。
    * mpv 从 spawn 到把管道建好有几十毫秒到几百毫秒的延迟，必须重试。
@@ -656,10 +681,11 @@ export class MpvEngine {
         const s = createConnection(this.pipePath);
         s.setEncoding('utf8');
         s.once('connect', () => {
+          this.lines.reset();
           this.sock = s;
           s.on('data', (c: string) => this.onData(c));
           s.on('error', () => { /* 对端断开 */ });
-          s.on('close', () => { this.ready = false; });
+          s.on('close', () => { if (this.sock === s) this.ready = false; });
           resolve(true);
         });
         s.once('error', (e) => { lastErr = e.message; try { s.destroy(); } catch { /* */ } resolve(false); });
@@ -669,20 +695,6 @@ export class MpvEngine {
     }
     if (lastErr) this.log('[mpv pipe] 最后错误: ' + lastErr);
     return false;
-  }
-
-  /** 备用路径：某些 mpv 构建要求我们当客户端去连 */
-  async connectAsClient(path: string): Promise<boolean> {
-    return new Promise((resolve) => {
-      const s = createConnection(path);
-      s.setEncoding('utf8');
-      s.on('connect', () => {
-        this.sock = s;
-        s.on('data', (c: string) => this.onData(c));
-        resolve(true);
-      });
-      s.on('error', () => resolve(false));
-    });
   }
 
   /* ---------------- IPC 协议 ---------------- */
@@ -879,18 +891,21 @@ export class MpvEngine {
   async diagGetProps(names: readonly string[], perItemTimeoutMs = 2500): Promise<Record<string, unknown>> {
     const out: Record<string, unknown> = {};
     const pending = names.map(async (n): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
       try {
         out[n] = await Promise.race([
           this.getProp(n),
           new Promise<never>((_, rej) => {
-            const t = setTimeout(() => rej(new Error('read timeout')), perItemTimeoutMs);
+            timer = setTimeout(() => rej(new Error('read timeout')), perItemTimeoutMs);
             /** 别让定时器挂住事件循环 */
-            (t as unknown as { unref?: () => void }).unref?.();
+            (timer as unknown as { unref?: () => void }).unref?.();
           }),
         ]);
       } catch (e) {
         /** 超时/不可用都归一成 `{error}`，调用方用 `unwrap` 判空 */
         out[n] = { error: (e as Error).message };
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     });
     await Promise.all(pending);
@@ -926,18 +941,21 @@ export class MpvEngine {
     const applied: string[] = [];
     const failed: { name: string; error: string }[] = [];
     for (const [name, value] of Object.entries(props)) {
+      let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
           this.setProp(name, value),
           new Promise<never>((_, rej) => {
-            const t = setTimeout(() => rej(new Error(`超时 ${perItemTimeoutMs}ms`)), perItemTimeoutMs);
+            timer = setTimeout(() => rej(new Error(`超时 ${perItemTimeoutMs}ms`)), perItemTimeoutMs);
             /** 不让这个定时器挂住进程退出（Node 的 Timeout 有 unref） */
-            (t as unknown as { unref?: () => void }).unref?.();
+            (timer as unknown as { unref?: () => void }).unref?.();
           }),
         ]);
         applied.push(name);
       } catch (e) {
         failed.push({ name, error: (e as Error).message });
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
     return { applied, failed };
@@ -1089,12 +1107,12 @@ export class MpvEngine {
       await this.setProp('referrer', opts.referrer ?? referrer ?? '');
       await this.setProp('user-agent', opts.userAgent ?? userAgent ?? '');
 
-      // 缓存策略
+      // 缓存策略：点播也保持 cache-pause=yes（与启动参数一致，防高码率卡顿音画不同步）
+      await this.setProp('cache-pause', 'yes');
       if (opts.isLive) {
-        await this.setProp('cache-pause', 'yes');
         await this.setProp('demuxer-readahead-secs', 20);
       } else {
-        await this.setProp('cache-pause', 'no');
+        await this.setProp('demuxer-readahead-secs', 30);
       }
 
       // **音量/静音重置**（volume 是 0~100，mpv 原生单位）
@@ -1152,7 +1170,7 @@ export class MpvEngine {
          * 给到 20 秒，覆盖 4K + 慢 CDN 的最坏情况。
          */
         const budget = opts.awaitSeek ? 20000 : 8000;
-        const seek = this.seekAfterLoaded(opts.startSec, budget);
+        const seek = this.seekAfterLoaded(opts.startSec, budget, seq);
         if (opts.awaitSeek) {
           const seekOk = await seek;
           if (seq === this.loadSeq) {
@@ -1187,7 +1205,8 @@ export class MpvEngine {
    *
    * @returns 是否能把播放头放到目标位置附近
    */
-  private async seekAfterLoaded(targetSec: number, timeoutMs: number): Promise<boolean> {
+  private async seekAfterLoaded(targetSec: number, timeoutMs: number, seq: number): Promise<boolean> {
+    const stale = (): boolean => seq !== this.loadSeq || this.disposed || !this.isReady();
     /**
      * ⚠ **超时预算只在"等容器就绪"这一段生效，seek 核对另有预算**。
      *
@@ -1204,16 +1223,19 @@ export class MpvEngine {
     /** ① 容器就绪 */
     let ready = false;
     while (Date.now() < readyDeadline) {
+      if (stale()) return false;
       try {
         const d = Number(await this.getProp('duration'));
+        if (stale()) return false;
         if (Number.isFinite(d) && d > 0) { ready = true; break; }
       } catch { /* 属性还没就绪 */ }
       await sleep(120);
     }
-    if (!ready) return false;
+    if (!ready || stale()) return false;
 
     /** ② 索引静置（容器刚就绪时 demuxer 还在补索引，920MB 的 4K/HEVC 实测需要） */
     await sleep(800);
+    if (stale()) return false;
 
     /**
      * ②-b **等 demuxer 真正可 seek**（v3.4.0 真机）。
@@ -1228,24 +1250,31 @@ export class MpvEngine {
      */
     let seekable = false;
     for (let i = 0; i < 40; i++) {
+      if (stale()) return false;
       try {
         const s = await this.getProp('seekable');
+        if (stale()) return false;
         if (s === true || String(s) === 'true') { seekable = true; break; }
       } catch { /* 属性还没就绪 */ }
       await sleep(250);
     }
+    if (stale()) return false;
     if (!seekable) this.log(`[mpv] seekable 迟迟不为 true（目标 ${targetSec.toFixed(1)}s），仍尝试 seek`);
 
     /** ③ seek + 核对（三次机会，独立预算） */
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (stale()) return false;
       try { await this.seek(targetSec); } catch { return false; }
       for (let i = 0; i < 12; i++) {
         await sleep(250);
+        if (stale()) return false;
         try {
           const pos = Number(await this.getProp('time-pos'));
+          if (stale()) return false;
           if (Number.isFinite(pos) && Math.abs(pos - targetSec) <= 3) return true;
         } catch { /* 读到瞬时失败就再试 */ }
       }
+      if (stale()) return false;
       this.log(`[mpv] 续播 seek 第 ${attempt + 1} 次没落在 ${targetSec.toFixed(1)}s，重试`);
     }
     return false;
@@ -1288,9 +1317,14 @@ export class MpvEngine {
 
   async seekBy(deltaSec: number): Promise<void> {
     const d = Number(deltaSec);
-    if (!Number.isFinite(d)) return;
-    const target = Math.max(0, this.state.positionSec + d);
-    await this.seek(target);
+    if (!Number.isFinite(d) || d === 0) return;
+    /** 直接发 mpv 原生相对 seek，避免连按方向键时基于旧 positionSec 缓存把进度拉回 */
+    await this.command(['seek', d, 'relative']);
+    const nextPos = Math.max(0, this.state.positionSec + d);
+    this.state = {
+      ...this.state,
+      positionSec: this.state.durationSec > 0 ? Math.min(this.state.durationSec, nextPos) : nextPos,
+    };
   }
 
   /** 音量：入参/出参都是 0~100 整数（品牌类型 Volume） */

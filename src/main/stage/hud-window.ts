@@ -24,6 +24,7 @@ import {
   SW_HIDE, SW_SHOWNOACTIVATE,
   configureVideoWindow, findWindowsByPid, isWindowVisible, setNoActivate, setOwner, setWindowVisible, stripDwmChrome,
 } from '../win32/native-window';
+import { pickDisplayForPhysical } from '../win32/geometry';
 
 export interface HudWindowOptions {
   /** dist/renderer 目录 */
@@ -47,6 +48,7 @@ export class HudWindow {
   private win: BW | null = null;
   private hwnd: bigint | null = null;
   private visible = false;
+  private typingFocusable = false;
   private readonly opts: HudWindowOptions;
   private readonly log: (m: string) => void;
 
@@ -142,15 +144,18 @@ export class HudWindow {
      * 渲染层的 `keydown` 会被按钮的默认行为/焦点停靠吃掉。
      * `before-input-event` 在**事件到达页面之前**触发，收得到全部按键。
      */
-    win.webContents.on('before-input-event', (_e, input) => {
+    win.webContents.on('before-input-event', (e, input) => {
       if (input.type !== 'keyDown') return;
       const key = input.key;
       /** Alt/Ctrl 组合键不拦（留给系统快捷键） */
       if (input.alt || input.control || input.meta) return;
       const norm = key === 'Esc' ? 'Escape' : key;
+      /** 正在字幕搜索框内输入时放行除 Escape 外的全部按键，防止空格/f/m/方向键被快捷键劫持 */
+      if (this.typingFocusable && norm !== 'Escape') return;
       const interesting = ['Escape', 'f', 'F', ' ', 'm', 'M',
         'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
       if (!interesting.includes(norm)) return;
+      e.preventDefault();
       try { this.opts.onKey?.({ key: norm, type: 'keyDown' }); } catch { /* */ }
     });
     /**
@@ -179,7 +184,7 @@ export class HudWindow {
              * 和 .hud-menu（弹出菜单），其余全是透明区域 = 视频画面。
              * 排除它们，避免用户双击「退出全屏」按钮时又被切回全屏（抖动）。
              */
-            if (t && t.closest && t.closest('.hud-top, .hud-bottom, .hud-menu, button, input, select, textarea, [role="button"]')) return;
+            if (t && t.closest && t.closest('.hud-top, .hud-bottom, .hud-menu, [data-role="hud-hit-layer"], button, input, select, textarea, [role="button"]')) return;
             try { window.sbxToggleFullscreen && window.sbxToggleFullscreen(); } catch (_) {}
           }, true);
         })();
@@ -245,14 +250,30 @@ export class HudWindow {
     if (!this.win || this.win.isDestroyed()) return false;
     const p = physicalToPlain(rect);
     try {
-      // Electron 侧也要同步（HUD 内容按 CSS 布局，需要正确的 DIP 尺寸）
-      const scale = this.currentScale(rect);
-      this.win.setBounds({
-        x: Math.round(p.x / scale),
-        y: Math.round(p.y / scale),
-        width: Math.max(1, Math.round(p.width / scale)),
-        height: Math.max(1, Math.round(p.height / scale)),
-      });
+      // Electron 侧也要同步（HUD 内容按 CSS 布局，优先走 screenToDipRect 精确处理混 DPI 多屏）
+      const { screen } = require('electron') as typeof import('electron');
+      let dipBounds: { x: number; y: number; width: number; height: number } | null = null;
+      if (typeof screen?.screenToDipRect === 'function') {
+        try {
+          dipBounds = screen.screenToDipRect(this.win, {
+            x: Math.round(p.x),
+            y: Math.round(p.y),
+            width: Math.max(1, Math.round(p.width)),
+            height: Math.max(1, Math.round(p.height)),
+          });
+        } catch { dipBounds = null; }
+      }
+      if (dipBounds && dipBounds.width > 0 && dipBounds.height > 0) {
+        this.win.setBounds(dipBounds);
+      } else {
+        const scale = this.currentScale(rect);
+        this.win.setBounds({
+          x: Math.round(p.x / scale),
+          y: Math.round(p.y / scale),
+          width: Math.max(1, Math.round(p.width / scale)),
+          height: Math.max(1, Math.round(p.height / scale)),
+        });
+      }
     } catch { /* 某些时机 setBounds 会抛，忽略 */ }
     if (this.hwnd) {
       const { placeWindow } = require('../win32/native-window') as typeof import('../win32/native-window');
@@ -274,8 +295,13 @@ export class HudWindow {
   private currentScale(rect: PhysicalRect): number {
     try {
       const { screen } = require('electron') as typeof import('electron');
-      const d = screen.getDisplayNearestPoint({ x: Math.round((rect.x + rect.width / 2) / 1), y: Math.round((rect.y + rect.height / 2) / 1) });
-      return d && d.scaleFactor > 0 ? d.scaleFactor : 1;
+      const all = typeof screen?.getAllDisplays === 'function' ? screen.getAllDisplays() : [];
+      const picked = pickDisplayForPhysical(rect, all.map((d) => ({
+        id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor,
+      })));
+      if (picked && picked.scaleFactor > 0) return picked.scaleFactor;
+      const primary = screen?.getPrimaryDisplay?.();
+      return primary && primary.scaleFactor > 0 ? primary.scaleFactor : 1;
     } catch { return 1; }
   }
 
@@ -378,6 +404,7 @@ export class HudWindow {
    * `showInactive()` 让 Chromium 走"显示但不激活"流程，之后 Win32 侧再兜一次。
    */
   showNoActivate(): void {
+    const wasVisible = this.visible;
     if (!this.win || this.win.isDestroyed()) {
       this.visible = true;
       return;
@@ -397,6 +424,10 @@ export class HudWindow {
       setWindowVisible(this.hwnd, true);
     }
     this.visible = true;
+    /** 隐藏→显示瞬时补推权威状态（避免 showNoActivate 绕过 setVisible 导致旧画面停留） */
+    if (!wasVisible) {
+      try { this.onShown?.(); } catch { /* 补偿失败不影响显示 */ }
+    }
   }
 
   /** 把 HUD 的属主绑到 owner（mpv 或主窗口） */
@@ -430,6 +461,7 @@ export class HudWindow {
     if (!this.win || this.win.isDestroyed()) return false;
     const hwnd = this.hwnd;
     try {
+      this.typingFocusable = !!on;
       this.win.setFocusable(!!on);
       if (on) {
         /**

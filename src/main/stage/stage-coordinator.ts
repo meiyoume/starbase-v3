@@ -33,6 +33,14 @@ import {
 import { displayPhysical, fullscreenVideoPhysical, pickDisplayForDip, physicalToDip } from '../win32/geometry';
 import { CHROME_DIP, PLAYER_TITLEBAR_DIP, clampEmbedRect, isPlausibleStageRect } from '../cctv/embed-geometry';
 
+/** 舞台显式有限状态（Phase 3 FSM：收拢 active + fullscreen 的组合态） */
+export type StageMode =
+  | 'idle'
+  | 'mpv-windowed'
+  | 'mpv-fullscreen'
+  | 'embed-windowed'
+  | 'embed-fullscreen';
+
 /** 媒体源统一接口（阶段 3 的 EmbedEngine 实现它即可接入） */
 export interface MediaEngine {
   readonly kind: EngineKind;
@@ -120,6 +128,10 @@ export interface EmbedLike extends MediaEngine {
     readonly fullscreen: boolean;
     readonly sidebarWidth?: number;
   }): void;
+  /** 央视内嵌播放/暂停切换（Phase 3/5 键盘收口用） */
+  togglePause?(): Promise<boolean | null>;
+  /** 央视内嵌静音切换（Phase 3/5 键盘收口用） */
+  toggleMute?(): Promise<boolean | null>;
 }
 
 export class StageCoordinator {
@@ -224,82 +236,52 @@ export class StageCoordinator {
   private syncTimer: NodeJS.Timeout | null = null;
   /** 进全屏前主窗是否最大化（退全屏时据此恢复） */
   private wasMaximized = false;
+  /** 进全屏前的窗口态有效舞台矩形（退全屏时瞬间还原，根治 360x1236 窄条闪烁） */
+  private windowedVideoDip: DipRect | null = null;
   /** 是否因为主窗最小化而藏起了 mpv（恢复时要按坐标重新显示） */
   private mpvHiddenByMinimize = false;
+  /** 状态切换代次：切引擎 / 进退全屏 / 停播时自增，作废一切过期延迟摆位回调 */
+  private transitionEpoch = 0;
+  private readonly layoutTimers = new Set<NodeJS.Timeout>();
 
-  /* ---------------- 双击 / 单击去抖 ---------------- */
+  /* ---------------- 双击 / 单击手势串行状态机（Phase 3） ---------------- */
   /**
-   * **单击是否已经"乐观地"翻了暂停**（v3.3.0）。
-   *
-   * 现在单击是 **0ms 立刻执行**（`CLICK_DELAY_MS = 0`），不再等双击窗口。
-   * 代价是：双击的第一下会先把播放暂停 —— 所以 `actDoubleClick` 必须
-   * 知道"这一下到底翻没翻"，并在切全屏前把它**还原回去**。
-   *
-   * 记的是**翻之前的 paused 值**（`null` = 没翻过）。只在一次
-   * `DOUBLE_CLICK_WINDOW_MS` 内有效，超时即作废（用户真的只是点了一下）。
+   * 手势内真实翻转次数与起点时间 —— **读写全部收拢进 `pauseChain` 串行队列**，
+   * 彻底消除 `actDoubleClick` 在第 2 下 click 尚未完成时读到奇数 `flips=1` 导致误暂停的竞态。
    */
-  private pendingClickPaused: boolean | null = null;
-  /** `pendingClickPaused` 的作废时刻 */
-  private pendingClickUntil = 0;
-  /**
-   * **一个双击窗口内已经翻转了几次**（v3.3.0 关键）。
-   *
-   * 两条输入路径的 `click` 次数**不一样**（真机日志实测）：
-   *  · mpv 墙面双击：`MBTN_LEFT` → `MBTN_LEFT_DBL` —— 只翻 **1 次**，
-   *    必须还原（否则双击后视频停住）；
-   *  · HUD 透明层双击：浏览器派发 `click` ×2 → `dblclick` —— 翻 **2 次**，
-   *    已经自然抵消，**再还原就会把状态改坏**（真机：
-   *    `双击前 paused=true → 双击后 false` 就是这么来的）。
-   *
-   * 所以 `actDoubleClick` 要按**奇偶**决定：奇数次才还原。
-   */
-  private pendingClickFlips = 0;
-  /**
-   * **跨双击窗口的翻转计数**（v4.2.5）。
-   *
-   * 浏览器判定 `dblclick` 用的是系统双击时间（~500ms），比应用自己的
-   * `DOUBLE_CLICK_WINDOW_MS`（240ms）宽。人手 260~350ms 的"慢双击"会出现：
-   * 两次 `click` 各开了一个新窗口（第一次的 `pendingClickFlips` 已作废），
-   * 第二次只记到 `flips=1`；紧接着 `dblclick` 再补翻一次 → 视频被暂停。
-   * 这里用一个更宽的滚动窗口数**真实翻转次数**（mpv 路径仍是 1 次，
-   * HUD 是 2 次），`actDoubleClick` 优先按它判奇偶。
-   */
-  private recentClickFlips = 0;
-  private recentClickUntil = 0;
-  /** 宽窗口内**第一下点击之前**的 paused（双击结束要显式恢复到这个值） */
-  private recentClickPaused: boolean | null = null;
-  /**
-   * **本轮点击手势的起点暂停态**（v4.2.5 定稿）。
-   *
-   * 由 `actClick` 在**串行 pause 链里**用 `togglePause()` 的真实返回值反推
-   * （`before = !result`），不用 `getState().paused` —— 后者是 ~4Hz 的观察者
-   * 缓存，用户刚按「播放」立刻双击时会读到过期的 `true`，双击还原反而把
-   * 视频重新暂停（S4 实测 `paused=true`）。双击收口 / 重置时清空。
-   */
-  private clickGestureStart: boolean | null = null;
-  /** 手势内**真实 toggle 次数**（v4.2.5：双击按奇偶决定要不要补翻） */
   private gestureFlips = 0;
-  /**
-   * 最近一次 toggle 的**权威结果**（v4.2.5）。
-   *
-   * `mpv.getState().paused` 是 ~4Hz 的观察者缓存，用户刚按「播放」时读到的是旧值；
-   * 串行 pause 链里 `togglePause()` 的返回值才是真实状态。
-   */
+  private gestureStartedAt = 0;
+  /** 最近一次 toggle 的权威结果（仅在串行链内写入） */
   private lastTogglePaused: boolean | null = null;
   private lastClickAt = 0;
   /**
-   * **暂停指令串行链**（v4.2.5）。
-   *
-   * `togglePause()` 是"读当前 paused → 取反 → 写回"，本身不是原子的。
-   * 双击场景会连发两条 toggle（两下 click）再发一条 `setPaused(点击前)`；
-   * 三条命令并发时读到的可能是同一个旧值，后写的 toggle 会把恢复值覆盖掉
-   * —— 真机表现就是「双击进/退全屏后视频自己停住」。把暂停相关写入串起来，
-   * 双击的恢复一定排在两条 toggle 之后，最终状态确定。
+   * **暂停指令串行链**（v4.2.5 / Phase 3）。
+   * 单击翻转与双击奇偶判定/还原全部进入同一串行链，最终状态完全确定。
    */
   private pauseChain: Promise<unknown> = Promise.resolve();
 
   private queuePause(fn: () => Promise<unknown>): void {
     this.pauseChain = this.pauseChain.then(fn, fn).catch(() => { /* 单条失败不阻断后续 */ });
+  }
+
+  private bumpEpoch(): number {
+    this.clearLayoutTimers();
+    return ++this.transitionEpoch;
+  }
+
+  private clearLayoutTimers(): void {
+    for (const t of this.layoutTimers) clearTimeout(t);
+    this.layoutTimers.clear();
+  }
+
+  private scheduleLayoutTimer(delayMs: number, epoch: number, fn: () => void): void {
+    const t = setTimeout(() => {
+      this.layoutTimers.delete(t);
+      if (this.disposed || this.transitionEpoch !== epoch) return;
+      try { fn(); } catch { /* */ }
+    }, delayMs);
+    t.unref?.();
+    this.layoutTimers.add(t);
   }
   /**
    * **双击后吞单击的截止时间戳**（毫秒）。
@@ -353,6 +335,7 @@ export class StageCoordinator {
     this.onFullscreen = opts.onFullscreen;
     this.onHudVisible = opts.onHudVisible;
     this.onTogglePauseVisual = opts.onTogglePauseVisual;
+    this.onMenuClosedByClick = opts.onMenuClosedByClick;
     this.onRequestClose = opts.onRequestClose;
 
     this.mainHwnd = readHwndFromBuffer(this.main);
@@ -557,6 +540,7 @@ export class StageCoordinator {
    */
   async setEngine(kind: EngineKind | null): Promise<EngineKind | null> {
     if (kind === (this.active?.kind ?? null)) return this.active?.kind ?? null;
+    this.bumpEpoch();
     /**
      * **切换前先把旧引擎彻底停掉并 dispose**。
      * 两个原生显示栈同时可见必然穿帮：
@@ -636,6 +620,14 @@ export class StageCoordinator {
   /** 当前活跃引擎种类（诊断/互斥断言用） */
   activeKind(): EngineKind | null { return this.active?.kind ?? null; }
 
+  /** 当前舞台 FSM 模式（单一推导源，杜绝活跃引擎与全屏标志分裂） */
+  getStageMode(): StageMode {
+    const k = this.active?.kind ?? null;
+    if (k === 'mpv') return this.fullscreen ? 'mpv-fullscreen' : 'mpv-windowed';
+    if (k === 'embed') return this.fullscreen ? 'embed-fullscreen' : 'embed-windowed';
+    return 'idle';
+  }
+
   /** 内嵌引擎（直播页用；没注入就是 undefined） */
   embedEngine(): EmbedLike | undefined { return this.embed; }
 
@@ -687,12 +679,12 @@ export class StageCoordinator {
    * 每次都是幂等的 `syncMpvBounds`，多跑几次没有代价。
    */
   private scheduleBoundsCheck(): void {
+    const epoch = this.bumpEpoch();
     for (const delay of [80, 220, 500]) {
-      const t = setTimeout(() => {
-        if (this.disposed) return;
-        try { this.syncMpvBounds(`起播后 ${delay}ms`); } catch { /* */ }
-      }, delay);
-      t.unref?.();
+      this.scheduleLayoutTimer(delay, epoch, () => {
+        if (this.active?.kind !== 'mpv') return;
+        this.syncMpvBounds(`起播后 ${delay}ms`);
+      });
     }
     this.startClaimGuard();
   }
@@ -1187,7 +1179,10 @@ export class StageCoordinator {
       } else {
         this.videoDip = rect;     // 极端窄窗口：至少保留原值，下面的使用处仍会再裁一次
       }
+      /** 记下窗口态最后一次有效舞台矩形，进出全屏时无损恢复（消除 360x1236 窄条闪烁） */
+      this.windowedVideoDip = this.videoDip;
     } else {
+      /** 全屏时只更新逻辑 videoDip，绝不覆写 windowedVideoDip */
       this.videoDip = rect;
     }
     /**
@@ -1545,16 +1540,10 @@ export class StageCoordinator {
         placeWindow(this.mpvHwnd, this.fullscreenPhysical());
       } else {
         /**
-         * ⚠ **`videoRectValid=false` 时不能拿 `videoDip` 去裁**。
-         *
-         * `videoDip` 在"还没量到可信矩形"时是初始的 `(0,0,0,0)`；
-         * 把它送进 `clampForMpv` 会算出"空间不足"，返回 null，
-         * 然后 `videoPhysical()` 用一个零矩形摆位 —— 真机表现就是
-         * 日志里紧跟起播的一句「mpv 目标矩形被裁成空（空间不足）：left<72,top<52」，
-         * 窗口留在 mpv 的默认位置/尺寸（`1x1@173,26`）。
-         * 与 `syncMpvBounds` 用同一口径：没量到就退回 `safeVideoDip()`。
+         * 与 `syncMpvBounds` 统一走 `safeMpvDip()`（含 44px 标题栏让位），
+         * 避免渲染层尚未上报时把 mpv 压到顶部返回/关闭栏上。
          */
-        const base = this.videoRectValid ? this.videoDip : this.safeVideoDip();
+        const base = this.videoRectValid ? this.videoDip : this.safeMpvDip();
         const safe = this.clampForMpv(base);
         placeWindow(this.mpvHwnd, safe ? this.videoPhysicalOf(safe) : this.videoPhysicalOf(base));
       }
@@ -1632,30 +1621,16 @@ export class StageCoordinator {
    * "关了再续播，画面跑到别处 / 诊断接口回 `mpv: null`"。
    */
   forgetMpvWindow(): void {
-    /** 关播就立刻停守卫，别让它继续摆一个已死的窗口 */
+    /** 关播就立刻停守卫与过期摆位定时，别让它继续摆一个已死的窗口 */
+    this.bumpEpoch();
     this.stopClaimGuard();
     this.mpvHwnd = null;
     this.styledHwnd = null;
     this.pendingInitialGeometry = null;
   }
 
-  /**
-   * **卸载活跃引擎引用，但不动进程**（v4.1.0 热保活用）。
-   *
-   * `setEngine(null)` 会 `active.stop() + active.dispose()` ——
-   * 当 active 是 mpv 时，`dispose()` 直接 `taskkill` 进程，
-   * 于是"停播保留热待命"这个初衷被它一句话打掉（真机实测：
-   * `mpv:stop` 后 tasklist 里 0 个 mpv.exe）。
-   *
-   * 停播路径只需要协调器"别再把这个引擎当成在做播放"：
-   * 窗口已经 `SW_HIDE`、`forgetMpvWindow()` 已清几何缓存，
-   * 这里再把 `active` 清空即可。进程和 IPC 管道都保留，
-   * 下次 `setEngine('mpv')` 的 `mpv.start()` 走 `isReady()` 直接复用。
-   *
-   * 只有真退出（`disposeForExitSync`）/ 切央视互斥（`reapMpvNow(…, true)`）
-   * 才允许杀进程。
-   */
   detachActiveEngine(): void {
+    this.bumpEpoch();
     this.active = null;
   }
 
@@ -1786,16 +1761,21 @@ export class StageCoordinator {
       return this.getGeometry();
     }
 
+    const epoch = this.bumpEpoch();
     this.fullscreen = on;
     if (on) {
       /**
-       * 记录进入前的最大化状态：退全屏时要恢复成"用户原来的样子"。
-       * 直接 `setFullScreen(false)` 会让一个原本最大化的窗口变成普通小窗，
-       * 用户会觉得"退全屏把窗口弄小了"。
+       * 记录进入前的最大化状态与窗口态舞台矩形：退全屏时无损恢复成"用户原来的样子"，
+       * 既不会把原本最大化的主窗缩成小窗，也不会拿全屏 2560x1440 去裁成 360x1236 窄条。
        */
+      if (this.videoRectValid) this.windowedVideoDip = this.videoDip;
       try { this.wasMaximized = this.main.isMaximized(); } catch { this.wasMaximized = false; }
       this.log(`[stage] 全屏 → 开（进入前${this.wasMaximized ? '已最大化' : '普通窗口'}）`);
     } else {
+      if (this.windowedVideoDip) {
+        this.videoDip = this.windowedVideoDip;
+        this.videoRectValid = true;
+      }
       this.log(`[stage] 全屏 → 关（缓存=${this.fullscreen} 实际=${actual}）`);
     }
 
@@ -1810,10 +1790,14 @@ export class StageCoordinator {
       this.log(`[stage] 静默模式跳过 setFullScreen(${on})`);
     } else {
       try { this.main.setFullScreen(on); } catch (e) { this.log('[stage] setFullScreen 失败: ' + (e as Error).message); }
+      if (!on && this.wasMaximized) {
+        try { this.main.maximize?.(); } catch { /* */ }
+      }
     }
 
     // 等 Electron 把窗口尺寸真正切过去（全屏是异步的）
     await sleep(on ? 320 : 220);
+    if (this.disposed || this.transitionEpoch !== epoch) return this.getGeometry();
 
     /**
      * 两种引擎分别摆位：
@@ -1823,21 +1807,11 @@ export class StageCoordinator {
      */
     if (this.active?.kind === 'embed') {
       this.applyEmbedBounds();
-      /**
-       * **央视视图进/退全屏要补刷两次**。
-       *
-       * `applyEmbedBounds()` 全屏时取 `main.getContentSize()` 当"整屏"，
-       * 但 Electron 的 `setFullScreen()` 是异步的：320ms 后
-       * `getContentSize()` 有时**还是窗口尺寸**（真机实测：
-       * 全屏了但视图仍固在 `72,52 1008x752` 的窗口舞台矩形上）。
-       * 这两次补刷直接把"内容区 = 整屏"这个事实重新读一遍再摆。
-       */
       for (const delay of [60, 200, 420]) {
-        setTimeout(() => {
-          if (this.disposed) return;
+        this.scheduleLayoutTimer(delay, epoch, () => {
           if (this.active?.kind !== 'embed') return;
-          try { this.applyEmbedBounds(); } catch { /* */ }
-        }, delay);
+          this.applyEmbedBounds();
+        });
       }
     } else if (this.fullscreen) {
       if (this.mpvHwnd) placeWindow(this.mpvHwnd, this.fullscreenPhysical());
@@ -1848,6 +1822,7 @@ export class StageCoordinator {
       }
     }
     await this.applyLayerOrder();
+    if (this.disposed || this.transitionEpoch !== epoch) return this.getGeometry();
     this.layoutHud();
 
     if (on) {
@@ -1860,13 +1835,12 @@ export class StageCoordinator {
        * **退全屏必须补刷两次**：Windows 退全屏有 200~400ms 的动画，
        * 动画期间 `getClientBounds` 拿到的还是全屏尺寸，我们按它算的矩形是错的。
        * 50ms / 150ms 各补一次，等动画收尾后把 mpv 精确钉回窗口态舞台。
-       * 这两次是**幂等**的（就是再 `placeWindow` 一次），代价可以忽略。
        */
       for (const delay of [50, 150]) {
-        setTimeout(() => {
+        this.scheduleLayoutTimer(delay, epoch, () => {
           if (this.disposed || this.fullscreen) return;
-          try { this.syncMpvBounds(`退全屏补刷 ${delay}ms`); } catch { /* */ }
-        }, delay);
+          this.syncMpvBounds(`退全屏补刷 ${delay}ms`);
+        });
       }
     }
 
@@ -2003,127 +1977,73 @@ export class StageCoordinator {
       this.log('[stage] 点视频 → 收起' + (hadSide ? '增强面板' : '菜单') + '并吞掉本次暂停');
       return;
     }
+    const gestureWindowMs = Math.max(700, DOUBLE_CLICK_WINDOW_MS * 2);
+    this.lastClickAt = nowClick;
     /**
-     * 记下"翻之前"的状态（供 `actDoubleClick` 还原）。
-     *
-     * ⚠ **不能用 `getState().paused`**：它是 ~4Hz 的观察者缓存。
-     * 用户刚按过「播放」按钮（`mpv:setPaused(false)` 已生效）但缓存还没刷新时，
-     * 这里读到的仍是 `true` → 双击还原把视频**重新暂停**（S4 实测 paused=true）。
-     * 现在在串行链里用 **toggle 的真实返回值**反推：`before = !result`。
+     * 在串行 pause 链里执行翻转并累计 `gestureFlips`（Phase 3 根治竞态）：
+     *  - 距上手势超过 700ms 视为新手势（陈年单击不再污染后续双击奇偶）；
+     *  - `actDoubleClick` 也在同一条串行链里读 `gestureFlips`，杜绝在 click #2 尚未落地时读到奇数误暂停。
      */
     this.queuePause(async () => {
+      if (this.gestureFlips === 0 || nowClick - this.gestureStartedAt > gestureWindowMs) {
+        this.gestureFlips = 0;
+        this.gestureStartedAt = nowClick;
+      }
       const r = await this.mpv.togglePause();
-      /**
-       * **手势内翻转计数 + 权威当前态**（v4.2.5 真机定稿）。
-       *
-       * `r` 就是翻转后的真实状态（串行链里没有并发覆盖），逐次覆盖
-       * `lastTogglePaused` 即可得到**权威 current paused**；
-       * 双击时按 `gestureFlips % 2` 判断要不要补翻一次：
-       *  · 2 下都到了（正常双击）→ 偶数 → 状态已回到点击前 → 什么都不做；
-       *  · 只到 1 下（合成器合并/丢失）→ 奇数 → 补翻一次。
-       * 绝对不读 `getState().paused`（~4Hz 观察者缓存，刚按播放时是过期的）。
-       */
       this.gestureFlips += 1;
       this.lastTogglePaused = r;
       this.log(`[stage] click toggle done → ${r ? 'P' : 'N'}（本手势第 ${this.gestureFlips} 翻）`);
       return r;
     });
-    /** 兼容老路径：窗口内第一次点击时也记一份（`actDoubleClick` 的兜底） */
-    if (this.pendingClickPaused === null || nowClick > this.pendingClickUntil) {
-      this.pendingClickPaused = this.mpv.getState().paused;
-      this.pendingClickUntil = nowClick + DOUBLE_CLICK_WINDOW_MS;
-      this.pendingClickFlips = 0;
-    }
-    this.pendingClickFlips++;
-    this.lastClickAt = nowClick;
-    /** 宽窗口计数（见 `recentClickFlips` 注释）；每 700ms 重新起算 */
-    if (nowClick > this.recentClickUntil) {
-      this.recentClickFlips = 0;
-      this.recentClickPaused = this.mpv.getState().paused;
-      this.recentClickUntil = nowClick + 700;
-    }
-    this.recentClickFlips++;
     /** 通知界面浮出中央瞬态图标（450ms 自动淡出，不拦截点击） */
     try { this.onTogglePauseVisual?.(); } catch { /* 界面没挂 */ }
   }
 
-  /** mpv 墙面双击（`MBTN_LEFT_DBL`）：**还原单击的暂停**，只做全屏切换 */
+  /** 画面双击：在串行链内按真实翻转奇偶抵消单击暂停，再切换全屏 */
   actDoubleClick(at?: number): void {
-    /**
-     * **把单击那一下的暂停翻回去**（v3.3.0）。
-     *
-     * 判据：`pendingClickPaused` 新鲜（在双击窗口内）说明这一下的第一击
-     * 已经被 `actClick` 当成单击翻过了。此时把它翻回原值，
-     * 用户看到的就是"双击只进/退全屏，播放状态没变"。
-     */
     const nowDbl = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
-    const recentFresh = this.recentClickFlips > 0 && nowDbl <= this.recentClickUntil;
-    const windowFresh = this.pendingClickPaused !== null && nowDbl <= this.pendingClickUntil;
+    const gestureWindowMs = Math.max(700, DOUBLE_CLICK_WINDOW_MS * 2);
+    /** 吞掉双击判定窗口内随后补发的尾随单击（见 `actClick` 注释） */
+    this.swallowClicksUntil = Math.max(Date.now(), nowDbl) + CLICK_SWALLOW_MS;
+    this.lastClickAt = 0;
     /**
-     * **手势内翻转计数**（v4.2.5 定稿）。
-     *
-     * `gestureFlips` 在串行 pause 链里由真实 toggle 结果累加，`lastTogglePaused`
-     * 是**权威当前态**（不读 ~4Hz 观察者缓存 —— 用户刚按「播放」时它是过期的）。
-     * 只需保证"双击结束后状态 = 点击前"：
-     *  · 偶数翻（正常两下都到）→ 已经回到点击前，**不补翻**；
-     *  · 奇数翻（合成器合并成一下）→ 补翻一次。
-     * 旧实现按 `pendingClickFlips`（IPC 到达计数）算奇偶，那个计数与真实
-     * toggle 次数脱钩 —— 安装版实测 `paused=true` 就是它算反了。
+     * 严格排在所有已入队的 `actClick` 之后再读 `gestureFlips` 判奇偶：
+     *  · 偶数翻（例如 HUD 双击两下 click 都已落位）→ 状态已回到点击前，不补翻；
+     *  · 奇数翻（例如 mpv 仅发 1 下 click 或合成器合并）→ 补翻一次精准还原；
+     *  · 超过手势有效窗的陈年单击直接清零，不误翻。
      */
-    const flips = this.gestureFlips;
-    const hasGesture = flips > 0 || windowFresh || recentFresh;
-    if (hasGesture) {
-      const needFlip = flips > 0 && (flips % 2) === 1;
-      this.pendingClickPaused = null;
-      this.pendingClickUntil = 0;
-      this.pendingClickFlips = 0;
-      this.recentClickFlips = 0;
-      this.recentClickUntil = 0;
-      this.recentClickPaused = null;
-      this.clickGestureStart = null;
+    this.queuePause(async () => {
+      const fresh = this.gestureFlips > 0 && (nowDbl - this.gestureStartedAt <= gestureWindowMs + 100);
+      const flips = fresh ? this.gestureFlips : 0;
       this.gestureFlips = 0;
-      this.lastClickAt = 0;
-      /**
-       * **按真实翻转奇偶补翻**（v4.2.5）。
-       *
-       * 两下都到 = 偶数 = 状态已回到点击前 → 什么都不做（这才是 99% 的情况，
-       * 旧的"显式 setPaused(before)"反而依赖了一个不可靠的起点快照）。
-       * 只有合成器把两下合并成一下时才补翻，把状态还原。
-       */
+      this.gestureStartedAt = 0;
+      const needFlip = flips > 0 && (flips % 2) === 1;
       if (needFlip && this.active?.kind === 'mpv') {
-        this.queuePause(async () => {
-          const r = await this.mpv.togglePause();
-          this.lastTogglePaused = r;
-          this.log(`[stage] 双击补翻一次抵消（本手势共 ${flips} 翻）→ ${r ? 'P' : 'N'}`);
-          return r;
-        });
-        this.log(`[stage] 双击：手势内只翻了 ${flips} 次（奇数）→ 补翻一次回到点击前`);
-      } else {
+        const r = await this.mpv.togglePause();
+        this.lastTogglePaused = r;
+        this.log(`[stage] 双击补翻一次抵消（本手势共 ${flips} 翻）→ ${r ? 'P' : 'N'}`);
+        return r;
+      }
+      if (flips > 0) {
         this.log(`[stage] 双击：手势内翻了 ${flips} 次（偶数）→ 状态已回到点击前，无需补翻`);
       }
-    } else {
-      this.pendingClickPaused = null;
-      this.pendingClickUntil = 0;
-      this.pendingClickFlips = 0;
-      this.recentClickFlips = 0;
-      this.recentClickUntil = 0;
-      this.recentClickPaused = null;
-      this.clickGestureStart = null;
-      this.gestureFlips = 0;
-      this.lastClickAt = 0;
-    }
-    /** 吞掉双击判定窗口内随后补发的单击（见 `actClick` 注释） */
-    this.swallowClicksUntil = Math.max(Date.now(), nowDbl) + CLICK_SWALLOW_MS;
+      return this.lastTogglePaused;
+    });
     this.actToggleFullscreen();
   }
 
   actTogglePause(): void {
     if (this.active?.kind === 'mpv') this.queuePause(() => this.mpv.togglePause());
-    else if (this.fullscreen) this.showHud();   // 内嵌态：让页面自己处理
+    else if (this.active?.kind === 'embed' && this.embed?.togglePause) {
+      void this.embed.togglePause().catch(() => null);
+    } else if (this.fullscreen) this.showHud();
   }
 
   actToggleMute(): void {
     if (this.active?.kind === 'mpv') void this.mpv.setMuted(!this.mpv.getState().muted);
+    else if (this.active?.kind === 'embed' && this.embed?.toggleMute) {
+      void this.embed.toggleMute().catch(() => null);
+    }
   }
 
   actVolume(delta: number): void {
@@ -2649,6 +2569,8 @@ export class StageCoordinator {
   disposeForExitSync(reason: string): void {
     const t0 = Date.now();
     this.disposed = true;
+    this.bumpEpoch();
+    try { this.stopClaimGuard(); } catch { /* */ }
     try { this.disarmMenuZGuard(); } catch { /* */ }
     try { this.stopAutoHide(); } catch { /* */ }
 
@@ -2737,6 +2659,8 @@ export class StageCoordinator {
       return;
     }
     this.disposed = true;
+    this.bumpEpoch();
+    this.stopClaimGuard();
     this.disarmMenuZGuard();
     this.stopAutoHide();
     if (this.active) {

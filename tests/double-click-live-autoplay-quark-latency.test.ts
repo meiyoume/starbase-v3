@@ -103,9 +103,9 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
     /** v4.2.5：暂停写入串行化，避免并发 toggle 覆盖双击的恢复值 */
     expect(body).toContain('this.queuePause(');
     expect(body).toContain('this.mpv.togglePause()');
-    /** 翻之前的状态必须记下来，双击才有东西可还原 */
-    expect(body).toContain('this.pendingClickPaused = this.mpv.getState().paused');
-    expect(body).toContain('this.pendingClickUntil = nowClick + DOUBLE_CLICK_WINDOW_MS');
+    /** Phase 3：串行链内记录 gestureFlips / gestureStartedAt，双击按真实翻转奇偶还原 */
+    expect(body).toContain('this.gestureFlips += 1');
+    expect(body).toContain('this.gestureStartedAt = nowClick');
     /** 中央瞬态图标同帧通知 */
     expect(body).toContain('this.onTogglePauseVisual?.()');
 
