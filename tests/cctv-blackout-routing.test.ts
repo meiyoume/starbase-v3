@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**「先黑屏」铁律 + 切页必停播 + 央视 UA 干净**。
  *
@@ -267,7 +268,7 @@ describe('「先黑屏」铁律（没有 video 时绝不露网页）', () => {
    ============================================================ */
 
 describe('路由与停播（切页必销毁媒体层）', () => {
-  const appSrc = readFileSync(join(ROOT, 'src', 'renderer', 'app', 'App.tsx'), 'utf8');
+  const appSrc = readSourceCluster('src/renderer/app/App.tsx');
 
   it('路由以 nav 为唯一真相：live 页优先于 playing 判定', () => {
     /**

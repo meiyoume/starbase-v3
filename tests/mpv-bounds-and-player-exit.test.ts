@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**mpv 越界覆盖左侧导航栏 + 播放器退出交互 + 宽屏档位标签**。
  *
@@ -19,7 +20,7 @@ import { join } from 'node:path';
 import { CHROME_DIP } from '../src/main/cctv/embed-geometry';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 function codeOnly(src: string): string {
   return src.split('\n')
@@ -166,7 +167,7 @@ describe('播放器退出闭环：← 返回 / ⌂ 回首页 / Esc', () => {
     expect(block).toMatch(/local=\{episodes\.length === 0\}/);
   });
 
-  it('exitPlaybackToOrigin 同样包含停播 + 清缓存 + 退全屏 + 硬藏 HUD 四件事', () => {
+  it('exitPlaybackToOrigin 包含停播 + 清缓存 + 退全屏 + 硬藏 HUD + 立刻清播放态', () => {
     const at = app.indexOf('const exitPlaybackToOrigin');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 1200);
@@ -174,17 +175,18 @@ describe('播放器退出闭环：← 返回 / ⌂ 回首页 / Esc', () => {
     expect(body).toMatch(/mpv:stop/);
     expect(body).toMatch(/quark:cleanLocal/);
     expect(body).toMatch(/stage:setFullscreen/);
-    expect(body).toMatch(/setPlaying\(false\)/);
+    expect(body).toMatch(/clearPlaybackUi\(\)/);
   });
 
-  it('backToQuark 包含停播 + 清缓存 + 退全屏 + 硬藏 HUD 四件事', () => {
-    const at = app.indexOf('const backToQuark');
+  it('stopEverything 包含停播 + 清缓存 + 退全屏 + 硬藏 HUD + 清播放态', () => {
+    const at = app.indexOf('const stopEverything');
+    expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, app.indexOf('}, []);', at));
     expect(body).toMatch(/stage:hideHud/);
     expect(body).toMatch(/mpv:stop/);
     expect(body).toMatch(/quark:cleanLocal/);
     expect(body).toMatch(/stage:setFullscreen/);
-    expect(body).toMatch(/setPlaying\(false\)/);
+    expect(body).toMatch(/clearPlaybackUi\(\)/);
   });
 
   it('Esc：渲染层只转发，两段语义收在主进程（同一按键绝不判两遍）', () => {

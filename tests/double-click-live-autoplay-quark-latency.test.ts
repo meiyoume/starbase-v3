@@ -178,8 +178,8 @@ describe('① 双击进/退全屏：三条链路都不依赖"运气"', () => {
     expect(hudTsx).toContain('HUD_HIT_LAYER_BG');
     const code = codeOnly(hudTsx);
     expect(code).not.toMatch(/position: 'absolute', inset: 0, background: 'transparent'/);
-    // 两处全屏根容器都要用 HIT_BG（直播态 + 点播态）
-    expect(code.match(/background: HIT_BG/g)?.length).toBe(2);
+    // 两处全屏根容器都要用非零 alpha 命中底色（直播态 HudLiveView + 点播态 Hud）
+    expect(code.match(/background: (?:HIT_BG|HUD_HIT_LAYER_BG)/g)?.length).toBe(2);
   });
 
   it('HUD 注入的双击监听排除控制条与控件（不抢按钮上的双击）', () => {
@@ -412,12 +412,16 @@ describe('③ 夸克网盘"点什么都顿一下"', () => {
   });
 
   it('App 侧：enterStagePending 同步置 playing+parsing，失败可回退', () => {
-    expect(app).toContain('const [parsing, setParsing] = useState(false)');
+    expect(app).toContain('parsing: false,');
     const at = app.indexOf('const enterStagePending');
     expect(at).toBeGreaterThan(-1);
-    const body = app.slice(at, at + 900);
-    expect(body).toContain('setPlaying(true)');
-    expect(body).toContain('setParsing(true)');
+    const body = app.slice(at, at + 300);
+    expect(body).toContain('playbackActions.enterPending(');
+    const storeAt = app.indexOf('enterPending(title: string');
+    expect(storeAt).toBeGreaterThan(-1);
+    const storeBody = app.slice(storeAt, storeAt + 500);
+    expect(storeBody).toContain('playing: true,');
+    expect(storeBody).toContain('parsing: true,');
     expect(app).toContain('const leaveStagePending');
     expect(app).toContain('const settleStagePending');
     // 三个回调真的接到了 QuarkPage 上

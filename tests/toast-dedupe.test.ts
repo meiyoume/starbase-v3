@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**Toast 去重 / 限量 / 切页清空**（纯函数，`toast-store.ts`）。
  *
@@ -129,7 +130,7 @@ describe('App 接线（源码级，防回退）', () => {
   it('App 用的是 toast-store 的纯函数，不再自己写一套 Map/数组', async () => {
     const { readFileSync } = await import('node:fs');
     const { join } = await import('node:path');
-    const src = readFileSync(join(__dirname, '..', 'src', 'renderer', 'app', 'App.tsx'), 'utf8');
+    const src = readSourceCluster('src/renderer/app/App.tsx');
     expect(src).toMatch(/from '\.\/toast-store'/);
     expect(src).toMatch(/pushToastState\(/);
     expect(src).toMatch(/expireToast\(/);
@@ -141,7 +142,7 @@ describe('App 接线（源码级，防回退）', () => {
   it('切页（goto）会清空 Toast', async () => {
     const { readFileSync } = await import('node:fs');
     const { join } = await import('node:path');
-    const src = readFileSync(join(__dirname, '..', 'src', 'renderer', 'app', 'App.tsx'), 'utf8');
+    const src = readSourceCluster('src/renderer/app/App.tsx');
     const at = src.indexOf('const goto = useCallback');
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, at + 900);
@@ -151,7 +152,7 @@ describe('App 接线（源码级，防回退）', () => {
   it('Toast 在 .toast-wrap 里：顶部居中、顶栏下方（不是屏幕中央的 fixed bottom）', async () => {
     const { readFileSync } = await import('node:fs');
     const { join } = await import('node:path');
-    const app = readFileSync(join(__dirname, '..', 'src', 'renderer', 'app', 'App.tsx'), 'utf8');
+    const app = readSourceCluster('src/renderer/app/App.tsx');
     expect(app).toMatch(/className="toast-wrap"/);
     expect(app).not.toMatch(/fixed bottom-6 left-1\/2/);
     const css = readFileSync(join(__dirname, '..', 'src', 'renderer', 'styles.css'), 'utf8');

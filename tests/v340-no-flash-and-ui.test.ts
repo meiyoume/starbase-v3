@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**v3.4.0 防闪跳（mpv 建窗即舞台）+ 几何护栏 240/76/64**。
  *
@@ -14,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 去掉注释（`//` 与块注释），只看真正的代码 */
 function codeOnly(src: string): string {

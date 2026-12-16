@@ -244,9 +244,9 @@ describe('④ ≥48fps 片源：任何档位都不动视频链', () => {
 describe('⑤ 首页继续观看 → 分享续播', () => {
   it('续播分享统一传 fast: true（与发现页一键起播同一条快速路径）', () => {
     const app = read('src/renderer/app/App.tsx');
-    const at = app.indexOf('resumeFromHistory');
+    const at = app.indexOf('const resumeFromHistory = useCallback');
     expect(at).toBeGreaterThan(-1);
-    const body = app.slice(at, at + 6000);
+    const body = app.slice(at, at + 4000);
     expect(body).toContain("{ rawText: shareKey, fast: true }");
     /** 不允许再出现漏传 fast 的旧调用 */
     expect(body).not.toContain("{ rawText: shareKey }");
@@ -254,8 +254,9 @@ describe('⑤ 首页继续观看 → 分享续播', () => {
 
   it('分享失败且有 fid → 用 playFile 兜底（云盘文件还在就秒播）', () => {
     const app = read('src/renderer/app/App.tsx');
-    const at = app.indexOf('resumeFromHistory');
-    const body = app.slice(at, at + 6000);
+    const at = app.indexOf('const resumeFromHistory = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 4000);
     expect(body).toContain("bridge().invoke('quark:playFile', h.fid)");
     expect(body).toContain('已用云盘里的同一份文件起播');
   });

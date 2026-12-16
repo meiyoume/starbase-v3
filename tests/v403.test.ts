@@ -193,15 +193,15 @@ describe('v4.0.3 ③：全屏 HUD 唤醒（presentHudAboveVideo + 放宽判据�
     const hud = read('src/renderer/hud/Hud.tsx');
     expect(hud).toContain('const [fsState, setFsState]');
     expect(hud).toContain('setFsState({ fullscreen: f.fullscreen, menuOpen: f.menuOpen })');
-    /** v4.2.5：fsState 优先（亮起/挂载时主动拉取权威全屏态，事件丢失也不会卡在 false） */
+    /** v4.2.5：fsState 优先；Phase 4：用 snapRef 避开陈旧闭包 */
     expect(hud).toContain('fsState?.fullscreen ?? snap?.fullscreen ?? false');
-    expect(hud).toContain('if (f.fullscreen && !snap)');
+    expect(hud).toContain('if (f.fullscreen && !snapRef.current)');
     expect(hud).toContain('void window.hud.snapshot()');
   });
 
-  it('HUD 帧率轮询与窗口态对齐 1000ms', () => {
+  it('HUD 帧率轮询与窗口态对齐 1000ms（共用 SharedEnhancePanel）', () => {
     const hud = read('src/renderer/hud/Hud.tsx');
-    expect(hud).toContain('const t = window.setInterval(() => { void tick(); }, 1000);');
+    expect(hud).toContain('refreshFps(); }, 1000)');
     expect(read('src/renderer/app/EnhancePanel.tsx')).toContain('refreshFps(); }, 1000)');
   });
 });

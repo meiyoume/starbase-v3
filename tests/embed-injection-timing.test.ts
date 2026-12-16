@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**内嵌引擎的注入时机与几何防御**（`embed-engine.ts` 源码级 + 行为级）。
  *
@@ -28,7 +29,7 @@ import { join } from 'node:path';
 const ROOT = join(__dirname, '..');
 
 function read(rel: string): string {
-  return readFileSync(join(ROOT, rel), 'utf8');
+  return readSourceCluster(rel);
 }
 
 /** 去掉注释行，只留代码（避免把解释文字当实现断言） */

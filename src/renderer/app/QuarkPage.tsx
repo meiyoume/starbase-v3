@@ -90,17 +90,11 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   const [kw, setKw] = useState('');
   const [listing, setListing] = useState<QuarkListing | null>(null);
   const [searchHits, setSearchHits] = useState<QuarkEntry[] | null>(null);
-  const [hoverId, setHoverId] = useState<string | null>(null);
-  /** 搜索框是否展开（默认收起，保持状态栏只有一行） */
-  const [searchOpen, setSearchOpen] = useState(false);
-  /**
-   * 下一次列目录**是否绕过缓存**。
-   *
-   * 主进程侧有 30 秒目录热缓存（返回上级秒开）；点「刷新」必须跳过它，
-   * 否则用户看到的是旧列表。用 ref 而不是 state：它只在"触发一次请求"
-   * 的瞬间有意义，不该参与渲染。
-   */
   const forceRefreshRef = useRef(false);
+  const dirSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const openingRef = useRef(false);
+  const prevReloadSeedRef = useRef(props.reloadSeed);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -135,11 +129,11 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
    */
   const [dirLoaded, setDirLoaded] = useState(false);
   /**
-   * `reloadSeed` 变一次 → 重新拉状态 + 重新列目录。
-   * 登录成功、点「刷新」、吸收到新 Cookie 之后都靠它驱动，不靠"失败自动重试"。
+   * `reloadSeed` 变化时重新拉状态 + 重新列目录；跳过首次挂载初始值，避免双发 `quark:status`。
    */
   useEffect(() => {
-    if (props.reloadSeed === undefined) return;
+    if (props.reloadSeed === undefined || props.reloadSeed === prevReloadSeedRef.current) return;
+    prevReloadSeedRef.current = props.reloadSeed;
     setDirLoaded(false);
     void refreshStatus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -148,6 +142,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   useEffect(() => {
     if (!status?.loggedIn || dirLoaded) return;
     setDirLoaded(true);
+    const seq = ++dirSeqRef.current;
     void (async () => {
       let startFid = '0';
       try {
@@ -155,27 +150,23 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         if (saved && saved.trim()) startFid = saved.trim();
       } catch { /* */ }
       try {
-        /** 手动「刷新」→ 绕过 30 秒目录热缓存；其它情况走缓存（返回上级瞬间完成） */
         const force = forceRefreshRef.current;
         forceRefreshRef.current = false;
         const r = await bridge().invoke('quark:list', startFid, { force });
+        if (seq !== dirSeqRef.current) return;
         if (r.ok) {
           setListing(r.data);
           return;
         }
-        /**
-         * 上次记的目录可能已经被删/改名了 → 退回根目录，
-         * 不要把用户卡在一个注定打不开的路径上。
-         * 只有**退回根也失败**时才算真错误（那才可能真是登录失效）。
-         */
         if (startFid !== '0') {
           const root = await bridge().invoke('quark:list', '0');
+          if (seq !== dirSeqRef.current) return;
           if (root.ok) { setListing(root.data); return; }
         }
-        /** 登录失效那类错误统一定向到「立即扫码登录」出口 */
         if (props.onError) { props.onError({ message: r.error.message, code: r.error.code }, '夸克登录已失效，请重新扫码'); return; }
         props.onToast(r.error.message, 'error');
       } catch (e) {
+        if (seq !== dirSeqRef.current) return;
         if (props.onError) props.onError(e);
         else props.onToast(formatErrorMessage(e), 'error');
       }
@@ -219,18 +210,13 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   }
 
   async function openDir(fid: string): Promise<void> {
-    /**
-     * **进目录也要立刻给反馈**（不能干等 1.5s 同域间隔）。
-     *
-     * 主进程侧已经加了 30 秒目录热缓存（返回上级瞬间完成），
-     * 但"第一次进"仍要走网络，所以这里同步清掉旧列表并挂一个轻量加载态，
-     * 用户看到的是"确实点进去了、正在列目录"。
-     */
+    const seq = ++dirSeqRef.current;
     setListing(null);
     setSearchHits(null);
     setBusy('正在列目录…');
     try {
       const r = await bridge().invoke('quark:list', fid);
+      if (seq !== dirSeqRef.current) return;
       if (!r.ok) {
         setBusy('');
         if (props.onError) { props.onError({ message: r.error.message, code: r.error.code }, '夸克登录已失效，请重新扫码'); return; }
@@ -238,10 +224,10 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         return;
       }
       setListing(r.data);
-      /** 记住当前位置（起播后返回时靠它恢复） */
       try { window.sessionStorage.setItem(LAST_DIR_KEY, fid || '0'); } catch { /* */ }
       setBusy('');
     } catch (e) {
+      if (seq !== dirSeqRef.current) return;
       setBusy('');
       if (props.onError) props.onError(e);
       else props.onToast(formatErrorMessage(e), 'error');
@@ -284,22 +270,14 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   async function playEntry(e: QuarkEntry): Promise<void> {
     if (e.isDir) { await openDir(e.fid); return; }
     if (!e.isVideo) { props.onToast('这个文件不是视频', 'error'); return; }
-    /**
-     * **先切界面，再取流**（0ms 响应）。
-     *
-     * 这里的 `onOpening` 是同步的 React setState，点击那一帧就切到舞台；
-     * 后面的 `quark:playFile` 是几百毫秒的网络链（861ms 实测）。
-     */
+    if (openingRef.current) return;
+    openingRef.current = true;
     props.onOpening?.(e.name);
     setBusy('正在解析夸克原画流…');
     try {
       const r = await invokeWithTimeout('quark:playFile', e.fid);
       if (!r.ok) {
         setBusy('');
-        /**
-         * **失败必须退回列表**：否则用户留在一个永远转圈的加载层上。
-         * 顺序同样是"先复位状态，再弹错误"（见下面 finally 的说明）。
-         */
         props.onOpenFailed?.();
         const err = { message: r.error.message || '播放失败', code: r.error.code || 'UNKNOWN' };
         if (props.onError) { props.onError(err, '夸克登录已失效，请重新扫码'); return; }
@@ -315,7 +293,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       if (props.onError) props.onError(err);
       else props.onToast(formatErrorMessage(err), 'error');
     } finally {
-      /** 再兜一次：正常路径、抛异常、返回 `{ok:false}` 三条都要清 */
+      openingRef.current = false;
       setBusy('');
     }
   }
@@ -323,27 +301,32 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   async function doSearch(): Promise<void> {
     const q = kw.trim();
     if (!q) { setSearchHits(null); return; }
+    const seq = ++searchSeqRef.current;
     try {
       const r = await bridge().invoke('quark:search', q);
+      if (seq !== searchSeqRef.current) return;
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
       setSearchHits(r.data);
     } catch (e) {
+      if (seq !== searchSeqRef.current) return;
       props.onToast(formatErrorMessage(e), 'error');
     }
   }
 
-  /** 顶栏命令条送来的搜索词：填进搜索框、展开它、立刻搜 */
+  /** 顶栏命令条送来的搜索词：填进搜索框并立刻搜（带 seq 竞态保护） */
   useEffect(() => {
     const seed = props.searchSeed?.trim();
     if (!seed) return;
     setKw(seed);
-    setSearchOpen(true);
+    const seq = ++searchSeqRef.current;
     void (async () => {
       try {
         const r = await bridge().invoke('quark:search', seed);
+        if (seq !== searchSeqRef.current) return;
         if (r.ok) setSearchHits(r.data);
         else props.onToast(r.error.message, 'error');
       } catch (e) {
+        if (seq !== searchSeqRef.current) return;
         props.onToast(formatErrorMessage(e), 'error');
       } finally {
         props.onSearchSeedUsed?.();
@@ -609,15 +592,6 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
                   className="ft-row"
                   data-fid={e.fid}
                   data-kind={e.isDir ? 'dir' : e.isVideo ? 'video' : 'file'}
-                  onMouseEnter={() => setHoverId(e.fid)}
-                  onMouseLeave={() => setHoverId((v) => (v === e.fid ? null : v))}
-                  /**
-                   * **整行单击即进入**（文件夹进目录 / 视频起播）。
-                   *
-                   * 用户明确要求「文件夹单击即可进入，无需卡顿双击」：
-                   * 双击在真机上还有个副作用 —— 第一下就已经触发了 `playEntry`，
-                   * 第二下又触发一次，等于**同时起了两条链路**。
-                   */
                   onClick={() => void playEntry(e)}
                 >
                   <div className="ft-name">

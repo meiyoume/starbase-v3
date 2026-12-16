@@ -57,7 +57,8 @@ describe('v4.2.0 ①：状态泵降频 + 渲染隔离', () => {
 
   it('App.tsx 顶层只按离散字段指纹更新 state（不含 positionSec）', () => {
     const app = codeOnly(read('src/renderer/app/App.tsx'));
-    const at = app.indexOf("b.on('evt:state'");
+    expect(app).toContain("b.on('evt:state', (s) => { playbackActions.applyMpvEvent(s); })");
+    const at = app.indexOf('applyMpvEvent(s: PlaybackState)');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 1200);
     /** 指纹里必须有这些离散字段 */
@@ -70,7 +71,7 @@ describe('v4.2.0 ①：状态泵降频 + 渲染隔离', () => {
     const keyBlock = body.slice(keyAt, body.indexOf('].join', keyAt) + 8);
     expect(keyBlock).not.toContain('positionSec');
     /** 指纹相同就直接 return，不 setState */
-    expect(body).toContain('if (key === lastDiscrete) return');
+    expect(body).toContain('if (key === lastDiscreteKey) return');
   });
 
   it('进度面拆成独立组件（LiveProgressStrip）并由它自己订阅 evt:state', () => {
@@ -87,10 +88,8 @@ describe('v4.2.0 ①：状态泵降频 + 渲染隔离', () => {
 
   it('HUD 的 fxFps 轮询只在「可见 + 增强菜单」时启动', () => {
     const hud = codeOnly(read('src/renderer/hud/Hud.tsx'));
-    const at = hud.indexOf('fxFps');
-    expect(at).toBeGreaterThan(-1);
-    /** 必须存在这个门槛判断 */
-    expect(hud).toMatch(/if\s*\(\s*!visible\s*\|\|\s*menu\s*!==\s*'enhance'\s*\)\s*return/);
+    expect(hud).toContain('active={visible && menu === \'enhance\'}');
+    expect(hud).toContain('if (!active) return;');
   });
 
   it('PlayerStage 里没有任何 setInterval 定时轮询（fx:get / playMeta 都改成事件驱动）', () => {
@@ -498,10 +497,10 @@ describe('v4.2.0 ②：字幕菜单 UI（窗口态与全屏态统一）', () => 
     expect(hud).toContain('data-role="sub-delay-plus"');
   });
 
-  it('三档延迟是 −0.5 / 归零 / +0.5', () => {
-    expect(hud).toContain('adjustSubDelay(-0.5)');
-    expect(hud).toContain('adjustSubDelay(0.5)');
-    expect(hud).toContain('adjustSubDelay(-subDelay)');
+  it('三档延迟是 −0.5 / 归零(显式 0) / +0.5', () => {
+    expect(hud).toContain('setDelayValue(subDelay - 0.5)');
+    expect(hud).toContain('setDelayValue(subDelay + 0.5)');
+    expect(hud).toContain('setDelayValue(0)');
   });
 
   it('打开菜单时预填片名并读回延迟', () => {

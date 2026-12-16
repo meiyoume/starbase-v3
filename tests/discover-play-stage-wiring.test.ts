@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * **L1 单测：发现页起播必须切到完整 PlayerStage**（v3.1.1 回归门禁）。
  *
@@ -18,7 +19,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 function codeOnly(src: string): string {
   return src.split('\n')
@@ -56,13 +57,12 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
     expect(body).toContain("origin: 'discover'");
   });
 
-  it('App.startPanPlayback 第一件事就是 setNav + setPlaying（保证 PlayerStage 立刻挂载）', () => {
+  it('App.startPanPlayback 第一件事就是同步入舞台（保证 PlayerStage 立刻挂载）', () => {
     const body = bodyOf(app, 'const startPanPlayback = useCallback', 1200);
-    expect(body).toContain("setPlayOrigin('discover')");
-    expect(body).toContain("setNav('quark')");
-    expect(body).toContain('setPlaying(true)');
+    expect(body).toContain("playbackActions.enterPending(item.title, 'discover')");
+    expect(body).toContain("uiActions.setNav('quark')");
     /** 顺序要求：切舞台必须在起播 await 之前 */
-    const navIdx = body.indexOf("setNav('quark')");
+    const navIdx = body.indexOf("uiActions.setNav('quark')");
     const playIdx = body.indexOf("invoke('quark:playShare'");
     expect(navIdx).toBeGreaterThan(-1);
     if (playIdx > -1) expect(navIdx).toBeLessThan(playIdx);
@@ -152,13 +152,15 @@ describe('发现页起播 → 切 PlayerStage（不再浮窗）', () => {
 
 describe('起播失败不留黑舞台', () => {
   it('全部换源失败 → 回发现页并清 playing（绝不停在空舞台）', () => {
-    /** ⚠ 用**原始源码**：注释「全部失败 → 退出舞台」在 codeOnly 里会被剥掉 */
     const raw = read('src/renderer/app/App.tsx');
-    const at = raw.indexOf('全部失败');
-    expect(at, '找不到失败收尾块注释').toBeGreaterThan(-1);
-    const tail = raw.slice(at, at + 400);
-    expect(tail).toContain('setPlaying(false)');
-    expect(tail).toContain("setNav('discover')");
-    expect(tail).toContain('markPanDead(dead)');
+    const at = raw.indexOf('const startPanPlayback = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const endAt = raw.indexOf('}, [scheduleRectSync]);', at);
+    expect(endAt).toBeGreaterThan(at);
+    const body = raw.slice(at, endAt);
+    const tail = body.slice(body.lastIndexOf('playbackActions.clearPlaybackUi()'));
+    expect(tail).toContain('playbackActions.clearPlaybackUi()');
+    expect(tail).toContain("uiActions.setNav('discover')");
+    expect(tail).toContain('libraryActions.markPanDead(dead)');
   });
 });

@@ -4,6 +4,7 @@ import type {
 } from '../../shared/ipc-contract';
 import type { PlaybackState } from '../../shared/types';
 import { bridge } from './bridge';
+import { liveMetaFingerprint } from '../store/playback-store';
 
 /** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
 export const LivePageMemo = memo(LivePage);
@@ -124,8 +125,39 @@ export function LivePage(props: LivePageProps): JSX.Element {
    */
   const [embedPaused, setEmbedPaused] = useState<boolean | null>(null);
   const pollRef = useRef<number | null>(null);
+  const visibleRef = useRef<boolean>(props.visible !== false);
+  visibleRef.current = props.visible !== false;
+  /** 切台/离开直播页竞态令牌：快速连点或切走 Tab 时作废旧请求与限播轮询 */
+  const playSeqRef = useRef(0);
+  const lastMetaFpRef = useRef('');
+  /** 音量滑条乐观值 + 30ms 节流 */
+  const [localVol, setLocalVol] = useState<number | null>(null);
+  const volTimerRef = useRef<number | null>(null);
+  const pendingVolRef = useRef<number | null>(null);
 
   const active = props.liveMeta;
+  const shownVolume = localVol ?? active?.volume ?? 100;
+
+  useEffect(() => {
+    setLocalVol(null);
+  }, [active?.volume, active?.channelId]);
+
+  useEffect(() => () => {
+    if (volTimerRef.current !== null) window.clearTimeout(volTimerRef.current);
+  }, []);
+
+  const pushVolume = useCallback((v: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(v)));
+    setLocalVol(clamped);
+    pendingVolRef.current = clamped;
+    if (volTimerRef.current !== null) return;
+    volTimerRef.current = window.setTimeout(() => {
+      volTimerRef.current = null;
+      const target = pendingVolRef.current;
+      pendingVolRef.current = null;
+      if (target !== null) void bridge().invoke('live:setVolume', target).catch(() => { /* */ });
+    }, 30);
+  }, []);
 
   /* ---------------- 数据 ---------------- */
   const refresh = useCallback(async () => {
@@ -145,18 +177,18 @@ export function LivePage(props: LivePageProps): JSX.Element {
   useEffect(() => { void refresh(); }, [refresh]);
 
   /**
-   * **频道栏开/关如实上报主进程**。
-   *
-   * 内嵌视图的右边界取决于这一位：展开时不许越过 `rail-w`（340），
-   * 折叠后舞台才允许占满右半边（`StageCoordinator` 里同一口径）。
-   * 折叠后才可以占满整个宽度。少了这次上报，主进程只能假设"一直展开"，
-   * 于是折叠后画面右侧空一条；或者假设"一直折叠"，于是展开后视图压住频道栏。
+   * 频道栏开/关如实上报主进程；Keep-Alive 从点播返回直播页时重新同步，
+   * 避免单集点播把 `railOpen` 置 false 后回来盖住 340px 频道栏。
    */
   useEffect(() => {
+    if (props.visible === false) {
+      playSeqRef.current += 1;
+      return;
+    }
     void bridge().invoke('stage:setRailOpen', railOpen).catch(() => { /* 主进程没就绪 */ });
-  }, [railOpen]);
+  }, [railOpen, props.visible]);
 
-  /* 播放态轮询（v4.2.7：3s 低频 + 隐藏页停轮询；主进程侧已合并成 1 次 snapshot） */
+  /* 播放态轮询（3s 低频 + 隐藏页停轮询 + 指纹去重） */
   useEffect(() => {
     if (props.visible === false) return;
     let alive = true;
@@ -164,7 +196,11 @@ export function LivePage(props: LivePageProps): JSX.Element {
       if (!alive) return;
       try {
         const m = await bridge().invoke('live:playMeta');
-        if (alive) props.onState(m);
+        if (!alive) return;
+        const fp = liveMetaFingerprint(m);
+        if (fp === lastMetaFpRef.current) return;
+        lastMetaFpRef.current = fp;
+        props.onState(m);
       } catch { /* */ }
     };
     void tick();
@@ -180,23 +216,16 @@ export function LivePage(props: LivePageProps): JSX.Element {
 
   /* ---------------- 播放 / 切台 ---------------- */
   const [pendingChannel, setPendingChannel] = useState<string | null>(null);
-  /**
-   * `waitForRestriction` 定义在 `play` **之后**，直接调用会撞 TDZ
-   * （同 v3.1.1 的 `runPanSearchRef` 教训）。用 ref 间接调用。
-   */
-  const waitRestrictionRef = useRef<((id: string, ms: number) => Promise<{ restricted: boolean; text: string }>) | null>(null);
+  const waitRestrictionRef = useRef<((id: string, ms: number, seq: number) => Promise<{ restricted: boolean; text: string }>) | null>(null);
 
   const play = useCallback(async (ch: LiveChannel) => {
     if (!ch.available) { props.onToast('这个频道当前不可用', 'error'); return; }
+    const seq = ++playSeqRef.current;
     setPendingChannel(ch.id);
-    /** 切台清掉上一个台的暂停态（v4.0.4） */
     setEmbedPaused(null);
+    setRestrictedCh(null);
     setBusy(`正在连接 ${ch.name}…`);
     try {
-      /**
-       * **先把舞台矩形报上去**。点击这一刻 DOM 一定已经排版完成，
-       * 这是最可靠的一次量测机会；晚于它上报，主进程会先按上次的值摆位。
-       */
       const el = props.stageRef.current;
       if (el) {
         const r = el.getBoundingClientRect();
@@ -206,24 +235,22 @@ export function LivePage(props: LivePageProps): JSX.Element {
           } as never).catch(() => { /* 主进程没就绪 */ });
         }
       }
+      if (seq !== playSeqRef.current) return;
       const r = await bridge().invoke('live:playChannel', ch.id);
+      if (seq !== playSeqRef.current) return;
       if (!r.ok) {
         props.onToast(`「${ch.name}」打不开：${r.error.message}`, 'error');
         return;
       }
+      lastMetaFpRef.current = liveMetaFingerprint(r.data);
       props.onState(r.data);
       props.onToast(r.data.kind === 'cctv'
         ? (r.data.loggedIn ? '已登录，正在升到最高清…' : '正在起播（登录央视可解锁 1080P）')
         : `正在播放 ${r.data.channelName}`);
-      /**
-       * **用户手动点台：限播就如实展示状态卡**（v3.2.0）。
-       *
-       * 与自动起播不同 —— 自动起播会顺延切走，手动点必须尊重选择，
-       * 停在原地并给「一键切到下一可播频道」按钮。
-       */
       if (ch.kind === 'cctv') {
         void (async () => {
-          const lim = await (waitRestrictionRef.current?.(ch.id, 9000) ?? Promise.resolve({ restricted: false, text: '' }));
+          const lim = await (waitRestrictionRef.current?.(ch.id, 9000, seq) ?? Promise.resolve({ restricted: false, text: '' }));
+          if (seq !== playSeqRef.current || !visibleRef.current) return;
           if (lim.restricted) {
             setRestrictedCh({ id: ch.id, name: ch.name, text: lim.text });
           } else {
@@ -234,23 +261,32 @@ export function LivePage(props: LivePageProps): JSX.Element {
         setRestrictedCh(null);
       }
     } catch (e) {
+      if (seq !== playSeqRef.current) return;
       props.onToast(`「${ch.name}」起播失败：${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
-      setPendingChannel(null);
-      setBusy('');
+      if (seq === playSeqRef.current) {
+        setPendingChannel(null);
+        setBusy('');
+      }
     }
   }, [props]);
 
   const step = useCallback(async (delta: number) => {
+    const seq = ++playSeqRef.current;
+    setEmbedPaused(null);
+    setRestrictedCh(null);
     setBusy('正在切台…');
     try {
       const r = await bridge().invoke('live:stepChannel', delta);
+      if (seq !== playSeqRef.current) return;
       if (!r.ok) { props.onToast(r.error.message, 'error'); return; }
+      lastMetaFpRef.current = liveMetaFingerprint(r.data);
       props.onState(r.data);
     } catch (e) {
+      if (seq !== playSeqRef.current) return;
       props.onToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
-      setBusy('');
+      if (seq === playSeqRef.current) setBusy('');
     }
   }, [props]);
 
@@ -391,13 +427,20 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const waitForRestriction = useCallback(async (
     channelId: string,
     timeoutMs: number,
+    seq: number,
   ): Promise<{ restricted: boolean; text: string }> => {
     const deadline = Date.now() + timeoutMs;
     /** 连续两次（约 0.8s）都读到限播才算数：播放器初始化瞬间的错误文本会闪一下 */
     let hits = 0;
     while (Date.now() < deadline) {
+      if (seq !== playSeqRef.current || !visibleRef.current) {
+        return { restricted: false, text: '' };
+      }
       try {
         const d = await bridge().invoke('live:embedDiag');
+        if (seq !== playSeqRef.current || !visibleRef.current) {
+          return { restricted: false, text: '' };
+        }
         if (d && d.restricted) {
           hits++;
           if (hits >= 2) {
@@ -406,9 +449,11 @@ export function LivePage(props: LivePageProps): JSX.Element {
           }
         } else {
           hits = 0;
-          /** 已经在出画面 → 没有限播，立刻结束等待 */
           if (d && d.hasVideo && d.currentChannel === channelId) {
             const playing = await bridge().invoke('live:playMeta').catch(() => null);
+            if (seq !== playSeqRef.current || !visibleRef.current) {
+              return { restricted: false, text: '' };
+            }
             if (playing && (playing.videoWidth ?? 0) > 0) return { restricted: false, text: '' };
           }
         }
@@ -681,13 +726,14 @@ export function LivePage(props: LivePageProps): JSX.Element {
             {/* 音量 */}
             <button
               className="btn btn-ghost h-8 w-8 shrink-0 px-0"
-              title={(active?.volume ?? 100) === 0 ? '恢复音量' : '静音'}
+              title={shownVolume === 0 ? '恢复音量' : '静音'}
               onClick={() => {
-                const cur = active?.volume ?? 100;
-                void bridge().invoke('live:setVolume', cur === 0 ? 70 : 0);
+                const next = shownVolume === 0 ? 70 : 0;
+                setLocalVol(next);
+                void bridge().invoke('live:setVolume', next);
               }}
             >
-              {(active?.volume ?? 100) === 0 ? (
+              {shownVolume === 0 ? (
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
                   stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
@@ -703,12 +749,11 @@ export function LivePage(props: LivePageProps): JSX.Element {
             </button>
             <input
               type="range" min={0} max={100} step={1}
-              value={active?.volume ?? 100}
-              /* v4.0.4：76px 滑条在 684px 窄窗里太奢侈 —— 中屏以下收起，
-                 静音用左边喇叭按钮一键切换，宽屏才露出滑条 */
+              value={shownVolume}
+              /* 76px 滑条在 684px 窄窗里太奢侈 —— 中屏以下收起，宽屏才露出滑条 */
               className="hidden w-[76px] shrink-0 accent-[var(--accent)] xl:block"
               aria-label="音量"
-              onChange={(e) => void bridge().invoke('live:setVolume', Number(e.target.value))}
+              onChange={(e) => pushVolume(Number(e.target.value))}
             />
 
             {/*

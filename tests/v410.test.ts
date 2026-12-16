@@ -30,37 +30,36 @@ function codeOnly(src: string): string {
 describe('v4.1.0 ①：退出播放 0ms 丝滑', () => {
   const app = codeOnly(read('src/renderer/app/App.tsx'));
 
-  it('exitPlaybackToOrigin：setPlaying(false) 之前不能有任何 await', () => {
+  it('exitPlaybackToOrigin：clearPlaybackUi() 之前不能有任何 await', () => {
     const at = app.indexOf('const exitPlaybackToOrigin = useCallback(');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 1800);
-    const setIdx = body.indexOf('setPlaying(false)');
+    const setIdx = body.indexOf('playbackActions.clearPlaybackUi()');
     expect(setIdx).toBeGreaterThan(-1);
     /** 关键：界面切走那一行之前一个 await 都不许有 */
     expect(body.slice(0, setIdx)).not.toContain('await ');
   });
 
-  it('停播 / 清缓存 / 退全屏全在后台 void 里跑，且带序号', () => {
+  it('停播 / 清缓存 / 退全屏全在后台 void 里跑，且带统一会话序号', () => {
     const at = app.indexOf('const exitPlaybackToOrigin = useCallback(');
     const body = app.slice(at, at + 1800);
-    expect(body).toContain('const seq = ++playSessionSeqRef.current;');
-    expect(body).toContain("void (async () => {");
+    expect(body).toContain('const seq = playbackActions.bumpPlaySession();');
+    expect(body).toContain('void (async () => {');
     expect(body).toContain("await b.invoke('mpv:stop')");
-    expect(body).toContain('if (seq !== playSessionSeqRef.current) return;');
+    expect(body).toContain('if (seq !== playbackActions.currentPlaySession()) return;');
     expect(body).toContain("await b.invoke('quark:cleanLocal')");
     expect(body).toContain("await b.invoke('stage:setFullscreen', false)");
-    /** 序号 ref 必须真的存在 */
-    expect(app).toContain('const playSessionSeqRef = useRef(0);');
+    expect(app).toContain('let playSessionSeq = 0;');
   });
 
   it('goHomeFromPlayback 清掉快照再回大厅', () => {
     const at = app.indexOf('const goHomeFromPlayback = useCallback(');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 1200);
-    expect(body).toContain('setDiscoverSnap(null)');
-    expect(body).toContain("setNav('discover')");
-    /** 它同样走 0ms：setPlaying(false) 在最前面 */
-    expect(body.indexOf('setPlaying(false)')).toBeLessThan(body.indexOf("void (async () => {"));
+    expect(body).toContain('clearDiscoverSnap()');
+    expect(body).toContain("uiActions.setNav('discover')");
+    /** 它同样走 0ms：clearPlaybackUi() 在最前面 */
+    expect(body.indexOf('playbackActions.clearPlaybackUi()')).toBeLessThan(body.indexOf('void (async () => {'));
   });
 
   it('PlayerStage 拿到 onGoHome', () => {

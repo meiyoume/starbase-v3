@@ -1,0 +1,189 @@
+/**
+ * 播放状态 Store：集中管理点播/直播播放态、选集、全屏、离散状态指纹去重与会话取消令牌。
+ *
+ * 关键修复（Phase 4）：
+ *  - `mpvState` 与 `liveMeta` 均做指纹去重，杜绝 4Hz 播放态与 3s 直播轮询牵动顶层 `App` 重渲染；
+ *  - 统一 `playSessionSeq` 取消令牌：所有起播/切集/换源/停播入口共享同一代次，
+ *    退出播放或切换新片时，旧异步换源循环与后台清理立刻作废。
+ */
+import type { PlaybackState } from '../../shared/types';
+import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
+import { createStore } from './create-store';
+
+export type PlayOrigin = 'quark' | 'discover' | 'library';
+
+export interface PlaybackStoreState {
+  readonly playing: boolean;
+  readonly parsing: boolean;
+  readonly title: string;
+  readonly fullscreen: boolean;
+  readonly playOrigin: PlayOrigin;
+  readonly mpvState: PlaybackState | null;
+  readonly episodes: readonly ShareEpisode[];
+  readonly epIndex: number;
+  readonly epPending: number | null;
+  readonly liveMeta: LivePlayMeta | null;
+}
+
+export const playbackStore = createStore<PlaybackStoreState>({
+  playing: false,
+  parsing: false,
+  title: '',
+  fullscreen: false,
+  playOrigin: 'quark',
+  mpvState: null,
+  episodes: [],
+  epIndex: 0,
+  epPending: null,
+  liveMeta: null,
+});
+
+let latestPositionSec = 0;
+let lastDiscreteKey = '';
+let lastLiveFingerprint = '';
+let playSessionSeq = 0;
+let epSwitchSeq = 0;
+
+export function liveMetaFingerprint(m: LivePlayMeta | null): string {
+  if (!m) return 'null';
+  const qs = m.qualities.map((q) => `${q.id}:${q.selected ? 1 : 0}:${q.requiresLogin ? 1 : 0}`).join(',');
+  return [
+    m.channelId, m.channelName, m.kind, m.index, m.total,
+    m.qualityId, m.volume, m.muted ? 1 : 0, m.loggedIn ? 1 : 0,
+    m.videoWidth, m.videoHeight, qs,
+  ].join('|');
+}
+
+export const playbackActions = {
+  /** 递增并返回最新播放会话序号（任何新起播 / 切页 / 退播都调用） */
+  bumpPlaySession(): number {
+    return ++playSessionSeq;
+  },
+
+  currentPlaySession(): number {
+    return playSessionSeq;
+  },
+
+  bumpEpSwitchSeq(): number {
+    return ++epSwitchSeq;
+  },
+
+  currentEpSwitchSeq(): number {
+    return epSwitchSeq;
+  },
+
+  getLatestPositionSec(): number {
+    return latestPositionSec;
+  },
+
+  /** 接收 `evt:state`：高频 `positionSec` 仅写内存变量，仅离散字段变化时更新 Store */
+  applyMpvEvent(s: PlaybackState): void {
+    latestPositionSec = s.positionSec ?? 0;
+    const key = [
+      s.playing ? 1 : 0, s.paused ? 1 : 0, s.ready ? 1 : 0,
+      Math.round(s.durationSec ?? 0),
+      s.width ?? 0, s.height ?? 0,
+      s.volume ?? 0, s.muted ? 1 : 0, s.speed ?? 1,
+    ].join('|');
+    if (key === lastDiscreteKey) return;
+    lastDiscreteKey = key;
+    playbackStore.setState((prev) => ({
+      mpvState: { ...s, positionSec: prev.mpvState?.positionSec ?? s.positionSec },
+    }));
+  },
+
+  /** 接收 `live:playMeta`：字段未变时直接跳过，避免 3s 轮询反复触发 App 重渲染 */
+  setLiveMeta(m: LivePlayMeta | null): void {
+    const fp = liveMetaFingerprint(m);
+    if (fp === lastLiveFingerprint) return;
+    lastLiveFingerprint = fp;
+    playbackStore.setState({ liveMeta: m });
+  },
+
+  setFullscreen(fullscreen: boolean): void {
+    playbackStore.setState({ fullscreen });
+  },
+
+  setPlayOrigin(playOrigin: PlayOrigin): void {
+    playbackStore.setState({ playOrigin });
+  },
+
+  enterPending(title: string, origin?: PlayOrigin): number {
+    const seq = ++playSessionSeq;
+    lastLiveFingerprint = 'null';
+    playbackStore.setState((prev) => ({
+      playOrigin: origin ?? prev.playOrigin,
+      playing: true,
+      parsing: true,
+      title,
+      episodes: [],
+      epIndex: 0,
+      epPending: null,
+      liveMeta: null,
+    }));
+    return seq;
+  },
+
+  leavePending(): void {
+    playbackStore.setState({
+      parsing: false,
+      playing: false,
+      episodes: [],
+      epIndex: 0,
+      epPending: null,
+    });
+  },
+
+  settlePending(): void {
+    playbackStore.setState({ parsing: false });
+  },
+
+  setActiveVod(opts: {
+    readonly title: string;
+    readonly episodes: readonly ShareEpisode[];
+    readonly index: number;
+    readonly origin?: PlayOrigin;
+  }): void {
+    lastLiveFingerprint = 'null';
+    playbackStore.setState((prev) => ({
+      playOrigin: opts.origin ?? prev.playOrigin,
+      playing: true,
+      parsing: false,
+      title: opts.title,
+      episodes: opts.episodes,
+      epIndex: opts.index,
+      epPending: null,
+      liveMeta: null,
+    }));
+  },
+
+  setEpisodeState(patch: {
+    readonly epIndex?: number;
+    readonly epPending?: number | null;
+    readonly title?: string;
+    readonly episodes?: readonly ShareEpisode[];
+  }): void {
+    playbackStore.setState(patch);
+  },
+
+  clearPlaybackUi(): void {
+    lastLiveFingerprint = 'null';
+    playbackStore.setState({
+      playing: false,
+      parsing: false,
+      episodes: [],
+      epIndex: 0,
+      epPending: null,
+      liveMeta: null,
+    });
+  },
+
+  resetAllForTest(): void {
+    latestPositionSec = 0;
+    lastDiscreteKey = '';
+    lastLiveFingerprint = '';
+    playSessionSeq = 0;
+    epSwitchSeq = 0;
+    playbackStore.reset();
+  },
+};

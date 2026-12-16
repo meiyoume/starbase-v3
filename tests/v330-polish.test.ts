@@ -645,7 +645,7 @@ describe('IPC：fx 通道全链路', () => {
   it('增强面板画在 HUD 上（mpv 会盖住主窗口 HTML）', () => {
     expect(contract).toContain("'enhance'");
     const hud = read('src/renderer/hud/Hud.tsx');
-    expect(hud).toContain('data-role="hud-enhance-panel"');
+    expect(hud).toContain("isHud ? 'hud-enhance-panel' : 'enhance-panel'");
     expect(hud).toContain('data-role="fx-reset"');
     const ps = read('src/renderer/app/PlayerStage.tsx');
     expect(ps).toContain('data-role="enhance-btn"');

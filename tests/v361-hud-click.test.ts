@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * **v3.6.1 单测**：HUD 按钮点不动的根治（z 序 + 增强面板宽度）+ 画质菜单去「推荐」。
  *
@@ -12,7 +13,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 export {};
 
@@ -118,8 +119,8 @@ describe('③ 增强面板：不溢出 + 失败不静默', () => {
     const s = hud();
     expect(s).toContain('data-role="fx-error"');
     expect(s).toContain('setFxError(');
-    expect(s).toContain('console.warn(\'[hud] fxSet 失败');
-    expect(s).toContain('console.warn(\'[hud] fxReset 失败');
+    expect(s).toContain("console.warn('[fx] fxSet 失败:'");
+    expect(s).toContain("console.warn('[fx] fxReset 失败:'");
     /** 旧写法：吞掉异常 */
     const silent = /fxSet\([^)]*\)\.catch\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*\)/;
     expect(silent.test(s)).toBe(false);
@@ -127,18 +128,19 @@ describe('③ 增强面板：不溢出 + 失败不静默', () => {
     expect(silent2.test(s)).toBe(false);
   });
 
-  it('「恢复默认」同步 fxLocalEditAt，防轮询把旧值回写', () => {
+  it('「恢复默认」同步打防覆盖锁，防轮询把旧值回写', () => {
     const s = hud();
-    const at = s.indexOf('window.hud.fxReset()');
+    const at = s.indexOf('const reset = useCallback');
     expect(at).toBeGreaterThan(-1);
-    const before = s.slice(Math.max(0, at - 260), at);
-    expect(before).toContain('fxLocalEditAt.current = Date.now()');
+    const body = s.slice(at, at + 400);
+    expect(body).toContain('optimisticUntil.current = Date.now() + 3000');
+    expect(body).toContain('api.fxReset()');
   });
 
-  it('缩放质量兜底值改为 eco（不再 cinemas 兜底写错档）', () => {
+  it('缩放质量真实读自 fx.scaleQuality（不再 cinema 兜底写错档）', () => {
     const s = hud();
-    expect(s).toContain("cur={fxState?.scaleQuality ?? 'eco'}");
-    expect(s).not.toContain("cur={fxState?.scaleQuality ?? 'cinema'}");
+    expect(s).toContain('on={fx.scaleQuality === lv}');
+    expect(s).not.toContain("scaleQuality ?? 'cinema'");
   });
 });
 
@@ -153,14 +155,14 @@ describe('④ 画质菜单：只有真实档位，没有「推荐」', () => {
 
   it('真实档位列表仍在，且点一下直连 setQuality', () => {
     const s = hud();
-    const at = s.indexOf('...quarkQualityList.map((q) => (');
+    const at = s.indexOf('quarkQualityList.map((q) => (');
     expect(at).toBeGreaterThan(-1);
     const body = s.slice(at, at + 900);
     expect(body).toContain('window.hud.setQuality(q.id)');
-    /** 从 `menu === 'quality'` 到档位列表之间不能有任何按钮（推荐项曾在这里） */
-    const q = s.lastIndexOf("menu === 'quality'", at);
-    expect(q).toBeGreaterThan(-1);
-    const before = s.slice(q, at);
+    /** `HudQualityMenu` 档位列表之前不能有任何推荐按钮 */
+    const fnAt = s.lastIndexOf('export function HudQualityMenu', at);
+    expect(fnAt).toBeGreaterThan(-1);
+    const before = s.slice(fnAt, at);
     expect(before).not.toContain('hud-menu__item');
     expect(before).not.toContain('data-role=');
   });

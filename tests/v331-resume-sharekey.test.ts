@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**v3.3.1 首页「继续观看」100% 播不了** 的根因与修复。
  *
@@ -21,7 +22,7 @@ import { explainResumeFailure } from '../src/shared/library';
 import { historyId } from '../src/main/library/store';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 describe('shareKey：落盘必须是完整链接', () => {
   it('buildShareLink 产出可直接解析的链接', () => {

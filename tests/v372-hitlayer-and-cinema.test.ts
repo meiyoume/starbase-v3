@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * **v3.7.2 单测**：两件真机体验问题的回归钉。
  *
@@ -13,7 +14,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 const codeOnly = (src: string): string => src
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .replace(/(^|[^:])\/\/[^\n]*/g, '$1');

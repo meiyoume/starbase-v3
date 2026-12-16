@@ -838,16 +838,17 @@ describe('主进程接线（v3.8.0）', () => {
 
   it('对比原值从主进程 fx:get 现取（不用渲染层可能过期的 state）', () => {
     const panel = read('src/renderer/app/EnhancePanel.tsx');
+    expect(panel).toContain("bridge().invoke('fx:get')");
     const at = panel.indexOf('const startCompare');
     const body = panel.slice(at, at + 1600);
-    /** 必须真的 invoke fx:get */
-    expect(body).toContain("bridge().invoke('fx:get')");
+    /** 必须真的经桥调用 fxGet() 现取 */
+    expect(body).toContain('await api.fxGet()');
     /** 原值存进 ref，松手才能原样恢复 */
     expect(body).toContain('savedRef.current = {');
     const endAt = panel.indexOf('const endCompare');
     const endBody = panel.slice(endAt, endAt + 900);
     expect(endBody).toContain('savedRef.current');
-    expect(endBody).toContain("bridge().invoke('fx:set', saved)");
+    expect(endBody).toContain('api.fxSet(saved)');
     /** 松手恢复绝不能读 fx.sharpen（那时已被清空） */
     expect(endBody).not.toContain('fx.sharpen');
   });

@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**「提示重新登录，但用户找不到按钮」的两处修复**。
  *
@@ -18,7 +19,7 @@ import { join } from 'node:path';
 import { EMPTY_TOAST_STATE, pushToast } from '../src/renderer/app/toast-store';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 describe('Toast 位置：顶部居中，顶栏下方 12px', () => {
   const css = read('src/renderer/styles.css');
@@ -108,7 +109,8 @@ describe('夸克状态栏：常驻「重新扫码」文字按钮', () => {
 
   it('reloadSeed 变化会重拉状态（登录成功后目录自动刷新）', () => {
     expect(q).toMatch(/reloadSeed/);
-    const at = q.indexOf('props.reloadSeed');
+    const at = q.indexOf('props.reloadSeed === prevReloadSeedRef.current');
+    expect(at).toBeGreaterThan(-1);
     const block = q.slice(at, at + 400);
     expect(block).toMatch(/setDirLoaded\(false\)/);
     expect(block).toMatch(/refreshStatus\(\)/);
@@ -123,11 +125,11 @@ describe('App：登录出口 + 错误分类', () => {
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 1200);
     expect(body).toMatch(/invoke\('quark:login'\)/);
-    expect(body).toMatch(/setQuarkReloadSeed/);
+    expect(body).toMatch(/bumpQuarkReload\(\)/);
   });
 
   it('pushError 把登录类错误换成带「立即扫码登录」动作的提示', () => {
-    const at = app.indexOf('const pushError');
+    const at = app.indexOf('pushError(err: unknown');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 900);
     /**

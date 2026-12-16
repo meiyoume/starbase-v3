@@ -74,28 +74,28 @@ describe('v4.0.0 ③：HUD 全屏面板与窗口态对齐', () => {
     expect(hud).toContain('真补帧生效 ·');
     expect(hud).toContain('GPU 防抖平滑 ·');
     expect(hud).toContain('已保护降级 ·');
-    expect(hud).toContain('shortGpuName(fxHw.gpuName)');
-    expect(hud).toContain('tierLabel(fxHw.tier)');
+    expect(hud).toContain('shortGpuName(hw.gpuName)');
+    expect(hud).toContain('tierLabel(hw.tier)');
   });
 
   it('4 档补帧 + 引擎切换（读 fx:fps 的 engineLabel）', () => {
-    expect(hud).toContain("(['off', 'cinema2x', 'fps60', 'adaptive'] as const)");
+    expect(hud).toContain("const SMOOTH_ORDER: readonly SmoothMotionMode[] = ['off', 'cinema2x', 'fps60', 'adaptive']");
     expect(hud).toContain('title="引擎"');
-    expect(hud).toContain('fxInfo?.engineLabel');
+    expect(hud).toContain('fps?.engineLabel');
     expect(hud).toContain('availableEngines');
   });
 
   it('按住对比原画 + 恢复默认 + 失败提示', () => {
     expect(hud).toContain('data-role="fx-compare"');
-    expect(hud).toContain('onPointerDown={startCompare}');
-    expect(hud).toContain('onPointerLeave={endCompare}');
+    expect(hud).toContain('onPointerDown={() => void startCompare()}');
+    expect(hud).toContain('onPointerLeave={() => void endCompare()}');
     expect(hud).toContain('data-role="fx-reset"');
     expect(hud).toContain('data-role="fx-error"');
     /** 原值必须现取主进程 */
     const at = hud.indexOf('const startCompare');
     const body = hud.slice(at, at + 900);
-    expect(body).toContain('window.hud.fxGet()');
-    expect(body).toContain('fxSavedRef.current = {');
+    expect(body).toContain('api.fxGet()');
+    expect(body).toContain('savedRef.current = {');
   });
 
   it('订阅 fxHardware + evt:fx', () => {
@@ -107,8 +107,8 @@ describe('v4.0.0 ③：HUD 全屏面板与窗口态对齐', () => {
   });
 
   it('data-on 用显式字符串（React 会省略 false 属性）', () => {
-    expect(hud).toContain("data-on={on ? 'true' : 'false'}");
-    expect(hud).not.toMatch(/data-on=\{on\}/);
+    expect(hud).toContain("data-on={p.on ? 'true' : 'false'}");
+    expect(hud).not.toMatch(/data-on=\{p\.on\}/);
   });
 });
 
@@ -276,7 +276,7 @@ describe('v4.0.0 ⑤：基本交互', () => {
 
   it('5.2 侧栏「搜盘源管理」真的打开源管理弹窗', () => {
     const app = read('src/renderer/app/App.tsx');
-    expect(app).toContain('setOpenSourcesSignal((n) => n + 1)');
+    expect(app).toContain('uiActions.bumpOpenSources()');
     expect(app).toContain('openSourcesSignal={openSourcesSignal}');
     const page = read('src/renderer/app/DiscoverPage.tsx');
     expect(page).toContain('props.openSourcesSignal');
@@ -301,8 +301,8 @@ describe('v4.0.0 ⑤：基本交互', () => {
     expect(page).toContain('data-role="search-pan-direct"');
 
     const app = read('src/renderer/app/App.tsx');
-    expect(app).toContain('const [discoverSearchSeed, setDiscoverSearchSeed] = useState<{ kw: string; seq: number }>');
-    expect(app).toContain('seedSeqRef.current += 1');
+    expect(app).toContain('discoverSearchSeed: { readonly kw: string; readonly seq: number }');
+    expect(app).toContain('seq: s.discoverSearchSeed.seq + 1');
 
     const cb = codeOnly(read('src/renderer/app/CmdBar.tsx'));
     /** 默认不选中任何联想项 */

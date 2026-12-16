@@ -132,14 +132,12 @@ describe('① mpv 不再脱管成独立大窗', () => {
     const app = read('src/renderer/app/App.tsx');
     const at = app.indexOf('const runCommand = useCallback');
     const body = app.slice(at, at + 3000);
-    const nav = body.indexOf("setNav('quark')");
-    const playing = body.indexOf('setPlaying(true)');
-    const parsing = body.indexOf('setParsing(true)');
+    const pending = body.indexOf('playbackActions.enterPending(');
+    const nav = body.indexOf("uiActions.setNav('quark')");
     const play = body.indexOf("invoke('quark:playShare'");
-    expect(nav).toBeGreaterThan(-1);
-    expect(playing).toBeGreaterThan(nav);
-    expect(parsing).toBeGreaterThan(nav);
-    expect(play).toBeGreaterThan(parsing);
+    expect(pending).toBeGreaterThan(-1);
+    expect(nav).toBeGreaterThan(pending);
+    expect(play).toBeGreaterThan(nav);
   });
 });
 

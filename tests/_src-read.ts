@@ -30,5 +30,41 @@ export function readSourceCluster(relPath: string): string {
       readIfExists('src/main/fx/rife-runtime.ts'),
     ].join('\n');
   }
+  if (norm === 'src/renderer/hud/Hud.tsx') {
+    return [
+      readIfExists('src/renderer/hud/Hud.tsx'),
+      readIfExists('src/renderer/player/player-bridge.ts'),
+      readIfExists('src/renderer/player/SharedEnhancePanel.tsx'),
+      readIfExists('src/renderer/player/SharedSubtitleMenu.tsx'),
+      readIfExists('src/renderer/player/HudProgress.tsx'),
+      readIfExists('src/renderer/player/HudLiveView.tsx'),
+      readIfExists('src/renderer/player/HudMenus.tsx'),
+    ].join('\n');
+  }
+  if (norm === 'src/renderer/app/EnhancePanel.tsx') {
+    return [
+      readIfExists('src/renderer/app/EnhancePanel.tsx'),
+      readIfExists('src/renderer/player/SharedEnhancePanel.tsx'),
+      readIfExists('src/renderer/player/player-bridge.ts'),
+    ].join('\n');
+  }
+  if (norm === 'src/renderer/app/App.tsx') {
+    return [
+      readIfExists('src/renderer/app/App.tsx'),
+      readIfExists('src/renderer/app/use-playback-actions.ts'),
+      readIfExists('src/renderer/store/create-store.ts'),
+      readIfExists('src/renderer/store/ui-store.ts'),
+      readIfExists('src/renderer/store/playback-store.ts'),
+      readIfExists('src/renderer/store/library-store.ts'),
+    ].join('\n');
+  }
+  if (norm === 'src/renderer/app/DiscoverPage.tsx') {
+    return [
+      readIfExists('src/renderer/app/DiscoverPage.tsx'),
+      readIfExists('src/renderer/app/discover/HeroBanner.tsx'),
+      readIfExists('src/renderer/app/discover/PosterCard.tsx'),
+      readIfExists('src/renderer/app/discover/DetailDrawer.tsx'),
+    ].join('\n');
+  }
   return readIfExists(norm);
 }

@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * **v3.6.0 单测**：72px 深色底栏重构 + 菜单 Toggle/对齐 + 拖动单次 seek。
  *
@@ -13,7 +14,7 @@ import {
 } from '../src/shared/hud-menu-anchor';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 export {};
 

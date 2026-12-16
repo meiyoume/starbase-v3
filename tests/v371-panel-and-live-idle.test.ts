@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * **v3.7.1 单测**：两件真机事故的回归钉。
  *
@@ -15,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 import { CHROME_DIP } from '../src/main/cctv/embed-geometry';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /** 去掉注释，只留代码（避免把"注释里提到旧方案"当成实现） */
 function codeOnly(src: string): string {
@@ -75,7 +76,8 @@ describe('窗口态「画面增强」原生右侧抽屉（v3.7.1）', () => {
   });
 
   it('EnhancePanel 宽度跟随父容器（写死宽度会溢出 340 抽屉）', () => {
-    expect(panel).toMatch(/data-role="enhance-panel" className="w-full/);
+    expect(panel).toContain("isHud ? 'hud-enhance-panel' : 'enhance-panel'");
+    expect(panel).toContain("width: '100%'");
     expect(panel).not.toContain('w-[380px]');
   });
 
@@ -89,7 +91,8 @@ describe('窗口态「画面增强」原生右侧抽屉（v3.7.1）', () => {
   });
 
   it('App 用单一 rightPanel 状态（不再有 rightRailOpen）', () => {
-    expect(app).toMatch(/const \[rightPanel, setRightPanel\] = useState<PlayerRightPanel>/);
+    expect(app).toContain('rightPanel: PlayerRightPanel');
+    expect(app).toContain('const rightPanel = useStore(uiStore');
     expect(app).not.toContain('rightRailOpen');
   });
 

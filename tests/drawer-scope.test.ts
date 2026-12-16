@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * **L1 静态断言：抽屉组件的作用域封闭性**（v3.1.0 真机事故防回归）。
  *
@@ -15,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
-const src = readFileSync(join(ROOT, 'src/renderer/app/DiscoverPage.tsx'), 'utf8');
+const src = readSourceCluster('src/renderer/app/DiscoverPage.tsx');
 
 /** 把源码按顶层函数组件（可带 `export`）切成若干段，返回 [{name, body}] */
 function splitComponents(text: string): { name: string; body: string }[] {

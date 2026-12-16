@@ -173,11 +173,13 @@ describe('点击频道：立刻反馈 + 上报矩形 + 错误必弹', () => {
    ============================================================ */
 
 describe('默认白天白（浅色），深色可选', () => {
-  it('App 的 theme 初值是 light', () => {
+  it('App 的 theme 缺省是 light 且读取 localStorage 持久化', () => {
     const src = codeOnly(read('src/renderer/app/App.tsx'));
-    expect(src).toMatch(/useState<ThemeMode>\('light'\)/);
-    // 用户明确要求默认白天白，不许回退成 dark
-    expect(src).not.toMatch(/useState<ThemeMode>\('dark'\)/);
+    const at = src.indexOf('function readSavedTheme');
+    expect(at).toBeGreaterThan(-1);
+    const body = src.slice(at, at + 300);
+    expect(body).toContain("return 'light'");
+    expect(body).not.toMatch(/return 'dark'/);
   });
 
   it('首帧脚本缺省也是 light（浅色窗口不会闪一帧深色）', () => {
@@ -294,23 +296,12 @@ describe('夸克播放：统一影院壳子 + 无闪烁过渡 + 返回不断层'
 
   it('返回网盘：停播 + 清缓存 + 退全屏，且不重置网盘浏览位置', () => {
     const app = codeOnly(read('src/renderer/app/App.tsx'));
-    const at = app.indexOf('const backToQuark');
+    const at = app.indexOf('const exitPlaybackToOrigin');
     expect(at).toBeGreaterThan(-1);
-    /**
-     * 用**函数边界**取体（`}, [])` 之后就是下一个声明），
-     * 而不是猜一个字符长度 —— 长度切法会把相邻的 `playLocal`（里面确实有 setNav）
-     * 一起算进来，误报成"返回时切了 nav"。
-     */
     const body = app.slice(at, app.indexOf('}, []);', at) + 8);
     expect(body).toMatch(/invoke\('mpv:stop'\)/);
     expect(body).toMatch(/invoke\('quark:cleanLocal'\)/);
-    expect(body).toMatch(/setPlaying\(false\)/);
-    /**
-     * 关键：**不许把用户送回根目录**。
-     * 不切 nav（本来就还在 quark 页，只是 playing=false），
-     * 也**不重置**网盘浏览位置 —— 位置由 QuarkPage 的 sessionStorage 自己保住。
-     */
-    expect(body).not.toMatch(/setNav\(/);
+    expect(body).toMatch(/clearPlaybackUi\(\)/);
     expect(body).not.toMatch(/sessionStorage\.clear/);
   });
 

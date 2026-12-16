@@ -106,7 +106,7 @@ describe('v4.0.2 ②：选集精确命中目标集 + 0ms 高亮', () => {
 
   it('App.tsx：点击立即高亮 + loading + Toast，失败回退', () => {
     const app = read('src/renderer/app/App.tsx');
-    expect(app).toContain('setEpPending(i)');
+    expect(app).toContain('playbackActions.setEpisodeState({ epIndex: i, epPending: i })');
     expect(app).toContain('正在切换至第 ');
     expect(app).toContain('epSwitchSeq');
     expect(app).toContain('epPending={epPending}');

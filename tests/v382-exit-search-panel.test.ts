@@ -1,9 +1,10 @@
+import { readSourceCluster } from './_src-read';
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 describe('v3.8.2 ①：关窗后任务栏零紫色 mpv 图标', () => {
   it('MpvEngine 有全同步的 disposeSync（无 await / 无 sleep）', () => {

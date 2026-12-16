@@ -436,34 +436,29 @@ describe('⑥ 旧配置安全重置', () => {
 describe('⑦ HUD 不再把状态弹回旧值', () => {
   const hud = read('src/renderer/hud/Hud.tsx');
 
-  it('补帧开关兜底值是 off（不是 on）', () => {
-    expect(hud).toContain("cur={fxState?.smoothMotion ?? 'off'}");
-    expect(hud).not.toContain("cur={fxState?.smoothMotion ?? 'on'}");
+  it('补帧开关未读取完成前不回落到 on（真实读自 fx.smoothMotion）', () => {
+    expect(hud).toContain('on={fx.smoothMotion === lv}');
+    expect(hud).not.toContain("smoothMotion ?? 'on'");
   });
 
-  it('2 秒轮询带防覆盖锁：本地改动 3 秒内不回写', () => {
-    expect(hud).toContain('fxLocalEditAt');
-    expect(hud).toMatch(/Date\.now\(\) - fxLocalEditAt\.current < 3000/);
-    /** 轮询里的写入必须受 fresh 保护 */
-    expect(hud).toMatch(/if \(s && !fresh\) setFxState\(s\);/);
+  it('轮询带防覆盖锁：本地改动 3 秒内不回写', () => {
+    expect(hud).toContain('optimisticUntil');
+    expect(hud).toContain('Date.now() + 3000');
+    expect(hud).toContain('Date.now() > optimisticUntil.current');
   });
 
-  it('applyFx 先打锁再乐观翻转，且**成功后不解锁**（v3.8.1）', () => {
-    const at = hud.indexOf('const applyFx = ');
-    const body = hud.slice(at, at + 1400);
-    const lockAt = body.indexOf('fxLocalEditAt.current = Date.now();');
-    const setAt = body.indexOf('setFxState((old)');
-    expect(lockAt).toBeGreaterThan(-1);
-    expect(lockAt).toBeLessThan(setAt);
-    /**
-     * ⚠ v3.8.1 起**不允许**在成功回调里清锁：
-     * 清了之后 2 秒轮询立刻又把状态覆盖回去，用户看到刚点亮的胶囊被灭掉。
-     * 锁必须保持满 3 秒（由 `tick()` 的时间比较负责）。
-     */
-    expect(body).not.toContain('fxLocalEditAt.current = 0;');
-    /** 但主进程主动推 evt:fx（权威改写）时必须解锁并采纳 */
-    expect(hud).toContain('window.hud.onFx');
-    expect(hud).toContain('fxLocalEditAt.current = 0;');
+  it('apply 乐观翻转并打 3 秒防覆盖锁，成功后不解锁，仅权威 evt:fx 才解锁', () => {
+    const at = hud.indexOf('const apply = useCallback(');
+    expect(at).toBeGreaterThan(-1);
+    const body = hud.slice(at, at + 1600);
+    expect(body).toContain('optimisticUntil.current = Date.now() + 3000;');
+    const catchAt = body.indexOf('} catch (e) {');
+    expect(catchAt).toBeGreaterThan(-1);
+    // 成功分支（catch 之前）绝不允许清锁
+    expect(body.slice(0, catchAt)).not.toContain('optimisticUntil.current = 0;');
+    // 主进程权威 evt:fx 推送时解锁并采纳
+    expect(hud).toContain('api.onFx(');
+    expect(hud).toContain('optimisticUntil.current = 0;');
   });
 });
 

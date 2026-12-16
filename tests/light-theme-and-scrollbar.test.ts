@@ -1,3 +1,4 @@
+import { readSourceCluster } from './_src-read';
 /**
  * L1 单测：**错误文案统一 + 浅色默认主题 + 直播无滚动条**。
  *
@@ -14,7 +15,7 @@ import vm from 'node:vm';
 import { formatErrorMessage, errorKind, isAuthError } from '../src/shared/format-error';
 
 const ROOT = join(__dirname, '..');
-const read = (p: string): string => readFileSync(join(ROOT, p), 'utf8');
+const read = (p: string): string => readSourceCluster(p);
 
 /* ============================================================
    ① formatErrorMessage
@@ -110,7 +111,8 @@ describe('渲染层不再有裸 String(err) 泄漏路径', () => {
 
   it('pushError 走 formatErrorMessage', () => {
     const app = read('src/renderer/app/App.tsx');
-    const at = app.indexOf('const pushError');
+    const at = app.indexOf('pushError(err: unknown');
+    expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 700);
     expect(body).toMatch(/formatErrorMessage\(err\)/);
     expect(body).toMatch(/isAuthError\(/);
@@ -155,8 +157,13 @@ describe('默认主题：白天白', () => {
     expect(css).not.toMatch(/html\[data-theme='light'\] \.btn-primary\s*\{[^}]*var\(--ink-strong\)/);
   });
 
-  it('App 的 theme 初值是 light；main.tsx 缺省也是 light', () => {
-    expect(read('src/renderer/app/App.tsx')).toMatch(/useState<ThemeMode>\('light'\)/);
+  it('App 的 theme 缺省是 light 且尊重 localStorage 持久化；main.tsx 缺省也是 light', () => {
+    const app = read('src/renderer/app/App.tsx');
+    const at = app.indexOf('function readSavedTheme');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 300);
+    expect(body).toContain("return 'light'");
+    expect(body).toContain("starbase.theme");
     const main = read('src/renderer/app/main.tsx');
     expect(main).toMatch(/saved === 'dark' \? 'dark' : 'light'/);
   });

@@ -244,7 +244,7 @@ describe('v4.0.4 ⑥：HDR 假文案 / 重复帧率行 / OSD 边距 / 面板同�
     const at = hud.indexOf('title="HDR 自动防发灰"');
     expect(at).toBeGreaterThan(-1);
     const seg = hud.slice(at, at + 520);
-    expect(seg).toContain('!fxState?.hdrAuto');
+    expect(seg).toContain('!fx.hdrAuto');
     expect(seg).toContain('已关闭（使用标准色调映射）');
   });
 
