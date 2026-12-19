@@ -16,6 +16,7 @@ export interface DetailDrawerProps {
     readonly error: string;
     readonly onSearch: () => void;
     readonly onPlay: (item: PanResource) => void;
+    readonly onBrowse?: (item: PanResource) => void;
     readonly deadIds: readonly string[];
     readonly onSearchMore?: () => void;
     readonly remainingSources?: number;
@@ -186,6 +187,7 @@ export function DetailDrawer(props: DetailDrawerProps): JSX.Element {
                     loading={props.pan.loading}
                     error={props.pan.error}
                     onPlay={props.pan.onPlay}
+                    onBrowse={props.pan.onBrowse}
                     onToast={() => { /* 抽屉内不额外弹 Toast，主区域已有提示 */ }}
                     deadIds={props.pan.deadIds}
                     compact

@@ -128,13 +128,15 @@ describe('① mpv 不再脱管成独立大窗', () => {
     expect(body).toContain("'--ontop=no'");
   });
 
-  it('顶栏粘贴链接起播：先同步挂载 PlayerStage，再 playShare', () => {
+  it('顶栏粘贴链接起播：先同步挂载 PlayerStage，再 playShareFile', () => {
     const app = read('src/renderer/app/App.tsx');
-    const at = app.indexOf('const runCommand = useCallback');
-    const body = app.slice(at, at + 3000);
+    /** v4.4.0：runCommand 先 browseShare，单集电影或选集点击后走 playBrowsedEpisode 同步挂载 PlayerStage 再 playShareFile */
+    const at = app.indexOf('const playBrowsedEpisode = useCallback');
+    expect(at).toBeGreaterThan(-1);
+    const body = app.slice(at, at + 2400);
     const pending = body.indexOf('playbackActions.enterPending(');
     const nav = body.indexOf("uiActions.setNav('quark')");
-    const play = body.indexOf("invoke('quark:playShare'");
+    const play = body.indexOf("invoke('quark:playShareFile'");
     expect(pending).toBeGreaterThan(-1);
     expect(nav).toBeGreaterThan(pending);
     expect(play).toBeGreaterThan(nav);

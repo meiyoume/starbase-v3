@@ -9,7 +9,7 @@
  *  - 退出播放 / 切页仍坚持 0ms 同步隐藏 HUD + 切换 UI，停播/清缓存/退全屏走带令牌后台异步。
  */
 import { useCallback } from 'react';
-import type { ShareEpisode } from '../../shared/ipc-contract';
+import type { ShareBrowseContext, ShareBrowsePage, ShareEpisode } from '../../shared/ipc-contract';
 import { volume as mkVolume } from '../../shared/types';
 import { isRealDeadShare, type PanResource } from '../../shared/discover';
 import { decideResume, explainResumeFailure, formatClock, type FavoriteEntry, type HistoryEntry } from '../../shared/library';
@@ -21,12 +21,14 @@ import type { PlayPanRequest } from './DiscoverPage';
 import { uiActions, uiStore } from '../store/ui-store';
 import { playbackActions, playbackStore, type PlayOrigin } from '../store/playback-store';
 import { libraryActions } from '../store/library-store';
+import { shareBrowserActions } from '../store/share-browser-store';
 
 export interface QuarkPlayedPayload {
   readonly title: string;
   readonly episodes: readonly ShareEpisode[];
   readonly index: number;
   readonly total: number;
+  readonly browseContext?: ShareBrowseContext | null;
   readonly resumeHint?: {
     readonly resume: boolean;
     readonly atSec: number;
@@ -66,6 +68,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
    * 同步发送 `live:hideNow` + `stage:hideHud` 止血，并递增会话令牌作废任何旧起播/换源循环。
    */
   const stopEverything = useCallback(async (why: string) => {
+    shareBrowserActions.close();
     const seq = playbackActions.bumpPlaySession();
     const b = bridge();
     void b.invoke('live:hideNow').catch(() => { /* 主进程没就绪 */ });
@@ -91,6 +94,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     if (perf) perf.navSwitchStart = performance.now();
     uiActions.setNav(next);
     uiActions.clearToasts();
+    shareBrowserActions.close();
     if (leavingPlayback) {
       void bridge().invoke('stage:hideHud').catch(() => { /* 主进程没就绪 */ });
     }
@@ -142,6 +146,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       episodes: r.episodes,
       index: r.index,
       origin: 'quark',
+      shareBrowse: r.browseContext ?? null,
     });
     scheduleRectSync(seq, [260, 700]);
     const h = r.resumeHint;
@@ -187,6 +192,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         epIndex: r.data.index,
         title: r.data.title,
         episodes: r.data.episodes,
+        ...(r.data.browseContext ? { shareBrowse: r.data.browseContext } : {}),
       });
       uiActions.pushToast(`已切到第 ${r.data.index + 1} 集`);
       scheduleRectSync(myPlaySeq, [300]);
@@ -217,36 +223,102 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     }
   }, []);
 
-  /** 顶栏命令条双模分流：夸克链接直接开播，普通片名进发现大厅双路搜索 */
+  /**
+   * 从选集/文件夹浏览器或播放页右侧文件夹抽屉直接起播指定一集（v4.4.0）。
+   * 同步作废弹窗、进入舞台并带上完整 `browseContext`，切集/进子文件夹无缝衔接。
+   */
+  const playBrowsedEpisode = useCallback(async (opts: {
+    readonly page: ShareBrowsePage;
+    readonly index: number;
+    readonly mediaTitle?: string;
+    readonly origin?: PlayOrigin;
+  }) => {
+    const { page, index } = opts;
+    const origin = opts.origin ?? playbackStore.getState().playOrigin;
+    const chosen = page.videos[index];
+    const epTitle = String(opts.mediaTitle || page.shareTitle || chosen?.name || '夸克分享').trim();
+    shareBrowserActions.close();
+    const seq = playbackActions.enterPending(epTitle, origin);
+    uiActions.setNav('quark');
+    uiActions.clearToasts();
+    scheduleRectSync(seq, [60, 200]);
+    try {
+      const r = await bridge().invoke('quark:playShareFile', {
+        shareId: page.shareId,
+        passcode: page.passcode,
+        stoken: page.stoken,
+        shareTitle: page.shareTitle,
+        author: page.author,
+        pdirFid: page.pdirFid,
+        crumbs: page.crumbs,
+        folders: page.folders,
+        videos: page.videos,
+        index,
+        titleHint: epTitle,
+      });
+      if (seq !== playbackActions.currentPlaySession()) return;
+      if (!r.ok) {
+        playbackActions.clearPlaybackUi();
+        uiActions.setNav(origin === 'discover' ? 'discover' : origin === 'library' ? 'library' : 'quark');
+        uiActions.pushToast(r.error.message || '起播失败，请重试', 'error');
+        return;
+      }
+      playbackActions.setActiveVod({
+        title: epTitle || r.data.title,
+        episodes: r.data.episodes,
+        index: r.data.index,
+        origin,
+        shareBrowse: r.data.browseContext ?? null,
+      });
+      scheduleRectSync(seq, [260, 700]);
+      const rh = r.data.resumeHint;
+      if (rh?.resume && rh.atSec > 0) {
+        uiActions.pushToast(`已从 ${formatClock(rh.atSec)} 继续播放（${rh.percent}%）`, 'info', { label: '从头播放', kind: 'resume-restart' });
+        uiActions.setToastAction(() => { void bridge().invoke('mpv:seek', 0).catch(() => { /* */ }); });
+      } else {
+        uiActions.pushToast(r.data.total > 1 ? `正在播放第 ${r.data.index + 1}/${r.data.total} 集` : '已开始播放');
+      }
+      libraryActions.bumpLibrary();
+    } catch (e) {
+      if (seq !== playbackActions.currentPlaySession()) return;
+      playbackActions.clearPlaybackUi();
+      uiActions.setNav(origin === 'discover' ? 'discover' : origin === 'library' ? 'library' : 'quark');
+      uiActions.pushError(e);
+    }
+  }, [scheduleRectSync]);
+
+  /** 顶栏命令条双模分流：夸克分享链接先读目录（单集直播/多集选集），普通片名进发现大厅双路搜索 */
   const runCommand = useCallback(async (text: string) => {
     const raw = text.trim();
     if (!raw) return;
     if (/pan\.quark\.cn\/s\//.test(raw) || /^https?:\/\//i.test(raw)) {
-      const seq = playbackActions.enterPending('', 'discover');
+      uiActions.clearToasts();
+      const origin: PlayOrigin = uiStore.getState().nav === 'quark' ? 'quark' : 'discover';
+      const browseSeq = shareBrowserActions.openShare({ rawText: raw, title: '夸克分享', origin });
       try {
-        uiActions.setNav('quark');
-        uiActions.clearToasts();
-        scheduleRectSync(seq, [120, 260, 700]);
-        const r = await bridge().invoke('quark:playShare', { rawText: raw });
-        if (seq !== playbackActions.currentPlaySession()) return;
+        const r = await bridge().invoke('quark:browseShare', { rawText: raw });
+        if (!shareBrowserActions.isCurrent(browseSeq)) return;
         if (!r.ok) {
-          playbackActions.leavePending();
-          uiActions.pushToast(r.error.message, 'error');
+          shareBrowserActions.setError(browseSeq, r.error.message);
+          if (r.error.code === 'AUTH') {
+            uiActions.pushToast('请先扫码登录夸克网盘', 'error', { label: '立即扫码登录', kind: 'quark-login' });
+          }
           return;
         }
         uiActions.setGlobalPaste('');
-        playbackActions.settlePending();
-        onQuarkPlayed({
-          title: r.data.title,
-          episodes: r.data.episodes,
-          index: r.data.index,
-          total: r.data.total,
-        });
-        uiActions.pushToast(r.data.total > 1 ? `共 ${r.data.total} 集，从第 ${r.data.index + 1} 集开始` : '开始播放');
+        const page = r.data;
+        if (page.folders.length === 0 && page.videos.length === 1) {
+          await playBrowsedEpisode({ page, index: 0, mediaTitle: page.shareTitle, origin });
+          return;
+        }
+        if (page.folders.length === 0 && page.videos.length === 0) {
+          shareBrowserActions.setError(browseSeq, '这条分享里没有可播放的视频');
+          return;
+        }
+        shareBrowserActions.setPage(browseSeq, page);
       } catch (e) {
-        if (seq !== playbackActions.currentPlaySession()) return;
-        playbackActions.leavePending();
-        uiActions.pushError(e);
+        if (!shareBrowserActions.isCurrent(browseSeq)) return;
+        shareBrowserActions.setError(browseSeq, formatErrorMessage(e));
       }
       return;
     }
@@ -254,91 +326,135 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     uiActions.setGlobalPaste('');
     uiActions.pushDiscoverSearch(raw);
     uiActions.setNav('discover');
-    uiActions.pushToast(`正在豆瓣搜索「${raw}」`);
-  }, [onQuarkPlayed, scheduleRectSync]);
+    uiActions.pushToast(`正在搜索「${raw}」…`);
+  }, [playBrowsedEpisode]);
 
   /**
-   * 发现页点「直接播放」→ 同步挂载 PlayerStage + 带取消令牌的 8 源自动换源循环。
-   * 任何时候退出播放/切换新片，`playSessionSeq` 递增 → 循环立即终止，不再后台偷跑换源。
+   * 发现页点「打开播放 / 选集」（v4.4.0 对齐安卓版选集体验，彻底移除后台静默 8 源乱切）。
+   *  - 先只读浏览目录（~300ms，零转存、弹窗内随时点 × 或 Esc 0ms 取消）；
+   *  - 多文件夹（如 `001-176`）或多集剧集 → 留在选集弹窗里任选文件夹与集数；
+   *  - 单集电影且未强制浏览 → 直接进入 PlayerStage 起播，零多余点击。
    */
   const startPanPlayback = useCallback(async (req: PlayPanRequest) => {
-    const { item, pool, knownDead, mediaTitle } = req;
+    const { item, pool, knownDead, mediaTitle, mode } = req;
     const titleHint = String(mediaTitle || '').trim();
+    const rawText = item.password ? `${item.url} 提取码：${item.password}` : item.url;
+
+    const startAt = Math.max(0, pool.findIndex((x) => x.shareId === item.shareId));
+    const ordered: PanResource[] = [];
+    for (let k = 0; k < pool.length; k++) {
+      const cand = pool[(startAt + k) % pool.length]!;
+      if (!ordered.some((x) => x.shareId === cand.shareId)) ordered.push(cand);
+    }
+
+    const browseSeq = shareBrowserActions.openShare({
+      rawText,
+      title: item.title,
+      mediaTitle: titleHint,
+      origin: 'discover',
+      candidates: ordered,
+      candidateIndex: 0,
+      knownDead,
+    });
+
+    const dead: string[] = [];
+    let page: ShareBrowsePage | null = null;
+    try {
+      const br = await bridge().invoke('quark:browseShare', { rawText });
+      if (!shareBrowserActions.isCurrent(browseSeq)) return;
+      if (!br.ok) {
+        if (isRealDeadShare(br.error)) {
+          dead.push(item.shareId);
+          libraryActions.markPanDead(dead);
+        }
+        shareBrowserActions.setError(browseSeq, br.error.message);
+        if (br.error.code === 'AUTH') {
+          uiActions.pushToast('请先扫码登录夸克网盘', 'error', { label: '立即扫码登录', kind: 'quark-login' });
+        }
+        return;
+      }
+      page = br.data;
+    } catch (e) {
+      if (!shareBrowserActions.isCurrent(browseSeq)) return;
+      shareBrowserActions.setError(browseSeq, formatErrorMessage(e));
+      return;
+    }
+
+    if (page.folders.length === 0 && page.videos.length === 0) {
+      dead.push(item.shareId);
+      libraryActions.markPanDead(dead);
+      shareBrowserActions.setError(browseSeq, '这条分享里没有可播放的视频');
+      return;
+    }
+
+    /** 含子文件夹（如 001-176）或多集资源，或用户主动点「选集」→ 留弹窗自由选集 */
+    if (mode === 'browse' || page.folders.length > 0 || page.videos.length > 1) {
+      shareBrowserActions.setPage(browseSeq, page);
+      return;
+    }
+
+    /** 单集电影：关闭选集弹窗，直接同步进入 PlayerStage 播放（零多余点击） */
+    shareBrowserActions.close();
     const seq = playbackActions.enterPending(titleHint || item.title, 'discover');
     uiActions.setNav('quark');
     uiActions.clearToasts();
     scheduleRectSync(seq, [60, 200]);
 
-    const MAX_TRIES = 8;
-    const startAt = Math.max(0, pool.findIndex((x) => x.shareId === item.shareId));
-    const order: PanResource[] = [];
-    for (let k = 0; k < pool.length; k++) order.push(pool[(startAt + k) % pool.length]!);
-
-    const tried: string[] = [];
-    const dead: string[] = [];
     let lastErr = '';
-    for (const cand of order) {
+    try {
+      const r = await bridge().invoke('quark:playShareFile', {
+        shareId: page.shareId,
+        passcode: page.passcode,
+        stoken: page.stoken,
+        shareTitle: page.shareTitle,
+        author: page.author,
+        pdirFid: page.pdirFid,
+        crumbs: page.crumbs,
+        folders: page.folders,
+        videos: page.videos,
+        index: 0,
+        titleHint: titleHint || page.shareTitle || item.title,
+      });
       if (seq !== playbackActions.currentPlaySession()) return;
-      if (tried.length >= MAX_TRIES) break;
-      if (tried.includes(cand.shareId)) continue;
-      if (knownDead.includes(cand.shareId) && cand.shareId !== item.shareId) continue;
-      tried.push(cand.shareId);
-      if (tried.length > 1) uiActions.pushToast(`这条片源用不了，正在换第 ${tried.length} 条…`);
-      try {
-        const rawText = cand.password ? `${cand.url} 提取码：${cand.password}` : cand.url;
-        const r = await bridge().invoke('quark:playShare', {
-          rawText,
-          fast: true,
-          ...(titleHint ? { titleHint } : {}),
+      if (r.ok) {
+        playbackActions.setActiveVod({
+          title: titleHint || r.data.title || item.title,
+          episodes: r.data.episodes,
+          index: r.data.index,
+          origin: 'discover',
+          shareBrowse: r.data.browseContext ?? null,
         });
-        if (seq !== playbackActions.currentPlaySession()) {
-          if (dead.length) libraryActions.markPanDead(dead);
-          return;
+        scheduleRectSync(seq, [260, 700]);
+        const rh = r.data.resumeHint;
+        if (rh?.resume && rh.atSec > 0) {
+          const mm = Math.floor(rh.atSec / 60);
+          const ss = String(Math.floor(rh.atSec % 60)).padStart(2, '0');
+          uiActions.pushToast(`已从 ${mm}:${ss} 继续播放（${rh.percent}%）`);
+        } else {
+          uiActions.pushToast('已开始播放');
         }
-        if (r.ok) {
-          playbackActions.setActiveVod({
-            title: titleHint || r.data.title || cand.title,
-            episodes: r.data.episodes,
-            index: r.data.index,
-            origin: 'discover',
-          });
-          scheduleRectSync(seq, [260, 700]);
-          const rh = r.data.resumeHint;
-          if (rh?.resume && rh.atSec > 0) {
-            const mm = Math.floor(rh.atSec / 60);
-            const ss = String(Math.floor(rh.atSec % 60)).padStart(2, '0');
-            uiActions.pushToast(`已从 ${mm}:${ss} 继续播放（${rh.percent}%）`);
-          } else {
-            uiActions.pushToast('已开始播放');
-          }
-          libraryActions.bumpLibrary();
-          libraryActions.markPanDead(dead);
-          return;
-        }
-        /** 除 AUTH/离线外，单条片源失效/无流/file not found 均自动顺延尝试下一条候选 */
-        if (r.error.code === 'AUTH') {
-          lastErr = r.error.message;
-          break;
-        }
-        lastErr = r.error.message;
-        if (isRealDeadShare(r.error)) dead.push(cand.shareId);
-      } catch (e) {
-        if (seq !== playbackActions.currentPlaySession()) return;
-        lastErr = formatErrorMessage(e);
-        break;
+        libraryActions.bumpLibrary();
+        return;
       }
+      lastErr = r.error.message;
+      if (isRealDeadShare(r.error)) dead.push(item.shareId);
+    } catch (e) {
+      if (seq !== playbackActions.currentPlaySession()) return;
+      lastErr = formatErrorMessage(e);
     }
     if (seq !== playbackActions.currentPlaySession()) return;
     playbackActions.clearPlaybackUi();
     uiActions.setNav('discover');
     libraryActions.markPanDead(dead);
-    uiActions.pushToast(lastErr || `这 ${tried.length} 条片源都打不开，换个片名再搜一次`, 'error');
+    uiActions.pushToast(lastErr || '这条片源打不开，可以换一条源再试', 'error');
   }, [scheduleRectSync]);
 
   /**
-   * 退出播放并回到来源页（0ms 同步切 UI，后台带令牌停播/清缓存/退全屏）。
+   * 退出播放并回到来源页（0ms 同步递增令牌 + 切 UI，后台停播/清缓存/退全屏，彻底杜绝后台偷播）。
    */
   const exitPlaybackToOrigin = useCallback(async () => {
+    const seq = playbackActions.bumpPlaySession();
+    shareBrowserActions.close();
     const origin = playbackStore.getState().playOrigin;
     const b = bridge();
     void b.invoke('stage:hideHud').catch(() => { /* */ });
@@ -351,7 +467,6 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       uiActions.setNav('quark');
     }
     libraryActions.bumpLibrary();
-    const seq = playbackActions.bumpPlaySession();
     void (async () => {
       try { await b.invoke('mpv:stop'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
@@ -363,13 +478,14 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
 
   /** 回到首页（不保留搜索/抽屉上下文） */
   const goHomeFromPlayback = useCallback(() => {
+    const seq = playbackActions.bumpPlaySession();
+    shareBrowserActions.close();
     const b = bridge();
     void b.invoke('stage:hideHud').catch(() => { /* */ });
     playbackActions.clearPlaybackUi();
     clearDiscoverSnap();
     uiActions.bumpDiscoverReset();
     uiActions.setNav('discover');
-    const seq = playbackActions.bumpPlaySession();
     void (async () => {
       try { await b.invoke('mpv:stop'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
@@ -492,6 +608,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     leaveStagePending,
     settleStagePending,
     selectEpisode,
+    playBrowsedEpisode,
     exitPlaybackToOrigin,
     goHomeFromPlayback,
     openQuarkLogin,

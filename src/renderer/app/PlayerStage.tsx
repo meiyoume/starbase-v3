@@ -3,7 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlaybackState } from '../../shared/types';
 import { dipRect } from '../../shared/types';
 import { decodeHtmlEntities } from '../../shared/html-entities';
-import type { HudMenuKind, LivePlayMeta, LiveQuality, ShareEpisode } from '../../shared/ipc-contract';
+import type {
+  HudMenuKind, LivePlayMeta, LiveQuality, ShareBrowseContext, ShareBrowsePage, ShareEpisode,
+} from '../../shared/ipc-contract';
 import { bridge } from './bridge';
 import { bumpRender } from './perf-probe';
 import { EnhancePanel } from './EnhancePanel';
@@ -79,6 +81,15 @@ export interface PlayerStageProps {
   readonly episodes?: readonly ShareEpisode[];
   readonly epIndex?: number;
   readonly onSelectEpisode?: (i: number) => void;
+  /** 当前分享的文件夹上下文（支持右侧选集抽屉直接进入 001-176 等子文件夹） */
+  readonly shareBrowse?: ShareBrowseContext | null;
+  /** 从右侧选集抽屉切换到别的文件夹后起播其中某集 */
+  readonly onPlayBrowsedEpisode?: (opts: {
+    readonly page: ShareBrowsePage;
+    readonly index: number;
+    readonly mediaTitle?: string;
+    readonly origin?: 'quark' | 'discover' | 'library';
+  }) => void;
   /** 正在切换的集下标（v4.0.2）：0ms 高亮 + 行内转圈，不再干等 5~8 秒 */
   readonly epPending?: number | null;
   /**
@@ -118,13 +129,83 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const dur = state?.durationSec ?? 0;
   const ready = !!state?.ready;
   const episodes = props.episodes ?? [];
-  /** 多集才有选集抽屉（单集电影那格不放空按钮） */
-  const canEpisodes = episodes.length > 1;
-  /** 当前右侧栏；选集态在单集时会自动落回 none */
+  const hasFolders = Boolean(props.shareBrowse && (props.shareBrowse.folders.length > 0 || props.shareBrowse.crumbs.length > 1));
+  /** 多集或含文件夹（如 001-176）时显示选集抽屉；纯单集电影隐藏 */
+  const canEpisodes = episodes.length > 1 || hasFolders;
+  /** 当前右侧栏；选集态在无选集且无文件夹时自动落回 none */
   const panel: PlayerRightPanel = props.rightPanel === 'episodes' && !canEpisodes
     ? 'none'
     : props.rightPanel;
   const showRail = panel === 'episodes';
+
+  /* ---- 右侧选集抽屉的文件夹浏览态（v4.4.0） ---- */
+  const [railBrowse, setRailBrowse] = useState<ShareBrowsePage | null>(null);
+  const [railLoading, setRailLoading] = useState(false);
+  const [railError, setRailError] = useState('');
+  const [railFilter, setRailFilter] = useState('');
+  const railSeqRef = useRef(0);
+
+  useEffect(() => {
+    railSeqRef.current += 1;
+    setRailBrowse(null);
+    setRailLoading(false);
+    setRailError('');
+    setRailFilter('');
+  }, [props.shareBrowse?.shareId, props.shareBrowse?.pdirFid]);
+
+  const browseRailDir = useCallback(async (opts: {
+    readonly pdirFid: string;
+    readonly folderName?: string;
+    readonly crumbs?: readonly { readonly fid: string; readonly name: string }[];
+    readonly noAutoUnwrap?: boolean;
+  }) => {
+    const base = railBrowse ?? props.shareBrowse;
+    if (!base) return;
+    const seq = ++railSeqRef.current;
+    setRailLoading(true);
+    setRailError('');
+    try {
+      const r = await bridge().invoke('quark:browseShare', {
+        shareId: base.shareId,
+        passcode: base.passcode,
+        stoken: base.stoken,
+        pdirFid: opts.pdirFid,
+        ...(opts.folderName ? { folderName: opts.folderName } : {}),
+        crumbs: opts.crumbs ?? base.crumbs,
+        ...(opts.noAutoUnwrap ? { noAutoUnwrap: true } : {}),
+      });
+      if (seq !== railSeqRef.current) return;
+      if (!r.ok) {
+        setRailError(r.error.message);
+        return;
+      }
+      setRailFilter('');
+      if (props.shareBrowse && r.data.pdirFid === props.shareBrowse.pdirFid) {
+        setRailBrowse(null);
+      } else {
+        setRailBrowse(r.data);
+      }
+    } catch (e) {
+      if (seq !== railSeqRef.current) return;
+      setRailError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === railSeqRef.current) setRailLoading(false);
+    }
+  }, [railBrowse, props.shareBrowse]);
+
+  const railCrumbs = railBrowse?.crumbs ?? props.shareBrowse?.crumbs ?? [];
+  const railFolders = railBrowse?.folders ?? props.shareBrowse?.folders ?? [];
+  const railVideos = railBrowse ? railBrowse.videos : episodes;
+  const viewingOtherFolder = railBrowse !== null;
+  const railKw = railFilter.trim().toLowerCase();
+  const filteredRailFolders = useMemo(
+    () => (railKw ? railFolders.filter((f) => f.name.toLowerCase().includes(railKw)) : railFolders),
+    [railFolders, railKw],
+  );
+  const filteredRailVideos = useMemo(() => {
+    const list = railVideos.map((v, i) => ({ v, i }));
+    return railKw ? list.filter(({ v }) => v.name.toLowerCase().includes(railKw)) : list;
+  }, [railVideos, railKw]);
   /**
    * **乐观更新**（v3.2.0）：暂停/静音这两个按钮按下时立刻翻转图标，
    * 不再等一个 IPC 来回（原来实测点完 300~500ms 图标才变，
@@ -498,12 +579,12 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             </span>
           )}
 
-          {/* 选集抽屉切换（**只有多集才显示**，单集电影不放空按钮） */}
-          {episodes.length > 1 ? (
+          {/* 选集抽屉切换（多集或含子文件夹时显示） */}
+          {canEpisodes ? (
             <button
               className="pt-btn"
               data-active={showRail}
-              title={showRail ? '收起选集' : '展开选集'}
+              title={showRail ? '收起选集' : '展开选集与文件夹'}
               onClick={() => props.onSetRightPanel(showRail ? 'none' : 'episodes')}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
@@ -565,20 +646,35 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
               onDoubleClick={() => { void bridge().invoke('stage:toggleFullscreen'); }}
             />
 
-            {/* **首帧前的精致加载态**（在原生层下面，mpv 出画面就被盖住） */}
+            {/* **首帧前的精致加载态**（含可立即点击的「取消并返回」，在原生层下面，mpv 出画面就被盖住） */}
             {!ready ? (
               <div className="pointer-events-none absolute inset-0 grid place-items-center">
-                <div className="text-center">
+                <div className="pointer-events-auto text-center">
                   <div className="mb-4 flex items-center justify-center">
                     <span className="stage-spinner" />
                   </div>
                   <div className="mb-1.5 text-[13px] font-medium"
-                    style={{ color: 'rgba(255,255,255,.82)' }}>
+                    style={{ color: 'rgba(255,255,255,.86)' }}>
                     {props.parsing ? '正在解析夸克原画流…' : stageHint(props.title)}
                   </div>
-                  <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.4)' }}>
-                    {props.parsing ? '马上就好，正在拿这条视频的直链' : '原画直链已就绪，等待首帧'}
+                  <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.46)' }}>
+                    {props.parsing ? '正在转存并获取直链，随时可点击下方取消或按 Esc 返回' : '原画直链已就绪，等待首帧'}
                   </div>
+                  {props.onBack ? (
+                    <button
+                      type="button"
+                      data-role="stage-cancel-loading"
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium transition-colors"
+                      style={{
+                        background: 'rgba(255,255,255,.10)',
+                        color: 'rgba(255,255,255,.90)',
+                        border: '1px solid rgba(255,255,255,.16)',
+                      }}
+                      onClick={() => props.onBack?.()}
+                    >
+                      取消并返回 (Esc)
+                    </button>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -633,7 +729,10 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           >
             <div className="flex items-center justify-between px-3 pb-1.5 pt-3">
               <div className="text-[12px] font-semibold">
-                选集 <span className="text-[10.5px]" style={{ color: 'var(--ink-mute)' }}>共 {episodes.length} 集</span>
+                选集{' '}
+                <span className="text-[10.5px]" style={{ color: 'var(--ink-mute)' }}>
+                  {railFolders.length > 0 ? `${railFolders.length} 文件夹 · ` : ''}共 {railVideos.length} 集
+                </span>
               </div>
               <button className="btn btn-ghost h-6 w-6 px-0" title="收起选集"
                 onClick={() => props.onSetRightPanel('none')}>
@@ -643,30 +742,118 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                 </svg>
               </button>
             </div>
+
+            {/* 文件夹面包屑导航（进入 001-176 等子文件夹后可一键回根目录） */}
+            {railCrumbs.length > 1 ? (
+              <div
+                data-role="rail-crumbs"
+                className="flex flex-wrap items-center gap-1 px-3 pb-1.5 text-[11px]"
+                style={{ color: '#9aa4b4' }}
+              >
+                {railCrumbs.map((c, idx) => {
+                  const last = idx === railCrumbs.length - 1;
+                  return (
+                    <span key={`${c.fid}-${idx}`} className="inline-flex items-center gap-1">
+                      {idx > 0 ? <span>›</span> : null}
+                      <button
+                        type="button"
+                        disabled={last || railLoading}
+                        className="max-w-[140px] truncate rounded px-1 py-0.5 text-left"
+                        style={{ color: last ? '#eef2f8' : '#7fb2ff', fontWeight: last ? 600 : 500 }}
+                        onClick={() => {
+                          if (last) return;
+                          void browseRailDir({
+                            pdirFid: c.fid,
+                            crumbs: railCrumbs.slice(0, idx + 1),
+                            noAutoUnwrap: true,
+                          });
+                        }}
+                      >
+                        {c.name}
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* 集数较多时提供快速筛选 */}
+            {railFolders.length + railVideos.length > 15 ? (
+              <div className="px-2.5 pb-1.5">
+                <input
+                  data-role="rail-filter"
+                  className="w-full rounded-lg px-2.5 py-1 text-[11.5px] outline-none"
+                  style={{
+                    background: 'rgba(255,255,255,.06)',
+                    color: '#eef2f8',
+                    border: '1px solid rgba(255,255,255,.10)',
+                  }}
+                  placeholder="快速筛选集数，如 001 / 128…"
+                  value={railFilter}
+                  onChange={(e) => setRailFilter(e.currentTarget.value)}
+                />
+              </div>
+            ) : null}
+
+            {railLoading ? (
+              <div className="px-3 pb-1 text-[11px]" style={{ color: '#7fb2ff' }}>正在读取文件夹…</div>
+            ) : null}
+            {railError ? (
+              <div className="px-3 pb-1 text-[11px]" style={{ color: '#f87171' }}>{railError}</div>
+            ) : null}
+
             <div className="min-h-0 flex-1 overflow-auto px-1.5 pb-3 pt-1">
-              {episodes.map((e, i) => (
-                /*
-                 * 用 `<button>` 而不是 `<div>`：键盘可聚焦、语义正确，
-                 * 也和直播页的频道卡片保持一致（同一个 `.ch-card` 视觉）。
-                 * v4.0.2：点击立刻高亮目标集 + 行内转圈（`epPending`），
-                 * 不再等 5~8 秒解析完才动。
-                 */
+              {/* 子文件夹入口（如 001-176） */}
+              {filteredRailFolders.map((f) => (
                 <button
-                  key={e.fid}
+                  key={f.fid}
                   type="button"
+                  data-role="rail-folder"
+                  data-folder-fid={f.fid}
+                  disabled={railLoading}
                   className="ch-card"
-                  data-active={i === (props.epIndex ?? 0) || props.epPending === i}
-                  data-pending={props.epPending === i ? 'true' : undefined}
-                  title={e.name}
-                  onClick={() => props.onSelectEpisode?.(i)}
+                  title={`打开文件夹：${f.name}`}
+                  onClick={() => void browseRailDir({ pdirFid: f.fid, folderName: f.name })}
                 >
-                  <span className="ch-index">
-                    {props.epPending === i ? <span className="ch-spin" aria-hidden /> : i + 1}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-left text-[12px]">{e.name}</span>
-                  {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
+                  <span className="ch-index" style={{ color: '#7fb2ff' }}>📁</span>
+                  <span className="min-w-0 flex-1 truncate text-left text-[12px] font-medium">{f.name}</span>
+                  <span className="shrink-0 text-[10.5px]" style={{ color: '#8e98a8' }}>文件夹 ›</span>
                 </button>
               ))}
+
+              {/* 视频集数列表 */}
+              {filteredRailVideos.map(({ v: e, i }) => {
+                const isCurrent = !viewingOtherFolder && (i === (props.epIndex ?? 0) || props.epPending === i);
+                const isPending = !viewingOtherFolder && props.epPending === i;
+                return (
+                  <button
+                    key={e.fid}
+                    type="button"
+                    className="ch-card"
+                    data-active={isCurrent}
+                    data-pending={isPending ? 'true' : undefined}
+                    title={e.name}
+                    onClick={() => {
+                      if (railBrowse && props.onPlayBrowsedEpisode) {
+                        props.onPlayBrowsedEpisode({
+                          page: railBrowse,
+                          index: i,
+                          mediaTitle: props.title,
+                          origin: props.origin,
+                        });
+                        return;
+                      }
+                      props.onSelectEpisode?.(i);
+                    }}
+                  >
+                    <span className="ch-index">
+                      {isPending ? <span className="ch-spin" aria-hidden /> : i + 1}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-left text-[12px]">{e.name}</span>
+                    {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
+                  </button>
+                );
+              })}
             </div>
           </aside>
         ) : null}

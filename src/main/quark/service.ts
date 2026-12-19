@@ -16,7 +16,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, isAbsolute, join } from 'node:path';
 import type {
   QuarkAccountStatus, QuarkCacheConfig, QuarkCacheStats, QuarkEntry, QuarkListing,
-  QuarkPlayMeta, SharePlayResult, ShareResolution,
+  QuarkPlayMeta, ShareBrowseContext, ShareBrowseCrumb, ShareBrowseFile, ShareBrowseFolder,
+  ShareBrowsePage, ShareBrowseRequest, SharePlayFileRequest, SharePlayResult, ShareResolution,
 } from '../../shared/ipc-contract';
 import type { Result } from '../../shared/types';
 import { appError, fail, ok } from '../../shared/types';
@@ -34,7 +35,9 @@ import { QuarkAuth, QUARK_PARTITION, buildCookieHeader } from './auth';
 import { CloudCleaner } from './cloud-cleaner';
 import { isFileNotFound } from './error-body';
 import { resolveShare, pickFidsToSave } from './share-resolver';
-import { buildShareLink, normalizeShareKey, parseShareText } from './share-parser';
+import {
+  buildEpisodes, buildShareLink, cleanDirectoryEntries, guessTitle, normalizeShareKey, parseShareText,
+} from './share-parser';
 import { splitShareKeyEpisode } from '../../shared/share-link';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
@@ -187,6 +190,11 @@ export class QuarkService {
    * 「刷新」按钮走 `list(fid, {force:true})` 跳过缓存。
    */
   private dirCache = new Map<string, { at: number; entries: QuarkEntry[] }>();
+  /** 分享浏览热缓存（5 分钟）：翻文件夹/来回切换 0ms 秒开 */
+  private shareTokenCache = new Map<string, { at: number; stoken: string; title: string; author: string; passcode: string }>();
+  private shareDirCache = new Map<string, { at: number; entries: QuarkEntry[] }>();
+  /** 当前正在播放分享的目录上下文（供切集时原样带回右侧选集栏） */
+  private currentBrowseContext: ShareBrowseContext | null = null;
 
   /**
    * **`file/download` 的 23018 记忆**。
@@ -436,6 +444,9 @@ export class QuarkService {
     this.api.setSession(null);
     this.lastResolution = null;
     this.dirCache.clear();
+    this.shareTokenCache.clear();
+    this.shareDirCache.clear();
+    this.currentBrowseContext = null;
     this.cacheDirFid = null;
     this.directUrls.clear();
     this.transcodeUrlsByFidMap.clear();
@@ -573,12 +584,213 @@ export class QuarkService {
     return this.playResolved(res.data, safeIdx);
   }
 
+  /**
+   * **按文件夹懒加载浏览夸克分享**（v4.4.0，对齐安卓版选集体验）。
+   *
+   * 特点：
+   *  ① 零转存、只读 1~2 次请求（带 5 分钟热缓存，来回切文件夹 0ms）；
+   *  ② 根目录若只有 1 个子文件夹且 0 视频，自动穿透外壳（最多 2 层，保留面包屑）；
+   *  ③ 文件夹按自然序排前面（如 `001-176`），视频经广告清洗+同目录字幕配对后按自然集数排序。
+   */
+  async browseShare(req: ShareBrowseRequest): Promise<Result<ShareBrowsePage>> {
+    await this.ensureStarted();
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+
+    const SHARE_CACHE_TTL_MS = 5 * 60 * 1000;
+    const parsed = req.rawText ? parseShareText(normalizeShareKey(req.rawText)) : null;
+    const shareId = String(req.shareId || parsed?.shareId || '').trim();
+    const passcode = String(req.passcode ?? parsed?.passcode ?? '').trim();
+    if (!shareId) {
+      return fail(appError('BAD_INPUT', '这段文字里没找到夸克分享链接，请检查是不是复制全了'));
+    }
+
+    const now = Date.now();
+    let stoken = String(req.stoken || '').trim();
+    let shareTitle = String(parsed?.title || '').trim();
+    let author = '';
+
+    const tokHit = !req.force ? this.shareTokenCache.get(shareId) : undefined;
+    if (tokHit && now - tokHit.at < SHARE_CACHE_TTL_MS && (!passcode || tokHit.passcode === passcode)) {
+      if (!stoken) stoken = tokHit.stoken;
+      if (!shareTitle) shareTitle = tokHit.title;
+      author = tokHit.author;
+    }
+
+    if (!stoken) {
+      const tok = await this.api.shareTokenInfo(shareId, passcode);
+      if (!tok.ok) return tok;
+      stoken = tok.data.stoken;
+      if (!shareTitle && tok.data.title) shareTitle = tok.data.title;
+      author = tok.data.author;
+      this.shareTokenCache.set(shareId, { at: Date.now(), stoken, title: shareTitle, author, passcode });
+    }
+
+    const fetchDir = async (fid: string): Promise<Result<QuarkEntry[]>> => {
+      const key = `${shareId}:${fid || '0'}`;
+      if (!req.force) {
+        const hit = this.shareDirCache.get(key);
+        if (hit && Date.now() - hit.at < SHARE_CACHE_TTL_MS) return ok(hit.entries);
+      }
+      const all: QuarkEntry[] = [];
+      for (let page = 1; page <= 3; page++) {
+        const r = await this.api.shareDir(shareId, stoken, fid || '0', page, 200);
+        if (!r.ok) {
+          /** stoken 过期时清缓存并重试一次 */
+          if (page === 1 && req.stoken && /token|expire|401|404/i.test(`${r.error.message} ${r.error.detail ?? ''}`)) {
+            this.shareTokenCache.delete(shareId);
+          }
+          return r;
+        }
+        all.push(...r.data);
+        if (r.data.length < 200) break;
+      }
+      this.shareDirCache.set(key, { at: Date.now(), entries: all });
+      return ok(all);
+    };
+
+    const parseEntries = (entries: readonly QuarkEntry[]) => {
+      const folders: ShareBrowseFolder[] = entries
+        .filter((e) => e.isDir)
+        .map((e) => ({ fid: e.fid, name: e.name }))
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true }));
+      const tokenByFid = new Map<string, string>();
+      for (const e of entries) {
+        if (!e.isDir && e.shareFidToken) tokenByFid.set(e.fid, e.shareFidToken);
+      }
+      const cleaned = cleanDirectoryEntries(entries);
+      const eps = buildEpisodes(cleaned.videos, cleaned.subtitles);
+      const videos: ShareBrowseFile[] = eps.map((ep) => ({
+        ...ep,
+        shareFidToken: tokenByFid.get(ep.fid) ?? '',
+        ...(ep.subtitleFid && tokenByFid.get(ep.subtitleFid)
+          ? { subtitleFidToken: tokenByFid.get(ep.subtitleFid)! }
+          : {}),
+      }));
+      return { folders, videos, filteredCount: cleaned.filtered.length };
+    };
+
+    let curFid = String(req.pdirFid || '0').trim() || '0';
+    let crumbs: ShareBrowseCrumb[] = req.crumbs && req.crumbs.length
+      ? req.crumbs.map((c) => ({ fid: c.fid, name: c.name }))
+      : [{ fid: '0', name: '根目录' }];
+    if (curFid !== '0') {
+      const idx = crumbs.findIndex((c) => c.fid === curFid);
+      if (idx >= 0) crumbs = crumbs.slice(0, idx + 1);
+      else crumbs = [...crumbs, { fid: curFid, name: req.folderName || '文件夹' }];
+    } else {
+      crumbs = [{ fid: '0', name: '根目录' }];
+    }
+
+    const r0 = await fetchDir(curFid);
+    if (!r0.ok) return r0;
+    let parsedDir = parseEntries(r0.data);
+
+    /** 首次打开根目录且只有单个外壳文件夹（0 视频）→ 自动穿透最多 2 层，免去无意义多点一次 */
+    if (curFid === '0' && !req.noAutoUnwrap) {
+      for (let depth = 0; depth < 2; depth++) {
+        if (parsedDir.videos.length > 0 || parsedDir.folders.length !== 1) break;
+        const only = parsedDir.folders[0]!;
+        const rSub = await fetchDir(only.fid);
+        if (!rSub.ok) break;
+        curFid = only.fid;
+        crumbs = [...crumbs, { fid: only.fid, name: only.name }];
+        if (!shareTitle) shareTitle = only.name;
+        parsedDir = parseEntries(rSub.data);
+      }
+    }
+
+    if (!shareTitle) {
+      shareTitle = guessTitle(parsedDir.videos.map((v) => v.name), '')
+        || (crumbs.length > 1 ? crumbs[crumbs.length - 1]!.name : '')
+        || '夸克分享';
+    }
+
+    this.log(`[share-browse] ${shareId} pdir=${curFid} → ${parsedDir.folders.length} 文件夹 · ${parsedDir.videos.length} 集`);
+    return ok({
+      shareId,
+      passcode,
+      stoken,
+      shareTitle,
+      author,
+      pdirFid: curFid,
+      crumbs,
+      folders: parsedDir.folders,
+      videos: parsedDir.videos,
+      filteredCount: parsedDir.filteredCount,
+    });
+  }
+
+  /**
+   * **从文件夹/选集浏览器直接起播某一集**（v4.4.0）。
+   *
+   * 把当前文件夹的全部视频装进 `lastResolution`（保证播放页右侧选集切集秒切换），
+   * 同时保存 `currentBrowseContext` 让播放页也能直接进入 `001-176` 等兄弟/子文件夹。
+   */
+  async playShareFile(req: SharePlayFileRequest): Promise<Result<SharePlayResult>> {
+    await this.ensureStarted();
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    if (!req.videos || !req.videos.length) {
+      return fail(appError('BAD_INPUT', '当前文件夹里没有可播放的视频'));
+    }
+
+    const fidTokens = new Map<string, string>();
+    for (const v of req.videos) {
+      if (v.shareFidToken) fidTokens.set(v.fid, v.shareFidToken);
+      if (v.subtitleFid && v.subtitleFidToken) fidTokens.set(v.subtitleFid, v.subtitleFidToken);
+    }
+
+    const title = String(req.titleHint || req.shareTitle || '').trim() || '夸克分享';
+    const res: ShareResolution = {
+      kind: req.videos.length === 1 ? 'single' : 'series',
+      shareId: req.shareId,
+      passcode: req.passcode || '',
+      title,
+      episodes: req.videos,
+      filtered: [],
+    };
+    this.lastRawShare = { raw: buildShareLink(req.shareId, req.passcode), fast: false };
+    this.lastResolution = {
+      pwdId: req.shareId,
+      stoken: req.stoken,
+      res,
+      fidTokens,
+    };
+    const ctx: ShareBrowseContext = {
+      shareId: req.shareId,
+      passcode: req.passcode || '',
+      stoken: req.stoken,
+      shareTitle: req.shareTitle || title,
+      author: req.author || '',
+      pdirFid: req.pdirFid || '0',
+      crumbs: req.crumbs,
+      folders: req.folders,
+    };
+    this.currentBrowseContext = ctx;
+
+    const safeIdx = Math.max(0, Math.min(Math.floor(req.index || 0), req.videos.length - 1));
+    const played = await this.playResolved(res, safeIdx);
+    if (!played.ok) return played;
+    return ok({ ...played.data, browseContext: ctx });
+  }
+
+  /** 同步作废在途起播/转存（退出播放或取消加载时由主进程第一行调用，杜绝后台偷播） */
+  cancelPendingPlay(): void {
+    ++this.playSeq;
+  }
+
   /** 切集（用最近一次解析结果；没有就报错让界面重新粘贴） */
   async selectEpisode(index: number): Promise<Result<SharePlayResult>> {
     if (!this.lastResolution) {
       return fail(appError('BAD_INPUT', '还没有解析过分享链接，请先粘贴一条夸克分享'));
     }
-    return this.playResolved(this.lastResolution.res, index);
+    const r = await this.playResolved(this.lastResolution.res, index);
+    if (!r.ok) return r;
+    return ok({
+      ...r.data,
+      ...(this.currentBrowseContext && this.currentBrowseContext.shareId === this.lastResolution.pwdId
+        ? { browseContext: this.currentBrowseContext }
+        : {}),
+    });
   }
   /** 播放自己网盘里的一个文件（不涉及分享/转存） */
   async playOwnFile(fid: string): Promise<Result<SharePlayResult>> {
@@ -843,6 +1055,7 @@ export class QuarkService {
 
       let dir = await this.ensureCacheDirCached();
       if (!dir.ok) return dir;
+      if (stale()) return STALE();
       let saved = await saveOnce(dir.data);
       /**
        * 目录被用户在网盘里手动删掉了 → 转存会报"目录不存在"。
@@ -925,6 +1138,7 @@ export class QuarkService {
 
     // ---- ⑤ 上一集入清理队列（切集时）----
     await this.enqueuePrevious(cloudFid);
+    if (stale()) return STALE();
 
     // ---- ⑥ 销毁旧流会话，建新的 ----
     /**
@@ -1051,6 +1265,8 @@ export class QuarkService {
    * **本地是"秒删"**（强保证零残留）。
    */
   async stopPlayback(): Promise<void> {
+    /** 无论当前是否已建好 current，先作废在途 playShare/playResolved，根治退出后后台起播 */
+    ++this.playSeq;
     const cur = this.current;
     this.current = null;
     this.pendingSubtitle = null;

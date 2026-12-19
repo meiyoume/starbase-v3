@@ -299,7 +299,9 @@ export interface IpcMap {
 
   /* ---- 夸克网盘：粘贴即播 ---- */
   'quark:resolveShare': { args: [string]; ret: Result<ShareResolution> };
+  'quark:browseShare': { args: [ShareBrowseRequest]; ret: Result<ShareBrowsePage> };
   'quark:playShare': { args: [SharePlayRequest]; ret: Result<SharePlayResult> };
+  'quark:playShareFile': { args: [SharePlayFileRequest]; ret: Result<SharePlayResult> };
   'quark:playFile': { args: [string]; ret: Result<SharePlayResult> };
   'quark:selectEpisode': { args: [number]; ret: Result<SharePlayResult> };
 
@@ -600,7 +602,9 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'quark:search',
   'quark:mkdir',
   'quark:resolveShare',
+  'quark:browseShare',
   'quark:playShare',
+  'quark:playShareFile',
   'quark:playFile',
   'quark:selectEpisode',
   'quark:cacheStats',
@@ -1133,6 +1137,85 @@ export interface SharePlayRequest {
   readonly episodeIndex?: number;
 }
 
+/** 分享目录里的一个子文件夹（按需懒加载浏览，类似安卓版选集弹窗） */
+export interface ShareBrowseFolder {
+  readonly fid: string;
+  readonly name: string;
+}
+
+/** 分享目录里的一个可播视频文件（带转存所需 shareFidToken 与同目录配对字幕） */
+export interface ShareBrowseFile extends ShareEpisode {
+  readonly shareFidToken: string;
+  readonly subtitleFidToken?: string;
+}
+
+/** 分享浏览的面包屑项 */
+export interface ShareBrowseCrumb {
+  readonly fid: string;
+  readonly name: string;
+}
+
+/** `quark:browseShare` 入参 */
+export interface ShareBrowseRequest {
+  /** 分享链接/文案/裸 shareId（首次打开必填；翻子目录时可只传 shareId + stoken） */
+  readonly rawText?: string;
+  readonly shareId?: string;
+  readonly passcode?: string;
+  readonly stoken?: string;
+  /** 目标目录 fid（默认 '0' 根目录） */
+  readonly pdirFid?: string;
+  /** 已有面包屑（钻进子目录时由前端回传，便于拼接完整路径） */
+  readonly crumbs?: readonly ShareBrowseCrumb[];
+  /** 进入子目录时的文件夹名 */
+  readonly folderName?: string;
+  /** 强制跳过内存缓存 */
+  readonly force?: boolean;
+  /** 禁用根目录单文件夹自动穿透（显式点返回根目录时用） */
+  readonly noAutoUnwrap?: boolean;
+}
+
+/** 分享单层目录浏览结果（零转存、只读懒加载） */
+export interface ShareBrowsePage {
+  readonly shareId: string;
+  readonly passcode: string;
+  readonly stoken: string;
+  readonly shareTitle: string;
+  readonly author: string;
+  readonly pdirFid: string;
+  readonly crumbs: readonly ShareBrowseCrumb[];
+  readonly folders: readonly ShareBrowseFolder[];
+  readonly videos: readonly ShareBrowseFile[];
+  readonly filteredCount: number;
+}
+
+/** 播放页右侧选集栏复用的分享目录上下文（支持播放中切文件夹） */
+export interface ShareBrowseContext {
+  readonly shareId: string;
+  readonly passcode: string;
+  readonly stoken: string;
+  readonly shareTitle: string;
+  readonly author: string;
+  readonly pdirFid: string;
+  readonly crumbs: readonly ShareBrowseCrumb[];
+  readonly folders: readonly ShareBrowseFolder[];
+}
+
+/** 从文件夹/选集浏览器指定播放某目录里的第 index 个视频 */
+export interface SharePlayFileRequest {
+  readonly shareId: string;
+  readonly passcode: string;
+  readonly stoken: string;
+  readonly shareTitle: string;
+  readonly author?: string;
+  /** 上层豆瓣/搜索片名提示 */
+  readonly titleHint?: string;
+  readonly pdirFid: string;
+  readonly crumbs: readonly ShareBrowseCrumb[];
+  readonly folders: readonly ShareBrowseFolder[];
+  readonly videos: readonly ShareBrowseFile[];
+  readonly index: number;
+}
+
 export interface SharePlayResult {
   readonly ok: boolean;
   /** 实际起播的那一集在列表里的下标 */
@@ -1140,6 +1223,8 @@ export interface SharePlayResult {
   readonly total: number;
   readonly title: string;
   readonly episodes: readonly ShareEpisode[];
+  /** 分享目录上下文（多文件夹分享时供播放页右侧选集抽屉跨文件夹切集） */
+  readonly browseContext?: ShareBrowseContext;
   /** 本地流代理地址（给 mpv 的 URL，含会话 token） */
   readonly streamUrl?: string;
   /** 原画尺寸/码率（已知则填） */

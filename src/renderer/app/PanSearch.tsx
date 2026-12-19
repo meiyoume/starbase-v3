@@ -98,8 +98,10 @@ export interface PanResultListProps {
   readonly result: PanSearchResult | null;
   readonly loading: boolean;
   readonly error: string;
-  /** 点「直接播放」→ 走 quark:playShare 起播 */
+  /** 点主按钮 → 单集直接播，多集/多文件夹弹出选集目录 */
   readonly onPlay: (item: PanResource) => void;
+  /** 点标题或「选集」→ 始终打开选集/文件夹浏览器 */
+  readonly onBrowse?: (item: PanResource) => void;
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
   /** 抽屉内嵌时压缩间距 */
   readonly compact?: boolean;
@@ -303,7 +305,11 @@ export const PanResultList = memo(function PanResultList(props: PanResultListPro
             opacity: isDead ? 0.55 : 1,
           }}
         >
-          <div className="min-w-0 flex-1">
+          <div
+            className="min-w-0 flex-1 cursor-pointer"
+            onClick={() => (props.onBrowse ? props.onBrowse(it) : props.onPlay(it))}
+            title="点击查看文件夹与选集"
+          >
             <div className="truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }} title={it.title}>
               {it.title}
             </div>
@@ -337,18 +343,27 @@ export const PanResultList = memo(function PanResultList(props: PanResultListPro
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {props.onBrowse ? (
+              <button
+                data-role="pan-browse"
+                className="rounded-lg px-2 py-1.5 text-[11.5px]"
+                style={{ background: 'var(--surface)', color: 'var(--ink)', border: '1px solid var(--line)' }}
+                onClick={() => props.onBrowse?.(it)}
+                title="查看分享里的文件夹与全部集数"
+              >选集</button>
+            ) : null}
             <button
               data-role="pan-copy"
               className="rounded-lg px-2 py-1.5 text-[11.5px]"
               style={{ background: 'var(--surface)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
               onClick={() => void doCopy(it)}
-            >{copied === it.shareId ? '已复制' : '复制链接'}</button>
+            >{copied === it.shareId ? '已复制' : '复制'}</button>
             <button
               data-role="pan-play"
               className="rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium"
               style={{ background: 'var(--accent)', color: '#fff' }}
               onClick={() => props.onPlay(it)}
-            >{isDead ? '再试一次' : '直接播放'}</button>
+            >{isDead ? '再试一次' : '打开播放'}</button>
           </div>
         </div>
         );

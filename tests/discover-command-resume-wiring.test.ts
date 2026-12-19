@@ -29,13 +29,14 @@ function codeOnly(src: string): string {
 describe('顶栏命令条双模分流', () => {
   const app = codeOnly(read('src/renderer/app/App.tsx'));
 
-  it('夸克分享链接仍然直接开播（老行为一行不改）', () => {
+  it('夸克分享链接走目录浏览（单集直播、多集/多文件夹弹选集）', () => {
     const at = app.indexOf('const runCommand = useCallback');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 2200);
     expect(body).toMatch(/pan\\\.quark\\\.cn\\\/s\\\//);
-    expect(body).toContain("invoke('quark:playShare'");
-    expect(body).toContain("setNav('quark')");
+    /** v4.4.0：粘贴分享链接先只读浏览目录，单集电影直播（playBrowsedEpisode），多集/多文件夹弹选集弹窗 */
+    expect(body).toContain("invoke('quark:browseShare'");
+    expect(body).toContain('playBrowsedEpisode(');
   });
 
   it('普通关键词 → 切到发现大厅搜索（不再盲目搜网盘）', () => {

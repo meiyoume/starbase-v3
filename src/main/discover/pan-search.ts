@@ -120,21 +120,22 @@ export const PAN_RACE_GRACE_MS = 1500;
 const isYunsoEndpoint = (endpoint: string): boolean => /opensearch\.php|\/yunso\b/i.test(endpoint);
 
 /**
- * **极速通道 / 完整通道**（v4.2.5 真机实测，api.pansou.io）。
+ * **三层并发流式通道**（v4.4.0 真机实测，api.pansou.io）。
  *
+ * 2026-12-19 实测冷词（诛仙 / 沙丘 / 狂飙）首包对比：
  * ```
- * src=all&cloud_types=quark     200 / 284ms  / quark=52   ← 极速：先上屏
- * src=tg&cloud_types=quark      200 / 1462ms / quark=16   （少且慢，不用）
- * src=plugin&cloud_types=quark  200 / 4095ms / quark=39   ← 完整：后补齐
+ * plugins=melost,yunso              200 / 560~896ms   / quark=70~113 ← 极速首包（<1s 秒上屏）
+ * tg top6 精选频道                  200 / 761~1923ms  / quark=33~63  ← 极速补流
+ * src=all&refresh=false             200 / 1250~5700ms / quark=250+   ← 全量完整合集补齐
  * ```
- * 两条通道同一域名，必须串行（同 host 并发容易触发限流）；
- * 极速先出、完整后补，用户 0.3 秒就能看到可点的资源。
- * 通道间隔用 1200ms（该站实测 2s 间隔连打 3 次全部 200）。
+ * 三路并行不互相阻塞（去掉旧版 `src=all` 后再睡 1.2s 重复打 `src=plugin` 的 11 秒长等）；
+ * 任一通道先回立刻经 `evt:panPartial` 推上屏，遇 403/429 仍严格走落盘冷却。
  */
-export const PANSOU_FAST_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=all&cloud_types=quark';
-export const PANSOU_FULL_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=plugin&cloud_types=quark';
-/** 同一域名下两条派生通道之间的等待（ms） */
-const SAME_HOST_CHANNEL_GAP_MS = 1200;
+export const PANSOU_FAST_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=plugin&cloud_types=quark&plugins=melost,yunso';
+export const PANSOU_TG_FAST_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=tg&cloud_types=quark&channels=TG654TG,kuyupan,clouddriveresources,guoman4K,XiangxiuNBB,Quark_Movies';
+export const PANSOU_FULL_ENDPOINT = 'https://api.pansou.io/api/search?kw={kw}&res=merge&src=all&cloud_types=quark&refresh=false';
+/** 同域名普通派生通道间隔（ms）；pansou 三路同轮并发时为 0 */
+const SAME_HOST_CHANNEL_GAP_MS = 250;
 
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -701,39 +702,58 @@ export class PanSearchService {
       } catch { /* 推送失败不影响结果 */ }
     };
 
-    /** 通道 = 源 + 同域名最小间隔（双通道共用 pansou 域名时用更短的 1.2s） */
-    interface Channel { readonly src: PanSourceConfig; readonly minIntervalMs: number; readonly host: string; readonly ownerId: string }
+    /** 通道 = 源 + 同域名最小间隔；pansou 三路同轮并行抢跑首包，其他源按域名串行 */
+    interface Channel {
+      readonly src: PanSourceConfig;
+      readonly minIntervalMs: number;
+      readonly host: string;
+      readonly ownerId: string;
+      readonly groupKey: string;
+    }
     const channels: Channel[] = [];
     const pansou = active.find((s) => s.id === 'pansou-io');
     if (pansou) {
+      const pHost = PanSearchService.hostOf(PANSOU_FAST_ENDPOINT);
       channels.push({
         src: { ...pansou, id: 'pansou-io#fast', name: 'PanSou 极速', endpoint: PANSOU_FAST_ENDPOINT },
-        minIntervalMs: SAME_HOST_CHANNEL_GAP_MS,
-        host: PanSearchService.hostOf(PANSOU_FAST_ENDPOINT),
+        minIntervalMs: 0,
+        host: pHost,
         ownerId: pansou.id,
+        groupKey: `${pHost}#fast`,
       });
       channels.push({
-        src: { ...pansou, id: 'pansou-io#full', name: 'PanSou 完整', endpoint: PANSOU_FULL_ENDPOINT },
-        minIntervalMs: SAME_HOST_CHANNEL_GAP_MS,
-        host: PanSearchService.hostOf(PANSOU_FULL_ENDPOINT),
+        src: { ...pansou, id: 'pansou-io#tg', name: 'PanSou 频道', endpoint: PANSOU_TG_FAST_ENDPOINT },
+        minIntervalMs: 0,
+        host: pHost,
         ownerId: pansou.id,
+        groupKey: `${pHost}#tg`,
+      });
+      channels.push({
+        src: { ...pansou, id: 'pansou-io#full', name: 'PanSou 全量', endpoint: PANSOU_FULL_ENDPOINT },
+        minIntervalMs: 0,
+        host: pHost,
+        ownerId: pansou.id,
+        groupKey: `${pHost}#full`,
       });
     }
     for (const s of active) {
       if (s.id === 'pansou-io') continue;
+      const h = PanSearchService.hostOf(s.endpoint);
       channels.push({
         src: s, minIntervalMs: PAN_MIN_INTERVAL_MS,
-        host: PanSearchService.hostOf(s.endpoint), ownerId: s.id,
+        host: h, ownerId: s.id, groupKey: h,
       });
     }
 
-    /** 按域名分组：组内串行（保网关不封），组间并发（不同站互不拖累） */
+    /** 按组分组：组内串行，组间并发（pansou 三路并行抢跑，560~900ms 即出首包） */
     const groups = new Map<string, Channel[]>();
     for (const ch of channels) {
-      const g = groups.get(ch.host);
+      const g = groups.get(ch.groupKey);
       if (g) g.push(ch);
-      else groups.set(ch.host, [ch]);
+      else groups.set(ch.groupKey, [ch]);
     }
+
+    void SAME_HOST_CHANNEL_GAP_MS;
 
     await Promise.all([...groups.values()].map(async (group) => {
       for (const ch of group) {

@@ -7,7 +7,7 @@
  *    退出播放或切换新片时，旧异步换源循环与后台清理立刻作废。
  */
 import type { PlaybackState } from '../../shared/types';
-import type { LivePlayMeta, ShareEpisode } from '../../shared/ipc-contract';
+import type { LivePlayMeta, ShareBrowseContext, ShareEpisode } from '../../shared/ipc-contract';
 import { createStore } from './create-store';
 
 export type PlayOrigin = 'quark' | 'discover' | 'library';
@@ -22,6 +22,7 @@ export interface PlaybackStoreState {
   readonly episodes: readonly ShareEpisode[];
   readonly epIndex: number;
   readonly epPending: number | null;
+  readonly shareBrowse: ShareBrowseContext | null;
   readonly liveMeta: LivePlayMeta | null;
 }
 
@@ -35,6 +36,7 @@ export const playbackStore = createStore<PlaybackStoreState>({
   episodes: [],
   epIndex: 0,
   epPending: null,
+  shareBrowse: null,
   liveMeta: null,
 });
 
@@ -119,6 +121,7 @@ export const playbackActions = {
       episodes: [],
       epIndex: 0,
       epPending: null,
+      shareBrowse: null,
       liveMeta: null,
     }));
     return seq;
@@ -131,6 +134,7 @@ export const playbackActions = {
       episodes: [],
       epIndex: 0,
       epPending: null,
+      shareBrowse: null,
     });
   },
 
@@ -143,6 +147,7 @@ export const playbackActions = {
     readonly episodes: readonly ShareEpisode[];
     readonly index: number;
     readonly origin?: PlayOrigin;
+    readonly shareBrowse?: ShareBrowseContext | null;
   }): void {
     lastLiveFingerprint = 'null';
     playbackStore.setState((prev) => ({
@@ -153,6 +158,7 @@ export const playbackActions = {
       episodes: opts.episodes,
       epIndex: opts.index,
       epPending: null,
+      shareBrowse: opts.shareBrowse !== undefined ? opts.shareBrowse : prev.shareBrowse,
       liveMeta: null,
     }));
   },
@@ -162,6 +168,7 @@ export const playbackActions = {
     readonly epPending?: number | null;
     readonly title?: string;
     readonly episodes?: readonly ShareEpisode[];
+    readonly shareBrowse?: ShareBrowseContext | null;
   }): void {
     playbackStore.setState(patch);
   },
@@ -174,6 +181,7 @@ export const playbackActions = {
       episodes: [],
       epIndex: 0,
       epPending: null,
+      shareBrowse: null,
       liveMeta: null,
     });
   },

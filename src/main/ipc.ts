@@ -502,50 +502,55 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:list', async (fid: string, opts?: { force?: boolean }) => (quark ? quark.list(fid, opts ?? {}) : noQuark()));
   handle('quark:search', async (kw: string) => (quark ? quark.search(kw) : noQuark()));
   handle('quark:mkdir', async (parentFid: string, name: string) => (quark ? quark.api.mkdir(parentFid, name) : noQuark()));
+  /** 统一给夸克起播前加待播会话守卫：加载期间用户退出/切页即作废，杜绝后台偷播 */
+  const runQuarkPlay = async (
+    label: string,
+    prepare: () => Promise<import('../shared/types').Result<import('../shared/ipc-contract').SharePlayResult>>,
+    titleHint?: string,
+  ) => {
+    const pendingSeq = playback.beginPendingSession();
+    const prep = await prepare();
+    if (!playback.isSessionCurrent(pendingSeq)) {
+      log(`[play] ${label}已在加载期间取消，丢弃结果`);
+      return fail(appError('BAD_INPUT', '已取消本次播放'));
+    }
+    if (!prep.ok) {
+      log(`[play] ${label}失败：${prep.error.code}/${prep.error.message}`
+        + (prep.error.detail ? `（${prep.error.detail}）` : ''));
+      return prep;
+    }
+    const hint = String(titleHint || '').trim();
+    return playback.playPrepared(hint ? { ...prep.data, title: hint } : prep.data, pendingSeq);
+  };
+
   handle('quark:resolveShare', async (rawText: string) => (quark ? quark.resolve(rawText) : noQuark()));
+  handle('quark:browseShare', async (req) => (quark ? quark.browseShare(req) : noQuark()));
+
+  handle('quark:playShareFile', async (req) => {
+    if (!quark) return noQuark();
+    log(`[play] 选集起播 → share=${req.shareId} pdir=${req.pdirFid} idx=${req.index}/${req.videos.length}`);
+    return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint);
+  });
 
   handle('quark:playShare', async (req) => {
     if (!quark) return noQuark();
     log(`[play] 分享起播 → fast=${req.fast === true ? '是' : '否'}`);
-    const prep = await quark.playShare(req.rawText, {
+    return runQuarkPlay('分享起播', () => quark.playShare(req.rawText, {
       fast: req.fast === true,
       ...(typeof req.episodeIndex === 'number' ? { episodeIndex: req.episodeIndex } : {}),
-    });
-    if (!prep.ok) {
-      log(`[play] 分享起播准备失败：${prep.error.code}/${prep.error.message}`
-        + (prep.error.detail ? `（${prep.error.detail}）` : ''));
-      return prep;
-    }
-    const hint = String(req.titleHint || '').trim();
-    const data = hint ? { ...prep.data, title: hint } : prep.data;
-    return playback.playPrepared(data);
+    }), req.titleHint);
   });
 
   handle('quark:playFile', async (fid: string) => {
     if (!quark) return noQuark();
     log(`[play] 点播网盘文件 → fid=${String(fid).slice(0, 10)}…`);
-    const prep = await quark.playOwnFile(fid);
-    if (!prep.ok) {
-      log(`[play] 直链准备失败：${prep.error.code}/${prep.error.message}`
-        + (prep.error.detail ? `（${prep.error.detail}）` : ''));
-      return prep;
-    }
-    log(`[play] 直链就绪：${prep.data.title}（${(prep.data.episodes[0]?.sizeBytes ?? 0)} B）`);
-    const played = await playback.playPrepared(prep.data);
-    log(`[play] 起播${played.ok ? '成功' : '失败：' + played.error.message}`);
-    return played;
+    return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(fid));
   });
 
   handle('quark:selectEpisode', async (index: number) => {
     if (!quark) return noQuark();
     log(`[play] 请求切集 → index=${index}`);
-    const prep = await quark.selectEpisode(Number(index) || 0);
-    if (!prep.ok) {
-      log(`[play] 切集失败：${prep.error.message}`);
-      return prep;
-    }
-    log(`[play] 切集解析完成 → 实际 index=${prep.data.index}/${prep.data.total}`);
-    return playback.playPrepared(prep.data);
+    return runQuarkPlay('切集', () => quark.selectEpisode(Number(index) || 0));
   });
 
   handle('quark:cacheStats', () => (quark

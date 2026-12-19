@@ -67,8 +67,10 @@ export class PlaybackController {
   private readonly mpvIdleRecycleMs: number;
   private mpvIdleTimer: NodeJS.Timeout | null = null;
   private mpvStopSeq = 0;
-  /** 全局播放会话代次：任何起播/停播/切台均递增，防止换档 2.5s 纠偏或后台字幕挂载串片 */
+  /** 全局播放会话代次：任何起播/停播/切台均递增，防止换档 2.5s 纠偏、后台字幕挂载或取消加载后偷跑起播 */
   private playbackSessionSeq = 0;
+  /** 最近一次主动停播时的会话代次（用于区分「用户主动退出」与「被新片抢占」） */
+  private lastStoppedSessionSeq = 0;
 
   private liveChain: Promise<unknown> = Promise.resolve();
   private liveReqSeq = 0;
@@ -109,6 +111,39 @@ export class PlaybackController {
 
   get currentSessionSeq(): number {
     return this.playbackSessionSeq;
+  }
+
+  /**
+   * 开启一次待播放会话（用于解析夸克分享/转存/拿直链等前置异步阶段）。
+   * 若期间用户点退出 / 按 Esc（`stopMpv` / `stopLive`）或发起更新的起播，
+   * `isSessionCurrent(seq)` 会立即变 false，彻底杜绝退出后后台继续拉起 mpv 放音。
+   */
+  beginPendingSession(): number {
+    this.cancelMpvIdleRecycle();
+    this.mpvStopSeq++;
+    return ++this.playbackSessionSeq;
+  }
+
+  isSessionCurrent(seq: number): boolean {
+    return this.playbackSessionSeq === seq;
+  }
+
+  /** 若本次会话已因用户主动退出而作废，立刻清理可能刚建起来的 mpv 窗口与声音 */
+  private cleanupIfStopped(sessionSeq: number): void {
+    if (this.playbackSessionSeq === sessionSeq) return;
+    if (this.playbackSessionSeq !== this.lastStoppedSessionSeq) return;
+    try { this.stage.hideMpvWindowNow('cancelled'); } catch { /* */ }
+    try { this.stage.forgetMpvWindow(); } catch { /* */ }
+    try { this.stage.detachActiveEngine(); } catch { /* */ }
+    void (async () => {
+      if (this.playbackSessionSeq !== this.lastStoppedSessionSeq) return;
+      try { await this.mpv.stop(); } catch { /* */ }
+      if (this.playbackSessionSeq !== this.lastStoppedSessionSeq) return;
+      try { await this.mpv.releaseFilters(); } catch { /* */ }
+    })();
+    if (this.quark) {
+      void this.quark.stopPlayback().catch(() => { /* */ });
+    }
   }
 
   cancelMpvIdleRecycle(): void {
@@ -160,12 +195,17 @@ export class PlaybackController {
      ============================================================ */
 
   async loadMpv(opts: LoadOptions): Promise<LoadResult> {
-    await this.ensureHud?.().catch(() => false);
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
-    this.playbackSessionSeq++;
+    const sessionSeq = ++this.playbackSessionSeq;
+    await this.ensureHud?.().catch(() => false);
+    if (!this.isSessionCurrent(sessionSeq)) return { ok: false, error: '已取消本次播放' };
     resetSubtitleLast();
     const r = await this.stage.play(opts);
+    if (!this.isSessionCurrent(sessionSeq)) {
+      this.cleanupIfStopped(sessionSeq);
+      return { ok: false, error: '已取消本次播放' };
+    }
     if (r.ok) {
       this.fxController.resetMediaSizeCache();
       /** 本地视频同样接入观影进度追踪 */
@@ -181,6 +221,10 @@ export class PlaybackController {
         } catch { /* */ }
       }
       await this.afterLiveStarted();
+      if (!this.isSessionCurrent(sessionSeq)) {
+        this.cleanupIfStopped(sessionSeq);
+        return { ok: false, error: '已取消本次播放' };
+      }
       this.pushHudSnapshot();
       void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
         rlog('fx', `重算增强链异常：${err instanceof Error ? err.message : String(err)}`);
@@ -192,7 +236,11 @@ export class PlaybackController {
   async stopMpv(): Promise<void> {
     const mySeq = ++this.mpvStopSeq;
     const mySession = ++this.playbackSessionSeq;
+    this.lastStoppedSessionSeq = mySession;
     const tStop0 = Date.now();
+
+    /** 第一行同步作废一切在途的夸克分享转存/直链解析，彻底杜绝退出后后台偷播 */
+    try { this.quark?.cancelPendingPlay(); } catch { /* */ }
 
     /** 停播前同步 flush 并结束当前进度追踪，避免丢失最后 10 秒进度 */
     try { this.progress?.stop('停止播放'); } catch { /* */ }
@@ -266,6 +314,10 @@ export class PlaybackController {
       url: r.data.streamUrl,
       ...(pos > 0.5 ? { startSec: pos, awaitSeek: true } : {}),
     });
+    if (!this.isSessionCurrent(sessionSeq)) {
+      this.cleanupIfStopped(sessionSeq);
+      return fail(appError('BAD_INPUT', '已取消本次播放'));
+    }
     if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
 
     if (pos > 0.5) {
@@ -305,27 +357,27 @@ export class PlaybackController {
     return ok({ quality: r.data.quality, positionSec: pos });
   }
 
-  async playPrepared(prep: SharePlayResult): Promise<Result<SharePlayResult>> {
-    if (!prep.streamUrl) {
-      return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
-    }
-    await this.ensureHud?.().catch(() => false);
+  /** 若本次会话已因用户主动退出或切新片作废，清理残留并返回取消错误 */
+  private abortIfCancelled(sessionSeq: number): Result<never> | null {
+    if (this.isSessionCurrent(sessionSeq)) return null;
+    this.cleanupIfStopped(sessionSeq);
+    return fail(appError('BAD_INPUT', '已取消本次播放'));
+  }
+
+  async playPrepared(prep: SharePlayResult, expectedSession?: number): Promise<Result<SharePlayResult>> {
+    if (!prep.streamUrl) return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
+    if (expectedSession !== undefined) { const c = this.abortIfCancelled(expectedSession); if (c) return c; }
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
-    const sessionSeq = ++this.playbackSessionSeq;
+    const sessionSeq = expectedSession !== undefined ? expectedSession : ++this.playbackSessionSeq;
+    await this.ensureHud?.().catch(() => false);
+    const c1 = this.abortIfCancelled(sessionSeq);
+    if (c1) return c1;
     resetSubtitleLast();
     const t0 = Date.now();
-
     const sourceType = prep.shareKey ? 'quark-share' : 'quark';
-    /** 多集分享按集区分 historyId，防止看第 5 集的进度把第 1 集 seek 到第 5 集位置 */
-    const shareKeyForHistory = prep.shareKey
-      ? (prep.total > 1 ? `${prep.shareKey}#ep=${prep.index}` : prep.shareKey)
-      : undefined;
-    const hId = historyId({
-      sourceType,
-      fid: prep.fid,
-      shareKey: shareKeyForHistory,
-    });
+    const shareKeyForHistory = prep.shareKey ? (prep.total > 1 ? `${prep.shareKey}#ep=${prep.index}` : prep.shareKey) : undefined;
+    const hId = historyId({ sourceType, fid: prep.fid, shareKey: shareKeyForHistory });
     let startSec = 0;
     let resumeHint: {
       resume: boolean; atSec: number; percent: number; currentTime: number; duration: number;
@@ -337,11 +389,8 @@ export class PlaybackController {
       if (h) {
         const d = decideResume(h.currentTime, h.duration);
         resumeHint = {
-          resume: d.action === 'resume',
-          atSec: d.action === 'resume' ? d.atSec : 0,
-          percent: h.percent,
-          currentTime: h.currentTime,
-          duration: h.duration,
+          resume: d.action === 'resume', atSec: d.action === 'resume' ? d.atSec : 0,
+          percent: h.percent, currentTime: h.currentTime, duration: h.duration,
           reason: d.action === 'resume' ? '' : d.reason,
         };
         if (d.action === 'resume') {
@@ -354,26 +403,21 @@ export class PlaybackController {
     }
 
     this.log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
-    const r = await this.stage.play({
-      url: prep.streamUrl,
-      title: prep.title,
-      ...(startSec > 0 ? { startSec } : {}),
-    });
+    const r = await this.stage.play({ url: prep.streamUrl, title: prep.title, ...(startSec > 0 ? { startSec } : {}) });
+    const c2 = this.abortIfCancelled(sessionSeq);
+    if (c2) return c2;
     this.log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
-    if (!r.ok) {
-      return fail(appError('ENGINE', r.error ?? '播放器起不来'));
-    }
+    if (!r.ok) return fail(appError('ENGINE', r.error ?? '播放器起不来'));
 
     try {
-      this.progress?.begin({
-        title: prep.title,
-        sourceType,
-        fid: prep.fid,
-        shareKey: shareKeyForHistory ?? '',
-      });
+      this.progress?.begin({ title: prep.title, sourceType, fid: prep.fid, shareKey: shareKeyForHistory ?? '' });
     } catch { /* */ }
 
     await this.stage.relayoutActive();
+    if (!this.isSessionCurrent(sessionSeq)) {
+      this.cleanupIfStopped(sessionSeq);
+      return fail(appError('BAD_INPUT', '已取消本次播放'));
+    }
     this.fxController.resetMediaSizeCache();
     this.pushHudSnapshot();
     void this.fxController.syncForCurrentMedia().catch((err: unknown) => {
@@ -485,7 +529,9 @@ export class PlaybackController {
 
   async stopLive(): Promise<Result<void>> {
     this.liveReqSeq++;
-    this.playbackSessionSeq++;
+    const mySession = ++this.playbackSessionSeq;
+    this.lastStoppedSessionSeq = mySession;
+    try { this.quark?.cancelPendingPlay(); } catch { /* */ }
     this.fxController.stopAllWatches();
     try { this.stage.hideHudForIdle('live:stop'); } catch { /* */ }
     try { this.stage.embedEngine()?.hideView?.(); } catch { /* */ }

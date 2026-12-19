@@ -45,6 +45,8 @@ export interface HttpRequestOptions {
   readonly body?: string | Uint8Array;
   /** 覆盖域名（默认取 URL 的 host）；同源多域场景用 */
   readonly hostKey?: string;
+  /** 可选覆盖本次请求后的同域最小间隔（ms）；未传时沿用默认 gapSameHostMs */
+  readonly gapMs?: number;
 }
 
 export interface HttpResponse {
@@ -170,8 +172,8 @@ export class RateLimitedHttpClient {
 
     try {
       const res = await this.doFetch(parsed, opts);
-      // 同域间隔从**本次开始**算起
-      this.scheduleNext(host);
+      // 同域间隔从**本次开始**算起（可按只读/写场景覆盖）
+      this.scheduleNext(host, opts.gapMs);
 
       // ---- ⑤ 限流状态码 → 立刻熔断 ----
       if (RATE_LIMIT_STATUSES.includes(res.status)) {
@@ -185,7 +187,7 @@ export class RateLimitedHttpClient {
       }
       return ok(res);
     } catch (e) {
-      this.scheduleNext(host);
+      this.scheduleNext(host, opts.gapMs);
       const msg = e instanceof Error ? e.message : String(e);
       if (/timeout|abort/i.test(msg)) {
         return fail(appError('TIMEOUT', `${host} 响应超时（${Math.round(this.timeoutMs / 1000)} 秒）。`, msg));
@@ -340,9 +342,12 @@ export class RateLimitedHttpClient {
   }
 
   /** 本次请求开始后，该域下一次最早可开始的时间 */
-  private scheduleNext(host: string): void {
+  private scheduleNext(host: string, gapOverrideMs?: number): void {
     const st = this.stateOf(host);
-    st.nextAllowedAt = this.now() + this.gapSameHostMs;
+    const gap = typeof gapOverrideMs === 'number' && Number.isFinite(gapOverrideMs) && gapOverrideMs >= 0
+      ? Math.min(gapOverrideMs, this.gapSameHostMs)
+      : this.gapSameHostMs;
+    st.nextAllowedAt = this.now() + gap;
   }
 
   private tripBreaker(host: string): void {

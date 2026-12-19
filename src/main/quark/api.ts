@@ -136,6 +136,16 @@ export interface QuarkSaveResult {
   readonly dirFid: string;
 }
 
+/** 夸克只读交互接口的轻量同域间隔（ms）：避免翻目录/拿直链被 1.5s 硬睡拖成 6 秒，仍受并发与 403/429 熔断保护 */
+const QUARK_READ_GAP_MS = 250;
+
+/** 分享 token 与元信息（含标题与分享者昵称，用于文件夹/选集浏览头） */
+export interface QuarkShareTokenInfo {
+  readonly stoken: string;
+  readonly title: string;
+  readonly author: string;
+}
+
 export class QuarkApi {
   private readonly client: RateLimitedHttpClient;
   private readonly endpoint: Required<QuarkEndpoint>;
@@ -145,6 +155,8 @@ export class QuarkApi {
   private readonly onCookieRefresh: ((cookie: string) => void) | null;
   private lastWriteAt = 0;
   private session: QuarkSession | null = null;
+  /** 最近一次 shareToken 拿到的分享标题与作者（供文件夹选集浏览头显示） */
+  private readonly shareMetaByPwd = new Map<string, { title: string; author: string }>();
 
   constructor(opts: QuarkApiOptions) {
     this.client = opts.client;
@@ -198,11 +210,16 @@ export class QuarkApi {
   }
 
   /** GET JSON（带风控白名单错误转白眼） */
-  private async getJson(url: string, hostKey?: string): Promise<Result<unknown>> {
+  private async getJson(url: string, opts: { hostKey?: string; gapMs?: number } = {}): Promise<Result<unknown>> {
     if (!this.session) {
       return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
     }
-    const r = await this.client.request(url, { method: 'GET', headers: this.headers(), ...(hostKey ? { hostKey } : {}) });
+    const r = await this.client.request(url, {
+      method: 'GET',
+      headers: this.headers(),
+      ...(opts.hostKey ? { hostKey: opts.hostKey } : {}),
+      ...(opts.gapMs !== undefined ? { gapMs: opts.gapMs } : {}),
+    });
     if (!r.ok) return r;
     const res = r.data;
     this.absorbSetCookies(res);
@@ -286,9 +303,10 @@ export class QuarkApi {
   private async postJson(
     url: string,
     body: Record<string, unknown>,
-    opts: { readonly ua?: string } = {},
+    opts: { readonly ua?: string; readonly gapMs?: number } = {},
   ): Promise<Result<unknown>> {
     if (!this.session) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const gapMs = opts.gapMs ?? (opts.ua === QUARK_PC_CLIENT_UA ? QUARK_READ_GAP_MS : undefined);
     const r = await this.client.request(url, {
       method: 'POST',
       /**
@@ -300,6 +318,7 @@ export class QuarkApi {
         'Content-Type': 'application/json;charset=UTF-8',
       },
       body: JSON.stringify(body),
+      ...(gapMs !== undefined ? { gapMs } : {}),
     });
     if (!r.ok) return r;
     const res = r.data;
@@ -463,7 +482,7 @@ export class QuarkApi {
     const f = fid || '0';
     const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=${encodeURIComponent(f)}`
       + '&_page=1&_size=200&_sort=file_type:asc,updated_at:desc';
-    const r = await this.getJson(url);
+    const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
     if (!r.ok) return r;
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
@@ -482,7 +501,7 @@ export class QuarkApi {
     const k = keyword.trim();
     if (!k) return ok([]);
     const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/file/search?pr=ucpro&fr=pc&uc_param_str=&q=${encodeURIComponent(k)}&_page=1&_size=100`;
-    const r = await this.getJson(url);
+    const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
     if (!r.ok) return r;
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
@@ -763,32 +782,20 @@ export class QuarkApi {
      分享
      ============================================================ */
 
-  /** 拿到分享的 stoken（拿分享内容必须先换这一步） */
+  /** 拿到分享的 stoken（同时缓存标题与作者，供文件夹/选集浏览头使用） */
   async shareToken(pwdId: string, passcode: string): Promise<Result<string>> {
     const body: Record<string, unknown> = { pwd_id: pwdId, passcode: passcode || '' };
-    const r = await this.postJson(`${this.endpoint.shareBase}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=`, body);
-    /**
-     * **失效分享给人话**（v3.1.0 真机血泪）。
-     *
-     * 搜盘站点的索引里混着大量已删除/已过期的分享。真机匿名实测：
-     *   · `code=41012` → 「好友已取消了分享」（HTTP 404，72~80ms 就返回）
-     *   · `code=41031` → 分享已过期/被删（HTTP 404）
-     * 旧文案「夸克接口返回 404，请稍后再试」会让用户以为是自己网络问题，
-     * 傻等一分钟后重试同一条死链。
-     *
-     * 这一层**只在本接口**做改写：其它接口的 404 多半真是路径/参数问题，
-     * 不能一起糊成"分享失效"。
-     */
+    const r = await this.postJson(
+      `${this.endpoint.shareBase}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=`,
+      body,
+      { gapMs: QUARK_READ_GAP_MS },
+    );
     if (!r.ok) {
       const clue = `${String(r.error.detail ?? '')} ${r.error.message}`;
       if (looksLikeDeadShare(clue)) {
         return fail(appError('BAD_INPUT', '这条夸克分享已失效（分享者取消或已过期），换一条再试',
           r.error.detail));
       }
-      /**
-       * **限流不能说成"网络"**（v3.7.0）：夸克频控回 429 / 50003，
-       * 用户等十几秒就能好，文案必须给出「等 X 秒再试」的可执行动作。
-       */
       if (isRateLimited(r.error)) {
         return fail(appError('RATE_LIMIT', '夸克请求太频繁，请等 15 秒再试', r.error.detail));
       }
@@ -796,14 +803,6 @@ export class QuarkApi {
     }
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const st = String(d?.['stoken'] ?? '');
-    /**
-     * **`stoken` 为空 → 明确的 BAD_INPUT，不是 NETWORK**（v3.7.0）。
-     *
-     * 真机口径：`sharepage/token` 回 200 但 `data.stoken` 是空串，
-     * 只有两种可能 —— 提取码不对，或分享已被删除/过期。
-     * 旧实现归 `NETWORK`，被 `explainResumeFailure` 糊成「网络有点问题」，
-     * 用户对着一条死链反复重试。
-     */
     if (!st) {
       return fail(
         appError('BAD_INPUT',
@@ -813,7 +812,19 @@ export class QuarkApi {
           'sharepage/token 返回 200 但 stoken 为空'),
       );
     }
+    const authorObj = asObj(d?.['author']);
+    const author = String(authorObj?.['nick_name'] ?? authorObj?.['nickname'] ?? d?.['creator'] ?? '').trim();
+    const title = String(d?.['title'] ?? '').trim();
+    this.shareMetaByPwd.set(pwdId, { title, author });
     return ok(st);
+  }
+
+  /** 读取 shareToken 顺带缓存的分享标题与作者（用于选集浏览弹窗副标题） */
+  async shareTokenInfo(pwdId: string, passcode: string): Promise<Result<QuarkShareTokenInfo>> {
+    const r = await this.shareToken(pwdId, passcode);
+    if (!r.ok) return r;
+    const meta = this.shareMetaByPwd.get(pwdId);
+    return ok({ stoken: r.data, title: meta?.title ?? '', author: meta?.author ?? '' });
   }
 
   /** 列出分享里的目录内容 */
@@ -822,7 +833,7 @@ export class QuarkApi {
       + `&pwd_id=${encodeURIComponent(pwdId)}&stoken=${encodeURIComponent(stoken)}`
       + `&pdir_fid=${encodeURIComponent(pdirFid || '0')}&force=0&_page=${page}&_size=${size}`
       + '&_sort=file_type:asc,file_name:asc';
-    const r = await this.getJson(url);
+    const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
     if (!r.ok) return r;
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
@@ -895,7 +906,7 @@ export class QuarkApi {
     await this.sleep(600);
     while (Date.now() < deadline) {
       const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/task?pr=ucpro&fr=pc&uc_param_str=&task_id=${encodeURIComponent(taskId)}`;
-      const r = await this.getJson(url);
+      const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
       if (!r.ok) return r;
       const d = asObj((r.data as Record<string, unknown>)['data']);
       const status = Number(d?.['status'] ?? -1);

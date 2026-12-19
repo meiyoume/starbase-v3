@@ -13,6 +13,7 @@ import { QuarkPageMemo as QuarkPage } from './QuarkPage';
 import { LivePageMemo as LivePage } from './LivePage';
 import { DiscoverPageMemo as DiscoverPage, type DiscoverPageSnapshot, type PlayPanRequest } from './DiscoverPage';
 import { HistoryPageMemo as HistoryPage } from './HistoryPage';
+import { ShareBrowserModal } from './ShareBrowserModal';
 import type { HistoryEntry, FavoriteEntry } from '../../shared/library';
 import type { ToastItem } from './toast-store';
 import { useStore } from '../store/create-store';
@@ -31,19 +32,12 @@ export interface AppState {
 }
 
 const NAV_TITLE: Record<NavKey, string> = {
-  discover: '发现',
-  quark: '网盘',
-  live: '直播',
-  library: '记录',
-  settings: '设置',
+  discover: '发现', quark: '网盘', live: '直播', library: '记录', settings: '设置',
 };
 
 const NAV_SUBTITLE: Record<NavKey, string> = {
-  discover: '豆瓣热门 · 海报墙',
-  quark: '夸克网盘 · 原画直连',
-  live: '央视频道 · 卫视直播',
-  library: '继续观看 · 我的收藏',
-  settings: '外观 · 播放 · 缓存',
+  discover: '豆瓣热门 · 海报墙', quark: '夸克网盘 · 原画直连', live: '央视频道 · 卫视直播',
+  library: '继续观看 · 我的收藏', settings: '外观 · 播放 · 缓存',
 };
 
 export function App(): JSX.Element {
@@ -73,6 +67,7 @@ export function App(): JSX.Element {
   const episodes = useStore(playbackStore, (s) => s.episodes);
   const epIndex = useStore(playbackStore, (s) => s.epIndex);
   const epPending = useStore(playbackStore, (s) => s.epPending);
+  const shareBrowse = useStore(playbackStore, (s) => s.shareBrowse);
   const liveMeta = useStore(playbackStore, (s) => s.liveMeta);
 
   /* ---- Library Store ---- */
@@ -137,7 +132,7 @@ export function App(): JSX.Element {
   const {
     nudgeVolume, goto, openLocalVideo, playLocal, onQuarkPlayed,
     enterStagePending, leaveStagePending, settleStagePending,
-    selectEpisode, exitPlaybackToOrigin, goHomeFromPlayback,
+    selectEpisode, playBrowsedEpisode, exitPlaybackToOrigin, goHomeFromPlayback,
     openQuarkLogin, runCommand, startPanPlayback,
     findInQuark, askPasteLink, resumeFromHistory, resumeFromFavorite, exitFullscreen,
   } = actions;
@@ -189,10 +184,11 @@ export function App(): JSX.Element {
 
   /* ---------------- 舞台几何上报 ---------------- */
   const showingStage = nav === 'live' || (nav === 'quark' && playing);
+  const hasStageFolders = Boolean(shareBrowse && (shareBrowse.folders.length > 0 || shareBrowse.crumbs.length > 1));
   const railOccupies = nav === 'live'
     ? false
     : rightPanel === 'episodes'
-      ? episodes.length > 1
+      ? (episodes.length > 1 || hasStageFolders)
       : rightPanel === 'enhance' || rightPanel === 'subtitle';
 
   useEffect(() => {
@@ -270,7 +266,12 @@ export function App(): JSX.Element {
 
       const b = bridge();
       const k = e.key;
-      if (k === 'Escape') { e.preventDefault(); void b.invoke('stage:escape'); return; }
+      if (k === 'Escape') {
+        e.preventDefault();
+        if (playing && !fullscreen && playbackStore.getState().parsing) { void exitPlaybackToOrigin(); return; }
+        void b.invoke('stage:escape');
+        return;
+      }
       if (k === 'f' || k === 'F') { e.preventDefault(); void b.invoke('stage:setFullscreen', !fullscreen); return; }
       if (nav === 'live' && !playing) {
         if (k === ' ') { e.preventDefault(); void b.invoke('live:togglePause'); return; }
@@ -297,7 +298,7 @@ export function App(): JSX.Element {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreen, playing, nav, goto, nudgeVolume]);
+  }, [fullscreen, playing, nav, goto, nudgeVolume, exitPlaybackToOrigin]);
 
   /* ---------------- 自动化入口 + 拖拽播放 ---------------- */
   useEffect(() => {
@@ -404,20 +405,16 @@ export function App(): JSX.Element {
   }, [resumeFromHistory]);
   const cbResumeDismiss = useCallback(() => { libraryActions.dismissResumeEntry(); }, []);
   const cbPlayPan = useCallback((req: PlayPanRequest) => { void startPanPlayback(req); }, [startPanPlayback]);
+  const cbPlayBrowsed = useCallback((opts: Parameters<typeof playBrowsedEpisode>[0]) => { void playBrowsedEpisode(opts); }, [playBrowsedEpisode]);
   const cbHistoryResume = useCallback((h: HistoryEntry) => { void resumeFromHistory(h); }, [resumeFromHistory]);
   const cbHistoryResumeFav = useCallback((f: FavoriteEntry) => { void resumeFromFavorite(f); }, [resumeFromFavorite]);
 
   return (
     <div className="app-shell" style={{ background: 'var(--bg)' }}>
       <Sidebar
-        nav={nav}
-        onNav={goto}
-        theme={theme}
-        onTheme={uiActions.setTheme}
-        onOpenLocal={cbOpenLocal}
-        onPanManage={cbPanManage}
-        onWidthChange={cbSidebarWidth}
-        updateReady={updateReady}
+        nav={nav} onNav={goto} theme={theme} onTheme={uiActions.setTheme}
+        onOpenLocal={cbOpenLocal} onPanManage={cbPanManage}
+        onWidthChange={cbSidebarWidth} updateReady={updateReady}
       />
 
       <main className="flex min-w-0 min-h-0 flex-1 flex-col overflow-hidden" style={{ background: 'var(--bg)' }}>
@@ -428,12 +425,9 @@ export function App(): JSX.Element {
           </div>
 
           <CmdBar
-            value={globalPaste}
-            onChange={uiActions.setGlobalPaste}
-            onSubmit={cbCmdSubmit}
-            onSearch={cbCmdSearch}
-            onPanDirect={cbCmdPanDirect}
-            inputRef={cmdInputRef}
+            value={globalPaste} onChange={uiActions.setGlobalPaste}
+            onSubmit={cbCmdSubmit} onSearch={cbCmdSearch}
+            onPanDirect={cbCmdPanDirect} inputRef={cmdInputRef}
           />
 
           <div />
@@ -490,7 +484,9 @@ export function App(): JSX.Element {
                 episodes={episodes}
                 epIndex={epIndex}
                 epPending={epPending}
+                shareBrowse={shareBrowse}
                 onSelectEpisode={(i) => void selectEpisode(i)}
+                onPlayBrowsedEpisode={cbPlayBrowsed}
                 parsing={parsing}
               />
             ) : null}
@@ -546,16 +542,16 @@ export function App(): JSX.Element {
               />
             ) : nav !== 'live' && nav !== 'quark' && nav !== 'discover' && nav !== 'library' ? (
               <Placeholder
-                nav={nav}
-                onOpenLocal={() => void openLocalVideo()}
-                onGoLive={() => goto('live')}
-                onGoQuark={() => goto('quark')}
+                nav={nav} onOpenLocal={() => void openLocalVideo()}
+                onGoLive={() => goto('live')} onGoQuark={() => goto('quark')}
               />
             ) : null}
           </section>
         </div>
       </main>
 
+      {/* 选集/文件夹浏览器弹窗（v4.4.0，对齐安卓版） */}
+      <ShareBrowserModal onPlayEpisode={cbPlayBrowsed} />
       {/* Toast：顶部居中，同时最多一条，3.5 秒淡出 */}
       <div className="toast-wrap">
         {toasts.items.map((t) => (

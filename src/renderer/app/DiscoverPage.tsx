@@ -74,6 +74,8 @@ export interface PlayPanRequest {
   readonly origin: 'discover';
   /** 发现页权威片名（豆瓣详情名 / 当前搜索词），防止分享包内 `2026.2160p...mkv` 覆盖片名 */
   readonly mediaTitle?: string;
+  /** `browse` = 强制打开选集/文件夹浏览器；默认 `auto` = 单集电影直播、多集/多文件夹弹选集 */
+  readonly mode?: 'auto' | 'browse';
 }
 
 const posterOf = (it: DiscoverItem): string => posterSrc(it.poster);
@@ -326,6 +328,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     const sid = nextPanSearchId();
     panSearchId.current = sid;
     setPanKw(kw);
+    /** 切新词或强刷时立即清空旧列表，避免屏幕上滞留上一部片的结果让用户误以为卡死 */
+    if (force || kw !== panKw) setPanResult(null);
     setPanLoading(true);
     setPanStreaming(false);
     setPanError('');
@@ -384,8 +388,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
     }
   }, [panKw, panMoreLoading, onToast]);
 
-  /** 在发现页点「直接播放」= 交给 App 走完整舞台闭环 */
-  const requestPlay = useCallback((item: PanResource, pool?: readonly PanResource[]) => {
+  /** 在发现页点「打开播放 / 选集」= 交给 App 走浏览选集或完整舞台闭环 */
+  const requestPlay = useCallback((item: PanResource, pool?: readonly PanResource[], mode: 'auto' | 'browse' = 'auto') => {
     const list = pool && pool.length ? pool : [item];
     if (!onPlayPan) {
       onToast('播放舞台未就绪，请重开应用再试', 'error');
@@ -398,6 +402,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       knownDead: panDead,
       origin: 'discover',
       ...(hint ? { mediaTitle: hint } : {}),
+      ...(mode === 'browse' ? { mode } : {}),
     });
   }, [onPlayPan, onToast, panDead, detail?.title, panKw]);
 
@@ -687,6 +692,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               loading={panLoading}
               error={panError}
               onPlay={(it) => requestPlay(it, panResult?.items)}
+              onBrowse={(it) => requestPlay(it, panResult?.items, 'browse')}
               onToast={onToast}
               deadIds={panDead}
               onRetry={() => void runPanSearch(panKw, true)}
@@ -859,6 +865,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
             error: drawerPanError,
             onSearch: () => void runDrawerPan(detail.title),
             onPlay: (it) => requestPlay(it, drawerPan?.items),
+            onBrowse: (it) => requestPlay(it, drawerPan?.items, 'browse'),
             deadIds: panDead,
             onSearchMore: () => void searchMoreDrawer(),
             remainingSources: drawerPan?.remainingSources,
