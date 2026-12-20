@@ -177,6 +177,7 @@ const CHANNELS: readonly string[] = [
   'party:syncAfterMediaReady',
   'party:pushCurrentMedia',
   'party:skipBarrier',
+  'party:pullAnchor',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

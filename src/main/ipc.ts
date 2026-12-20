@@ -132,6 +132,7 @@ export function registerIpc(ctx: IpcContext): void {
   });
   activePlaybackCtrl = playback;
   ctx.onBindWatchPartyControl?.((opts) => playback.applyWatchPartyControl(opts));
+  watchParty?.setReportPositionProvider(() => playback.sampleReportPosition());
 
   /** 央视画面双击（单向 preload 通道，只注册一次） */
   ipcMain.on('cctv:dblclick', (evt) => {
@@ -270,7 +271,6 @@ export function registerIpc(ctx: IpcContext): void {
     try { stage.actEscape(); } catch { /* */ }
   });
   handle('stage:setModalOpen', (open: boolean) => { stage.setModalOpen(!!open); });
-
   /* ---------------- 首屏就绪 ---------------- */
   handle('ui:ready', () => {
     try { ctx.onUiReady?.(); } catch { /* */ }
@@ -720,6 +720,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:syncAfterMediaReady', () => { playback.syncWatchPartyWhenReady(); });
   handle('party:pushCurrentMedia', () => (watchParty ? watchParty.pushLocalMedia() : noWp()));
   handle('party:skipBarrier', () => playback.skipWatchPartyBarrier());
+  handle('party:pullAnchor', () => { watchParty?.requestLiveAnchor(); });
 }
 
 /* ============================================================

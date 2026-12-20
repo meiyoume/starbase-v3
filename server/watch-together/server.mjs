@@ -78,7 +78,7 @@ function barrierPublic(room) {
   }
 }
 
-function snapshotOf(room) {
+function snapshotOf(room, liveAnchor = false) {
   return {
     type: 'state_snapshot',
     roomId: room.roomId,
@@ -90,7 +90,37 @@ function snapshotOf(room) {
     media: room.state.media,
     members: membersOf(room),
     ...(room.barrier ? { barrier: barrierPublic(room) } : {}),
+    ...(liveAnchor ? { liveAnchor: true } : {}),
   }
+}
+
+/**
+ * 权威观影者：最后一次播放操作者；若其已离房/切 idle，则顺延给在线 watching 成员中最早开始看的那台。
+ */
+function refreshAuthority(room) {
+  const cur = room.authorityId ? room.members.get(room.authorityId) : null
+  if (cur && cur.mode === 'watching') return cur
+  let best = null
+  for (const m of room.members.values()) {
+    if (m.mode !== 'watching') continue
+    if (!best || (m.watchingSince || 0) < (best.watchingSince || 0)) best = m
+  }
+  room.authorityId = best ? best.clientId : ''
+  return best
+}
+
+function markAuthority(room, member) {
+  if (!member || member.mode !== 'watching') return
+  room.authorityId = member.clientId
+}
+
+/** 向权威观影者索要此刻真实进度（requester 自己不回环） */
+function requestAuthorityAnchor(room, requesterId) {
+  const auth = refreshAuthority(room)
+  if (!auth || auth.clientId === requesterId) return false
+  if (room.members.size < 2) return false
+  safeSend(auth.ws, { type: 'report_pos', requesterId })
+  return true
 }
 
 function broadcast(room, exceptClientId, obj) {
@@ -108,6 +138,9 @@ function getOrCreateRoom(roomId) {
       members: new Map(),
       state: { media: null, playing: false, basePosMs: 0, speed: 1, seq: 0, serverTime: now() },
       barrier: null,
+      authorityId: '',
+      /** v4.6.4：屏障统一开播后 2s 内拒绝 anchor 保鲜（此时各端播放器仍在缓冲，读到的旧暂停态会污染房间） */
+      anchorFrozenUntil: 0,
       idleTimer: null,
     }
     rooms.set(roomId, room)
@@ -155,6 +188,7 @@ function removeMember(ws) {
   if (!member || member.ws !== ws) return
   const leaving = publicMember(member)
   room.members.delete(clientId)
+  if (room.authorityId === clientId) room.authorityId = ''
   const b = room.barrier
   if (b && b.participants.has(clientId)) {
     b.participants.delete(clientId)
@@ -218,6 +252,7 @@ function handleEnter(ws, msg) {
     nickname: cleanNickname(msg.nickname),
     mode: msg.mode === 'watching' ? 'watching' : 'idle',
     buffering: false,
+    watchingSince: msg.mode === 'watching' ? now() : 0,
     barrierCap: Array.isArray(msg.caps) && msg.caps.includes('ready-barrier'),
     ws,
   }
@@ -226,7 +261,13 @@ function handleEnter(ws, msg) {
   ws._clientId = clientId
 
   if (room.barrier && member.mode === 'watching') renewBarrierForLoad(room, clientId)
-  safeSend(ws, snapshotOf(room))
+  const otherWatching = Array.from(room.members.values())
+    .some((m) => m.clientId !== clientId && m.mode === 'watching')
+  safeSend(ws, snapshotOf(room, otherWatching))
+  if (otherWatching) {
+    /* 新设备入房：向权威观影者要一次此刻真实进度，回包会带 liveAnchor */
+    requestAuthorityAnchor(room, clientId)
+  }
   broadcast(room, clientId, {
     type: 'peer_status',
     roomId: room.roomId,
@@ -301,6 +342,9 @@ function finishBarrier(room, reason, actor) {
   room.state.basePosMs = b.basePosMs
   room.state.speed = b.speed
   room.state.media = b.media
+  const barrierActor = room.members.get(b.actorId)
+  if (barrierActor && barrierActor.mode === 'watching') room.authorityId = barrierActor.clientId
+  room.anchorFrozenUntil = at + 2_000
   const seq = bumpSeq(room, at)
   const from = actor ? publicMember(actor) : { clientId: 'server', nickname: '一起看', mode: 'watching', buffering: false }
   broadcast(room, null, {
@@ -366,6 +410,34 @@ function startBarrier(room, media, basePosMs, speed, actorId) {
 
 function handleStateOp(ws, room, member, msg) {
   const type = msg.type
+  if (type === 'anchor') {
+    /**
+     * **权威实时进度保鲜**（v4.6.4）：只有当前权威观影者能刷新锚点；
+     * 静默更新 state（不递增 seq、不广播），可选 respondTo 时向请求者单播 liveAnchor 快照。
+     */
+    const auth = refreshAuthority(room)
+    const respondTo = String(msg.respondTo ?? '')
+    if (auth && auth.clientId === member.clientId && !room.barrier && now() >= room.anchorFrozenUntil) {
+      /* 屏障期间 room.state 由屏障统一管理（playing=false），锚点不得把暂停态覆盖成播放 */
+      if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) {
+        room.state.basePosMs = Math.floor(msg.positionMs)
+        room.state.playing = msg.playing === true
+        if (finiteNumber(msg.speed) && msg.speed > 0) room.state.speed = msg.speed
+        room.state.serverTime = now()
+      }
+    }
+    if (respondTo) {
+      const target = room.members.get(respondTo)
+      if (target) safeSend(target.ws, snapshotOf(room, true))
+    }
+    return
+  }
+  if (type === 'sync_pull') {
+    /** 主动拉取此刻真实进度：向权威观影者要 anchor（若自己就是权威则直接回 liveAnchor 快照） */
+    const requested = requestAuthorityAnchor(room, member.clientId)
+    if (!requested) safeSend(ws, snapshotOf(room, true))
+    return
+  }
   if (type === 'ready') {
     const b = room.barrier
     const id = String(msg.barrierId ?? '')
@@ -380,6 +452,7 @@ function handleStateOp(ws, room, member, msg) {
     return
   }
   if (type === 'play') {
+    if (member.mode === 'watching') markAuthority(room, member)
     if (room.barrier) {
       if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) {
         room.barrier.basePosMs = Math.floor(msg.positionMs)
@@ -399,6 +472,7 @@ function handleStateOp(ws, room, member, msg) {
   }
   if (type === 'pause') {
     cancelBarrier(room)
+    if (member.mode === 'watching') markAuthority(room, member)
     const patch = { playing: false }
     if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
     const out = emitState(room, member, 'pause', patch)
@@ -412,6 +486,7 @@ function handleStateOp(ws, room, member, msg) {
       return
     }
     cancelBarrier(room)
+    if (member.mode === 'watching') markAuthority(room, member)
     const out = emitState(room, member, 'seek', { basePosMs: Math.floor(msg.positionMs) })
     ack(ws, 'seek', room)
     broadcast(room, member.clientId, out)
@@ -423,6 +498,7 @@ function handleStateOp(ws, room, member, msg) {
       return
     }
     if (room.barrier) room.barrier.speed = msg.speed
+    if (member.mode === 'watching') markAuthority(room, member)
     const out = emitState(room, member, 'speed', { speed: msg.speed })
     ack(ws, 'speed', room)
     broadcast(room, member.clientId, out)
@@ -436,6 +512,7 @@ function handleStateOp(ws, room, member, msg) {
     if (playing && media) {
       const b = startBarrier(room, media, basePosMs, speed, member.clientId)
       if (b) {
+        if (member.mode === 'watching') markAuthority(room, member)
         room.state.media = media
         room.state.playing = false
         room.state.basePosMs = basePosMs
@@ -461,6 +538,7 @@ function handleStateOp(ws, room, member, msg) {
     }
     const patch = { media, basePosMs, playing }
     if (finiteNumber(msg.speed) && msg.speed > 0) patch.speed = msg.speed
+    if (member.mode === 'watching') markAuthority(room, member)
     const out = emitState(room, member, 'media_change', patch)
     ack(ws, 'media_change', room)
     broadcast(room, member.clientId, out)
@@ -489,6 +567,8 @@ function handleStateOp(ws, room, member, msg) {
   if (type === 'presence') {
     const wasWatching = member.mode === 'watching'
     member.mode = msg.mode === 'watching' ? 'watching' : 'idle'
+    if (member.mode === 'watching' && !wasWatching) member.watchingSince = now()
+    if (member.mode !== 'watching' && room.authorityId === member.clientId) room.authorityId = ''
     const seq = bumpSeq(room)
     ack(ws, 'presence', room)
     broadcast(room, member.clientId, {
@@ -498,7 +578,11 @@ function handleStateOp(ws, room, member, msg) {
       changed: publicMember(member),
       seq,
     })
-    if (member.mode === 'watching' && !wasWatching) renewBarrierForLoad(room, member.clientId)
+    if (member.mode === 'watching' && !wasWatching) {
+      renewBarrierForLoad(room, member.clientId)
+      /* idle → watching：向权威观影者要一次实时进度，并回 liveAnchor 快照 */
+      if (requestAuthorityAnchor(room, member.clientId)) safeSend(ws, snapshotOf(room, true))
+    }
     if (member.mode === 'watching') notifyPeerWatching(room, member)
     return
   }

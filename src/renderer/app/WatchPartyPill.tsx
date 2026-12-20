@@ -63,7 +63,7 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
 
   if (props.compact) {
     return (
-      <span className="inline-flex items-center gap-1.5">
+      <span className="inline-flex flex-nowrap items-center gap-1.5 whitespace-nowrap">
         <button
           type="button"
           data-role="stage-watch-party-btn"
@@ -85,18 +85,18 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
             className="inline-block h-1.5 w-1.5 rounded-full"
             style={{ background: connected ? '#fb7185' : connecting ? '#fbbf24' : '#7fb2ff' }}
           />
-          <span>{connected ? `一起看中 · ${memberCount}台` : connecting ? '连接中…' : lastRoomCode ? '一键加入一起看' : '一起看'}</span>
+          <span>{connected ? `一起看 · ${memberCount}台` : connecting ? '连接中…' : lastRoomCode ? '一键加入' : '一起看'}</span>
         </button>
         {connected ? (
           <button
             type="button"
             data-role="stage-watch-party-leave"
-            className="pt-btn"
+            className="pt-btn whitespace-nowrap"
             style={{ color: '#fda4af' }}
             title="退出一起看（不停止当前播放）"
             onClick={() => void invokeLeaveParty()}
           >
-            退出一起看
+            退出
           </button>
         ) : null}
       </span>
@@ -104,12 +104,12 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
   }
 
   return (
-    <div className="app-no-drag flex items-center justify-end gap-1.5">
+    <div className="app-no-drag flex flex-nowrap items-center justify-end gap-1.5 whitespace-nowrap" style={{ minWidth: 0 }}>
       <button
         type="button"
         data-role={connected || !lastRoomCode ? 'watch-party-entry' : 'watch-party-oneclick-join'}
         data-connected={connected ? '1' : '0'}
-        className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors"
+        className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[12px] font-medium leading-none transition-colors"
         style={connected ? {
           background: 'rgba(244, 63, 94, 0.14)',
           color: '#e11d48',
@@ -128,32 +128,29 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
         onClick={() => { if (connected || !lastRoomCode) watchPartyActions.open(); else void join(); }}
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
           <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
         </svg>
         {connected ? (
-          <>
-            <span>一起看中</span>
-            <span className="text-[11px] opacity-80">· {memberCount} 台在线</span>
-          </>
+          <span className="whitespace-nowrap">一起看 · {memberCount}台</span>
         ) : connecting ? (
-          <span>连接中…</span>
+          <span className="whitespace-nowrap">连接中…</span>
         ) : lastRoomCode ? (
-          <span>一键加入一起看</span>
+          <span className="whitespace-nowrap">一键加入一起看</span>
         ) : (
-          <span>绑定一起看</span>
+          <span className="whitespace-nowrap">绑定一起看</span>
         )}
       </button>
       {connected ? (
         <button
           type="button"
           data-role="watch-party-topbar-leave"
-          className="inline-flex h-8 items-center rounded-full px-2.5 text-[12px] font-medium transition-colors"
+          className="inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-full px-2.5 text-[12px] font-medium leading-none transition-colors"
           style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
           title="退出一起看（不停止当前播放，保留房间记忆）"
           onClick={() => void invokeLeaveParty()}
         >
-          退出一起看
+          退出
         </button>
       ) : null}
     </div>

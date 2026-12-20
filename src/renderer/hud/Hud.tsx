@@ -1,10 +1,6 @@
 /**
- * **透明全屏 HUD 容器**（Phase 4 模块化瘦身版：2,114 行 → ~390 行）。
- *
- * 职责聚焦：
- *  1. 维护透明命中层 (`hud-hit-layer`)、中央瞬态暂停图标、全屏顶/底栏及菜单锚点定位；
- *  2. 增强面板复用 `SharedEnhancePanel`（与主窗口单一真源），字幕/直播/进度条/菜单均拆分为独立组件；
- *  3. 修复 `onFullscreen` 闭包读陈旧 `snap`、`flashTimers` 泄漏、全屏搜字幕按键冲突与音量滑块无节流问题。
+ * **透明全屏 HUD 容器**（Phase 4 模块化瘦身版）。
+ * 职责：透明命中层、中央瞬态暂停图标、全屏顶/底栏与菜单锚点；面板/字幕/菜单均已拆分为独立组件。
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
 import type {
@@ -13,6 +9,7 @@ import type {
 import type { FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import { HUD_HIT_LAYER_BG, DOUBLE_CLICK_COOLDOWN_MS } from '../../shared/constants';
+import { shouldAllowHudHitClicks } from '../../shared/hud-hit-policy';
 import { menuLeftFor, MENU_FALLBACK_RIGHT } from '../../shared/hud-menu-anchor';
 import { createHudFxBridge } from '../player/player-bridge';
 import { SharedEnhancePanel } from '../player/SharedEnhancePanel';
@@ -303,7 +300,12 @@ export function Hud(): JSX.Element {
   useEffect(() => () => { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }, []);
 
   const isFullscreen = fsState?.fullscreen ?? snap?.fullscreen ?? false;
-  const hitClicks = useHitLayerClicks(isFullscreen && !menu);
+  /* 窗口态：HUD 只在居中缓冲/暂停浮层（或菜单）期间浮出，此时必须放行命中层点击（v4.6.4） */
+  const hitClicks = useHitLayerClicks(shouldAllowHudHitClicks({
+    isFullscreen,
+    menuOpen: menu !== null,
+    windowCenterOverlay: !isFullscreen && visible && !menu,
+  }));
 
   /** 中央瞬态播放/暂停图标：只在 paused 真实变化时闪烁（进全屏或初始挂载不误闪） */
   const prevPausedRef = useRef<boolean | null>(null);

@@ -468,6 +468,7 @@ export interface IpcMap {
   'party:syncAfterMediaReady': { args: []; ret: void };
   'party:pushCurrentMedia': { args: []; ret: Result<void> };
   'party:skipBarrier': { args: []; ret: boolean };
+  'party:pullAnchor': { args: []; ret: void };
 }
 
 /** 内嵌视图诊断信息（验收 + 真机排障共用） */export interface LiveEmbedDiag {
@@ -709,6 +710,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'party:syncAfterMediaReady',
   'party:pushCurrentMedia',
   'party:skipBarrier',
+  'party:pullAnchor',
 ] as const;
 
 /* ============================================================

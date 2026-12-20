@@ -54,6 +54,8 @@ export interface WatchPartyServiceOptions {
     readonly targetPositionSec: number;
     readonly actorNick: string;
   }) => void;
+  /** 本机真实播放进度采样（5s anchor 保鲜与 report_pos 回包） */
+  readonly onReportPosition?: () => { readonly positionSec: number; readonly paused: boolean; readonly speed: number } | null;
   /** 测试可注入 WebSocket 构造器 */
   readonly wsImpl?: WsCtor;
 }
@@ -105,6 +107,7 @@ export class WatchPartyService {
   private readonly onState?: (s: WatchPartyState) => void;
   private readonly onRemoteEvent?: (ev: WatchPartyRemoteEvent) => void;
   private readonly onRemoteControl?: WatchPartyServiceOptions['onRemoteControl'];
+  private onReportPosition?: WatchPartyServiceOptions['onReportPosition'];
   private readonly wsImpl: WsCtor;
 
   private config: WatchPartyConfig;
@@ -130,6 +133,8 @@ export class WatchPartyService {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private syncDriftTimer: NodeJS.Timeout | null = null;
+  private anchorTimer: NodeJS.Timeout | null = null;
+  private lastReportPosAt = 0;
   private burstTimers: NodeJS.Timeout[] = [];
   private joinResolver: ((r: Result<WatchPartyState>) => void) | null = null;
 
@@ -152,6 +157,7 @@ export class WatchPartyService {
     this.onState = opts.onState;
     this.onRemoteEvent = opts.onRemoteEvent;
     this.onRemoteControl = opts.onRemoteControl;
+    this.onReportPosition = opts.onReportPosition;
     this.wsImpl = opts.wsImpl ?? NodeWebSocket;
     this.config = this.loadConfig();
     this.activeProtocol = this.config.protocol;
@@ -321,6 +327,11 @@ export class WatchPartyService {
 
   isAwaitingBarrierMedia(): boolean {
     return this.awaitingBarrierMedia;
+  }
+
+  /** 注入"本机真实播放进度"采样器（PlaybackController 在 ipc.ts 里晚于服务构造） */
+  setReportPositionProvider(fn: WatchPartyServiceOptions['onReportPosition']): void {
+    this.onReportPosition = fn;
   }
 
   getDriftTargetSec(): number | null {
@@ -825,6 +836,7 @@ export class WatchPartyService {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
     if (this.syncDriftTimer) { clearInterval(this.syncDriftTimer); this.syncDriftTimer = null; }
+    if (this.anchorTimer) { clearInterval(this.anchorTimer); this.anchorTimer = null; }
     for (const t of this.burstTimers) clearTimeout(t);
     this.burstTimers = [];
   }
@@ -1036,6 +1048,55 @@ export class WatchPartyService {
       } catch { /* */ }
     }, 1_000);
     this.syncDriftTimer.unref?.();
+    this.startAnchorLoop(seq);
+  }
+
+  /** v4.6.4 权威实时进度保鲜：watching 且正常播放时每 5s 上报真实位置锚点 */
+  private startAnchorLoop(seq: number): void {
+    if (this.anchorTimer) clearInterval(this.anchorTimer);
+    this.anchorTimer = setInterval(() => {
+      if (seq !== this.connSeq || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
+      if (this.lateJoining || this.barrier || this.awaitingBarrierMedia) return;
+      if (this.lastReportPosAt > 0 && localNowMs() - this.lastReportPosAt < 4_500) return;
+      this.sendAnchor(null);
+    }, 5_000);
+    this.anchorTimer.unref?.();
+  }
+
+  /** 上报本机真实位置锚点；respondTo 非空时服务端会向该请求者单播 liveAnchor 快照 */
+  private sendAnchor(respondTo: string | null): boolean {
+    if (!this.isConnected() || this.activeProtocol !== 'starbase-sync') return false;
+    if (this.lateJoining || this.barrier || this.awaitingBarrierMedia) return false;
+    const pos = this.sampleLocalPosition();
+    if (!pos) return false;
+    if (!respondTo && pos.paused) return false;
+    this.lastReportPosAt = localNowMs();
+    this.sendJson({
+      type: 'anchor',
+      positionMs: Math.max(0, Math.round(pos.positionSec * 1000)),
+      playing: !pos.paused,
+      speed: this.clampSpeed(pos.speed),
+      ...(respondTo ? { respondTo } : {}),
+    });
+    return true;
+  }
+
+  private sampleLocalPosition(): { positionSec: number; paused: boolean; speed: number } | null {
+    try {
+      const r = this.onReportPosition?.();
+      if (r && Number.isFinite(r.positionSec)) {
+        return { positionSec: Math.max(0, r.positionSec), paused: !!r.paused, speed: this.clampSpeed(r.speed) };
+      }
+    } catch { /* */ }
+    if (!this.localMedia) return null;
+    const pb = this.localPlaybackSnapshot();
+    return { positionSec: pb.positionSec, paused: pb.paused, speed: pb.speed };
+  }
+
+  /** 主动向房间要此刻真实进度（重进/退出播放页再进 时用） */
+  requestLiveAnchor(): void {
+    if (!this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
+    this.sendJson({ type: 'sync_pull' });
   }
 
   private scheduleReconnect(): void {
@@ -1215,7 +1276,17 @@ export class WatchPartyService {
       return;
     }
 
+    if (type === 'report_pos') {
+      /** 权威观影者被索要此刻真实进度：立刻回 anchor（带 respondTo → 服务端单播 liveAnchor 快照） */
+      const requester = String(msg['requesterId'] || '');
+      const t0 = localNowMs();
+      const ok = this.sendAnchor(requester || null);
+      this.wpLog(`report_pos → anchor ${ok ? '已回传' : '跳过'}（${Math.round(localNowMs() - t0)}ms）`);
+      return;
+    }
+
     if (type === 'state_snapshot') {
+      const liveAnchor = msg['liveAnchor'] === true;
       this.clientId = this.config.stableClientId;
       this.roomCode = normalizeRoomCodeFor(String(msg['roomId'] || this.roomCode), 'starbase-sync');
       this.hostOnly = false;
@@ -1260,7 +1331,32 @@ export class WatchPartyService {
             this.activateBarrier(bid, this.parseIdList(snapBarrier['ready']), bMembers, Number(snapBarrier['timeoutMs'] || 0));
           }
         }
-        if (local && isSameWatchPartyMedia(local, snapMedia) && this.playback?.paused) {
+        const sameLocal = !!local && isSameWatchPartyMedia(local, snapMedia);
+        if (sameLocal) {
+          /**
+           * **重进同片闭环（v4.6.4）**：本机已在播同一部片 → 绝不重开、绝不发 media_change；
+           * liveAnchor 已带实时进度则立刻帧级对齐，否则先拉一次权威锚点。
+           */
+          if (this.barrier) {
+            this.markSelfPresence('watching');
+            this.emitState();
+            return;
+          }
+          if (liveAnchor) {
+            this.lateJoining = false;
+            this.suppressMediaUntil = Date.now() + 1500;
+            this.markSelfPresence('watching');
+            this.syncAfterRemoteMediaReady();
+            this.wpLog(`重进对齐（liveAnchor）：${fmtClockShort(this.playback?.positionSec ?? 0)}`);
+          } else {
+            this.lateJoining = false;
+            this.markSelfPresence('watching');
+            this.requestLiveAnchor();
+          }
+          this.emitState();
+          return;
+        }
+        if (local && this.playback?.paused) {
           this.updateLocalHintFromPlayback(this.playback);
           this.applyInboundControl('pause', this.playback, watchingPeer?.nick || '对方');
           if (this.members.find((m) => m.id === this.clientId)?.mode !== 'watching') {
@@ -1284,6 +1380,8 @@ export class WatchPartyService {
             action: 'media',
             ...(roomPlaying ? { lateJoining: true } : {}),
           });
+          /* 入房即向权威观影者要一次实时位置，回包 liveAnchor 覆盖过期时间外推 */
+          this.requestLiveAnchor();
         }
       } else if (local) {
         /** 房间里没有其他观影设备：本机正在播的内容才是权威，覆盖可能残留的旧 media 并带上真实进度 */

@@ -92,6 +92,7 @@ export class PlaybackController {
   private wpRateResetTimer: NodeJS.Timeout | null = null;
   private wpSpeedSuppressUntil = 0;
   private wpRecheckTimer: NodeJS.Timeout | null = null;
+  private wpRecheckTimer2: NodeJS.Timeout | null = null;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -115,6 +116,7 @@ export class PlaybackController {
       this.mpv.onEvent((ev) => {
         if (ev.kind === 'playback-restart') {
           this.scheduleWpRecheck(350);
+          this.scheduleWpRecheck2(1_200);
           return;
         }
         if (ev.kind !== 'file-loaded') return;
@@ -671,6 +673,16 @@ export class PlaybackController {
     this.wpRecheckTimer.unref?.();
   }
 
+  private scheduleWpRecheck2(delayMs: number): void {
+    if (this.wpRecheckTimer2) { clearTimeout(this.wpRecheckTimer2); this.wpRecheckTimer2 = null; }
+    if (!this.watchParty?.isConnected()) return;
+    this.wpRecheckTimer2 = setTimeout(() => {
+      this.wpRecheckTimer2 = null;
+      this.runWpRecheck();
+    }, Math.max(0, delayMs));
+    this.wpRecheckTimer2.unref?.();
+  }
+
   private runWpRecheck(): void {
     if (!this.watchParty?.isConnected()) return;
     const party = this.watchParty.getState();
@@ -733,9 +745,16 @@ export class PlaybackController {
     this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: 1 });
   }
 
+  /** v4.6.4：一起看权威进度采样（report_pos 到达时立刻读 mpv 真实位置） */
+  sampleReportPosition(): { positionSec: number; paused: boolean; speed: number } | null {
+    try {
+      const s = this.mpv.getState();
+      return s.ready ? { positionSec: Number(s.positionSec) || 0, paused: !!s.paused, speed: Number(s.speed) || 1 } : null;
+    } catch { return null; }
+  }
+
   /** 0ms 立即上报本地暂停/恢复（不等 250ms 状态泵），用户显式动作不受防回声窗误吞 */
-  notifyWatchPartyPause(paused: boolean): void {
-    if (!this.watchParty?.isConnected()) return;
+  notifyWatchPartyPause(paused: boolean): void {    if (!this.watchParty?.isConnected()) return;
     this.clearWpRateNudge(true);
     const st = this.mpv.getState();
     const pos = Math.max(0, Number(st.positionSec) || 0);
@@ -913,13 +932,17 @@ export class PlaybackController {
           if (driftMs > 300) await this.mpv.seek(opts.targetPositionSec + 0.18 * baseSpeed, { exact: true });
           await this.mpv.setPaused(false);
           this.scheduleWpRecheck(350);
+          this.scheduleWpRecheck2(1_200);
         } else if (opts.action === 'seek') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           const lead = opts.playback.paused ? 0 : 0.18 * baseSpeed;
           if (driftMs > 250) await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
           if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
-          if (!opts.playback.paused) this.scheduleWpRecheck(350);
+          if (!opts.playback.paused) {
+            this.scheduleWpRecheck(350);
+            this.scheduleWpRecheck2(1_200);
+          }
         } else if (opts.action === 'speed') {
           this.clearWpRateNudge(false);
           await this.mpv.setSpeed(baseSpeed);
@@ -937,6 +960,7 @@ export class PlaybackController {
             if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
             await this.mpv.seek(opts.targetPositionSec + 0.20 * baseSpeed, { exact: true });
             this.scheduleWpRecheck(350);
+            this.scheduleWpRecheck2(1_200);
           } else if (driftMs >= 100) {
             const mag = driftMs >= 300 ? 0.10 : 0.04;
             const factor = signedErr > 0 ? (1 + mag) : (1 - mag);

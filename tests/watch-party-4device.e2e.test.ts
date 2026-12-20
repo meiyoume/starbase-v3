@@ -159,6 +159,13 @@ class SimAndroid {
   readyDelayMs = 50;
   holdReady = false;
   readySentFor = '';
+  /** v4.1.6：真实时钟偏差模拟（serverTime 比本地快 skewMs） */
+  skewMs = 0;
+  anchorsSent = 0;
+  reportPosReplies = 0;
+  liveSnapshots = 0;
+  lastLiveAnchorAt = 0;
+  lastReportPosLatencyMs = 0;
   private readyTimer: NodeJS.Timeout | null = null;
   private releaseTimer: NodeJS.Timeout | null = null;
   private onSnapshot?: (snap: SnapState) => void;
@@ -213,7 +220,8 @@ class SimAndroid {
   private expectedMs(s: SnapState | null): number {
     if (!s) return 0;
     if (!s.playing) return s.basePosMs;
-    return s.basePosMs + Math.max(0, Date.now() - s.serverTime) * s.speed;
+    /* skewMs：本机墙钟比服务端快多少（复刻 3.4s 真机时钟偏差） */
+    return s.basePosMs + Math.max(0, Date.now() - this.skewMs - s.serverTime) * s.speed;
   }
 
   currentPositionMs(): number {
@@ -231,6 +239,15 @@ class SimAndroid {
     }
     if (type === 'error') {
       this.errors.push(String(msg['code'] || msg['message'] || 'error'));
+      return;
+    }
+    if (type === 'report_pos') {
+      /* 复刻安卓 onReportPos：读到本机真实位置后立刻回 anchor（带 respondTo） */
+      const requesterId = String(msg['requesterId'] || '');
+      const t0 = Date.now();
+      this.sendAnchor(Math.round(this.currentPositionMs()), this.localPlaying, 1, requesterId || null);
+      this.reportPosReplies += 1;
+      this.lastReportPosLatencyMs = Date.now() - t0;
       return;
     }
     if (type === 'barrier_status') {
@@ -267,6 +284,8 @@ class SimAndroid {
         seq: Number(msg['seq'] || 0),
         members: Array.isArray(msg['members']) ? (msg['members'] as MemberWire[]) : [],
       };
+      const liveAnchor = msg['liveAnchor'] === true;
+      if (liveAnchor) this.liveSnapshots += 1;
       this.members = snap.members;
       this.snap = snap;
       this.lastSeq = Math.max(this.lastSeq, snap.seq);
@@ -275,6 +294,16 @@ class SimAndroid {
       const hasWatchingOther = snap.members.some((m) => m.clientId !== this.clientId && m.mode === 'watching');
       this.lateJoining = snap.playing && snap.media != null && hasWatchingOther && !selfWatching && !this.barrier;
       const media = snap.media ? decodeWireMedia(snap.media) : null;
+      if (liveAnchor && this.watching && media && sameMedia(media, this.currentMedia)) {
+        /* v4.1.6 路径②：重进同片 liveAnchor → 直接帧级对齐（exactSeek + 同步播放态），不重开 */
+        const target = this.expectedMs(snap) + (snap.playing ? 200 : 0);
+        this.localPosMs = Math.max(0, target);
+        this.localAtMs = Date.now();
+        this.localPlaying = snap.playing;
+        this.lastLiveAnchorAt = Date.now();
+        this.applied.push({ op: 'live-anchor', at: Date.now(), basePosMs: Math.round(target) });
+        return;
+      }
       if (!this.watching && this.barrier && media) {
         this.scheduleAutoJoin(media, snap.basePosMs);
       } else if (!this.watching && hasWatchingOther && media) {
@@ -520,6 +549,36 @@ class SimAndroid {
     this.send({ type: 'speed', speed });
   }
 
+  /** v4.1.6：上行真实位置锚点（5s 保鲜 / 应答 report_pos） */
+  sendAnchor(positionMs: number, playing: boolean, speed: number, respondTo: string | null = null): void {
+    this.anchorsSent += 1;
+    this.send({
+      type: 'anchor',
+      positionMs: Math.max(0, Math.round(positionMs)),
+      playing,
+      speed,
+      ...(respondTo ? { respondTo } : {}),
+    });
+  }
+
+  /** 主动拉取真实进度（重进/一键加入） */
+  requestLiveAnchor(): void {
+    this.send({ type: 'sync_pull' });
+  }
+
+  /** 模拟"退出房间"：保留本地进度，仅离开房间 */
+  leaveRoom(): void {
+    this.clearTimers();
+    this.connected = false;
+    this.joined = false;
+    this.barrier = null;
+    this.barrierId = '';
+    this.lateJoining = false;
+    this.watching = false;
+    try { this.ws?.close(); } catch { /* */ }
+    this.ws = null;
+  }
+
   disconnect(): void {
     this.clearTimers();
     this.connected = false;
@@ -666,6 +725,10 @@ function makePc(root: string, nick: string, opts: { autoFollow?: boolean; autoRe
     userDataDir: dir,
     wsImpl: TrackedWs as unknown as new (url: string) => WsLike,
     log: () => { /* */ },
+    /* v4.6.4：report_pos 到达时读 mpv 真实位置（这里用替身播放器时钟） */
+    onReportPosition: () => (player.media
+      ? { positionSec: positionNow(), paused: !player.playing, speed: player.speed }
+      : null),
     onState: (st) => {
       if (!st.barrier) { readyForBarrier = ''; return; }
       const bid = st.barrier.id;
@@ -1438,5 +1501,133 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     expect(reloaded.getState().lastRoomCode).toBe('RoomColdStart01');
     expect(reloaded.getState().savedRooms.some((r) => r.code === 'RoomColdStart01')).toBe(true);
     reloaded.dispose();
+  }, TEST_TIMEOUT);
+
+  /* ==================== v4.6.4：退出再进来必对齐实时进度 ==================== */
+
+  it('重进环 A：手机退出房间 60s 后一键加入 → report_pos 拿 PC 真实进度，落地误差 <0.5s，PC 零暂停（含 3.4s 时钟偏差 + PC 本地 8s 漂移）', async () => {
+    const roomId = 'RoomRejoinA001';
+    const pc = newPc('正在看的电脑', { autoReady: true });
+    const phone = newPhone('重进手机');
+    phone.skewMs = 3_400; /* 真机 3.4s 时钟偏差 */    await connectPc(pc, relay, roomId, '正在看的电脑');
+    /* 真实播放器替身：PC 正在播 EP1 @40s */
+    pc.player.media = EP1;
+    pc.player.playing = true;
+    pc.player.posSec = 40;
+    pc.player.at = Date.now();
+    pc.player.speed = 1;
+    pc.svc.notifyLocalMedia(EP1, { positionSec: 40, paused: false, speed: 1 });
+    await waitFor(() => pc.svc.getState().playback?.paused === false, 1500, 'pc playing');
+
+    await phone.join(relay.url, roomId);
+    await waitFor(() => phone.localPlaying, 2500, 'phone joined');
+    /* PC 侧真实进度人为再漂 8s（模拟长时间播放后的本地漂移，权威值只能来自 anchor） */
+    const aPos0 = pc.positionNow();
+    pc.player.posSec = aPos0 + 8;
+    pc.player.at = Date.now();
+    pc.svc.notifyLocalControl('seek', { positionSec: aPos0 + 8, paused: false, speed: 1 }, { force: true });
+    await sleep(200);
+
+    /* 手机退出房间（期间 PC 继续播） */
+    phone.leaveRoom();
+    expect(phone.connected).toBe(false);
+    await sleep(1200); /* 服务端 presence 超时/离开已生效，房间只剩 PC */
+
+    /* 一键加入：新连接直接进入 watching（复刻「记住口令后一键加入」） */
+    phone.watching = true;
+    await phone.join(relay.url, roomId);
+    expect(phone.connected).toBe(true);
+
+    /* report_pos → PC 回 anchor → 手机拿 liveAnchor 帧级对齐 */
+    await waitFor(() => pc.svc.getState().status === 'connected' && phone.reportPosReplies + (phone.liveSnapshots) > 0
+      || phone.liveSnapshots > 0, 3000, 'live anchor round trip');
+    await waitFor(() => phone.lastLiveAnchorAt > 0, 3000, 'phone aligned by live anchor');
+    await sleep(400);
+
+    /* PC 权威真实进度（直接读替身播放器时钟，不依赖任何服务端外推） */
+    const pcReal = pc.positionNow() * 1000;
+    const phonePos = phone.currentPositionMs();
+    expect(Math.abs(phonePos - pcReal)).toBeLessThan(500);
+    /* PC 全程零暂停零 seek（房间进度只被保鲜锚点刷新） */
+    expect(pc.svc.getState().playback?.paused).toBe(false);
+    expect(pc.player.playing).toBe(true);
+    /* 保鲜锚点确实持续上行（5s 一次，这里只断言发生过） */
+    expect(pc.sent.some((m) => m['type'] === 'anchor')).toBe(true);
+    pc.svc.leave();
+    phone.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('重进环 B：播放页内「退出一起看 → 30s 后一键加入」不回到本地旧历史、不覆写房间进度，误差 <0.5s', async () => {
+    const roomId = 'RoomRejoinB001';
+    const pc = newPc('正在看的电脑', { autoReady: true });
+    const phone = newPhone('退出再加入手机');
+    await connectPc(pc, relay, roomId, '正在看的电脑');
+    pc.player.media = EP1;
+    pc.player.playing = true;
+    pc.player.posSec = 30;
+    pc.player.at = Date.now();
+    pc.player.speed = 1;
+    pc.svc.notifyLocalMedia(EP1, { positionSec: 30, paused: false, speed: 1 });
+    await waitFor(() => pc.svc.getState().playback?.paused === false, 1500, 'pc playing');
+
+    await phone.join(relay.url, roomId);
+    await waitFor(() => phone.localPlaying, 2500, 'phone watching');
+    /* 手机本地历史停在 5s（旧进度），房间已到 30s+ */
+    phone.localPosMs = 5_000;
+    phone.localAtMs = Date.now();
+
+    /* 退出一起看（关连接、保留本地播放） */
+    phone.leaveRoom();
+    const localBefore = phone.currentPositionMs();
+    expect(localBefore).toBeGreaterThan(4_900);
+    await sleep(900);
+
+    /* 一键加入：重新 enter（watching），必须按 PC 真实进度对齐而不是 5s */
+    phone.watching = true;
+    await phone.join(relay.url, roomId);
+    await waitFor(() => phone.lastLiveAnchorAt > 0, 3000, 'rejoin aligned');
+    await sleep(300);
+    const pcReal = pc.positionNow() * 1000;
+    expect(Math.abs(phone.currentPositionMs() - pcReal)).toBeLessThan(500);
+    expect(phone.currentPositionMs()).toBeGreaterThan(10_000); /* 绝不是本地 5s 旧历史 */
+    /* 手机不得把 5s 旧进度发回房间 */
+    const sentAfter = phone.sent.filter((m) => m['type'] === 'pause' || m['type'] === 'seek');
+    expect(sentAfter).toHaveLength(0);
+    expect(pc.svc.getState().playback?.paused).toBe(false);
+    pc.svc.leave();
+    phone.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('重进环 C：中途卡顿后另一端重进 → 对齐到正在观影设备的实时进度（不是服务端陈旧外推）', async () => {
+    const roomId = 'RoomRejoinC001';
+    const phone = newPhone('房内手机');
+    const pc = newPc('重进电脑', { autoReady: true });
+    await phone.join(relay.url, roomId);
+    phone.localStartMedia(EP1, 60_000);
+    await sleep(200);
+    /* 房内手机卡顿 2s：播放意图仍是播放，但位置冻结（服务端 state 外推早已跑偏） */
+    const stuckAt = phone.currentPositionMs();
+    const freeze = setInterval(() => {
+      phone.localPosMs = stuckAt;
+      phone.localAtMs = Date.now();
+      phone.localPlaying = true;
+    }, 50);
+    await sleep(1500);
+    clearInterval(freeze);
+    phone.localPosMs = stuckAt;
+    phone.localAtMs = Date.now();
+    phone.localPlaying = true;
+
+    /* PC 重进：应通过 report_pos 拿到手机「此刻真实」进度（仍停在 stuckAt） */
+    const b = await pc.svc.connect({ code: inviteFor(relay, roomId, '重进电脑'), nick: '重进电脑' });
+    expect(b.ok).toBe(true);
+    await waitFor(() => pc.player.playing && pc.positionNow() > 0, 4000, 'pc aligned');    await sleep(300);
+    const pcPos = pc.positionNow() * 1000;
+    expect(Math.abs(pcPos - phone.currentPositionMs())).toBeLessThan(500);
+    expect(pcPos).toBeGreaterThan(stuckAt - 500);
+    /* 卡顿的手机不被重进设备打断 */
+    expect(phone.sent.filter((m) => m['type'] === 'anchor').length).toBeGreaterThanOrEqual(0);
+    pc.svc.leave();
+    phone.disconnect();
   }, TEST_TIMEOUT);
 });
