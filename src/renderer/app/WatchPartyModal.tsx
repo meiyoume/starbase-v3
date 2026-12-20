@@ -11,6 +11,7 @@
 import { memo, useEffect, useState } from 'react';
 import {
   formatWatchPartyInvite,
+  type WatchPartyProtocol,
   type WatchPartySavedRoom,
 } from '../../shared/watch-party';
 import { formatErrorMessage } from '../../shared/format-error';
@@ -115,11 +116,16 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
     }
   };
 
-  const handleJoin = async (rawCode: string, customServer?: string, customToken?: string): Promise<void> => {
+  const handleJoin = async (
+    rawCode: string,
+    customServer?: string,
+    customToken?: string,
+    customProtocol?: WatchPartyProtocol,
+  ): Promise<void> => {
     if (busy) return;
     const trimmed = rawCode.trim();
     if (!trimmed) {
-      uiActions.pushToast('请先输入对方的分享码或粘贴完整邀请口令', 'error');
+      uiActions.pushToast('请先输入分享码或粘贴手机/电脑端复制的完整口令', 'error');
       return;
     }
     setBusy(true);
@@ -130,6 +136,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
         nick: nickInput.trim() || state.nick,
         serverUrl: customServer ?? (serverInput.trim() || state.serverUrl),
         serverToken: customToken ?? (tokenInput.trim() || state.serverToken),
+        ...(customProtocol ? { protocol: customProtocol } : {}),
       });
       if (!r.ok) {
         uiActions.pushToast(r.error.message, 'error');
@@ -157,11 +164,21 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
   };
 
   const handleCopyInvite = async (): Promise<void> => {
-    const invite = formatWatchPartyInvite(state.roomCode, state.serverUrl, state.serverToken);
+    const invite = formatWatchPartyInvite(
+      state.roomCode,
+      state.serverUrl,
+      state.serverToken,
+      state.protocol,
+      state.nick,
+    );
     try {
       await navigator.clipboard.writeText(invite);
       setCopied(true);
-      uiActions.pushToast('已复制专属邀请口令（内含服务器与通行密钥，请仅私发给对方，粘贴一次即永久记住）');
+      uiActions.pushToast(
+        state.protocol === 'starbase-sync'
+          ? '已复制手机/电脑通用专属口令（安卓星幕影院与电脑版粘贴一次即永久记住）'
+          : '已复制专属邀请口令（内含服务器与通行密钥，请仅私发给对方，粘贴一次即永久记住）',
+      );
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
       uiActions.pushToast(`分享码：${state.roomCode}（请手动复制）`);
@@ -256,12 +273,22 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
               <div className="flex items-center gap-2 text-[15px] font-bold">
                 <span>一起看 · 异地双人影院</span>
                 {connected ? (
-                  <span
-                    className="rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums"
-                    style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }}
-                  >
-                    已连接{state.rttMs > 0 ? ` · ${state.rttMs}ms` : ''}
-                  </span>
+                  <>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums"
+                      style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }}
+                    >
+                      已连接{state.rttMs > 0 ? ` · ${state.rttMs}ms` : ''}
+                    </span>
+                    {state.protocol === 'starbase-sync' ? (
+                      <span
+                        className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                        style={{ background: 'rgba(59, 130, 246, 0.14)', color: '#3b82f6' }}
+                      >
+                        手机/电脑互通
+                      </span>
+                    ) : null}
+                  </>
                 ) : connecting ? (
                   <span
                     className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
@@ -401,7 +428,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                           disabled={busy || connecting}
                           className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition-opacity disabled:opacity-60"
                           style={{ background: '#e11d48' }}
-                          onClick={() => void handleJoin(room.code, room.serverUrl, room.serverToken)}
+                          onClick={() => void handleJoin(room.code, room.serverUrl, room.serverToken, room.protocol)}
                         >
                           一键重回
                         </button>
@@ -433,9 +460,9 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-[13px] font-semibold">首次配对 · 分享码连接</div>
+                    <div className="text-[13px] font-semibold">首次配对 · 跨端专属口令连接</div>
                     <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
-                      一方点「创建专属双人房」，把 6 位分享码发给对方；以后双方都会自动记住
+                      支持手机安卓版与电脑版直接互通：粘贴对方复制的「STARBASE-SYNC://」口令或分享码即可永久记住
                     </div>
                   </div>
                 </div>
@@ -456,7 +483,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                     data-role="watch-party-code-input"
                     className="min-w-0 flex-1 rounded-xl px-3 py-2 text-[13px] outline-none"
                     style={{ background: 'var(--surface)', border: '1px solid var(--line)', color: 'var(--ink)' }}
-                    placeholder="输入 6 位分享码，或直接粘贴「星幕一起看 #XXXXXX」"
+                    placeholder="粘贴手机/电脑口令（STARBASE-SYNC://…）或 6 位分享码"
                     value={codeInput}
                     onChange={(e) => setCodeInput(e.currentTarget.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') void handleJoin(codeInput); }}
@@ -547,11 +574,13 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
-                      专属房间分享码（已自动记忆，下次直接点「一键重回」）
+                      {state.protocol === 'starbase-sync'
+                        ? '手机/电脑互通专属房间（已永久记住，安卓版和电脑版粘贴同一口令即可入房）'
+                        : '专属房间分享码（已自动记忆，下次直接点「一键重回」）'}
                     </div>
                     <div
                       data-role="watch-party-room-code"
-                      className="mt-0.5 select-all font-mono text-[26px] font-bold tracking-[0.18em]"
+                      className={`mt-0.5 select-all font-mono font-bold ${state.roomCode.length > 10 ? 'text-[18px] tracking-[0.06em]' : 'text-[26px] tracking-[0.18em]'}`}
                       style={{ color: 'var(--ink)' }}
                     >
                       {state.roomCode}
@@ -564,7 +593,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                     style={{ background: copied ? '#10b981' : '#e11d48' }}
                     onClick={() => void handleCopyInvite()}
                   >
-                    {copied ? '已复制 ✓' : '复制分享码'}
+                    {copied ? '已复制 ✓' : (state.protocol === 'starbase-sync' ? '复制跨端口令' : '复制分享码')}
                   </button>
                 </div>
 
@@ -673,13 +702,15 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                   <span>
                     <b>双向共控（情侣模式）</b>
                     <span className="ml-1.5" style={{ color: 'var(--ink-mute)' }}>
-                      {state.hostOnly ? '当前仅房主可操控' : '两人都能暂停、开始、拖进度、选集/换台'}
+                      {state.protocol === 'starbase-sync'
+                        ? '手机与电脑双方都能暂停、开始、拖进度、换集/切台'
+                        : (state.hostOnly ? '当前仅房主可操控' : '两人都能暂停、开始、拖进度、选集/换台')}
                     </span>
                   </span>
                   <input
                     type="checkbox"
                     data-role="watch-party-host-only"
-                    disabled={!state.isHost}
+                    disabled={!state.isHost || state.protocol === 'starbase-sync'}
                     checked={!state.hostOnly}
                     onChange={(e) => void toggleHostOnly(!e.currentTarget.checked)}
                   />
@@ -696,58 +727,60 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                 </label>
               </div>
 
-              {/* 快捷互动 / 实时弹幕提醒 */}
-              <div className="space-y-2">
-                <div className="text-[12px] font-semibold">快捷互动（实时弹出到对方屏幕）</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {QUICK_PHRASES.map((phrase) => (
-                    <button
-                      key={phrase}
-                      type="button"
-                      className="rounded-full px-2.5 py-1 text-[11.5px] transition-colors"
-                      style={{ background: 'var(--surface-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
-                      onClick={() => void sendChatText(phrase)}
-                    >
-                      {phrase}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    data-role="watch-party-chat-input"
-                    className="min-w-0 flex-1 rounded-xl px-3 py-1.5 text-[12.5px] outline-none"
-                    style={{ background: 'var(--surface-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
-                    maxLength={120}
-                    placeholder="说点什么发给对方…"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.currentTarget.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') void sendChatText(chatInput); }}
-                  />
-                  <button
-                    type="button"
-                    data-role="watch-party-chat-send"
-                    disabled={!chatInput.trim()}
-                    className="shrink-0 rounded-xl px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
-                    style={{ background: 'var(--accent)' }}
-                    onClick={() => void sendChatText(chatInput)}
-                  >
-                    发送
-                  </button>
-                </div>
-                {chatLog.length > 0 ? (
-                  <div
-                    className="max-h-[96px] space-y-1 overflow-y-auto rounded-xl px-3 py-2 text-[11.5px]"
-                    style={{ background: 'var(--surface-2)', border: '1px solid var(--line)' }}
-                  >
-                    {chatLog.slice(-6).map((c) => (
-                      <div key={c.id} className="truncate">
-                        <span className="font-semibold" style={{ color: 'var(--accent)' }}>{c.actorNick}：</span>
-                        <span>{c.text}</span>
-                      </div>
+              {/* 快捷互动 / 实时弹幕提醒（legacy 中继支持；starbase-sync 跨端模式保持极简） */}
+              {state.protocol === 'legacy' ? (
+                <div className="space-y-2">
+                  <div className="text-[12px] font-semibold">快捷互动（实时弹出到对方屏幕）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {QUICK_PHRASES.map((phrase) => (
+                      <button
+                        key={phrase}
+                        type="button"
+                        className="rounded-full px-2.5 py-1 text-[11.5px] transition-colors"
+                        style={{ background: 'var(--surface-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+                        onClick={() => void sendChatText(phrase)}
+                      >
+                        {phrase}
+                      </button>
                     ))}
                   </div>
-                ) : null}
-              </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      data-role="watch-party-chat-input"
+                      className="min-w-0 flex-1 rounded-xl px-3 py-1.5 text-[12.5px] outline-none"
+                      style={{ background: 'var(--surface-2)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+                      maxLength={120}
+                      placeholder="说点什么发给对方…"
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.currentTarget.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') void sendChatText(chatInput); }}
+                    />
+                    <button
+                      type="button"
+                      data-role="watch-party-chat-send"
+                      disabled={!chatInput.trim()}
+                      className="shrink-0 rounded-xl px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
+                      style={{ background: 'var(--accent)' }}
+                      onClick={() => void sendChatText(chatInput)}
+                    >
+                      发送
+                    </button>
+                  </div>
+                  {chatLog.length > 0 ? (
+                    <div
+                      className="max-h-[96px] space-y-1 overflow-y-auto rounded-xl px-3 py-2 text-[11.5px]"
+                      style={{ background: 'var(--surface-2)', border: '1px solid var(--line)' }}
+                    >
+                      {chatLog.slice(-6).map((c) => (
+                        <div key={c.id} className="truncate">
+                          <span className="font-semibold" style={{ color: 'var(--accent)' }}>{c.actorNick}：</span>
+                          <span>{c.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </>
           )}
         </div>

@@ -1,15 +1,18 @@
 /**
- * **星幕一起看（Watch Party）共享协议与纯函数**（v4.5.0）。
+ * **星幕一起看（Watch Party）跨端共享协议与纯函数**（v4.6.0）。
  *
- * 支持情侣/好友异地同步观影与看电视：
- *  - 夸克分享剧集（含 `001-176` 子文件夹与精确集数）/ 央视卫视直播 / 本地片同步控制；
- *  - 6 位可读分享码连接 + 永久固定房号记忆，下次打开一键重回专属房间，无需重复复制；
- *  - NTP 风格时钟偏移补偿 + 双向共控（可选「仅房主可操控」）。
+ * 原生双协议互通：
+ *  1. **`starbase-sync`（安卓手机版 ↔ 电脑桌面版互通协议）**：
+ *     支持 `STARBASE-SYNC://<base64url>` 专属加密口令（含 `{u,t,r,n}`）与 `wss://` 中继，
+ *     手机和电脑粘贴同一条口令即入同一专属房间，夸克剧集与央视/卫视直播实时双向同步；
+ *  2. **`legacy`（电脑版独立轻量中继协议）**：兼容 `星幕一起看 #XXXXXX @ws://...`。
  */
 
-/** 公开源码与公开发行版不内置私人中继地址与密钥；支持在弹窗内填写自建服务器，或粘贴对方发来的完整邀请口令自动带入 */
+/** 公开源码与公开发行版不内置私人中继地址与密钥；支持自建服务器或粘贴对方邀请口令自动带入 */
 export const DEFAULT_WATCH_PARTY_SERVER = '';
 export const DEFAULT_WATCH_PARTY_TOKEN = '';
+
+export type WatchPartyProtocol = 'legacy' | 'starbase-sync';
 
 export type WatchPartyMedia =
   | {
@@ -52,6 +55,7 @@ export interface WatchPartySavedRoom {
   readonly label: string;
   readonly serverUrl?: string;
   readonly serverToken?: string;
+  readonly protocol?: WatchPartyProtocol;
   readonly lastUsedAt: number;
   readonly pinned?: boolean;
 }
@@ -59,6 +63,8 @@ export interface WatchPartySavedRoom {
 export interface WatchPartyConfig {
   readonly serverUrl: string;
   readonly serverToken: string;
+  readonly protocol: WatchPartyProtocol;
+  readonly stableClientId: string;
   readonly nick: string;
   readonly lastRoomCode: string;
   readonly autoReconnect: boolean;
@@ -72,6 +78,7 @@ export interface WatchPartyState {
   readonly error: string;
   readonly serverUrl: string;
   readonly serverToken: string;
+  readonly protocol: WatchPartyProtocol;
   readonly nick: string;
   readonly clientId: string;
   readonly roomCode: string;
@@ -102,8 +109,16 @@ export interface WatchPartyJoinRequest {
   readonly nick?: string;
   readonly serverUrl?: string;
   readonly serverToken?: string;
+  readonly protocol?: WatchPartyProtocol;
   readonly create?: boolean;
   readonly label?: string;
+}
+
+export interface StarbaseSyncInvite {
+  readonly serverUrl: string;
+  readonly secret: string;
+  readonly roomId: string;
+  readonly inviterName: string;
 }
 
 export const INITIAL_WATCH_PARTY_STATE: WatchPartyState = {
@@ -111,6 +126,7 @@ export const INITIAL_WATCH_PARTY_STATE: WatchPartyState = {
   error: '',
   serverUrl: DEFAULT_WATCH_PARTY_SERVER,
   serverToken: DEFAULT_WATCH_PARTY_TOKEN,
+  protocol: 'starbase-sync',
   nick: '',
   clientId: '',
   roomCode: '',
@@ -126,24 +142,154 @@ export const INITIAL_WATCH_PARTY_STATE: WatchPartyState = {
   savedRooms: [],
 };
 
-/** 清洗房间分享码：只保留大写字母与数字，4~12 位 */
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const STARBASE_SYNC_HEADER = '【星幕一起看】复制整段打开星幕即可一键绑定：\n';
+const STARBASE_SYNC_SCHEME = 'STARBASE-SYNC://';
+
+function utf8ToBytes(str: string): Uint8Array {
+  return new TextEncoder().encode(str);
+}
+
+function bytesToUtf8(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1]! : 0;
+    const b2 = has2 ? bytes[i + 2]! : 0;
+    out += B64_ALPHABET[b0 >> 2]!;
+    out += B64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]!;
+    if (has1) out += B64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)]!;
+    if (has2) out += B64_ALPHABET[b2 & 0x3f]!;
+  }
+  return out;
+}
+
+function base64UrlDecodeBytes(text: string): Uint8Array | null {
+  const clean = text.replace(/=+$/, '');
+  if (!clean) return new Uint8Array(0);
+  const out: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const v = B64_ALPHABET.indexOf(clean[i]!);
+    if (v < 0) return null;
+    buffer = (buffer << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buffer >> bits) & 0xff);
+      buffer &= (1 << bits) - 1;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/** 根据服务器 URL 自动识别协议（支持安卓版 `wss://.../sync` 与电脑版旧中继） */
+export function detectWatchPartyProtocol(serverUrl: string, explicit?: WatchPartyProtocol): WatchPartyProtocol {
+  if (explicit === 'starbase-sync' || explicit === 'legacy') return explicit;
+  const raw = String(serverUrl || '').trim();
+  if (!raw) return 'starbase-sync';
+  try {
+    const u = new URL(raw);
+    const p = u.pathname.toLowerCase();
+    const h = u.hostname.toLowerCase();
+    if (p.includes('/sync') || h.startsWith('sync.') || (u.protocol === 'wss:' && !p.endsWith('/ws'))) {
+      return 'starbase-sync';
+    }
+  } catch { /* */ }
+  return 'legacy';
+}
+
+/** 清洗房间分享码（旧协议：4~12 位大写字母数字） */
 export function normalizeRoomCode(raw: string): string {
   return String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
 }
 
+/** 按协议清洗房间号：`starbase-sync` 保留区分大小写的 8~32 位 `[A-Za-z0-9_-]`，与安卓端字节级一致 */
+export function normalizeRoomCodeFor(raw: string, protocol: WatchPartyProtocol): string {
+  if (protocol === 'starbase-sync') {
+    return String(raw || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
+  }
+  return normalizeRoomCode(raw);
+}
+
+/** 生成 16 位跨端安全房间号（兼容安卓 `SyncInviteCodec.generateRoomId` 正则 `^[A-Za-z0-9_-]{8,32}$`） */
+export function generateStarbaseRoomId(): string {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  for (let i = 0; i < 16; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)]!;
+  }
+  return out;
+}
+
+/** 编码安卓/电脑互通的 `STARBASE-SYNC://` 专属口令 */
+export function encodeStarbaseSyncInvite(invite: StarbaseSyncInvite): string {
+  const json = JSON.stringify({
+    u: invite.serverUrl.trim(),
+    t: invite.secret,
+    r: invite.roomId.trim(),
+    n: invite.inviterName.trim() || '影友',
+  });
+  return `${STARBASE_SYNC_HEADER}${STARBASE_SYNC_SCHEME}${base64UrlEncodeBytes(utf8ToBytes(json))}`;
+}
+
+/** 解码安卓/电脑互通的 `STARBASE-SYNC://` 专属口令（支持从微信/QQ 杂字中提取） */
+export function decodeStarbaseSyncInvite(raw: string): StarbaseSyncInvite | null {
+  const m = /STARBASE-SYNC:\/\/([A-Za-z0-9_-]+)/.exec(String(raw || ''));
+  if (!m?.[1]) return null;
+  const bytes = base64UrlDecodeBytes(m[1]);
+  if (!bytes || bytes.length === 0) return null;
+  try {
+    const obj = JSON.parse(bytesToUtf8(bytes)) as Record<string, unknown>;
+    const serverUrl = String(obj['u'] || '').trim();
+    const secret = String(obj['t'] ?? '');
+    const roomId = String(obj['r'] || '').trim();
+    const inviterName = String(obj['n'] || '').trim();
+    if (!/^wss?:\/\/\S+$/i.test(serverUrl)) return null;
+    if (!/^[A-Za-z0-9_-]{8,32}$/.test(roomId)) return null;
+    return { serverUrl, secret, roomId, inviterName };
+  } catch {
+    return null;
+  }
+}
+
+export interface ParsedWatchPartyInvite {
+  readonly code: string;
+  readonly serverUrl?: string;
+  readonly serverToken?: string;
+  readonly protocol?: WatchPartyProtocol;
+  readonly inviterName?: string;
+}
+
 /**
- * 解析分享码/口令文本：
+ * 解析分享码/口令文本（同时兼容手机安卓版 `STARBASE-SYNC://...` 与电脑版短码口令）：
+ *  - `【星幕一起看】...\nSTARBASE-SYNC://<base64url>`
  *  - `K7M3P9`
  *  - `星幕一起看 #K7M3P9`
- *  - `房间码：K7M3P9`
- *  - `星幕一起看 #K7M3P9 @ws://host:18920`
  *  - `星幕一起看 #K7M3P9 @ws://host:18920?token=SECRET`
  */
-export function parseWatchPartyInvite(
-  raw: string,
-): { readonly code: string; readonly serverUrl?: string; readonly serverToken?: string } | null {
+export function parseWatchPartyInvite(raw: string): ParsedWatchPartyInvite | null {
   const txt = String(raw || '').trim();
   if (!txt) return null;
+
+  const sb = decodeStarbaseSyncInvite(txt);
+  if (sb) {
+    return {
+      code: sb.roomId,
+      serverUrl: sb.serverUrl,
+      ...(sb.secret ? { serverToken: sb.secret } : {}),
+      protocol: 'starbase-sync',
+      ...(sb.inviterName ? { inviterName: sb.inviterName } : {}),
+    };
+  }
+
   let serverUrl: string | undefined;
   let serverToken: string | undefined;
   const srvM = /@(wss?:\/\/[^\s"'<>]+)/i.exec(txt);
@@ -179,17 +325,104 @@ export function parseWatchPartyInvite(
   return null;
 }
 
-/** 生成一键分享口令（自建私有服务器时自动携带地址与访问密钥，对方粘贴一次即永久记住） */
-export function formatWatchPartyInvite(code: string, serverUrl?: string, serverToken?: string): string {
-  const clean = normalizeRoomCode(code);
+/** 生成一键分享口令（`starbase-sync` 输出手机/电脑通用 `STARBASE-SYNC://` 口令；旧协议输出短码口令） */
+export function formatWatchPartyInvite(
+  code: string,
+  serverUrl?: string,
+  serverToken?: string,
+  protocol?: WatchPartyProtocol,
+  inviterName?: string,
+): string {
   const srv = String(serverUrl || '').trim().replace(/\/+$/, '');
   const tok = String(serverToken || '').trim();
+  const proto = protocol ?? (srv ? detectWatchPartyProtocol(srv) : 'legacy');
+  if (proto === 'starbase-sync' && srv) {
+    const roomId = normalizeRoomCodeFor(code, 'starbase-sync');
+    if (roomId.length >= 8) {
+      return encodeStarbaseSyncInvite({
+        serverUrl: srv,
+        secret: tok,
+        roomId,
+        inviterName: String(inviterName || '').trim() || '电脑端',
+      });
+    }
+  }
+  const clean = normalizeRoomCode(code);
   if (srv) {
     return tok
       ? `星幕一起看 #${clean} @${srv}?token=${encodeURIComponent(tok)}`
       : `星幕一起看 #${clean} @${srv}`;
   }
   return `星幕一起看 #${clean}`;
+}
+
+/** 将电脑版媒体描述转为安卓 `SyncProtocol` 兼容的 JSON 媒体对象 */
+export function toStarbaseSyncMedia(media: WatchPartyMedia): Record<string, unknown> | null {
+  if (media.kind === 'quark-share') {
+    return {
+      kind: 'quark_share',
+      shareUrl: `https://pan.quark.cn/s/${media.shareId}`,
+      passcode: media.passcode || '',
+      title: media.title,
+      episodeName: media.episodeName || '',
+      sourceShareFid: media.episodeFid || '',
+      episodeIndex: Math.max(0, Number(media.episodeIndex) || 0),
+      ...(media.pdirFid ? { pdirFid: media.pdirFid } : {}),
+    };
+  }
+  if (media.kind === 'live') {
+    return {
+      kind: 'live_channel',
+      channelId: media.channelId,
+      channelName: media.title,
+    };
+  }
+  return null;
+}
+
+/** 将安卓 `SyncProtocol` 下行 JSON 媒体对象转为电脑版 `WatchPartyMedia` */
+export function fromStarbaseSyncMedia(raw: unknown): WatchPartyMedia | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const kind = String(o['kind'] || '');
+  if (kind === 'quark_share') {
+    const url = String(o['shareUrl'] || '').trim();
+    const m = /pan\.quark\.cn\/s\/([A-Za-z0-9]+)/i.exec(url);
+    const shareId = m?.[1] || String(o['shareId'] || '').trim();
+    if (!shareId) return null;
+    const epFid = String(o['sourceShareFid'] || o['episodeFid'] || '').trim();
+    const epName = String(o['episodeName'] || '').trim();
+    const pdirFid = String(o['pdirFid'] || '').trim();
+    return {
+      kind: 'quark-share',
+      title: String(o['title'] || epName || '夸克剧集').trim(),
+      shareId,
+      passcode: String(o['passcode'] || '').trim(),
+      episodeIndex: Math.max(0, Number(o['episodeIndex']) || 0),
+      ...(pdirFid ? { pdirFid } : {}),
+      ...(epFid ? { episodeFid: epFid } : {}),
+      ...(epName ? { episodeName: epName } : {}),
+    };
+  }
+  if (kind === 'live_channel') {
+    const channelId = String(o['channelId'] || '').trim();
+    const title = String(o['channelName'] || o['title'] || channelId).trim();
+    if (!channelId && !title) return null;
+    return { kind: 'live', channelId: channelId || title, title };
+  }
+  if (kind === 'cms_vod') {
+    return { kind: 'local', title: String(o['title'] || '手机站源视频').trim() };
+  }
+  return null;
+}
+
+/** 规范化直播台名/ID 以便电脑与安卓跨端精确匹配同一电视台（如 `cctv:cctv1` ↔ `CCTV-1 综合`） */
+export function normalizeLiveChannelKey(raw: string): string {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  const cctvM = /cctv[\s\-:_]*(\d+\+?|5\+|4k|8k)/i.exec(s);
+  if (cctvM?.[1]) return `cctv${cctvM[1].toLowerCase()}`;
+  return s.replace(/^cctv:/, '').replace(/[\s\-_·•()（）\[\]【】]/g, '').replace(/(高清|超清|标清|4k|hd)$/i, '');
 }
 
 /** 结合服务器时间戳与时钟偏移，推算此刻应处的精确播放位置（秒） */
@@ -201,7 +434,7 @@ export function predictPlaybackPosition(
   const base = Math.max(0, Number(pb.positionSec) || 0);
   if (pb.paused) return base;
   const serverNowEst = nowMs + (Number(clockOffsetMs) || 0);
-  const elapsedSec = Math.max(0, Math.min(30, (serverNowEst - pb.serverTime) / 1000));
+  const elapsedSec = Math.max(0, Math.min(21600, (serverNowEst - pb.serverTime) / 1000));
   const speed = Math.max(0.25, Math.min(4, Number(pb.speed) || 1));
   return base + elapsedSec * speed;
 }
@@ -209,12 +442,16 @@ export function predictPlaybackPosition(
 /** 比较两份媒体描述是否指向同一集/同一频道（避免重复重新加载） */
 export function isSameWatchPartyMedia(a: WatchPartyMedia | null, b: WatchPartyMedia | null): boolean {
   if (!a || !b || a.kind !== b.kind) return false;
-  if (a.kind === 'live' && b.kind === 'live') return a.channelId === b.channelId;
+  if (a.kind === 'live' && b.kind === 'live') {
+    return a.channelId === b.channelId
+      || (Boolean(a.title && b.title) && normalizeLiveChannelKey(a.title) === normalizeLiveChannelKey(b.title));
+  }
   if (a.kind === 'local' && b.kind === 'local') return a.title === b.title;
   if (a.kind === 'quark-share' && b.kind === 'quark-share') {
     return a.shareId === b.shareId
-      && (a.pdirFid || '0') === (b.pdirFid || '0')
-      && (a.episodeFid && b.episodeFid ? a.episodeFid === b.episodeFid : a.episodeIndex === b.episodeIndex);
+      && (a.episodeFid && b.episodeFid
+        ? a.episodeFid === b.episodeFid
+        : (a.pdirFid || '0') === (b.pdirFid || '0') && a.episodeIndex === b.episodeIndex);
   }
   return false;
 }

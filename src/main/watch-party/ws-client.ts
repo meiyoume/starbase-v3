@@ -9,10 +9,68 @@
 import { createHash, randomBytes } from 'node:crypto';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import * as tls from 'node:tls';
 import type { Duplex } from 'node:stream';
+import { LOOPBACK_HOSTS } from '../../shared/constants';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+
+interface ProxyEndpoint {
+  readonly host: string;
+  readonly port: number;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const clean = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return LOOPBACK_HOSTS.includes(clean);
+}
+
+function parseProxyPacResult(pac: string): ProxyEndpoint | null {
+  for (const part of String(pac || '').split(';')) {
+    const trimmed = part.trim();
+    const m = /^(?:PROXY|HTTPS?)\s+([^:\s]+):(\d+)$/i.exec(trimmed);
+    if (m?.[1] && m[2]) {
+      const port = Number(m[2]);
+      if (port > 0 && port <= 65535) return { host: m[1], port };
+    }
+  }
+  return null;
+}
+
+function parseEnvProxy(raw: string | undefined): ProxyEndpoint | null {
+  const txt = String(raw || '').trim();
+  if (!txt) return null;
+  try {
+    const u = new URL(/^[a-z]+:\/\//i.test(txt) ? txt : `http://${txt}`);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    if (!u.hostname || !Number.isFinite(port) || port <= 0) return null;
+    return { host: u.hostname, port };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveHttpProxy(wsUrl: URL): Promise<ProxyEndpoint | null> {
+  if (isLoopbackHost(wsUrl.hostname)) return null;
+  const httpUrl = `${wsUrl.protocol === 'wss:' ? 'https:' : 'http:'}//${wsUrl.host}${wsUrl.pathname || '/'}`;
+  if (process.versions['electron']) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const electron = require('electron') as {
+        session?: { defaultSession?: { resolveProxy?: (u: string) => Promise<string> } };
+      };
+      const pac = await electron.session?.defaultSession?.resolveProxy?.(httpUrl);
+      const parsed = pac ? parseProxyPacResult(pac) : null;
+      if (parsed) return parsed;
+    } catch { /* fallback to env/direct */ }
+  }
+  const envRaw = wsUrl.protocol === 'wss:'
+    ? (process.env['HTTPS_PROXY'] || process.env['https_proxy'] || process.env['HTTP_PROXY'] || process.env['http_proxy'])
+    : (process.env['HTTP_PROXY'] || process.env['http_proxy'] || process.env['HTTPS_PROXY'] || process.env['https_proxy']);
+  return parseEnvProxy(envRaw);
+}
 
 export interface WsLike {
   readonly readyState: number;
@@ -68,6 +126,7 @@ export class NodeWebSocket implements WsLike {
   private fragChunks: Buffer[] = [];
   private closedEmitted = false;
   private errorEmitted = false;
+  private abortedBeforeOpen = false;
 
   constructor(rawUrl: string) {
     const u = new URL(rawUrl);
@@ -78,11 +137,62 @@ export class NodeWebSocket implements WsLike {
     const key = randomBytes(16).toString('base64');
     const expectedAccept = createHash('sha1').update(key + WS_GUID).digest('base64');
     const path = `${u.pathname || '/'}${u.search || ''}`;
+    const hostname = u.hostname.replace(/^\[|\]$/g, '');
     const port = u.port ? Number(u.port) : (secure ? 443 : 80);
 
+    if (isLoopbackHost(hostname)) {
+      this.connectDirect(hostname, port, path, secure, key, expectedAccept);
+    } else {
+      void resolveHttpProxy(u).then((proxy) => {
+        if (this.abortedBeforeOpen || this.readyState !== 0) return;
+        if (proxy) {
+          this.connectViaHttpProxy(proxy, hostname, port, u.host, path, secure, key, expectedAccept);
+        } else {
+          this.connectDirect(hostname, port, path, secure, key, expectedAccept);
+        }
+      }).catch(() => {
+        if (!this.abortedBeforeOpen && this.readyState === 0) {
+          this.connectDirect(hostname, port, path, secure, key, expectedAccept);
+        }
+      });
+    }
+  }
+
+  private attachUpgradedSocket(socket: Duplex, head: Buffer): void {
+    if (this.abortedBeforeOpen || this.readyState !== 0) {
+      try { socket.destroy(); } catch { /* */ }
+      return;
+    }
+    this.socket = socket;
+    const tcp = socket as unknown as { setNoDelay?: (v: boolean) => void };
+    try { tcp.setNoDelay?.(true); } catch { /* */ }
+    this.readyState = 1;
+    this.emit('open', {});
+
+    socket.on('data', (chunk: Buffer) => this.onData(chunk));
+    socket.on('error', () => {
+      this.emitError();
+      this.emitClose();
+    });
+    socket.on('close', () => {
+      this.emitClose();
+    });
+    if (head && head.length > 0) {
+      this.onData(head);
+    }
+  }
+
+  private connectDirect(
+    hostname: string,
+    port: number,
+    path: string,
+    secure: boolean,
+    key: string,
+    expectedAccept: string,
+  ): void {
     const mod = secure ? https : http;
     const req = mod.request({
-      hostname: u.hostname.replace(/^\[|\]$/g, ''),
+      hostname,
       port,
       path,
       method: 'GET',
@@ -104,23 +214,7 @@ export class NodeWebSocket implements WsLike {
         this.emitClose();
         return;
       }
-      this.socket = socket;
-      const tcp = socket as unknown as { setNoDelay?: (v: boolean) => void };
-      try { tcp.setNoDelay?.(true); } catch { /* */ }
-      this.readyState = 1;
-      this.emit('open', {});
-
-      socket.on('data', (chunk: Buffer) => this.onData(chunk));
-      socket.on('error', () => {
-        this.emitError();
-        this.emitClose();
-      });
-      socket.on('close', () => {
-        this.emitClose();
-      });
-      if (head && head.length > 0) {
-        this.onData(head);
-      }
+      this.attachUpgradedSocket(socket, head);
     });
 
     req.on('response', (res) => {
@@ -137,6 +231,133 @@ export class NodeWebSocket implements WsLike {
     });
 
     req.end();
+  }
+
+  /** 支持 Windows 系统代理（如 Clash/v2ray HTTP CONNECT）隧道建连，代理不通时自动回落直连 */
+  private connectViaHttpProxy(
+    proxy: ProxyEndpoint,
+    hostname: string,
+    port: number,
+    hostHeader: string,
+    path: string,
+    secure: boolean,
+    key: string,
+    expectedAccept: string,
+  ): void {
+    let fellBack = false;
+    const fallbackDirect = (): void => {
+      if (fellBack || this.abortedBeforeOpen || this.readyState !== 0) return;
+      fellBack = true;
+      this.connectDirect(hostname, port, path, secure, key, expectedAccept);
+    };
+
+    const authority = hostname.includes(':') ? `[${hostname}]:${port}` : `${hostname}:${port}`;
+    const proxyReq = http.request({
+      hostname: proxy.host,
+      port: proxy.port,
+      method: 'CONNECT',
+      path: authority,
+      headers: { Host: authority },
+    });
+    this.req = proxyReq;
+
+    proxyReq.on('connect', (res, tunnelSocket, head) => {
+      this.req = null;
+      if (this.abortedBeforeOpen || this.readyState !== 0) {
+        try { tunnelSocket.destroy(); } catch { /* */ }
+        return;
+      }
+      if (res.statusCode !== 200) {
+        try { tunnelSocket.destroy(); } catch { /* */ }
+        fallbackDirect();
+        return;
+      }
+
+      const stream: Duplex = secure
+        ? tls.connect({ socket: tunnelSocket, servername: hostname })
+        : tunnelSocket;
+
+      let hdrBuf: Buffer = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+      let handshook = false;
+
+      const onHandshakeError = (): void => {
+        if (handshook) return;
+        handshook = true;
+        try { stream.destroy(); } catch { /* */ }
+        this.emitError();
+        this.emitClose();
+      };
+
+      const onHandshakeData = (chunk: Buffer): void => {
+        if (handshook) return;
+        hdrBuf = hdrBuf.length === 0 ? chunk : Buffer.concat([hdrBuf, chunk]);
+        const sep = hdrBuf.indexOf('\r\n\r\n');
+        if (sep < 0) {
+          if (hdrBuf.length > 16_384) onHandshakeError();
+          return;
+        }
+        handshook = true;
+        stream.removeListener('data', onHandshakeData);
+        stream.removeListener('error', onHandshakeError);
+        stream.removeListener('close', onHandshakeError);
+
+        const headerText = hdrBuf.subarray(0, sep).toString('latin1');
+        const rest = hdrBuf.subarray(sep + 4);
+        const lines = headerText.split('\r\n');
+        const statusOk = /^HTTP\/1\.[01]\s+101\b/i.test(lines[0] || '');
+        let accept = '';
+        for (let i = 1; i < lines.length; i++) {
+          const idx = lines[i]!.indexOf(':');
+          if (idx > 0 && lines[i]!.slice(0, idx).trim().toLowerCase() === 'sec-websocket-accept') {
+            accept = lines[i]!.slice(idx + 1).trim();
+          }
+        }
+        if (!statusOk || accept !== expectedAccept) {
+          try { stream.destroy(); } catch { /* */ }
+          this.emitError();
+          this.emitClose();
+          return;
+        }
+        this.attachUpgradedSocket(stream, rest);
+      };
+
+      stream.on('data', onHandshakeData);
+      stream.on('error', onHandshakeError);
+      stream.on('close', onHandshakeError);
+
+      const sendUpgrade = (): void => {
+        if (this.abortedBeforeOpen || this.readyState !== 0) return;
+        const reqLines = [
+          `GET ${path} HTTP/1.1`,
+          `Host: ${hostHeader}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${key}`,
+          'Sec-WebSocket-Version: 13',
+          '\r\n',
+        ].join('\r\n');
+        try { stream.write(reqLines); } catch { onHandshakeError(); }
+      };
+
+      if (secure) {
+        (stream as tls.TLSSocket).once('secureConnect', sendUpgrade);
+      } else {
+        sendUpgrade();
+      }
+    });
+
+    proxyReq.on('error', () => {
+      this.req = null;
+      fallbackDirect();
+    });
+
+    proxyReq.on('response', (res) => {
+      res.resume();
+      this.req = null;
+      fallbackDirect();
+    });
+
+    proxyReq.end();
   }
 
   addEventListener(
@@ -160,6 +381,7 @@ export class NodeWebSocket implements WsLike {
   close(code = 1000, reason = ''): void {
     if (this.readyState === 3) return;
     const prev = this.readyState;
+    if (prev === 0) this.abortedBeforeOpen = true;
     this.readyState = 2;
     if (this.req) {
       try { this.req.destroy(); } catch { /* */ }

@@ -448,7 +448,13 @@ export interface IpcMap {
   };
   'party:leave': { args: []; ret: import('./watch-party').WatchPartyState };
   'party:updateConfig': {
-    args: [{ readonly nick?: string; readonly serverUrl?: string; readonly serverToken?: string; readonly autoReconnect?: boolean }];
+    args: [{
+      readonly nick?: string;
+      readonly serverUrl?: string;
+      readonly serverToken?: string;
+      readonly protocol?: import('./watch-party').WatchPartyProtocol;
+      readonly autoReconnect?: boolean;
+    }];
     ret: import('./watch-party').WatchPartyState;
   };
   'party:updateSavedRoom': {

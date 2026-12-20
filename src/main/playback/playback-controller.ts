@@ -257,6 +257,7 @@ export class PlaybackController {
     const mySession = ++this.playbackSessionSeq;
     this.lastStoppedSessionSeq = mySession;
     this.resetWatchPartyTrack();
+    try { this.watchParty?.notifyPlaybackStopped(); } catch { /* */ }
     const tStop0 = Date.now();
 
     /** 第一行同步作废一切在途的夸克分享转存/直链解析，彻底杜绝退出后后台偷播 */
@@ -559,6 +560,7 @@ export class PlaybackController {
     this.liveReqSeq++;
     const mySession = ++this.playbackSessionSeq;
     this.lastStoppedSessionSeq = mySession;
+    try { this.watchParty?.notifyPlaybackStopped(); } catch { /* */ }
     try { this.quark?.cancelPendingPlay(); } catch { /* */ }
     this.fxController.stopAllWatches();
     try { this.stage.hideHudForIdle('live:stop'); } catch { /* */ }

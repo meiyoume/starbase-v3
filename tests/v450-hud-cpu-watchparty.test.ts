@@ -13,11 +13,16 @@ import { fxToProps } from '../src/shared/fx-settings';
 import { OFFLINE_ENV_KEY } from '../src/shared/constants';
 import {
   DEFAULT_WATCH_PARTY_SERVER,
+  decodeStarbaseSyncInvite,
+  encodeStarbaseSyncInvite,
   formatWatchPartyInvite,
+  fromStarbaseSyncMedia,
   isSameWatchPartyMedia,
+  normalizeLiveChannelKey,
   normalizeRoomCode,
   parseWatchPartyInvite,
   predictPlaybackPosition,
+  toStarbaseSyncMedia,
   type WatchPartyRemoteEvent,
 } from '../src/shared/watch-party';
 import { WatchPartyService } from '../src/main/watch-party/service';
@@ -419,5 +424,214 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     const srv = readSrc('server/watch-party/server.py');
     expect(srv).toContain('raw_sampled = msg.get("sampledAt")');
     expect(srv).toContain('if action == "heartbeat" and client.client_id != room.host_id:');
+  });
+
+  it('v4.6.0 · 安卓/电脑跨端 STARBASE-SYNC:// 口令编解码、媒体互转与电视台名归一化', () => {
+    const raw = encodeStarbaseSyncInvite({
+      serverUrl: 'wss://sync.example.com/sync',
+      secret: 'sec-2026-abc',
+      roomId: 'AbCdEf12GhIj3456',
+      inviterName: '小美手机',
+    });
+    expect(raw).toContain('STARBASE-SYNC://');
+    const dec = decodeStarbaseSyncInvite(`宝贝快来看片啦\n${raw}\n点开粘贴`);
+    expect(dec).toEqual({
+      serverUrl: 'wss://sync.example.com/sync',
+      secret: 'sec-2026-abc',
+      roomId: 'AbCdEf12GhIj3456',
+      inviterName: '小美手机',
+    });
+
+    const parsed = parseWatchPartyInvite(raw);
+    expect(parsed).toEqual({
+      code: 'AbCdEf12GhIj3456',
+      serverUrl: 'wss://sync.example.com/sync',
+      serverToken: 'sec-2026-abc',
+      protocol: 'starbase-sync',
+      inviterName: '小美手机',
+    });
+
+    // 格式化 starbase-sync 协议时保持区分大小写的 roomId 并产出 STARBASE-SYNC:// 口令
+    const formatted = formatWatchPartyInvite('AbCdEf12GhIj3456', 'wss://sync.example.com/sync', 'sec-2026-abc', 'starbase-sync', '电脑端');
+    expect(decodeStarbaseSyncInvite(formatted)?.roomId).toBe('AbCdEf12GhIj3456');
+
+    // 夸克分享 + 直播频道互转
+    const qOut = toStarbaseSyncMedia({
+      kind: 'quark-share',
+      title: '凡人修仙传',
+      shareId: 'abc123XYZ',
+      passcode: '6688',
+      pdirFid: 'dir-001',
+      episodeIndex: 12,
+      episodeFid: 'fid-ep13',
+      episodeName: '第13集.mp4',
+    });
+    expect(qOut).toMatchObject({
+      kind: 'quark_share',
+      shareUrl: 'https://pan.quark.cn/s/abc123XYZ',
+      passcode: '6688',
+      sourceShareFid: 'fid-ep13',
+      episodeIndex: 12,
+    });
+    expect(fromStarbaseSyncMedia(qOut)).toMatchObject({
+      kind: 'quark-share',
+      shareId: 'abc123XYZ',
+      passcode: '6688',
+      episodeFid: 'fid-ep13',
+      episodeIndex: 12,
+      pdirFid: 'dir-001',
+    });
+
+    const lOut = toStarbaseSyncMedia({ kind: 'live', title: 'CCTV-1 综合', channelId: 'cctv:cctv1' });
+    expect(lOut).toEqual({ kind: 'live_channel', channelId: 'cctv:cctv1', channelName: 'CCTV-1 综合' });
+    expect(fromStarbaseSyncMedia(lOut)).toEqual({ kind: 'live', channelId: 'cctv:cctv1', title: 'CCTV-1 综合' });
+
+    // 电视台名跨端归一化
+    expect(normalizeLiveChannelKey('cctv:cctv1')).toBe('cctv1');
+    expect(normalizeLiveChannelKey('CCTV-1 综合')).toBe('cctv1');
+    expect(normalizeLiveChannelKey('CCTV5+ 体育赛事')).toBe('cctv5+');
+    expect(normalizeLiveChannelKey('湖南卫视高清')).toBe(normalizeLiveChannelKey('湖南卫视'));
+
+    // 长时间锚点推算（不再被 30s 截断）
+    expect(predictPlaybackPosition(
+      { paused: false, positionSec: 10, speed: 1, serverTime: 10_000, updatedBy: 'Phone' },
+      130_000,
+      0,
+    )).toBeCloseTo(130, 1);
+  });
+
+  it('v4.6.0 · WatchPartyService 通过 starbase-sync 协议与安卓端模拟中继完成建连、推片、暂停与记忆互通', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let sockRef: { pushServer: (o: Record<string, unknown>) => void } | null = null;
+    class MockStarbaseSyncWs implements WsLike {
+      readyState = 0;
+      private readonly handlers: Record<string, Array<(ev: { readonly data?: unknown }) => void>> = {
+        open: [], message: [], error: [], close: [],
+      };
+      constructor(_url: string) {
+        sockRef = this;
+        queueMicrotask(() => {
+          if (this.readyState !== 0) return;
+          this.readyState = 1;
+          for (const fn of this.handlers['open']!) fn({});
+        });
+      }
+      addEventListener(type: 'open' | 'message' | 'error' | 'close', fn: (ev: { readonly data?: unknown }) => void): void {
+        this.handlers[type]?.push(fn);
+      }
+      pushServer(obj: Record<string, unknown>): void {
+        queueMicrotask(() => {
+          if (this.readyState === 1) {
+            for (const fn of this.handlers['message']!) fn({ data: JSON.stringify(obj) });
+          }
+        });
+      }
+      send(raw: string): void {
+        const msg = JSON.parse(raw) as Record<string, unknown>;
+        sent.push(msg);
+        if (msg['type'] === 'ping') {
+          this.pushServer({ type: 'pong', clientTime: msg['clientTime'], serverTime: Date.now() });
+          return;
+        }
+        if (msg['type'] === 'enter') {
+          this.pushServer({
+            type: 'state_snapshot',
+            roomId: msg['roomId'],
+            seq: 5,
+            serverTime: Date.now(),
+            playing: true,
+            basePosMs: 42_000,
+            speed: 1,
+            media: {
+              kind: 'quark_share',
+              shareUrl: 'https://pan.quark.cn/s/PhoneShare99',
+              passcode: '1234',
+              title: '繁花',
+              episodeName: 'S01E01.mp4',
+              sourceShareFid: 'fid-s01e01',
+              episodeIndex: 0,
+            },
+            members: [
+              { clientId: 'android-peer-1', nickname: '对象手机', mode: 'watching', buffering: false },
+              { clientId: msg['clientId'], nickname: msg['nickname'], mode: 'idle', buffering: false },
+            ],
+          });
+        }
+      }
+      close(): void {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        for (const fn of this.handlers['close']!) fn({});
+      }
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'sb-wp-cross-'));
+    try {
+      const evs: WatchPartyRemoteEvent[] = [];
+      const ctrls: Array<{ action: string; paused: boolean; pos: number }> = [];
+      const svc = new WatchPartyService({
+        userDataDir: dir,
+        wsImpl: MockStarbaseSyncWs,
+        log: () => { /* */ },
+        onRemoteEvent: (e) => evs.push(e),
+        onRemoteControl: (c) => ctrls.push({ action: c.action, paused: c.playback.paused, pos: c.targetPositionSec }),
+      });
+
+      const invite = encodeStarbaseSyncInvite({
+        serverUrl: 'ws://127.0.0.1:8787/sync',
+        secret: 'shared-secret-xyz',
+        roomId: 'MixCaseRoom98765',
+        inviterName: '对象手机',
+      });
+      const r = await svc.connect({ code: invite, nick: '电脑端' });
+      expect(r.ok).toBe(true);
+      await new Promise((res) => setTimeout(res, 30));
+
+      // 区分大小写的 roomId 完整记忆 + 协议识别为 starbase-sync + 刚入房自动同步手机正在看的剧
+      expect(svc.getState().protocol).toBe('starbase-sync');
+      expect(svc.getState().roomCode).toBe('MixCaseRoom98765');
+      expect(svc.getState().lastRoomCode).toBe('MixCaseRoom98765');
+      expect(evs.some((e) => e.kind === 'sync-media' && e.media?.kind === 'quark-share' && e.media.shareId === 'PhoneShare99' && e.media.episodeFid === 'fid-s01e01')).toBe(true);
+
+      // 重启后仍保留大小写敏感的 roomCode 与 protocol
+      const reloaded = new WatchPartyService({ userDataDir: dir, wsImpl: MockStarbaseSyncWs, log: () => { /* */ } });
+      expect(reloaded.getState().lastRoomCode).toBe('MixCaseRoom98765');
+      expect(reloaded.getState().savedRooms[0]?.protocol).toBe('starbase-sync');
+
+      // 手机端推送暂停 → 电脑端立刻响应 pause
+      sockRef!.pushServer({
+        type: 'state',
+        op: 'pause',
+        seq: 6,
+        serverTime: Date.now(),
+        playing: false,
+        basePosMs: 55_400,
+        speed: 1,
+        media: null,
+        from: { clientId: 'android-peer-1', nickname: '对象手机', mode: 'watching', buffering: false },
+      });
+      await new Promise((res) => setTimeout(res, 30));
+      expect(ctrls.some((c) => c.action === 'pause' && c.paused && Math.abs(c.pos - 55.4) < 0.1)).toBe(true);
+
+      // 电脑端切集 → 发送带 playing: true 的 media_change 与 play 给手机端
+      svc.notifyLocalMedia({
+        kind: 'quark-share',
+        title: '凡人修仙传',
+        shareId: 'PcShare88',
+        passcode: '',
+        episodeIndex: 1,
+        episodeFid: 'fid-ep2',
+      }, { positionSec: 12, paused: false, speed: 1 });
+      expect(sent.some((m) => m['type'] === 'media_change' && m['playing'] === true)).toBe(true);
+      expect(sent.some((m) => m['type'] === 'play' && Number(m['positionMs']) >= 12_000)).toBe(true);
+
+      // 电脑端退出播放 → 发送 presence: idle
+      svc.notifyPlaybackStopped();
+      expect(sent.some((m) => m['type'] === 'presence' && m['mode'] === 'idle')).toBe(true);
+
+      svc.leave();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

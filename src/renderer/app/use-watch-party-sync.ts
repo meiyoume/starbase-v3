@@ -10,7 +10,11 @@
  */
 import { useEffect, useRef } from 'react';
 import type { ShareBrowsePage } from '../../shared/ipc-contract';
-import type { WatchPartyMedia, WatchPartyRemoteEvent } from '../../shared/watch-party';
+import {
+  normalizeLiveChannelKey,
+  type WatchPartyMedia,
+  type WatchPartyRemoteEvent,
+} from '../../shared/watch-party';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
 import type { QuarkPlayedPayload } from './use-playback-actions';
@@ -188,7 +192,23 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         uiActions.pushToast(ev.message || `💕 ${ev.actorNick || '对方'} 切换到了 ${media.title}`);
         uiActions.setNav('live');
         try {
-          const r = await b.invoke('live:playChannel', media.channelId);
+          /** 跨端匹配电视台：先按精确 channelId，未命中（如安卓稳定 hash ID ↔ 电脑 `cctv:cctv1`）则按规范化台名匹配 */
+          let targetId = media.channelId;
+          try {
+            const catalog = await b.invoke('live:catalog');
+            if (!alive || mySeq !== syncSeqRef.current) return;
+            if (Array.isArray(catalog) && catalog.length > 0) {
+              const exact = catalog.find((c) => c.id === media.channelId);
+              if (!exact) {
+                const wantKey = normalizeLiveChannelKey(media.title || media.channelId);
+                const byName = wantKey
+                  ? catalog.find((c) => normalizeLiveChannelKey(c.name) === wantKey || normalizeLiveChannelKey(c.id) === wantKey)
+                  : undefined;
+                if (byName) targetId = byName.id;
+              }
+            }
+          } catch { /* catalog 失败时仍直接尝试 channelId */ }
+          const r = await b.invoke('live:playChannel', targetId);
           if (!alive || mySeq !== syncSeqRef.current) return;
           if (r.ok) {
             playbackActions.setLiveMeta(r.data);

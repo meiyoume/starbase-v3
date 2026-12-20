@@ -46,9 +46,9 @@ export interface PlaybackActionsDeps {
   readonly clearDiscoverSnap: () => void;
 }
 
-/** 命令条识别「星幕一起看 #XXXXXX / 房间码 / 分享码 / 口令」邀请文本并直连加入（不误伤《2012》《1917》等纯数字电影名） */
+/** 命令条识别「STARBASE-SYNC://」手机/电脑通用口令与「星幕一起看 #XXXXXX / 房间码 / 分享码 / 口令」（不误伤《2012》《1917》等纯数字电影名） */
 async function tryHandleWatchPartyInvite(raw: string): Promise<boolean> {
-  if (!/(?:星幕一起看|房间码|分享码|口令|#\s*[A-Za-z0-9]{4,12})/.test(raw)) return false;
+  if (!/(?:STARBASE-SYNC:\/\/|星幕一起看|房间码|分享码|口令|#\s*[A-Za-z0-9]{4,12})/i.test(raw)) return false;
   const invite = parseWatchPartyInvite(raw);
   if (!invite) return false;
   uiActions.clearToasts();
@@ -60,6 +60,7 @@ async function tryHandleWatchPartyInvite(raw: string): Promise<boolean> {
       code: invite.code,
       ...(invite.serverUrl ? { serverUrl: invite.serverUrl } : {}),
       ...(invite.serverToken ? { serverToken: invite.serverToken } : {}),
+      ...(invite.protocol ? { protocol: invite.protocol } : {}),
     });
     if (!r.ok) {
       uiActions.pushToast(r.error.message, 'error');

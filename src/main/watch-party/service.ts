@@ -1,12 +1,14 @@
 /**
- * **星幕一起看（Watch Party）主进程服务**（v4.5.0）。
+ * **星幕一起看（Watch Party）主进程服务**（v4.6.0）。
  *
  * 职责：
- *  1. 持久化房间记忆（`%APPDATA%/starbase-v3/watch-party.json`：昵称、最近房间码、置顶专属房间、自动重连开关）；
- *  2. 维护到自建同步中继（WebSocket）的长连接、断线指数退避重连与 NTP 风格时钟偏移测量；
- *  3. 双向播放同步与防回声抑制（远端指令生效窗口内绝不把状态反弹回去形成死循环）；
- *  4. 严格遵守 `STARBASE_OFFLINE=1` 离线审计红线：离线模式下拒绝任何非回环建连。
+ *  1. 持久化房间记忆（`%APPDATA%/starbase-v3/watch-party.json`：昵称、稳定 clientId、最近房间码、置顶专属房间、自动重连开关）；
+ *  2. 原生双协议互通：支持安卓手机版 ↔ 电脑版互通的 `starbase-sync` 协议（`STARBASE-SYNC://` + `wss://`）与电脑版 `legacy` 轻量中继；
+ *  3. 维护长连接、断线指数退避重连与 3 采样最低 RTT NTP 时钟偏移测量；
+ *  4. 双向播放同步与防回声抑制（远端指令生效窗口内绝不把状态反弹回去形成死循环）；
+ *  5. 严格遵守 `STARBASE_OFFLINE=1` 离线审计红线：离线模式下拒绝任何非回环建连。
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { hostname } from 'node:os';
@@ -16,16 +18,22 @@ import {
   DEFAULT_WATCH_PARTY_SERVER,
   DEFAULT_WATCH_PARTY_TOKEN,
   INITIAL_WATCH_PARTY_STATE,
+  detectWatchPartyProtocol,
   formatWatchPartyInvite,
+  fromStarbaseSyncMedia,
+  generateStarbaseRoomId,
   isSameWatchPartyMedia,
   normalizeRoomCode,
+  normalizeRoomCodeFor,
   parseWatchPartyInvite,
   predictPlaybackPosition,
+  toStarbaseSyncMedia,
   type WatchPartyConfig,
   type WatchPartyJoinRequest,
   type WatchPartyMedia,
   type WatchPartyMember,
   type WatchPartyPlayback,
+  type WatchPartyProtocol,
   type WatchPartyRemoteEvent,
   type WatchPartySavedRoom,
   type WatchPartyState,
@@ -79,6 +87,10 @@ function fmtClockShort(sec: number): string {
   return hh > 0 ? `${hh}:${pad(mm)}:${pad(ss)}` : `${pad(mm)}:${pad(ss)}`;
 }
 
+function generateStableClientId(): string {
+  return `pc-${randomBytes(8).toString('hex')}`;
+}
+
 export class WatchPartyService {
   private readonly cfgPath: string;
   private readonly log: (m: string) => void;
@@ -88,6 +100,7 @@ export class WatchPartyService {
   private readonly wsImpl: WsCtor;
 
   private config: WatchPartyConfig;
+  private activeProtocol: WatchPartyProtocol = 'legacy';
   private status: WatchPartyStatus = 'disconnected';
   private error = '';
   private clientId = '';
@@ -108,6 +121,7 @@ export class WatchPartyService {
   private reconnectAttempt = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
+  private syncDriftTimer: NodeJS.Timeout | null = null;
   private burstTimers: NodeJS.Timeout[] = [];
   private joinResolver: ((r: Result<WatchPartyState>) => void) | null = null;
 
@@ -126,16 +140,19 @@ export class WatchPartyService {
     this.onRemoteControl = opts.onRemoteControl;
     this.wsImpl = opts.wsImpl ?? NodeWebSocket;
     this.config = this.loadConfig();
+    this.activeProtocol = this.config.protocol;
   }
 
   /* ============================================================
-     配置持久化（记忆房间号、昵称、自动重连）
+     配置持久化（记忆房间号、稳定客户端 ID、昵称、自动重连）
      ============================================================ */
 
   private loadConfig(): WatchPartyConfig {
     const fallback: WatchPartyConfig = {
       serverUrl: DEFAULT_WATCH_PARTY_SERVER,
       serverToken: DEFAULT_WATCH_PARTY_TOKEN,
+      protocol: 'starbase-sync',
+      stableClientId: generateStableClientId(),
       nick: defaultNick(),
       lastRoomCode: '',
       autoReconnect: false,
@@ -144,24 +161,45 @@ export class WatchPartyService {
     try {
       if (!existsSync(this.cfgPath)) return fallback;
       const raw = JSON.parse(readFileSync(this.cfgPath, 'utf8')) as Partial<WatchPartyConfig>;
+      const serverUrl = String(raw.serverUrl || '').trim().replace(/\/+$/, '') || DEFAULT_WATCH_PARTY_SERVER;
+      const serverToken = String(raw.serverToken || '').trim() || DEFAULT_WATCH_PARTY_TOKEN;
+      const rawProto = raw.protocol === 'legacy' || raw.protocol === 'starbase-sync' ? raw.protocol : undefined;
+      const protocol = detectWatchPartyProtocol(serverUrl, rawProto);
+      const rawClientId = String(raw.stableClientId || '').trim();
+      const stableClientId = /^[A-Za-z0-9_-]{8,64}$/.test(rawClientId) ? rawClientId : fallback.stableClientId;
       const rooms: WatchPartySavedRoom[] = Array.isArray(raw.savedRooms)
         ? raw.savedRooms
-          .filter((r): r is WatchPartySavedRoom => !!r && typeof r.code === 'string' && normalizeRoomCode(r.code).length >= 4)
-          .map((r) => ({
-            code: normalizeRoomCode(r.code),
-            label: String(r.label || '').trim().slice(0, 24) || `房间 ${normalizeRoomCode(r.code)}`,
-            ...(r.serverUrl ? { serverUrl: String(r.serverUrl).trim() } : {}),
-            ...(r.serverToken ? { serverToken: String(r.serverToken).trim() } : {}),
-            lastUsedAt: Number(r.lastUsedAt) || Date.now(),
-            pinned: !!r.pinned,
-          }))
+          .filter((r): r is WatchPartySavedRoom => !!r && typeof r.code === 'string' && r.code.trim().length >= 4)
+          .map((r) => {
+            const rSrv = r.serverUrl ? String(r.serverUrl).trim().replace(/\/+$/, '') : '';
+            const rRawProto = r.protocol === 'legacy' || r.protocol === 'starbase-sync' ? r.protocol : undefined;
+            const rProto = detectWatchPartyProtocol(rSrv || serverUrl, rRawProto ?? (rSrv ? undefined : rawProto));
+            const cleanCode = normalizeRoomCodeFor(r.code, rProto);
+            return {
+              code: cleanCode,
+              label: String(r.label || '').trim().slice(0, 24) || `房间 ${cleanCode}`,
+              ...(rSrv ? { serverUrl: rSrv } : {}),
+              ...(r.serverToken ? { serverToken: String(r.serverToken).trim() } : {}),
+              protocol: rProto,
+              lastUsedAt: Number(r.lastUsedAt) || Date.now(),
+              pinned: !!r.pinned,
+            };
+          })
+          .filter((r) => r.code.length >= 4)
           .slice(0, MAX_SAVED_ROOMS)
         : [];
+      const rawLast = String(raw.lastRoomCode || '').trim();
+      const matchedLast = rooms.find((r) => r.code === rawLast || r.code === normalizeRoomCode(rawLast));
+      const lastRoomCode = matchedLast
+        ? matchedLast.code
+        : normalizeRoomCodeFor(rawLast, protocol);
       return {
-        serverUrl: String(raw.serverUrl || '').trim().replace(/\/+$/, '') || DEFAULT_WATCH_PARTY_SERVER,
-        serverToken: String(raw.serverToken || '').trim() || DEFAULT_WATCH_PARTY_TOKEN,
+        serverUrl,
+        serverToken,
+        protocol,
+        stableClientId,
         nick: String(raw.nick || '').trim().slice(0, 20) || fallback.nick,
-        lastRoomCode: normalizeRoomCode(raw.lastRoomCode || ''),
+        lastRoomCode,
         autoReconnect: !!raw.autoReconnect,
         savedRooms: rooms,
       };
@@ -183,20 +221,29 @@ export class WatchPartyService {
 
   private rememberRoom(
     code: string,
-    opts: { label?: string; serverUrl?: string; serverToken?: string; pinned?: boolean } = {},
+    opts: {
+      label?: string;
+      serverUrl?: string;
+      serverToken?: string;
+      protocol?: WatchPartyProtocol;
+      pinned?: boolean;
+    } = {},
   ): void {
-    const clean = normalizeRoomCode(code);
-    if (clean.length < 4) return;
     const prevList = [...this.config.savedRooms];
+    const proto = opts.protocol ?? this.activeProtocol ?? this.config.protocol;
+    const clean = normalizeRoomCodeFor(code, proto);
+    if (clean.length < 4) return;
     const idx = prevList.findIndex((r) => r.code === clean);
     const existing = idx >= 0 ? prevList[idx]! : null;
     const srv = opts.serverUrl || existing?.serverUrl;
     const tok = opts.serverToken !== undefined ? opts.serverToken : existing?.serverToken;
+    const entryProto = opts.protocol ?? existing?.protocol ?? proto;
     const entry: WatchPartySavedRoom = {
       code: clean,
       label: (opts.label?.trim().slice(0, 24)) || existing?.label || `专属房间 ${clean}`,
       ...(srv ? { serverUrl: srv } : {}),
       ...(tok ? { serverToken: tok } : {}),
+      protocol: entryProto,
       lastUsedAt: Date.now(),
       pinned: opts.pinned !== undefined ? opts.pinned : (existing?.pinned ?? prevList.length === 0),
     };
@@ -215,8 +262,8 @@ export class WatchPartyService {
     if (!this.roomCode || !partnerNick) return;
     const cur = this.config.savedRooms.find((r) => r.code === this.roomCode);
     if (!cur) return;
-    if (/^(专属房间|房间)\s+[A-Z0-9]+$/.test(cur.label)) {
-      this.rememberRoom(this.roomCode, { label: `与 ${partnerNick} 一起看`, pinned: cur.pinned });
+    if (/^(专属房间|房间)\s+[A-Za-z0-9_-]+$/.test(cur.label)) {
+      this.rememberRoom(this.roomCode, { label: `与 ${partnerNick} 一起看`, pinned: cur.pinned, protocol: cur.protocol });
       this.emitState();
     }
   }
@@ -226,11 +273,13 @@ export class WatchPartyService {
      ============================================================ */
 
   getState(): WatchPartyState {
+    const proto = this.status === 'disconnected' ? this.config.protocol : this.activeProtocol;
     return {
       status: this.status,
       error: this.error,
       serverUrl: this.config.serverUrl,
       serverToken: this.config.serverToken,
+      protocol: proto,
       nick: this.config.nick,
       clientId: this.clientId,
       roomCode: this.roomCode,
@@ -275,6 +324,7 @@ export class WatchPartyService {
     readonly nick?: string;
     readonly serverUrl?: string;
     readonly serverToken?: string;
+    readonly protocol?: WatchPartyProtocol;
     readonly autoReconnect?: boolean;
   }): WatchPartyState {
     const nextNick = patch.nick !== undefined ? String(patch.nick).trim().slice(0, 20) || this.config.nick : this.config.nick;
@@ -284,6 +334,9 @@ export class WatchPartyService {
     const nextToken = patch.serverToken !== undefined
       ? String(patch.serverToken).trim()
       : this.config.serverToken;
+    const nextProto = patch.protocol !== undefined
+      ? patch.protocol
+      : (patch.serverUrl !== undefined ? detectWatchPartyProtocol(nextServer) : this.config.protocol);
     const nextAuto = patch.autoReconnect !== undefined ? !!patch.autoReconnect : this.config.autoReconnect;
     const nickChanged = nextNick !== this.config.nick;
     this.config = {
@@ -291,10 +344,11 @@ export class WatchPartyService {
       nick: nextNick,
       serverUrl: nextServer,
       serverToken: nextToken,
+      protocol: nextProto,
       autoReconnect: nextAuto,
     };
     this.saveConfig();
-    if (nickChanged && this.isConnected()) {
+    if (nickChanged && this.isConnected() && this.activeProtocol === 'legacy') {
       this.sendJson({ type: 'rename', nick: nextNick });
     }
     this.emitState();
@@ -302,17 +356,22 @@ export class WatchPartyService {
   }
 
   updateSavedRoom(code: string, patch: { readonly label?: string; readonly pinned?: boolean }): WatchPartyState {
-    const clean = normalizeRoomCode(code);
+    const raw = String(code || '').trim();
+    const existing = this.config.savedRooms.find((r) => r.code === raw || r.code === normalizeRoomCode(raw));
+    const proto = existing?.protocol ?? this.config.protocol;
+    const clean = existing ? existing.code : normalizeRoomCodeFor(raw, proto);
     if (clean.length < 4) return this.getState();
-    this.rememberRoom(clean, patch);
+    this.rememberRoom(clean, { ...patch, protocol: proto });
     this.emitState();
     return this.getState();
   }
 
   removeSavedRoom(code: string): WatchPartyState {
-    const clean = normalizeRoomCode(code);
-    const savedRooms = this.config.savedRooms.filter((r) => r.code !== clean);
-    const lastRoomCode = this.config.lastRoomCode === clean ? (savedRooms[0]?.code ?? '') : this.config.lastRoomCode;
+    const raw = String(code || '').trim();
+    const upper = normalizeRoomCode(raw);
+    const savedRooms = this.config.savedRooms.filter((r) => r.code !== raw && r.code !== upper);
+    const removedLast = this.config.lastRoomCode === raw || this.config.lastRoomCode === upper;
+    const lastRoomCode = removedLast ? (savedRooms[0]?.code ?? '') : this.config.lastRoomCode;
     this.config = { ...this.config, savedRooms, lastRoomCode };
     this.saveConfig();
     this.emitState();
@@ -320,22 +379,27 @@ export class WatchPartyService {
   }
 
   inviteText(code?: string): string {
-    const c = normalizeRoomCode(code || this.roomCode || this.config.lastRoomCode);
+    const proto = this.status === 'disconnected' ? this.config.protocol : this.activeProtocol;
+    const c = normalizeRoomCodeFor(code || this.roomCode || this.config.lastRoomCode, proto);
     if (!c) return '';
-    return formatWatchPartyInvite(c, this.config.serverUrl, this.config.serverToken);
+    return formatWatchPartyInvite(c, this.config.serverUrl, this.config.serverToken, proto, this.config.nick);
   }
 
   /** 启动后按用户显式配置自动重回上次房间（离线模式严格禁止） */
   maybeAutoReconnect(): void {
     if (process.env[OFFLINE_ENV_KEY] === '1') return;
-    if (!this.config.autoReconnect || !this.config.lastRoomCode || !this.config.serverUrl) return;
+    if (!this.config.autoReconnect || !this.config.lastRoomCode) return;
     const saved = this.config.savedRooms.find((r) => r.code === this.config.lastRoomCode);
-    this.log(`自动重连上次记忆房间：${this.config.lastRoomCode}`);
+    const targetSrv = saved?.serverUrl || this.config.serverUrl;
+    if (!targetSrv) return;
+    const targetProto = saved?.protocol ?? this.config.protocol;
+    this.log(`自动重连上次记忆房间：${this.config.lastRoomCode}（${targetProto}）`);
     void this.connect({
       code: this.config.lastRoomCode,
       create: false,
-      ...(saved?.serverUrl ? { serverUrl: saved.serverUrl } : {}),
+      serverUrl: targetSrv,
       ...(saved?.serverToken ? { serverToken: saved.serverToken } : {}),
+      protocol: targetProto,
     }).catch(() => { /* */ });
   }
 
@@ -344,17 +408,19 @@ export class WatchPartyService {
      ============================================================ */
 
   async connect(req: WatchPartyJoinRequest): Promise<Result<WatchPartyState>> {
-    let wantCode = '';
+    let parsedCode = '';
+    let parsedProto: WatchPartyProtocol | undefined;
+    let parsedInviter = '';
     let srvUrl = String(req.serverUrl ?? '').trim().replace(/\/+$/, '') || this.config.serverUrl;
     let srvToken = req.serverToken !== undefined ? String(req.serverToken).trim() : this.config.serverToken;
     if (req.code) {
       const parsed = parseWatchPartyInvite(req.code);
       if (parsed) {
-        wantCode = parsed.code;
+        parsedCode = parsed.code;
         if (parsed.serverUrl) srvUrl = parsed.serverUrl.replace(/\/+$/, '');
-        if (parsed.serverToken) srvToken = parsed.serverToken.trim();
-      } else {
-        wantCode = normalizeRoomCode(req.code);
+        if (parsed.serverToken !== undefined) srvToken = parsed.serverToken.trim();
+        if (parsed.protocol) parsedProto = parsed.protocol;
+        if (parsed.inviterName) parsedInviter = parsed.inviterName;
       }
     }
     /** 若用户在服务器地址栏直接贴入了带 ?token= 的地址，自动拆出密钥并清洗地址 */
@@ -368,11 +434,25 @@ export class WatchPartyService {
         srvUrl = u.toString().replace(/\/+$/, '');
       } catch { /* */ }
     }
-    if (!req.create && wantCode.length < 4) {
-      return fail(appError('BAD_INPUT', '请输入 4~12 位分享码（或直接粘贴对方发来的完整「星幕一起看」口令）'));
+    const explicitProto = parsedProto ?? req.protocol;
+    const proto = detectWatchPartyProtocol(srvUrl, explicitProto);
+    let wantCode = parsedCode
+      ? normalizeRoomCodeFor(parsedCode, proto)
+      : normalizeRoomCodeFor(req.code || '', proto);
+    if (req.create && proto === 'starbase-sync' && wantCode.length < 8) {
+      wantCode = generateStarbaseRoomId();
+    }
+    const minLen = proto === 'starbase-sync' ? 8 : 4;
+    if (!req.create && wantCode.length < minLen) {
+      return fail(appError(
+        'BAD_INPUT',
+        proto === 'starbase-sync'
+          ? '请粘贴手机或电脑端复制的完整「STARBASE-SYNC://」专属口令，或输入 8~32 位房间号'
+          : '请输入 4~12 位分享码（或直接粘贴对方发来的完整「星幕一起看」口令）',
+      ));
     }
     if (!srvUrl) {
-      return fail(appError('BAD_INPUT', '请先填写自建同步服务器地址（ws://...），或直接粘贴对方发来的完整邀请口令'));
+      return fail(appError('BAD_INPUT', '请先填写同步服务器地址（ws:// 或 wss://），或直接粘贴对方发来的完整邀请口令'));
     }
     if (!/^wss?:\/\//i.test(srvUrl)) {
       return fail(appError('BAD_INPUT', '同步服务器地址必须以 ws:// 或 wss:// 开头'));
@@ -385,12 +465,18 @@ export class WatchPartyService {
     }
 
     const nick = String(req.nick || '').trim().slice(0, 20) || this.config.nick;
-    if (nick !== this.config.nick || srvUrl !== this.config.serverUrl || srvToken !== this.config.serverToken) {
-      this.config = { ...this.config, nick, serverUrl: srvUrl, serverToken: srvToken };
+    if (
+      nick !== this.config.nick
+      || srvUrl !== this.config.serverUrl
+      || srvToken !== this.config.serverToken
+      || proto !== this.config.protocol
+    ) {
+      this.config = { ...this.config, nick, serverUrl: srvUrl, serverToken: srvToken, protocol: proto };
       this.saveConfig();
     }
 
     this.disconnectInternal(false);
+    this.activeProtocol = proto;
     this.wantConnected = true;
     this.reconnectAttempt = 0;
     this.error = '';
@@ -400,7 +486,8 @@ export class WatchPartyService {
     this.emitState();
 
     const mode: 'create' | 'join' = req.create ? 'create' : 'join';
-    return this.openSocket(srvUrl, srvToken, mode, wantCode, nick, req.label);
+    const autoLabel = req.label || (parsedInviter && parsedInviter !== nick ? `与 ${parsedInviter} 一起看` : undefined);
+    return this.openSocket(srvUrl, srvToken, proto, mode, wantCode, nick, autoLabel);
   }
 
   leave(): WatchPartyState {
@@ -420,6 +507,7 @@ export class WatchPartyService {
   private clearTimers(): void {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    if (this.syncDriftTimer) { clearInterval(this.syncDriftTimer); this.syncDriftTimer = null; }
     for (const t of this.burstTimers) clearTimeout(t);
     this.burstTimers = [];
   }
@@ -452,13 +540,16 @@ export class WatchPartyService {
   private openSocket(
     srvUrl: string,
     srvToken: string,
+    proto: WatchPartyProtocol,
     mode: 'create' | 'join',
     wantCode: string,
     nick: string,
     label?: string,
   ): Promise<Result<WatchPartyState>> {
     const seq = ++this.connSeq;
-    const wsUrl = srvToken ? `${srvUrl}/ws?token=${encodeURIComponent(srvToken)}` : `${srvUrl}/ws`;
+    const wsUrl = proto === 'starbase-sync'
+      ? srvUrl
+      : (srvToken ? `${srvUrl}/ws?token=${encodeURIComponent(srvToken)}` : `${srvUrl}/ws`);
 
     return new Promise<Result<WatchPartyState>>((resolve) => {
       let settled = false;
@@ -499,6 +590,30 @@ export class WatchPartyService {
         this.reconnectAttempt = 0;
         this.bestRttMs = Number.POSITIVE_INFINITY;
         this.clockSamples = 0;
+        if (proto === 'starbase-sync') {
+          this.sendJson({
+            type: 'enter',
+            v: 1,
+            roomId: wantCode,
+            clientId: this.config.stableClientId,
+            secret: srvToken,
+            nickname: nick,
+            mode: this.localMedia ? 'watching' : 'idle',
+          });
+          /** 建连瞬间做 3 次快速 NTP 采样（取最低 RTT 滤波），消除冷启动偏差 */
+          this.sendJson({ type: 'ping', clientTime: Date.now() });
+          for (const delay of [500, 1100]) {
+            const bt = setTimeout(() => {
+              if (seq === this.connSeq && this.ws && this.ws.readyState === 1) {
+                this.sendJson({ type: 'ping', clientTime: Date.now() });
+              }
+            }, delay);
+            bt.unref?.();
+            this.burstTimers.push(bt);
+          }
+          this.startPingLoop(seq, proto);
+          return;
+        }
         this.sendJson({
           type: mode,
           nick,
@@ -516,7 +631,7 @@ export class WatchPartyService {
           bt.unref?.();
           this.burstTimers.push(bt);
         }
-        this.startPingLoop(seq);
+        this.startPingLoop(seq, proto);
       });
 
       ws.addEventListener('message', (ev) => {
@@ -524,7 +639,11 @@ export class WatchPartyService {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; }
         catch { return; }
-        this.handleServerMessage(msg, label, finish);
+        if (proto === 'starbase-sync') {
+          this.handleStarbaseSyncMessage(msg, seq, label, finish);
+        } else {
+          this.handleServerMessage(msg, label, finish);
+        }
       });
 
       ws.addEventListener('error', () => {
@@ -558,13 +677,39 @@ export class WatchPartyService {
     });
   }
 
-  private startPingLoop(seq: number): void {
+  private startPingLoop(seq: number, proto: WatchPartyProtocol): void {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.ws || this.ws.readyState !== 1) return;
-      this.sendJson({ type: 'ping', t0: Date.now() });
+      if (proto === 'starbase-sync') {
+        this.sendJson({ type: 'ping', clientTime: Date.now() });
+      } else {
+        this.sendJson({ type: 'ping', t0: Date.now() });
+      }
     }, 15_000);
     this.pingTimer.unref?.();
+  }
+
+  /** `starbase-sync` 协议采用服务器权威时间轴：每 2s 本地比对并交给微变速追帧引擎锁死 <0.2s */
+  private startSyncDriftLoop(seq: number): void {
+    if (this.syncDriftTimer) clearInterval(this.syncDriftTimer);
+    this.syncDriftTimer = setInterval(() => {
+      if (seq !== this.connSeq || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
+      if (!this.playback || this.playback.paused || this.members.length < 2) return;
+      if (!this.localMedia || !this.media || !isSameWatchPartyMedia(this.localMedia, this.media)) return;
+      if (Date.now() < this.suppressControlUntil) return;
+      const targetSec = predictPlaybackPosition(this.playback, Date.now(), this.clockOffsetMs);
+      this.suppressControlUntil = Date.now() + 350;
+      try {
+        this.onRemoteControl?.({
+          action: 'heartbeat',
+          playback: this.playback,
+          targetPositionSec: targetSec,
+          actorNick: this.playback.updatedBy || '对方',
+        });
+      } catch { /* */ }
+    }, 2_000);
+    this.syncDriftTimer.unref?.();
   }
 
   private scheduleReconnect(): void {
@@ -582,6 +727,7 @@ export class WatchPartyService {
       void this.openSocket(
         this.config.serverUrl,
         this.config.serverToken,
+        this.activeProtocol,
         'join',
         this.roomCode,
         this.config.nick,
@@ -610,6 +756,255 @@ export class WatchPartyService {
     this.playback = (room['playback'] as WatchPartyPlayback | null) ?? null;
   }
 
+  private recordClockSample(t0: number, serverNow: number): void {
+    if (t0 <= 0 || serverNow <= 0) return;
+    const t1 = Date.now();
+    const rtt = Math.max(0, t1 - t0);
+    const offset = serverNow - (t0 + t1) / 2;
+    this.rttMs = rtt;
+    if (this.clockSamples === 0 || rtt <= this.bestRttMs + 25) {
+      this.bestRttMs = Math.min(this.bestRttMs, rtt);
+      this.clockOffsetMs = this.clockSamples === 0 ? offset : (this.clockOffsetMs * 0.4 + offset * 0.6);
+    } else if (rtt <= this.bestRttMs + 80) {
+      this.clockOffsetMs = this.clockOffsetMs * 0.8 + offset * 0.2;
+    }
+    this.clockSamples++;
+    this.emitState();
+  }
+
+  private parseStarbaseSyncMembers(raw: unknown): WatchPartyMember[] {
+    if (!Array.isArray(raw)) return [];
+    const out: WatchPartyMember[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const m = raw[i] as Record<string, unknown> | null;
+      if (!m || typeof m !== 'object') continue;
+      const id = String(m['clientId'] || '').trim();
+      if (!id) continue;
+      out.push({
+        id,
+        nick: String(m['nickname'] || '影友').trim() || '影友',
+        isHost: i === 0,
+      });
+    }
+    return out;
+  }
+
+  private buildStarbaseSyncPlayback(msg: Record<string, unknown>, actorNick: string): WatchPartyPlayback {
+    return {
+      paused: msg['playing'] !== true,
+      positionSec: Math.max(0, Number(msg['basePosMs'] || 0)) / 1000,
+      speed: Math.max(0.25, Math.min(4, Number(msg['speed'] || 1))),
+      serverTime: Number(msg['serverTime'] || Date.now()),
+      updatedBy: actorNick,
+    };
+  }
+
+  private handleStarbaseSyncMessage(
+    msg: Record<string, unknown>,
+    seq: number,
+    label: string | undefined,
+    finishJoin: (r: Result<WatchPartyState>) => void,
+  ): void {
+    const type = String(msg['type'] || '');
+
+    if (type === 'pong') {
+      this.recordClockSample(Number(msg['clientTime'] || 0), Number(msg['serverTime'] || 0));
+      return;
+    }
+
+    if (type === 'error') {
+      const code = String(msg['code'] || '');
+      const text = String(msg['message'] || '同步操作失败');
+      this.error = text;
+      if (code === 'AUTH_FAILED' || code === 'ROOM_FULL' || code === 'INVALID_ROOM') {
+        this.wantConnected = false;
+      }
+      this.emitEvent({ kind: 'error', actorNick: '', message: text });
+      if (this.status === 'connecting') {
+        this.status = 'disconnected';
+        this.emitState();
+        finishJoin(fail(appError('BAD_INPUT', text)));
+      } else {
+        this.emitState();
+      }
+      return;
+    }
+
+    if (type === 'ack') {
+      const rev = Number(msg['seq'] || 0);
+      if (Number.isFinite(rev) && rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+      return;
+    }
+
+    if (type === 'state_snapshot') {
+      this.clientId = this.config.stableClientId;
+      this.roomCode = normalizeRoomCodeFor(String(msg['roomId'] || this.roomCode), 'starbase-sync');
+      this.hostOnly = false;
+      const rev = Number(msg['seq'] || 0);
+      if (Number.isFinite(rev) && rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+      this.members = this.parseStarbaseSyncMembers(msg['members']);
+      this.hostId = this.members[0]?.id ?? '';
+      const partner = this.members.find((m) => m.id !== this.clientId);
+      const snapMedia = fromStarbaseSyncMedia(msg['media']);
+      this.media = snapMedia;
+      this.playback = snapMedia ? this.buildStarbaseSyncPlayback(msg, partner?.nick || '对方') : null;
+      this.status = 'connected';
+      this.error = '';
+      this.rememberRoom(this.roomCode, {
+        ...(label ? { label } : {}),
+        serverUrl: this.config.serverUrl,
+        ...(this.config.serverToken ? { serverToken: this.config.serverToken } : {}),
+        protocol: 'starbase-sync',
+      });
+      if (partner) this.enrichRoomLabelWithPartner(partner.nick);
+      this.startSyncDriftLoop(seq);
+      this.emitState();
+      finishJoin(ok(this.getState()));
+
+      /** 若刚进房时房间里对方已在看片，立即自动同步打开同一部片与进度！ */
+      if (this.media && this.members.length > 1) {
+        if (!isSameWatchPartyMedia(this.localMedia, this.media)) {
+          this.suppressMediaUntil = Date.now() + 20_000;
+          this.emitEvent({
+            kind: 'sync-media',
+            actorNick: partner?.nick || '对方',
+            message: `💕 正在同步对方正在看的《${this.media.title}》…`,
+            media: this.media,
+            ...(this.playback ? { playback: this.playback } : {}),
+            action: 'media',
+          });
+        } else if (this.playback) {
+          this.applyInboundControl(this.playback.paused ? 'pause' : 'seek', this.playback, partner?.nick || '对方');
+        }
+      } else if (this.localMedia && !this.media) {
+        const sm = toStarbaseSyncMedia(this.localMedia);
+        this.sendJson({ type: 'presence', mode: 'watching' });
+        if (sm) {
+          this.media = this.localMedia;
+          this.sendJson({ type: 'media_change', media: sm, playing: true });
+          this.emitState();
+        }
+      }
+      return;
+    }
+
+    if (type === 'peer_status') {
+      const prevIds = new Set(this.members.map((m) => m.id));
+      const nextMembers = this.parseStarbaseSyncMembers(msg['members']);
+      const nextIds = new Set(nextMembers.map((m) => m.id));
+      this.members = nextMembers;
+      this.hostId = nextMembers[0]?.id ?? '';
+      const changed = (msg['changed'] ?? {}) as Record<string, unknown>;
+      const changedId = String(changed['clientId'] || '');
+      const changedNick = String(changed['nickname'] || '对方').trim() || '对方';
+      if (changedId && changedId !== this.clientId) {
+        if (!prevIds.has(changedId) && nextIds.has(changedId)) {
+          this.enrichRoomLabelWithPartner(changedNick);
+          this.emitEvent({
+            kind: 'member-join',
+            actorNick: changedNick,
+            message: `💕 ${changedNick} 上线了，现在可以跨端一起看啦`,
+          });
+        } else if (prevIds.has(changedId) && !nextIds.has(changedId)) {
+          this.emitEvent({
+            kind: 'member-leave',
+            actorNick: changedNick,
+            message: `${changedNick} 暂时离开了房间`,
+          });
+        }
+      }
+      this.emitState();
+      return;
+    }
+
+    if (type === 'peer_buffering') {
+      const from = (msg['from'] ?? {}) as Record<string, unknown>;
+      const fromId = String(from['clientId'] || '');
+      if (fromId && fromId === this.clientId) return;
+      const actorNick = String(from['nickname'] || '对方').trim() || '对方';
+      const buffering = msg['buffering'] === true;
+      this.emitEvent({
+        kind: 'info',
+        actorNick,
+        message: buffering ? `${actorNick} 正在缓冲…` : `${actorNick} 已就绪`,
+      });
+      return;
+    }
+
+    if (type === 'peer_watching') {
+      const from = (msg['from'] ?? {}) as Record<string, unknown>;
+      const fromId = String(from['clientId'] || '');
+      if (fromId && fromId === this.clientId) return;
+      const actorNick = String(from['nickname'] || '对方').trim() || '对方';
+      const incoming = fromStarbaseSyncMedia(msg['media']);
+      if (!incoming) return;
+      const changed = !isSameWatchPartyMedia(this.media, incoming);
+      this.media = incoming;
+      if (!isSameWatchPartyMedia(this.localMedia, incoming) && (changed || Date.now() >= this.suppressMediaUntil)) {
+        this.suppressMediaUntil = Date.now() + 20_000;
+        this.emitState();
+        this.emitEvent({
+          kind: 'sync-media',
+          actorNick,
+          message: `💕 ${actorNick} 开始播放《${incoming.title}》`,
+          media: incoming,
+          ...(this.playback ? { playback: this.playback } : {}),
+          action: 'media',
+        });
+      }
+      return;
+    }
+
+    if (type === 'state') {
+      const op = String(msg['op'] || '');
+      const rev = Number(msg['seq'] || 0);
+      const from = (msg['from'] ?? {}) as Record<string, unknown>;
+      const fromId = String(from['clientId'] || '');
+      const actorNick = String(from['nickname'] || '对方').trim() || '对方';
+      if (Array.isArray(msg['members'])) {
+        this.members = this.parseStarbaseSyncMembers(msg['members']);
+        this.hostId = this.members[0]?.id ?? '';
+      }
+      if (fromId && fromId === this.clientId) {
+        if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+        this.emitState();
+        return;
+      }
+      if (rev > 0 && rev < this.lastAppliedRev) return;
+      if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+
+      const prevMedia = this.media;
+      const incoming = fromStarbaseSyncMedia(msg['media']);
+      if (incoming) this.media = incoming;
+      const pb = this.buildStarbaseSyncPlayback(msg, actorNick);
+      this.playback = pb;
+
+      if (
+        incoming && (
+          op === 'media_change'
+          || (!isSameWatchPartyMedia(this.localMedia, incoming) && !isSameWatchPartyMedia(prevMedia, incoming))
+        )
+      ) {
+        this.suppressMediaUntil = Date.now() + 20_000;
+        this.emitState();
+        this.emitEvent({
+          kind: 'sync-media',
+          actorNick,
+          message: `💕 ${actorNick} 切换到了《${incoming.title}》`,
+          media: incoming,
+          playback: pb,
+          action: 'media',
+        });
+        return;
+      }
+
+      if (op === 'play' || op === 'pause' || op === 'seek' || op === 'speed') {
+        this.emitState();
+        this.applyInboundControl(op, pb, actorNick);
+      }
+    }
+  }
+
   private handleServerMessage(
     msg: Record<string, unknown>,
     label: string | undefined,
@@ -618,22 +1013,7 @@ export class WatchPartyService {
     const type = String(msg['type'] || '');
 
     if (type === 'pong') {
-      const t0 = Number(msg['t0'] || 0);
-      const serverNow = Number(msg['serverNow'] || 0);
-      if (t0 > 0 && serverNow > 0) {
-        const t1 = Date.now();
-        const rtt = Math.max(0, t1 - t0);
-        const offset = serverNow - (t0 + t1) / 2;
-        this.rttMs = rtt;
-        if (this.clockSamples === 0 || rtt <= this.bestRttMs + 25) {
-          this.bestRttMs = Math.min(this.bestRttMs, rtt);
-          this.clockOffsetMs = this.clockSamples === 0 ? offset : (this.clockOffsetMs * 0.4 + offset * 0.6);
-        } else if (rtt <= this.bestRttMs + 80) {
-          this.clockOffsetMs = this.clockOffsetMs * 0.8 + offset * 0.2;
-        }
-        this.clockSamples++;
-        this.emitState();
-      }
+      this.recordClockSample(Number(msg['t0'] || 0), Number(msg['serverNow'] || 0));
       return;
     }
 
@@ -807,6 +1187,35 @@ export class WatchPartyService {
   notifyLocalMedia(media: WatchPartyMedia, init: { positionSec?: number; paused?: boolean; speed?: number } = {}): void {
     this.localMedia = media;
     if (!this.isConnected()) return;
+    if (this.activeProtocol === 'starbase-sync') {
+      if (Date.now() < this.suppressMediaUntil && isSameWatchPartyMedia(media, this.media)) {
+        this.sendJson({ type: 'presence', mode: 'watching' });
+        return;
+      }
+      this.media = media;
+      const sm = toStarbaseSyncMedia(media);
+      this.sendJson({ type: 'presence', mode: 'watching' });
+      if (sm) {
+        const paused = !!init.paused;
+        const posMs = Math.max(0, Math.round((Number(init.positionSec) || 0) * 1000));
+        const speed = Math.max(0.25, Math.min(4, Number(init.speed) || 1));
+        this.playback = {
+          paused,
+          positionSec: posMs / 1000,
+          speed,
+          serverTime: Math.round(Date.now() + this.clockOffsetMs),
+          updatedBy: this.config.nick,
+        };
+        this.sendJson({ type: 'media_change', media: sm, playing: !paused });
+        if (!paused) {
+          this.sendJson({ type: 'play', positionMs: posMs, speed });
+        } else if (posMs > 0) {
+          this.sendJson({ type: 'pause', positionMs: posMs });
+        }
+      }
+      this.emitState();
+      return;
+    }
     if (this.hostOnly && this.clientId !== this.hostId) return;
     if (Date.now() < this.suppressMediaUntil && isSameWatchPartyMedia(media, this.media)) return;
     this.media = media;
@@ -819,6 +1228,14 @@ export class WatchPartyService {
       sampledAt: Math.round(Date.now() + this.clockOffsetMs),
     });
     this.emitState();
+  }
+
+  /** 本机退出播放时通知对方恢复空闲态（`starbase-sync` 发送 `presence: idle`） */
+  notifyPlaybackStopped(): void {
+    this.localMedia = null;
+    if (this.isConnected() && this.activeProtocol === 'starbase-sync') {
+      this.sendJson({ type: 'presence', mode: 'idle' });
+    }
   }
 
   /** 本机响应远端 `sync-media` 加载完毕后，补齐同步到房间此刻最新进度与暂停态 */
@@ -843,6 +1260,34 @@ export class WatchPartyService {
     state: { readonly positionSec: number; readonly paused: boolean; readonly speed?: number },
   ): void {
     if (!this.isConnected()) return;
+    if (this.activeProtocol === 'starbase-sync') {
+      if (action === 'heartbeat') return;
+      if (Date.now() < this.suppressControlUntil) return;
+      const now = Date.now();
+      this.lastOutboundAt = now;
+      const speed = Math.max(0.25, Math.min(4, Number(state.speed) || 1));
+      const basePosSec = Math.max(0, Number(state.positionSec) || 0);
+      const halfRttMs = !state.paused && this.rttMs > 0 ? Math.min(800, this.rttMs * 0.5) * speed : 0;
+      const posMs = Math.max(0, Math.round(basePosSec * 1000 + halfRttMs));
+      const exactPosMs = Math.max(0, Math.round(basePosSec * 1000));
+      this.playback = {
+        paused: !!state.paused,
+        positionSec: (action === 'pause' ? exactPosMs : posMs) / 1000,
+        speed,
+        serverTime: Math.round(now + this.clockOffsetMs),
+        updatedBy: this.config.nick,
+      };
+      if (action === 'play') {
+        this.sendJson({ type: 'play', positionMs: posMs, speed });
+      } else if (action === 'pause') {
+        this.sendJson({ type: 'pause', positionMs: exactPosMs });
+      } else if (action === 'seek') {
+        this.sendJson({ type: 'seek', positionMs: state.paused ? exactPosMs : posMs });
+      } else if (action === 'speed') {
+        this.sendJson({ type: 'speed', speed });
+      }
+      return;
+    }
     if (this.hostOnly && this.clientId !== this.hostId) return;
     if (action === 'heartbeat' && !this.isHost()) return;
     if (Date.now() < this.suppressControlUntil) return;
@@ -861,6 +1306,9 @@ export class WatchPartyService {
 
   setHostOnly(hostOnly: boolean): Result<void> {
     if (!this.isConnected()) return fail(appError('BAD_INPUT', '当前未加入房间'));
+    if (this.activeProtocol === 'starbase-sync') {
+      return fail(appError('BAD_INPUT', '手机/电脑跨端房间默认双向共控，双方均可操控'));
+    }
     if (this.clientId !== this.hostId) return fail(appError('BAD_INPUT', '只有房主可以切换控制权限'));
     this.sendJson({ type: 'settings', hostOnly: !!hostOnly });
     return ok(undefined);
@@ -870,6 +1318,9 @@ export class WatchPartyService {
     const t = String(text || '').trim().slice(0, 120);
     if (!t) return fail(appError('BAD_INPUT', '消息不能为空'));
     if (!this.isConnected()) return fail(appError('BAD_INPUT', '当前未加入房间'));
+    if (this.activeProtocol === 'starbase-sync') {
+      return fail(appError('BAD_INPUT', '当前手机/电脑跨端中继暂不支持文字弹幕'));
+    }
     this.sendJson({ type: 'chat', text: t });
     return ok(undefined);
   }
