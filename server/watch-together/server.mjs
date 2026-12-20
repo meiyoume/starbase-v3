@@ -13,7 +13,7 @@
     HOST              监听地址（默认 127.0.0.1）
     PORT              监听端口（默认 8787；0 = 随机）
     SYNC_SECRET       非空即开启口令鉴权（enter.secret 必须匹配）
-    MAX_ROOM_SIZE     单房人数上限（默认 2）
+    MAX_ROOM_SIZE     单房人数上限（默认 8，与双端「最多 8 台」一致）
     ROOM_IDLE_TTL_MS  全员离开后回收房间的延迟（默认 5 分钟）
     PING_INTERVAL_MS  WebSocket 心跳间隔（默认 25s）
 */
@@ -24,7 +24,7 @@ import { WebSocketServer } from 'ws'
 const HOST = process.env.HOST || '127.0.0.1'
 const PORT = Number(process.env.PORT ?? 8787)
 const SYNC_SECRET = process.env.SYNC_SECRET || ''
-const MAX_ROOM_SIZE = Math.max(1, Number(process.env.MAX_ROOM_SIZE || 2))
+const MAX_ROOM_SIZE = Math.max(1, Number(process.env.MAX_ROOM_SIZE || 8))
 const ROOM_IDLE_TTL_MS = Math.max(0, Number(process.env.ROOM_IDLE_TTL_MS ?? 300_000))
 const PING_INTERVAL_MS = Math.max(50, Number(process.env.PING_INTERVAL_MS || 25_000))
 const BARRIER_TIMEOUT_MS = Math.max(100, Number(process.env.BARRIER_TIMEOUT_MS || 25_000))
@@ -79,11 +79,14 @@ function barrierPublic(room) {
 }
 
 function snapshotOf(room, liveAnchor = false) {
+  const t = now()
   return {
     type: 'state_snapshot',
     roomId: room.roomId,
     seq: room.state.seq,
     serverTime: room.state.serverTime,
+    /** v4.6.6：服务端当前时刻，客户端只用它算 clockOffsetMs，不再拿可能陈旧的 state.serverTime 冒充 */
+    serverNow: t,
     playing: room.state.playing,
     basePosMs: room.state.basePosMs,
     speed: room.state.speed,
@@ -114,11 +117,16 @@ function markAuthority(room, member) {
   room.authorityId = member.clientId
 }
 
-/** 向权威观影者索要此刻真实进度（requester 自己不回环） */
+/** 向权威观影者索要此刻真实进度（requester 自己不回环；同一 requester 1.5s 节流防递归风暴） */
 function requestAuthorityAnchor(room, requesterId) {
   const auth = refreshAuthority(room)
   if (!auth || auth.clientId === requesterId) return false
   if (room.members.size < 2) return false
+  const t = now()
+  if (!room.anchorPullAt) room.anchorPullAt = new Map()
+  const last = room.anchorPullAt.get(requesterId) || 0
+  if (t - last < 1500) return false
+  room.anchorPullAt.set(requesterId, t)
   safeSend(auth.ws, { type: 'report_pos', requesterId })
   return true
 }
@@ -259,11 +267,14 @@ function handleEnter(ws, msg) {
   room.members.set(clientId, member)
   ws._roomId = roomId
   ws._clientId = clientId
+  /* v4.6.6：新连接（含 1.5s 内退出再加入）必须先清节流记录，否则真正的重进拿不到锚点 */
+  if (room.anchorPullAt) room.anchorPullAt.delete(clientId)
 
   if (room.barrier && member.mode === 'watching') renewBarrierForLoad(room, clientId)
   const otherWatching = Array.from(room.members.values())
     .some((m) => m.clientId !== clientId && m.mode === 'watching')
-  safeSend(ws, snapshotOf(room, otherWatching))
+  /* v4.6.6：首包快照一律 liveAnchor:false —— 只有 report_pos / sync_pull 的增量单播才标 liveAnchor */
+  safeSend(ws, snapshotOf(room, false))
   if (otherWatching) {
     /* 新设备入房：向权威观影者要一次此刻真实进度，回包会带 liveAnchor */
     requestAuthorityAnchor(room, clientId)
@@ -278,9 +289,16 @@ function handleEnter(ws, msg) {
 }
 
 function bumpSeq(room, at = now()) {
-  room.state.seq += 1
-  room.state.serverTime = at
-  return room.state.seq
+  const st = room.state
+  st.seq += 1
+  /* v4.6.6：播放中推进时间轴前先把 basePosMs 外推到 at，避免 buffering/presence/speed 每次 bump 都倒拉进度 */
+  if (st.playing) {
+    const prev = Number(st.serverTime) || at
+    const speed = Number(st.speed) > 0 ? Number(st.speed) : 1
+    st.basePosMs = Math.max(0, Math.floor(st.basePosMs + Math.max(0, at - prev) * speed))
+  }
+  st.serverTime = at
+  return st.seq
 }
 
 function ack(ws, op, room, extra = {}) {
@@ -296,12 +314,20 @@ function ack(ws, op, room, extra = {}) {
 /** 应用一次播放状态变更并向对方广播；返回广播负载 */
 function emitState(room, actor, op, patch) {
   const st = room.state
+  const at = now()
+  /* v4.6.6：先按旧基准与旧速度把 basePosMs 外推到此刻，再覆盖新值，避免每次变更都倒拉时间轴 */
+  if (st.playing) {
+    const prev = Number(st.serverTime) || at
+    const speed = Number(st.speed) > 0 ? Number(st.speed) : 1
+    st.basePosMs = Math.max(0, Math.floor(st.basePosMs + Math.max(0, at - prev) * speed))
+  }
+  st.serverTime = at
   Object.assign(st, patch)
-  const seq = bumpSeq(room)
+  st.seq += 1
   return {
     type: 'state',
     op,
-    seq,
+    seq: st.seq,
     serverTime: st.serverTime,
     playing: st.playing,
     basePosMs: st.basePosMs,
@@ -345,6 +371,8 @@ function finishBarrier(room, reason, actor) {
   const barrierActor = room.members.get(b.actorId)
   if (barrierActor && barrierActor.mode === 'watching') room.authorityId = barrierActor.clientId
   room.anchorFrozenUntil = at + 2_000
+  /* 基准以 at 为准：先落 serverTime 再 bumpSeq，避免外推把 b.basePosMs 再叠一段 */
+  room.state.serverTime = at
   const seq = bumpSeq(room, at)
   const from = actor ? publicMember(actor) : { clientId: 'server', nickname: '一起看', mode: 'watching', buffering: false }
   broadcast(room, null, {
@@ -388,7 +416,17 @@ function renewBarrierForLoad(room, clientId) {
 function startBarrier(room, media, basePosMs, speed, actorId) {
   clearBarrier(room)
   const online = Array.from(room.members.values())
-  if (online.length < 2 || !online.every((m) => m.barrierCap)) return null
+  /**
+   * v4.6.6：只纳入 watching 在线成员 + 发起者本人；IDLE 待机设备绝不入屏障
+   * （否则首屏待机的设备会白等 25s，还会残留过期 barrierId 死锁）。
+   * 只有发起者一人在观影时，才把在线且有屏障能力的待机设备拉进来——
+   * 否则屏障根本凑不齐两台，切集就退化成「各播各的」。
+   */
+  let participants = online.filter((m) => m.mode === 'watching' || m.clientId === actorId)
+  if (participants.length < 2) {
+    participants = online.filter((m) => m.mode === 'watching' || m.clientId === actorId || m.barrierCap)
+  }
+  if (participants.length < 2 || !participants.every((m) => m.barrierCap)) return null
   const id = `b_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
   const startedAt = now()
   const b = {
@@ -397,7 +435,7 @@ function startBarrier(room, media, basePosMs, speed, actorId) {
     basePosMs,
     speed,
     actorId,
-    participants: new Set(online.map((m) => m.clientId)),
+    participants: new Set(participants.map((m) => m.clientId)),
     ready: new Set(),
     startedAt,
     deadlineAt: startedAt + BARRIER_TIMEOUT_MS,
@@ -485,7 +523,13 @@ function handleStateOp(ws, room, member, msg) {
       safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: 'seek 需要非负 positionMs' })
       return
     }
-    cancelBarrier(room)
+    /* v4.6.6：屏障期 seek 只更新屏障基准并广播状态，不再 cancel 屏障把对端晾在永久暂停态 */
+    if (room.barrier) {
+      room.barrier.basePosMs = Math.floor(msg.positionMs)
+      ack(ws, 'seek', room)
+      broadcastBarrierStatus(room)
+      return
+    }
     if (member.mode === 'watching') markAuthority(room, member)
     const out = emitState(room, member, 'seek', { basePosMs: Math.floor(msg.positionMs) })
     ack(ws, 'seek', room)

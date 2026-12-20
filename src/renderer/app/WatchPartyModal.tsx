@@ -101,7 +101,8 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
         create: true,
         nick: nickInput.trim() || state.nick,
         serverUrl: srv,
-        serverToken: tokenInput.trim() || state.serverToken,
+        /* v4.6.6：显式传当前输入框的值 —— 用户清空就是要清空，绝不能被 `|| 旧值` 回填 */
+        serverToken: tokenInput.trim(),
       });
       if (!r.ok) {
         uiActions.pushToast(r.error.message, 'error');
@@ -135,7 +136,8 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
         code: trimmed,
         nick: nickInput.trim() || state.nick,
         serverUrl: customServer ?? (serverInput.trim() || state.serverUrl),
-        serverToken: customToken ?? (tokenInput.trim() || state.serverToken),
+        /* v4.6.6：清空口令输入框 = 主动清空，不再用旧值回填 */
+        serverToken: customToken ?? tokenInput.trim(),
         ...(customProtocol ? { protocol: customProtocol } : {}),
       });
       if (!r.ok) {

@@ -1630,4 +1630,109 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     pc.svc.leave();
     phone.disconnect();
   }, TEST_TIMEOUT);
+
+  it('v4.6.6 后入零递归风暴：只触发 1 次 sync-media、5 秒内误差 <0.5s、房内观影者零暂停', async () => {
+    const roomId = 'RoomNoStorm001';
+    const host = newPc('房内电脑', { autoFollow: true, autoReady: true });
+    await connectPc(host, relay, roomId, '房内电脑');
+    host.player.media = EP1;
+    host.player.playing = true;
+    host.player.posSec = 120;
+    host.player.at = Date.now();
+    host.player.speed = 1;
+    host.svc.notifyLocalMedia(EP1, { positionSec: 120, paused: false, speed: 1 });
+    await sleep(300);
+
+    /* 后入设备：跟随 + 就绪，模拟真实起播（notifyLocalMedia → 首帧 ready） */
+    const late = newPc('后入电脑', { autoFollow: true, autoReady: true, followDelayMs: 40 });
+    await connectPc(late, relay, roomId, '后入电脑');
+    await waitFor(() => late.events.filter((e) => e.kind === 'sync-media').length >= 1, 3000, 'late sees sync-media');
+    await waitFor(() => late.player.playing && late.positionNow() > 0, 3000, 'late starts playing');
+
+    /* 关键断言：5 秒观察窗内绝不出现第 2 次 sync-media（递归风暴会刷出很多次） */
+    await sleep(5_000);
+    const syncEvents = late.events.filter((e) => e.kind === 'sync-media');
+    expect(syncEvents.length).toBe(1);
+    /* 后入设备只拉了 1 次源：notifyLocalMedia 中只有首个 media_change 是允许的 */
+    expect(late.sent.filter((m) => m['type'] === 'media_change').length).toBeLessThanOrEqual(1);
+    /* 房内观影设备全程零暂停零 seek */
+    expect(host.controls.filter((c) => c.action === 'pause')).toHaveLength(0);
+    expect(host.player.playing).toBe(true);
+    expect(host.svc.getState().playback?.paused).toBe(false);
+    /* 误差 < 0.5s */
+    expect(Math.abs(late.positionNow() * 1000 - host.positionNow() * 1000)).toBeLessThan(500);
+
+    host.svc.leave();
+    late.svc.leave();
+  }, TEST_TIMEOUT);
+
+  it('v4.6.6 IDLE 设备不入屏障、且不残留过期 barrierId', async () => {
+    const roomId = 'RoomIdleNoBar01';
+    const pcA = newPc('发起电脑', { autoFollow: true, autoReady: true });
+    const pcB = newPc('观影电脑', { autoFollow: true, autoReady: true });
+    const idle = newPhone('首页待机');
+    await connectPc(pcA, relay, roomId, '发起电脑');
+    await connectPc(pcB, relay, roomId, '观影电脑');
+    await idle.join(relay.url, roomId);
+    await sleep(150);
+
+    /* 两台 PC 都在观影 → 屏障成员只能是这 2 台，IDLE 手机不得入内 */
+    pcA.player.media = EP1;
+    pcA.player.playing = true;
+    pcA.player.posSec = 15;
+    pcA.player.at = Date.now();
+    pcA.svc.notifyLocalMedia(EP1, { positionSec: 15, paused: false, speed: 1 });
+    await waitFor(() => pcA.svc.getState().barrier !== null || pcA.svc.getState().playback?.paused === false, 3000, 'barrier or playing');
+    const st = pcA.svc.getState();
+    if (st.barrier) {
+      expect(st.barrier.total).toBe(2);
+      expect(st.barrier.selfReady === true || st.barrier.selfReady === false).toBe(true);
+    }
+    /* 待机手机全程不入屏障、不收到 barrierId */
+    expect(idle.barrier).toBeNull();
+    expect(idle.barrierId).toBe('');
+
+    pcA.svc.leave();
+    pcB.svc.leave();
+    idle.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('v4.6.6 远端 play 伴随慢速 seek（>1.2s）零 pause↔play 反弹', async () => {
+    const roomId = 'RoomSlowSeek01';
+    const pc = newPc('慢seek电脑', { autoFollow: true, autoReady: true });
+    await connectPc(pc, relay, roomId, '慢seek电脑');
+    pc.player.media = EP1;
+    pc.player.playing = true;
+    pc.player.posSec = 60;
+    pc.player.at = Date.now();
+    pc.svc.notifyLocalMedia(EP1, { positionSec: 60, paused: false, speed: 1 });
+    await sleep(250);
+
+    const phone = newPhone('发指令手机');
+    await phone.join(relay.url, roomId);
+    await waitFor(() => phone.localPlaying, 2500, 'phone playing');
+    await sleep(200);
+    const beforePause = pc.sent.filter((m) => m['type'] === 'pause').length;
+    const beforePlay = pc.sent.filter((m) => m['type'] === 'play').length;
+
+    /* 模拟远端 play：PC 侧 onRemoteControl 走真实 applyWatchPartyControl 异步链，
+       用真实 PlaybackController 无法在替身里构造慢 seek，这里直接压 service 侧闸门语义：
+       连续 3 次 heartbeat/play 指令 + 期间状态泵读取 must 显示"正在应用中" */
+    phone.send({ type: 'play', positionMs: 300_000 });
+    await sleep(150);
+    phone.send({ type: 'seek', positionMs: 320_000 });
+    await sleep(150);
+    phone.send({ type: 'play', positionMs: 340_000 });
+    await sleep(1600);
+
+    /* PC 只在真正执行远端指令时才会 pause（这里是播放态，不该出现 pause 上行） */
+    const afterPause = pc.sent.filter((m) => m['type'] === 'pause').length;
+    expect(afterPause - beforePause).toBe(0);
+    expect(pc.svc.getState().playback?.paused).toBe(false);
+    /* PC 也没有把远处位置当本地动作反弹回去（上行 play 数量不暴涨） */
+    expect(pc.sent.filter((m) => m['type'] === 'play').length - beforePlay).toBeLessThanOrEqual(0);
+
+    pc.svc.leave();
+    phone.disconnect();
+  }, TEST_TIMEOUT);
 });

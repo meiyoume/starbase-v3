@@ -33,6 +33,9 @@ export interface WatchPartySyncDeps {
   readonly onQuarkPlayed: (r: QuarkPlayedPayload) => void;
 }
 
+/** v4.6.6：剧集名归一（复用共享实现，避免两处口径漂移） */
+const stdNorm = (raw?: string | null): string => normalizeEpisodeFileName(raw || '');
+
 export function useWatchPartySync(deps: WatchPartySyncDeps): void {
   const playBrowsedRef = useRef(deps.playBrowsedEpisode);
   playBrowsedRef.current = deps.playBrowsedEpisode;
@@ -52,15 +55,13 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       if (alive && s) watchPartyActions.setState(s);
     });
 
+    /**
+     * v4.6.6：只通知一次「片源已就绪，按房间进度对齐」，由主进程在 mpv 首帧就绪时精准落点；
+     * 不再用 800ms / 2200ms 盲目重复强跳，避免打断正常缓冲与二次 seek。
+     */
     const armPostStartAlign = (mySeq: number): void => {
+      if (!alive || mySeq !== syncSeqRef.current) return;
       void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
-      for (const ms of [800, 2200]) {
-        window.setTimeout(() => {
-          if (alive && mySeq === syncSeqRef.current) {
-            void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
-          }
-        }, ms);
-      }
     };
 
     const syncQuarkShare = async (
@@ -90,6 +91,8 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
             });
             return 'auth';
           }
+          /* v4.6.6：拉片失败立即解掉主进程等待态，避免永久卡在「正在切换剧集」 */
+          void b.invoke('party:abortPendingSync', `browse 失败 ${br.error.code}`).catch(() => { /* */ });
           return null;
         }
         return br.data;
@@ -154,6 +157,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         if (!alive || mySeq !== syncSeqRef.current || playSeq !== playbackActions.currentPlaySession()) return;
         if (!r.ok) {
           playbackActions.clearPlaybackUi();
+          void b.invoke('party:abortPendingSync', `playShare 失败 ${r.error.code}`).catch(() => { /* */ });
           if (r.error.code === 'AUTH') {
             uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
               label: '立即扫码登录',
@@ -175,6 +179,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         armPostStartAlign(mySeq);
       } catch (e) {
         if (alive && mySeq === syncSeqRef.current) {
+          void b.invoke('party:abortPendingSync', '同步拉片异常').catch(() => { /* */ });
           uiActions.pushToast(`同步打开《${media.title}》失败：${formatErrorMessage(e)}`, 'error');
         }
       }
@@ -190,6 +195,8 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       const mySeq = ++syncSeqRef.current;
 
       if (media.kind === 'local') {
+        /* v4.6.6：local 片源无需等片源，立刻解掉主进程等待态，避免永久「正在切换剧集」 */
+        void b.invoke('party:abortPendingSync', '对方为本地球源').catch(() => { /* */ });
         uiActions.pushToast(
           `💕 ${ev.actorNick || '对方'} 正在播本地/私人网盘视频「${media.title}」，你打开同一部片后即可同步暂停与进度`,
           'info',
@@ -200,6 +207,12 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       if (media.kind === 'live') {
         watchPartyActions.close();
         uiActions.pushToast(ev.message || `💕 ${ev.actorNick || '对方'} 切换到了 ${media.title}`);
+        /**
+         * v4.6.6：切台前先清掉点播壳 —— 否则夸克播放页残留的播放状态
+         * 会让直播热键错乱，回网盘页时还会看到一个卡死的播放壳。
+         */
+        playbackActions.clearPlaybackUi();
+        void b.invoke('mpv:stop').catch(() => { /* 未在播点播时忽略 */ });
         uiActions.setNav('live');
         try {
           /** 跨端匹配电视台：先按精确 channelId，未命中（如安卓稳定 hash ID ↔ 电脑 `cctv:cctv1`）则按规范化台名匹配 */
@@ -242,8 +255,16 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       const localPlaying = playbackStore.getState().playing;
       const curNav = uiStore.getState().nav;
       const alreadyLive = st.media.kind === 'live' && curNav === 'live' && playbackStore.getState().liveMeta?.channelId === st.media.channelId;
-      const alreadyVod = st.media.kind !== 'live' && localPlaying && curNav === 'quark';
-      if (alreadyLive || alreadyVod) {
+      const ps = playbackStore.getState();
+      const nowEp = ps.episodes[ps.epIndex];
+      /* v4.6.6：同片校验必须是「同一集」，仅在同一部剧的不同集时也要正常切集 */
+      const sameEpisode = st.media.kind === 'quark-share' && localPlaying && curNav === 'quark' && (
+        (st.media.episodeFid && nowEp?.fid === st.media.episodeFid)
+        || (stdNorm(st.media.episodeName) !== '' && stdNorm(st.media.episodeName) === stdNorm(nowEp?.name))
+        || (!st.media.episodeFid && !stdNorm(st.media.episodeName) && ps.epIndex === st.media.episodeIndex)
+      );
+      const alreadyVod = st.media.kind !== 'live' && st.media.kind !== 'quark-share' && localPlaying && curNav === 'quark';
+      if (alreadyLive || sameEpisode || alreadyVod) {
         watchPartyActions.close();
         void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
         uiActions.pushToast('已向房间最新进度对齐');

@@ -458,6 +458,13 @@ export class LiveService {
     return this.opts.embed.togglePause();
   }
 
+  /** v4.6.6：按目标态显式暂停/继续内嵌直播（一起看同步不反相） */
+  async setEmbedPaused(paused: boolean): Promise<boolean | null> {
+    const cur = this.current;
+    if (!cur || cur.channel.kind !== 'cctv') return null;
+    return this.opts.embed.setPaused(!!paused);
+  }
+
   /**
    * 切清晰度。
    *

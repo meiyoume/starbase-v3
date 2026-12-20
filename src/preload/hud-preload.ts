@@ -25,6 +25,8 @@ const ALLOWED = new Set<string>([
   'subtitle:setDelay', 'subtitle:getDelay', 'subtitle:state', 'subtitle:hudFocus',
   /* ---- v4.5.0 一起看（全屏顶栏展示房间在线人数）---- */
   'party:state', 'party:leave', 'party:skipBarrier',
+  /* ---- v4.6.6 全屏选集 / 切目录 ---- */
+  'hud:selectEpisode', 'hud:playBrowsedEpisode', 'quark:browseShare',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -93,7 +95,7 @@ const bridge = {
   },
   /** Esc：两段语义只在主进程实现一次，这里只转一次 */
   escape: () => call<void>('stage:escape'),
-  openMenu: async (kind: 'speed' | 'quality' | 'audio' | 'subtitle') => {
+  openMenu: async (kind: 'speed' | 'quality' | 'audio' | 'subtitle' | 'episodes') => {
     await call<void>('ui:openHudMenu', { kind, anchorDip: { left: 0, top: 0, width: 0, height: 0 } });
   },
   closeMenus: async () => { await call<void>('ui:closeMenus'); },
@@ -149,6 +151,11 @@ const bridge = {
   partyState: () => call<import('../shared/watch-party').WatchPartyState>('party:state'),
   leaveParty: () => call<import('../shared/watch-party').WatchPartyState>('party:leave'),
   skipBarrier: () => call<boolean>('party:skipBarrier'),
+  /** v4.6.6 全屏选集 / 切子目录 */
+  selectEpisode: (index: number) => call<Result<unknown>>('hud:selectEpisode', index),
+  playBrowsedEpisode: (index: number) => call<Result<unknown>>('hud:playBrowsedEpisode', index),
+  browseShare: (req: import('../shared/ipc-contract').ShareBrowseRequest) =>
+    call<Result<import('../shared/ipc-contract').ShareBrowsePage>>('quark:browseShare', req),
   onWatchParty: (cb: (s: import('../shared/watch-party').WatchPartyState) => void) => {
     const h = (_e: unknown, s: import('../shared/watch-party').WatchPartyState): void => cb(s);
     ipcRenderer.on('evt:watchParty', h as never);

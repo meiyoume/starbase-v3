@@ -130,9 +130,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const dur = state?.durationSec ?? 0;
   const ready = !!state?.ready;
   const episodes = props.episodes ?? [];
-  const hasFolders = Boolean(props.shareBrowse && (props.shareBrowse.folders.length > 0 || props.shareBrowse.crumbs.length > 1));
-  /** 多集或含文件夹（如 001-176）时显示选集抽屉；纯单集电影隐藏 */
-  const canEpisodes = episodes.length > 1 || hasFolders;
+  /** 多集或含文件夹（如 001-176）时显示选集抽屉；v4.6.6：单集但存在分享目录时也要能切子文件夹 */
+  const canEpisodes = episodes.length > 1 || !!props.shareBrowse;
   /** 当前右侧栏；选集态在无选集且无文件夹时自动落回 none */
   const panel: PlayerRightPanel = props.rightPanel === 'episodes' && !canEpisodes
     ? 'none'

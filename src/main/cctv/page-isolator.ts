@@ -1148,6 +1148,23 @@
     return v ? !!v.paused : null;
   }
 
+  /** v4.6.6：按目标态显式设暂停/播放（一起看同步用，绝不盲目反相） */
+  function setPaused(doc: Document, paused: boolean): boolean | null {
+    var v = findMainVideo(doc);
+    if (!v) return null;
+    try {
+      if (paused) {
+        userPaused = true;
+        v.pause();
+        return true;
+      }
+      userPaused = false;
+      var p = v.play();
+      if (p && typeof p.catch === 'function') p.catch(function () { /* ignore */ });
+      return false;
+    } catch (e) { return null; }
+  }
+
   /** 切换主 <video> 静音状态 */
   function toggleMute(doc: Document): boolean | null {
     var v = findMainVideo(doc);
@@ -1693,6 +1710,7 @@
     unmute: function () { return unmute(document); },
     playActive: function () { return playActive(document); },
     togglePause: function () { return togglePause(document); },
+    setPaused: function (paused: boolean) { return setPaused(document, !!paused); },
     isPaused: function () { return isPaused(document); },
     toggleMute: function () { return toggleMute(document); },
     hasDecodedFrame: function () { return hasDecodedFrame(document); },

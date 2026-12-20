@@ -196,6 +196,8 @@ export class QuarkService {
   private shareDirCache = new Map<string, { at: number; entries: QuarkEntry[] }>();
   /** 当前正在播放分享的目录上下文（供切集时原样带回右侧选集栏） */
   private currentBrowseContext: ShareBrowseContext | null = null;
+  /** v4.6.6：最近一次 `browseShare` 的完整结果（全屏 HUD 切子目录用） */
+  private lastBrowsePage: ShareBrowsePage | null = null;
 
   /**
    * **`file/download` 的 23018 记忆**。
@@ -733,7 +735,7 @@ export class QuarkService {
     }
 
     this.log(`[share-browse] ${shareId} pdir=${curFid} → ${parsedDir.folders.length} 文件夹 · ${parsedDir.videos.length} 集`);
-    return ok({
+    const page: ShareBrowsePage = {
       shareId,
       passcode,
       stoken,
@@ -744,7 +746,10 @@ export class QuarkService {
       folders: parsedDir.folders,
       videos: parsedDir.videos,
       filteredCount: parsedDir.filteredCount,
-    });
+    };
+    /* v4.6.6：缓存最近一次浏览页，全屏 HUD 切子目录时直接复用 */
+    this.lastBrowsePage = page;
+    return ok(page);
   }
 
   /**
@@ -1597,6 +1602,38 @@ export class QuarkService {
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
     const r = await this.cleaner.flushNow('manual');
     return ok({ deleted: r.deleted, failed: r.failed });
+  }
+
+  /**
+   * v4.6.6：全屏 HUD 选集面板数据（当前剧集列表 + 选中下标 + 分享目录上下文）。
+   * `episodes` 只在夸克会话内有效；直播/本地返回空数组，HUD 据此隐藏「选集」按钮。
+   */
+  hudEpisodes(): {
+    episodes: readonly ShareResolution['episodes'][number][];
+    epIndex: number;
+    browseContext: ShareBrowseContext | null;
+  } {
+    const c = this.current;
+    if (!c) return { episodes: [], epIndex: 0, browseContext: null };
+    return {
+      episodes: c.episodes,
+      epIndex: c.index,
+      browseContext: this.currentBrowseContext && this.lastResolution
+        && this.currentBrowseContext.shareId === this.lastResolution.pwdId
+        ? this.currentBrowseContext
+        : null,
+    };
+  }
+
+  /**
+   * v4.6.6：全屏切换分享子目录时用的当前浏览页。
+   * 取 `currentBrowseContext` 的目录 + 最近一次浏览结果里的视频/文件夹条目。
+   */
+  activeBrowsePage(): ShareBrowsePage | null {
+    const ctx = this.currentBrowseContext;
+    const page = this.lastBrowsePage;
+    if (!ctx || !page || page.pdirFid !== ctx.pdirFid) return null;
+    return page;
   }
 
   /** 当前播放状态（给界面/HUD 用） */

@@ -53,7 +53,8 @@ describe('v4.6.4 ② Hud.tsx 不再用 isFullscreen 单条件锁命中层', () =
     expect(s).toContain('sbxClick?.(eventAt(e))');
     expect(s).toContain('sbxDoubleClick?.(eventAt(e))');
     expect(s).toContain('data-role="hud-hit-layer"');
-    expect(s).toContain('onClick={hitClicks.onClick}');
+    /* v4.6.6：命中层在转发前先判断"刚关菜单吞掉这一下"，因此字面量换成 hitClicks.onClick(e) */
+    expect(s).toContain('hitClicks.onClick(e)');
     expect(s).toContain('onDoubleClick={hitClicks.onDoubleClick}');
   });
 

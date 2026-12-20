@@ -19,7 +19,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type DipRect, type DisplayInfo, type EngineKind, type PhysicalRect,
   type PlaybackState, type StageGeometry, dipRect, physicalRect } from '../../shared/types';
-import { CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, DOUBLE_CLICK_WINDOW_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
+import { CENTER_OVERLAY_WINDOWED_DELAY_MS, CLICK_DELAY_MS, CLICK_SWALLOW_MS, DOUBLE_CLICK_COOLDOWN_MS, DOUBLE_CLICK_WINDOW_MS, HUD_BOTTOM_BAR_DIP, HUD_CURSOR_JITTER_PX,
   HUD_CURSOR_POLL_MS, HUD_IDLE_HIDE_MS } from '../../shared/constants';
 import { HudWindow, readHwndFromBuffer } from './hud-window';
 import { MpvEngine } from './mpv-engine';
@@ -222,6 +222,8 @@ export class StageCoordinator {
    * SWP_NOZORDER，非 topmost）。菜单一关就停，不常驻。
    */
   private menuZTimer: NodeJS.Timeout | null = null;
+  /** v4.6.6：窗口态居中浮层延迟弹出（避开双击窗口，否则第二下会被新 HWND 吞掉） */
+  private centerOverlayTimer: NodeJS.Timeout | null = null;
   private centerOverlayActive = false;
 
   /** HUD 自动隐藏计时 */
@@ -1423,6 +1425,11 @@ export class StageCoordinator {
     }
   }
 
+  /** v4.6.6：渲染层高层弹窗是否打开（Esc 要放行给弹窗，不能直接关播放） */
+  isModalOpen(): boolean {
+    return this.modalHidden;
+  }
+
   /** 按当前活跃引擎分流同步几何（mpv / embed 各走各路，空闲与最小化静默跳过） */
   private syncActiveBounds(why = ''): void {
     if (this.disposed || this.mpvHiddenByMinimize || this.modalHidden) return;
@@ -2382,11 +2389,31 @@ export class StageCoordinator {
     if (want) {
       if (this.active?.kind !== 'mpv') { this.centerOverlayActive = false; return; }
       this.clearIdleTimer();
+      /**
+       * v4.6.6：**窗口态弹出必须延迟 ~260ms（大于双击窗口）**。
+       * 否则单击暂停后 HUD 窗口立刻浮出，第二下点击落在另一个 HWND 上被吞，
+       * 双击永远进不去全屏。全屏态不受影响（HUD 本来就在）。
+       */
+      if (!this.fullscreen) {
+        if (this.centerOverlayTimer) { clearTimeout(this.centerOverlayTimer); this.centerOverlayTimer = null; }
+        this.centerOverlayTimer = setTimeout(() => {
+          this.centerOverlayTimer = null;
+          if (!this.centerOverlayActive || this.fullscreen) return;
+          if (this.modalHidden || this.mpvHiddenByMinimize) return;
+          this.presentHudAboveVideo();
+          this.onHudVisible?.(true);
+        }, CENTER_OVERLAY_WINDOWED_DELAY_MS);
+        this.centerOverlayTimer.unref?.();
+        return;
+      }
       this.presentHudAboveVideo();
       this.onHudVisible?.(true);
-    } else if (!this.menuOpen) {
-      if (!this.fullscreen) this.setHudVisible(false);
-      else if (this.hud.isVisible()) this.armIdleTimer();
+    } else {
+      if (this.centerOverlayTimer) { clearTimeout(this.centerOverlayTimer); this.centerOverlayTimer = null; }
+      if (!this.menuOpen) {
+        if (!this.fullscreen) this.setHudVisible(false);
+        else if (this.hud.isVisible()) this.armIdleTimer();
+      }
     }
   }
 

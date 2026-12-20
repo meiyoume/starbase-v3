@@ -210,7 +210,10 @@ describe('v4.0.4 ③④⑤：直播频道名 / 暂停键 / LiveService 幂等', 
     const ipc = codeOnly(read('src/main/ipc.ts'));
     const at = ipc.indexOf("handle('live:togglePause'");
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, at + 500);
+    /* v4.6.6：实现收口到 PlaybackController.toggleLivePause()（ipc.ts 要守住 < 800 行） */
+    expect(ipc.slice(at, at + 200)).toContain('playback.toggleLivePause()');
+    const pc = codeOnly(read('src/main/playback/playback-controller.ts'));
+    const body = pc.slice(pc.indexOf('async toggleLivePause()'));
     expect(body).toContain('toggleEmbedPause()');
     expect(body).toContain('mpv.togglePause()');
   });

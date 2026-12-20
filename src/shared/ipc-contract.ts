@@ -469,6 +469,12 @@ export interface IpcMap {
   'party:pushCurrentMedia': { args: []; ret: Result<void> };
   'party:skipBarrier': { args: []; ret: boolean };
   'party:pullAnchor': { args: []; ret: void };
+  /** v4.6.6：渲染层拉片失败或遇到 local 片源时立刻解除 awaitingBarrierMedia / lateJoining */
+  'party:abortPendingSync': { args: [string]; ret: void };
+  /** v4.6.6：全屏 HUD 选集面板直接切集（与窗口态同一份 selectEpisode 逻辑） */
+  'hud:selectEpisode': { args: [number]; ret: import('./types').Result<unknown> };
+  /** v4.6.6：全屏 HUD 切换夸克分享子目录并播放指定集 */
+  'hud:playBrowsedEpisode': { args: [number]; ret: import('./types').Result<unknown> };
 }
 
 /** 内嵌视图诊断信息（验收 + 真机排障共用） */export interface LiveEmbedDiag {
@@ -711,6 +717,9 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'party:pushCurrentMedia',
   'party:skipBarrier',
   'party:pullAnchor',
+  'party:abortPendingSync',
+  'hud:selectEpisode',
+  'hud:playBrowsedEpisode',
 ] as const;
 
 /* ============================================================
@@ -956,6 +965,10 @@ export interface HudSnapshot {
   readonly title: string;
   readonly fullscreen: boolean;
   readonly menuOpen: boolean;
+  /** v4.6.6：全屏选集面板 —— 当前剧集列表、选中下标与夸克分享目录上下文 */
+  readonly episodes?: readonly ShareEpisode[];
+  readonly epIndex?: number;
+  readonly shareBrowse?: ShareBrowseContext | null;
   /** HUD 在屏幕上的可见矩形（物理像素），HUD 自己按它排版 */
   readonly rect: PhysicalRect;
   readonly engine: EngineKind | null;
@@ -1077,7 +1090,7 @@ export interface LiveQualitySwitchResult {
  * `enhance`（v3.3.0）：画面增强面板（补帧/锐化/超分/去色带/色彩/HDR）。
  * 它和其它菜单一样**必须画在 HUD 上** —— mpv 原生窗口会盖住主窗口的 HTML。
  */
-export type HudMenuKind = 'speed' | 'quality' | 'audio' | 'subtitle' | 'enhance';
+export type HudMenuKind = 'speed' | 'quality' | 'audio' | 'subtitle' | 'enhance' | 'episodes';
 
 /* ============================================================
    夸克网盘（阶段 2）

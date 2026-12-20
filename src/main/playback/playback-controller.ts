@@ -367,6 +367,8 @@ export class PlaybackController {
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
     this.resetWatchPartyTrack();
+    /* v4.6.6：换画质重载期间挂起漂移心跳与本地 seek 上报，避免把房间拽回中途位置 */
+    this.watchParty?.suspendDrift(8_000);
     const sessionSeq = ++this.playbackSessionSeq;
 
     const loaded = await this.stage.play({
@@ -423,6 +425,24 @@ export class PlaybackController {
     return fail(appError('BAD_INPUT', '已取消本次播放'));
   }
 
+  /**
+   * **点播起播前清掉直播残留**（v4.6.6）。
+   *
+   * 央视内嵌页是独立 WebContentsView，若不清会把点播全屏变成直播控制条、
+   * 空格/方向键全部失效。所有点播入口（搜盘/选集/本地/历史/一起看同步）都走
+   * `playPrepared`，所以收口到这里最稳。
+   */
+  private async clearLiveBeforeVod(): Promise<void> {
+    try {
+      if (this.stage.activeKind() !== 'embed') return;
+      const r = this.live ? await this.live.stop() : null;
+      try { this.stage.embedEngine()?.hideView?.(); } catch { /* */ }
+      this.log(`[play] 点播起播前清理直播态${r && !r.ok ? `（失败：${r.error.message}）` : ''}`);
+      /* 直播停掉后若 mpv 还挂着直播壳，一并停掉，避免旧壳顶掉新片 */
+      if (this.mpv.isReady()) { try { await this.mpv.stop(); } catch { /* */ } }
+    } catch { /* */ }
+  }
+
   async playPrepared(prep: SharePlayResult, expectedSession?: number): Promise<Result<SharePlayResult>> {
     if (!prep.streamUrl) return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
     if (expectedSession !== undefined) { const c = this.abortIfCancelled(expectedSession); if (c) return c; }
@@ -430,6 +450,7 @@ export class PlaybackController {
     this.mpvStopSeq++;
     const sessionSeq = expectedSession !== undefined ? expectedSession : ++this.playbackSessionSeq;
     await this.ensureHud?.().catch(() => false);
+    await this.clearLiveBeforeVod();
     const c1 = this.abortIfCancelled(sessionSeq);
     if (c1) return c1;
     resetSubtitleLast();
@@ -630,6 +651,36 @@ export class PlaybackController {
     });
   }
 
+  /**
+   * **直播暂停/继续**（v4.6.6 收口）。
+   *
+   * 央视走内嵌页显式 setEmbedPaused，卫视/自定义走 mpv；两条路径都显式
+   * `force: true` 上报一起看，服务端不再被防回声窗吞掉导致房间状态分裂。
+   */
+  async toggleLivePause(): Promise<boolean | null> {
+    try {
+      const embedPaused = this.live ? await this.live.toggleEmbedPause() : null;
+      if (embedPaused !== null) {
+        this.watchParty?.notifyLocalControl(
+          embedPaused ? 'pause' : 'play',
+          { positionSec: 0, paused: embedPaused, speed: 1 },
+          { force: true },
+        );
+        return embedPaused;
+      }
+      const paused = await this.mpv.togglePause();
+      try {
+        const st = this.mpv.getState();
+        this.watchParty?.notifyLocalControl(paused ? 'pause' : 'play', {
+          positionSec: Math.max(0, Number(st.positionSec) || 0),
+          paused,
+          speed: Number(st.speed) || 1,
+        }, { force: true });
+      } catch { /* */ }
+      return paused;
+    } catch { return null; }
+  }
+
   /* ============================================================
      一起看（Watch Party）双向播放同步桥接
      ============================================================ */
@@ -749,7 +800,10 @@ export class PlaybackController {
   sampleReportPosition(): { positionSec: number; paused: boolean; speed: number } | null {
     try {
       const s = this.mpv.getState();
-      return s.ready ? { positionSec: Number(s.positionSec) || 0, paused: !!s.paused, speed: Number(s.speed) || 1 } : null;
+      /* v4.6.6：上报名义倍速，绝不把 ±4%/10% 微变速追帧污染成房间倍速 */
+      return s.ready
+        ? { positionSec: Number(s.positionSec) || 0, paused: !!s.paused, speed: this.wpNominalSpeed }
+        : null;
     } catch { return null; }
   }
 
@@ -901,8 +955,9 @@ export class PlaybackController {
     }
     const kind = this.stage.activeKind();
     if (kind === 'embed') {
+      /* v4.6.6：内嵌直播按指令显式设暂停态，绝不盲目反相切换 */
       if (opts.action === 'pause' || opts.action === 'play') {
-        void this.live?.toggleEmbedPause().catch(() => { /* */ });
+        void this.live?.setEmbedPaused(opts.action === 'pause').catch(() => { /* */ });
       }
       return;
     }
@@ -919,6 +974,11 @@ export class PlaybackController {
     this.lastWpPos = opts.targetPositionSec;
     this.lastWpAt = Date.now();
 
+    /**
+     * v4.6.6：整条异步链在引用计数闸门内执行 —— seek 超过旧 850ms 窗口也不会把暂停态反弹回房间；
+     * 全部 await 落地后释放闸门并延 450ms，再刷新 lastWp* 基准。
+     */
+    this.watchParty?.beginRemoteControl();
     void (async () => {
       try {
         if (opts.action === 'pause') {
@@ -976,7 +1036,9 @@ export class PlaybackController {
             await this.mpv.setSpeed(baseSpeed);
           }
         }
-      } catch { /* mpv 尚未就绪或已退播 */ }
+      } catch { /* mpv 尚未就绪或已退播 */ } finally {
+        this.watchParty?.endRemoteControl();
+      }
     })();
   }
 
@@ -998,6 +1060,8 @@ export class PlaybackController {
     const st = this.mpv.getState();
     const meta = this.quark ? this.quark.playMeta() : null;
     const title = displayTitleOf(meta?.title, this.mpv.getTitle());
+    /** v4.6.6：全屏选集面板数据（直播/本地为空数组，HUD 自动隐藏按钮） */
+    const eps = this.quark ? this.quark.hudEpisodes() : null;
     return {
       state: st,
       tracks: [],
@@ -1007,6 +1071,8 @@ export class PlaybackController {
       rect: g.displayPhysical,
       engine: this.stage.activeKind() ?? (st.ready ? 'mpv' : null),
       ...(meta ? { quark: meta } : {}),
+      ...(eps && eps.episodes.length > 0 ? { episodes: eps.episodes, epIndex: eps.epIndex } : {}),
+      ...(eps?.browseContext ? { shareBrowse: eps.browseContext } : {}),
     };
   }
 

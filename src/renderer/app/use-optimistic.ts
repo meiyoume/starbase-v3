@@ -32,6 +32,9 @@ export function useOptimisticNumber({ server, holdMs = 350 }: OptimisticOptions)
 } {
   const [local, setLocal] = useState(server);
   const lockUntil = useRef(0);
+  const serverRef = useRef(server);
+  serverRef.current = server;
+  const holdTimer = useRef<number | null>(null);
 
   /**
    * 服务端更新：只有在**没锁**的时候才采纳。
@@ -42,13 +45,29 @@ export function useOptimisticNumber({ server, holdMs = 350 }: OptimisticOptions)
     setLocal(server);
   }, [server]);
 
+  /** v4.6.6：锁到期主动对齐一次 —— 服务端那之后不再推送时，本地值不能永久停在乐观态 */
+  const armHold = useCallback((ms: number): void => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    holdTimer.current = window.setTimeout(() => {
+      holdTimer.current = null;
+      lockUntil.current = 0;
+      setLocal(serverRef.current);
+    }, ms);
+  }, []);
+  useEffect(() => () => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+  }, []);
+
   const set = useCallback((next: number): void => {
     lockUntil.current = Date.now() + holdMs;
     setLocal(next);
-  }, [holdMs]);
+    armHold(holdMs);
+  }, [holdMs, armHold]);
 
   const release = useCallback((): void => {
     lockUntil.current = 0;
+    if (holdTimer.current !== null) { window.clearTimeout(holdTimer.current); holdTimer.current = null; }
+    setLocal(serverRef.current);
   }, []);
 
   return { value: local, set, release };
@@ -67,21 +86,39 @@ export function useOptimisticBool(server: boolean, holdMs = 350): {
 } {
   const [local, setLocal] = useState(server);
   const lockUntil = useRef(0);
+  const serverRef = useRef(server);
+  serverRef.current = server;
+  const holdTimer = useRef<number | null>(null);
 
   useEffect(() => {
     if (Date.now() < lockUntil.current) return;
     setLocal(server);
   }, [server]);
 
+  /** v4.6.6：锁到期主动对齐一次，避免服务端停推后图标永久反相 */
+  const armHold = useCallback((ms: number): void => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    holdTimer.current = window.setTimeout(() => {
+      holdTimer.current = null;
+      lockUntil.current = 0;
+      setLocal(serverRef.current);
+    }, ms);
+  }, []);
+  useEffect(() => () => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+  }, []);
+
   const set = useCallback((next: boolean): void => {
     lockUntil.current = Date.now() + holdMs;
     setLocal(next);
-  }, [holdMs]);
+    armHold(holdMs);
+  }, [holdMs, armHold]);
 
   const toggle = useCallback((): void => {
     lockUntil.current = Date.now() + holdMs;
     setLocal((v) => !v);
-  }, [holdMs]);
+    armHold(holdMs);
+  }, [holdMs, armHold]);
 
   return { value: local, set, toggle };
 }

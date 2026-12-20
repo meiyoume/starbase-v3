@@ -178,6 +178,9 @@ const CHANNELS: readonly string[] = [
   'party:pushCurrentMedia',
   'party:skipBarrier',
   'party:pullAnchor',
+  'party:abortPendingSync',
+  'hud:selectEpisode',
+  'hud:playBrowsedEpisode',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

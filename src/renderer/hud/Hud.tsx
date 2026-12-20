@@ -5,8 +5,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
 import type {
   FullscreenState, FxFpsInfo, FxHardwareInfo, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality,
+  ShareBrowsePage, ShareBrowseRequest,
 } from '../../shared/ipc-contract';
-import type { FxSettings, MediaTrack, PlaybackState } from '../../shared/types';
+import type { FxSettings, MediaTrack, PlaybackState, Result } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
 import { HUD_HIT_LAYER_BG, DOUBLE_CLICK_COOLDOWN_MS } from '../../shared/constants';
 import { shouldAllowHudHitClicks } from '../../shared/hud-hit-policy';
@@ -18,6 +19,8 @@ import { HudProgress } from '../player/HudProgress';
 import { HudLiveView } from '../player/HudLiveView';
 import { HudAudioMenu, HudQualityMenu, HudSpeedMenu } from '../player/HudMenus';
 import { HudCenterStatus, HudWatchPartyBadge, HudWatchPartyToast } from '../player/HudWatchParty';
+import { HudEpisodesPanel } from '../player/HudEpisodesMenu';
+import { useHudEpisodesDir } from '../player/use-hud-episodes-dir';
 
 /* HUD preload 注入的桥（最小权限） */
 interface HudBridge {
@@ -66,6 +69,10 @@ interface HudBridge {
   onSnapshot(cb: (s: HudSnapshot) => void): () => void;
   onQuarkQuality(cb: (u: { qualities: readonly { id: string; label: string }[]; selectedQuality: string }) => void): () => void;
   onFx(cb: (s: FxSettings) => void): () => void;
+  /* ---- v4.6.6 全屏选集 / 切目录 ---- */
+  selectEpisode(index: number): Promise<Result<unknown>>;
+  playBrowsedEpisode(index: number): Promise<Result<unknown>>;
+  browseShare(req: ShareBrowseRequest): Promise<Result<ShareBrowsePage>>;
 }
 
 declare global {
@@ -142,6 +149,12 @@ export function Hud(): JSX.Element {
   const menuAnchor = useRef<HTMLDivElement | null>(null);
   const menuEl = useRef<HTMLDivElement | null>(null);
   const [menuW, setMenuW] = useState(0);
+  /** v4.6.6：点画面关菜单时吞掉紧随的那一次 click */
+  const swallowNextClickRef = useRef(false);
+  const swallowClickUntilRef = useRef(0);
+  /** v4.6.6：全屏选集面板（剧集列表 + 子目录切换状态由 hook 持有） */
+  const episodeRows = snap?.episodes ?? [];
+  const { dirVideos, dirLoading, switchDir } = useHudEpisodesDir(menu === 'episodes', snap?.shareBrowse, snap?.title);
 
   /** 本地乐观音量 + 30ms 节流 */
   const [localVol, setLocalVol] = useState<number>(100);
@@ -173,6 +186,15 @@ export function Hud(): JSX.Element {
 
   const fxApi = useMemo(() => createHudFxBridge(), []);
 
+  /** v4.6.6：把一份快照落进所有显示态（初始化/重拉/推送三处共用） */
+  const applySnapshot = useCallback((s: HudSnapshot): void => {
+    setSnap(s);
+    if (s.state) { posRef.current = Number(s.state.positionSec) || 0; posAtRef.current = performance.now(); }
+    setState(s.state);
+    setTracks(s.tracks);
+    setLive(s.live ?? null);
+  }, []);
+
   useEffect(() => { (window as unknown as { __hudMount?: number }).__hudMount = 1; }, []);
 
   /* ---------------- 初始化 ---------------- */
@@ -188,12 +210,7 @@ export function Hud(): JSX.Element {
       } catch { /* */ }
       try {
         const s = await window.hud.snapshot();
-        if (!alive) return;
-        setSnap(s);
-        if (s.state) { posRef.current = s.state.positionSec; posAtRef.current = performance.now(); }
-        setState(s.state);
-        setTracks(s.tracks);
-        setLive(s.live ?? null);
+        if (alive && s) applySnapshot(s);
       } catch { /* */ }
       try {
         const fx = await window.hud.fxGet();
@@ -201,18 +218,11 @@ export function Hud(): JSX.Element {
       } catch { /* */ }
     })();
     return () => { alive = false; };
-  }, []);
+  }, [applySnapshot]);
 
   const pullFreshSnapshot = useCallback((): void => {
-    void window.hud.snapshot().then((s) => {
-      if (!s) return;
-      setSnap(s);
-      if (s.state) { posRef.current = s.state.positionSec; posAtRef.current = performance.now(); }
-      setState(s.state);
-      setTracks(s.tracks);
-      setLive(s.live ?? null);
-    }).catch(() => { /* */ });
-  }, []);
+    void window.hud.snapshot().then((s) => { if (s) applySnapshot(s); }).catch(() => { /* */ });
+  }, [applySnapshot]);
 
   /* ---------------- 事件订阅 ---------------- */
   useEffect(() => {
@@ -241,9 +251,7 @@ export function Hud(): JSX.Element {
       setVisible(v);
       if (v) {
         pullFreshSnapshot();
-        void window.hud.fullscreen().then((f) => {
-          if (f) setFsState({ fullscreen: !!f.fullscreen, menuOpen: !!f.menuOpen });
-        }).catch(() => { /* */ });
+        void window.hud.fullscreen().then((f) => { if (f) setFsState({ fullscreen: !!f.fullscreen, menuOpen: !!f.menuOpen }); }).catch(() => { /* */ });
       }
     });
     const offOpen = window.hud.onOpenMenu((r) => {
@@ -252,10 +260,9 @@ export function Hud(): JSX.Element {
     });
     const offClose = window.hud.onCloseMenu(() => { setMenu(null); setAnchor(null); });
     const offSnap = window.hud.onSnapshot((s) => {
-      setSnap(s);
-      setState(s.state);
-      setTracks(s.tracks);
-      setLive(s.live ?? null);
+      /* v4.6.6：切集/换片后进度基准必须跟着换，否则进度条沿用上一集旧秒数 */
+      applySnapshot(s);
+      hudDiscreteKey.current = '';
     });
     const offQ = window.hud.onQuarkQuality((u) => {
       setSnap((old) => (old && old.quark
@@ -301,11 +308,7 @@ export function Hud(): JSX.Element {
 
   const isFullscreen = fsState?.fullscreen ?? snap?.fullscreen ?? false;
   /* 窗口态：HUD 只在居中缓冲/暂停浮层（或菜单）期间浮出，此时必须放行命中层点击（v4.6.4） */
-  const hitClicks = useHitLayerClicks(shouldAllowHudHitClicks({
-    isFullscreen,
-    menuOpen: menu !== null,
-    windowCenterOverlay: !isFullscreen && visible && !menu,
-  }));
+  const hitClicks = useHitLayerClicks(shouldAllowHudHitClicks({ isFullscreen, menuOpen: menu !== null, windowCenterOverlay: !isFullscreen && visible && !menu }));
 
   /** 中央瞬态播放/暂停图标：只在 paused 真实变化时闪烁（进全屏或初始挂载不误闪） */
   const prevPausedRef = useRef<boolean | null>(null);
@@ -473,18 +476,22 @@ export function Hud(): JSX.Element {
         if (!menu) return;
         const t = e.target as HTMLElement | null;
         if (t && t.closest('[data-menu-keep]')) return;
-        setMenu(null);
-        setAnchor(null);
+        /* v4.6.6：关菜单的这一下不能再触发暂停 */
+        swallowNextClickRef.current = true; swallowClickUntilRef.current = Date.now() + 600;
+        setMenu(null); setAnchor(null);
         void window.hud.closeMenus();
       }}
-      onClick={hitClicks.onClick}
+      onClick={(e) => {
+        /* v4.6.6：刚点画面关掉菜单的那一下不能再触发暂停 */
+        if (swallowNextClickRef.current || Date.now() < swallowClickUntilRef.current) {
+          swallowNextClickRef.current = false; swallowClickUntilRef.current = 0; return;
+        }
+        hitClicks.onClick(e);
+      }}
       onDoubleClick={hitClicks.onDoubleClick}
     >
       {flash ? (
-        <div
-          data-role="hud-pause-flash"
-          style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none' }}
-        >
+        <div data-role="hud-pause-flash" style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none' }}>
           <div style={{
             width: 84, height: 84, borderRadius: 42, display: 'grid', placeItems: 'center',
             background: 'rgba(12,14,18,.62)', border: '1px solid rgba(255,255,255,.16)',
@@ -616,9 +623,7 @@ export function Hud(): JSX.Element {
               data-on={menu === 'quality'}
               onClick={(e) => openMenu('quality', e.currentTarget)}
               title={quarkQualityLabel ? `当前 ${quarkQualityLabel}（共 ${quarkQualityList.length} 档）` : '画质'}
-            >
-              {qualityBtnText}
-            </button>
+            >{qualityBtnText}</button>
             <button
               className="hud-btn"
               data-on={menu === 'enhance'}
@@ -629,15 +634,12 @@ export function Hud(): JSX.Element {
               增强
               {fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
             </button>
-            <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={(e) => openMenu('audio', e.currentTarget)} title="音轨">
-              音轨
-            </button>
-            <button className="hud-btn" data-role="hud-subtitle-btn" data-on={menu === 'subtitle'} onClick={(e) => openMenu('subtitle', e.currentTarget)} title="字幕">
-              字幕
-            </button>
-            <button className="hud-btn" data-role="hud-exit-fs" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">
-              退出
-            </button>
+            <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={(e) => openMenu('audio', e.currentTarget)} title="音轨">音轨</button>
+            {episodeRows.length > 1 || (snap?.shareBrowse?.folders.length ?? 0) > 0 ? (
+              <button className="hud-btn" data-role="hud-episodes-btn" data-on={menu === 'episodes'} onClick={(e) => openMenu('episodes', e.currentTarget)} title="选集 / 切目录">选集</button>
+            ) : null}
+            <button className="hud-btn" data-role="hud-subtitle-btn" data-on={menu === 'subtitle'} onClick={(e) => openMenu('subtitle', e.currentTarget)} title="字幕">字幕</button>
+            <button className="hud-btn" data-role="hud-exit-fs" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">退出</button>
           </div>
         </div>
       ) : null}
@@ -649,11 +651,7 @@ export function Hud(): JSX.Element {
           data-fs={isFullscreen}
           data-role="hud-menu"
           data-menu-keep="1"
-          style={
-            menu === 'subtitle'
-              ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' }
-              : menuStyle
-          }
+          style={menu === 'subtitle' ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' } : menuStyle}
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -677,6 +675,9 @@ export function Hud(): JSX.Element {
             />
           ) : menu === 'audio' ? (
             <HudAudioMenu audioTracks={audioTracks} onClose={() => setMenu(null)} />
+          ) : menu === 'episodes' ? (
+            <HudEpisodesPanel episodes={episodeRows} epIndex={snap?.epIndex ?? 0} browse={snap?.shareBrowse ?? null}
+              dirVideos={dirVideos} dirLoading={dirLoading} onClose={() => setMenu(null)} onSwitchDir={switchDir} />
           ) : (
             <SharedSubtitleMenu
               subTracks={subTracks}
@@ -698,20 +699,14 @@ function fmt(sec: number): string {
   const pad = (n: number): string => String(n).padStart(2, '0');
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
-
-function fmtSpeed(r: number): string {
-  return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`;
-}
-
+function fmtSpeed(r: number): string { return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`; }
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0 B';
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let i = 0;
-  let v = n;
+  let i = 0; let v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u[i]}`;
 }
-
 function shortTitle(p: string): string {
   const base = p.replace(/^.*[\\/]/, '');
   return base.length > 68 ? base.slice(0, 66) + '…' : base;

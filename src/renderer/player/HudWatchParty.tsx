@@ -91,11 +91,15 @@ export function HudCenterStatus(props: { readonly state: PlaybackState | null })
   const st = props.state;
   if (!st || !st.ready) return null;
 
-  const waiting = connected && !!(party?.lateJoining || party?.barrier);
+  const waiting = connected && !!(party?.lateJoining || party?.barrier || party?.awaitingBarrierMedia);
   let mode: 'buffer' | 'wait' | 'pause' | null = null;
   let label = '';
   let remainSec = 0;
-  if (connected && party?.lateJoining) {
+  if (connected && party?.awaitingBarrierMedia && !party?.barrier) {
+    /* v4.6.6：正在拉起远端新片 —— 绝不能显示成可点 ▶ 的暂停态 */
+    mode = 'buffer';
+    label = '正在切换剧集…';
+  } else if (connected && party?.lateJoining) {
     mode = 'buffer';
     label = '正在缓冲并同步至房间进度…';
   } else if (connected && party?.barrier) {

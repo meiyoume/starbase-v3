@@ -36,6 +36,15 @@ export const HUD_BOTTOM_BAR_DIP = 48;
 export const DOUBLE_CLICK_WINDOW_MS = 240;
 
 /**
+ * **窗口态居中暂停浮层延迟弹出**（v4.6.6，ms）。
+ *
+ * 窗口态单击暂停后如果立刻把透明 HUD 窗口浮到 mpv 之上，
+ * 双击的第二下会落在另一个 HWND 上被丢掉 —— 于是「窗口态双击进全屏」永远不成立。
+ * 取 260 > `DOUBLE_CLICK_WINDOW_MS`(240)：第二下仍交给 mpv 处理，双击后才能安全浮出。
+ */
+export const CENTER_OVERLAY_WINDOWED_DELAY_MS = 260;
+
+/**
  * mpv 墙面单击延迟执行时长。
  *
  * v3.3.0：**210 → 0（取消延迟）**。

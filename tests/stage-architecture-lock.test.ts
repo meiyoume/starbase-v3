@@ -250,7 +250,7 @@ describe('② 四层输入收口：mpv / HUD / 主窗 / 央视视图 → 同一�
   it('第三层主窗：主进程 before-input-event（比渲染层 DOM 稳，不受焦点影响）', () => {
     const at = main.indexOf("mainWindow.webContents.on('before-input-event'");
     expect(at).toBeGreaterThan(-1);
-    const body = main.slice(at, at + 1600);
+    const body = main.slice(at, at + 2200);
     expect(body).toContain("input.type !== 'keyDown'");
     expect(body).toContain('stage?.handleKey(');
     // Alt/Ctrl 组合键放行（留给系统）
@@ -262,6 +262,8 @@ describe('② 四层输入收口：mpv / HUD / 主窗 / 央视视图 → 同一�
     expect(body).toContain('stage?.getFullscreenState().fullscreen');
     expect(body).toContain('stage?.activeKind()');
     expect(body).toMatch(/if \(!busy\) return;/);
+    /** v4.6.6：弹窗开着时 Esc 必须放行给页面，不能直接落成「请求关播放」 */
+    expect(body).toContain('stage?.isModalOpen()');
   });
 
   it('第四层央视视图：before-input-event 透传 + 画面双击（console 哨兵）', () => {

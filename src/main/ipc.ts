@@ -40,6 +40,7 @@ import {
 } from './subtitle/service';
 import { FxController } from './fx/fx-controller';
 import { PlaybackController, displayTitleOf } from './playback/playback-controller';
+import { hudPlayBrowsedEpisode, hudSelectEpisode } from './hud-episodes';
 
 export { displayTitleOf };
 
@@ -566,6 +567,10 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playMeta', () => (quark ? quark.playMeta() : null));
   handle('quark:streamUrl', () => (quark ? quark.currentStreamUrl() : null));
 
+  /* ---------------- 全屏 HUD 选集 / 切目录（v4.6.6） ---------------- */
+  const hudEp = { quark, run: runQuarkPlay };
+  handle('hud:selectEpisode', (i) => hudSelectEpisode(hudEp, i)); handle('hud:playBrowsedEpisode', (i) => hudPlayBrowsedEpisode(hudEp, i));
+
   /* ---------------- 直播与央视 ---------------- */
   const noLive = () => fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
 
@@ -582,16 +587,7 @@ export function registerIpc(ctx: IpcContext): void {
     if (live) return live.setVolume(n);
     return Number(mpv.setVolume(mkVolume(n)));
   });
-  handle('live:togglePause', async (): Promise<boolean | null> => {
-    try {
-      const r = live ? await live.toggleEmbedPause() : null;
-      if (r !== null) {
-        watchParty?.notifyLocalControl(r ? 'pause' : 'play', { positionSec: 0, paused: r, speed: 1 });
-        return r;
-      }
-      return mpv.togglePause();
-    } catch { return null; }
-  });
+  handle('live:togglePause', () => playback.toggleLivePause());
   handle('cctv:login', async () => {
     if (!live) return noLive();
     const r = await live.login();
@@ -698,12 +694,8 @@ export function registerIpc(ctx: IpcContext): void {
     ? library.addFavorite(input)
     : ({ ...input, id: input.id ?? '', updatedAt: 0 })));
   handle('library:removeFavorite', (id) => (library ? library.removeFavorite(String(id || '')) : false));
-  handle('library:toggleFavorite', (input) => (library
-    ? library.toggleFavorite(input)
-    : { favorited: false, entry: null }));
-  handle('library:stats', () => (library
-    ? library.stats()
-    : { history: 0, favorites: 0, dir: '' }));
+  handle('library:toggleFavorite', (input) => (library ? library.toggleFavorite(input) : { favorited: false, entry: null }));
+  handle('library:stats', () => (library ? library.stats() : { history: 0, favorites: 0, dir: '' }));
   handle('library:trackingId', () => (progress ? progress.currentId() : null));
 
   /* ---------------- 一起看（v4.5.0） ---------------- */
@@ -718,9 +710,8 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:setHostOnly', (on) => (watchParty ? watchParty.setHostOnly(on) : noWp()));
   handle('party:sendChat', (text) => (watchParty ? watchParty.sendChat(text) : noWp()));
   handle('party:syncAfterMediaReady', () => { playback.syncWatchPartyWhenReady(); });
-  handle('party:pushCurrentMedia', () => (watchParty ? watchParty.pushLocalMedia() : noWp()));
-  handle('party:skipBarrier', () => playback.skipWatchPartyBarrier());
-  handle('party:pullAnchor', () => { watchParty?.requestLiveAnchor(); });
+  handle('party:pushCurrentMedia', () => (watchParty ? watchParty.pushLocalMedia() : noWp())); handle('party:skipBarrier', () => playback.skipWatchPartyBarrier());
+  handle('party:pullAnchor', () => watchParty?.requestLiveAnchor()); handle('party:abortPendingSync', (r) => watchParty?.abortPendingSync(String(r || '加载失败')));
 }
 
 /* ============================================================

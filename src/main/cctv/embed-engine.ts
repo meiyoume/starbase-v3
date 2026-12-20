@@ -69,6 +69,8 @@ interface IsolatorApi {
   unmute(): boolean;
   playActive(): boolean;
   togglePause(): boolean | null;
+  /** v4.6.6：按目标态显式设暂停（一起看同步用） */
+  setPaused(paused: boolean): boolean | null;
   isPaused(): boolean | null;
   toggleMute(): boolean | null;
   hasDecodedFrame(): boolean;
@@ -1302,6 +1304,16 @@ export class EmbedEngine implements MediaEngine {
     if (r === true || r === false) {
       this.userPaused = r;
       this.log('[embed] 暂停键：' + (r ? '已暂停' : '已继续'));
+    }
+    return r;
+  }
+
+  /** v4.6.6：显式设暂停态（一起看远端 pause/play 用，避免反相误操作） */
+  async setPaused(paused: boolean): Promise<boolean | null> {
+    const r = await this.callIsolator<boolean | null>('setPaused', !!paused);
+    if (r === true || r === false) {
+      this.userPaused = r;
+      this.log('[embed] 同步设暂停：' + (r ? '已暂停' : '已继续'));
     }
     return r;
   }
