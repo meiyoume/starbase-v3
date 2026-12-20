@@ -1,5 +1,5 @@
 /**
- * **星幕一起看（Watch Party）跨端共享协议与纯函数**（v4.6.1）。
+ * **星幕一起看（Watch Party）跨端共享协议与纯函数**（v4.6.2）。
  *
  * 原生双协议互通：
  *  1. **`starbase-sync`（安卓手机版 ↔ 电脑桌面版互通协议）**：
@@ -42,6 +42,15 @@ export interface WatchPartyPlayback {
   readonly speed: number;
   readonly serverTime: number;
   readonly updatedBy: string;
+  readonly startAtServerTime?: number;
+}
+
+export interface WatchPartyBarrier {
+  readonly id: string;
+  readonly ready: number;
+  readonly total: number;
+  readonly selfReady: boolean;
+  readonly timeoutAt: number;
 }
 
 export interface WatchPartyMember {
@@ -94,6 +103,8 @@ export interface WatchPartyState {
   readonly lastRoomCode: string;
   readonly autoReconnect: boolean;
   readonly savedRooms: readonly WatchPartySavedRoom[];
+  readonly barrier: WatchPartyBarrier | null;
+  readonly lateJoining: boolean;
 }
 
 export interface WatchPartyRemoteEvent {
@@ -104,6 +115,7 @@ export interface WatchPartyRemoteEvent {
   readonly playback?: WatchPartyPlayback;
   readonly action?: 'media' | 'play' | 'pause' | 'seek' | 'speed' | 'heartbeat';
   readonly serverTime?: number;
+  readonly lateJoining?: boolean;
 }
 
 export interface WatchPartyJoinRequest {
@@ -142,6 +154,8 @@ export const INITIAL_WATCH_PARTY_STATE: WatchPartyState = {
   lastRoomCode: '',
   autoReconnect: false,
   savedRooms: [],
+  barrier: null,
+  lateJoining: false,
 };
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';

@@ -1,5 +1,5 @@
 /**
- * **星幕一起看（Watch Party）主进程服务**（v4.6.1）。
+ * **星幕一起看（Watch Party）主进程服务**（v4.6.2）。
  *
  * 职责：
  *  1. 持久化房间记忆（`%APPDATA%/starbase-v3/watch-party.json`：昵称、稳定 clientId、最近房间码、置顶专属房间、自动重连开关）；
@@ -28,6 +28,7 @@ import {
   parseWatchPartyInvite,
   predictPlaybackPosition,
   toStarbaseSyncMedia,
+  type WatchPartyBarrier,
   type WatchPartyConfig,
   type WatchPartyJoinRequest,
   type WatchPartyMedia,
@@ -132,6 +133,10 @@ export class WatchPartyService {
   private localMedia: WatchPartyMedia | null = null;
   private localHint: { positionSec: number; paused: boolean; speed: number; at: number } | null = null;
   private lastOutboundAt = 0;
+  private barrier: { id: string; participants: Set<string>; ready: Set<string>; timeoutAt: number } | null = null;
+  private lateJoining = false;
+  private barrierReleaseTimer: NodeJS.Timeout | null = null;
+  private pendingMediaPlayAck = false;
 
   constructor(opts: WatchPartyServiceOptions) {
     this.cfgPath = join(opts.userDataDir, 'watch-party.json');
@@ -201,7 +206,7 @@ export class WatchPartyService {
         stableClientId,
         nick: String(raw.nick || '').trim().slice(0, 20) || fallback.nick,
         lastRoomCode,
-        autoReconnect: !!raw.autoReconnect,
+        autoReconnect: false,
         savedRooms: rooms,
       };
     } catch {
@@ -294,6 +299,14 @@ export class WatchPartyService {
       lastRoomCode: this.config.lastRoomCode,
       autoReconnect: this.config.autoReconnect,
       savedRooms: this.config.savedRooms,
+      barrier: this.barrier ? {
+        id: this.barrier.id,
+        ready: this.barrier.ready.size,
+        total: this.barrier.participants.size,
+        selfReady: this.barrier.ready.has(this.clientId),
+        timeoutAt: this.barrier.timeoutAt,
+      } : null,
+      lateJoining: this.lateJoining,
     };
   }
 
@@ -395,10 +408,110 @@ export class WatchPartyService {
     if (changed) this.emitState();
   }
 
+  private parseIdList(raw: unknown): string[] | null {
+    if (!Array.isArray(raw)) return null;
+    return raw.map((x) => String(x || '')).filter(Boolean);
+  }
+
+  private clearBarrierState(): void {
+    if (this.barrierReleaseTimer) { clearTimeout(this.barrierReleaseTimer); this.barrierReleaseTimer = null; }
+    this.barrier = null;
+    this.pendingMediaPlayAck = false;
+  }
+
+  private activateBarrier(id: string, readyIds: string[] | null, memberIds: string[] | null): void {
+    if (!id) return;
+    const members = memberIds && memberIds.length ? memberIds : this.members.map((m) => m.id);
+    if (this.barrier && this.barrier.id === id) {
+      if (memberIds && memberIds.length) this.barrier.participants = new Set(memberIds);
+      if (readyIds) this.barrier.ready = new Set(readyIds.filter((x) => this.barrier!.participants.has(x)));
+      this.emitState();
+      return;
+    }
+    this.lateJoining = false;
+    this.barrier = {
+      id,
+      participants: new Set(members),
+      ready: new Set((readyIds ?? []).filter((x) => members.includes(x))),
+      timeoutAt: Date.now() + 12_000,
+    };
+    this.wpLog(`起播屏障等待 barrier=${id} 成员=${members.length}`);
+    this.pauseLocalForBarrier();
+    this.emitState();
+  }
+
+  private pauseLocalForBarrier(): void {
+    if (!this.playback) return;
+    this.suppressControlUntil = Date.now() + 12_000;
+    try {
+      this.onRemoteControl?.({
+        action: 'pause',
+        playback: { ...this.playback, paused: true, startAtServerTime: undefined },
+        targetPositionSec: this.playback.positionSec,
+        actorNick: this.playback.updatedBy || '一起看',
+      });
+    } catch { /* */ }
+  }
+
+  private completeLateJoin(): void {
+    if (!this.lateJoining) return;
+    this.lateJoining = false;
+    const pb = this.playback;
+    if (!pb) { this.emitState(); return; }
+    const speed = this.clampSpeed(pb.speed);
+    const baseTarget = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    const target = Math.max(0, baseTarget + (pb.paused ? 0 : 0.2 * speed));
+    const playPb: WatchPartyPlayback = {
+      ...pb,
+      paused: false,
+      positionSec: target,
+      speed,
+      serverTime: Math.round(Date.now() + this.clockOffsetMs),
+    };
+    this.localHint = { positionSec: target, paused: false, speed, at: Date.now() };
+    this.suppressControlUntil = Date.now() + 1200;
+    try {
+      this.onRemoteControl?.({ action: 'play', playback: playPb, targetPositionSec: target, actorNick: pb.updatedBy || '对方' });
+    } catch { /* */ }
+    this.markSelfPresence('watching');
+    this.wpLog(`后入预缓冲就绪，切入房间进度 ${fmtClockShort(target)}`);
+    this.emitState();
+  }
+
+  /** 本机播放器首帧与缓冲均已就绪（PC: mpv file-loaded + !paused-for-cache） */
+  notifyLocalPlayerReady(): void {
+    if (!this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
+    if (this.lateJoining) {
+      this.completeLateJoin();
+      return;
+    }
+    if (this.barrier) {
+      if (this.barrier.ready.has(this.clientId)) return;
+      this.barrier.ready.add(this.clientId);
+      this.sendJson({ type: 'ready', barrierId: this.barrier.id });
+      if (this.playback) {
+        this.localHint = {
+          positionSec: this.playback.positionSec,
+          paused: true,
+          speed: this.clampSpeed(this.playback.speed),
+          at: Date.now(),
+        };
+      }
+      this.wpLog(`上报 ready barrier=${this.barrier.id} (${this.barrier.ready.size}/${this.barrier.participants.size})`);
+      this.emitState();
+      return;
+    }
+    this.syncAfterRemoteMediaReady();
+  }
+
   /** 把本机当前片源（含实时进度）推到房间；房间残留旧 media 时也会强制覆盖 */
   private pushLocalMediaToRoom(reason: string): boolean {
     const media = this.localMedia;
     if (!media || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return false;
+    if (this.lateJoining) {
+      this.wpLog(`后入预缓冲中，暂不上报片源《${media.title}》`);
+      return true;
+    }
     const sm = toStarbaseSyncMedia(media);
     if (!sm) return false;
     if (!this.clientId) this.clientId = this.config.stableClientId;
@@ -412,6 +525,7 @@ export class WatchPartyService {
       serverTime: Math.round(Date.now() + this.clockOffsetMs),
       updatedBy: this.config.nick,
     };
+    this.pendingMediaPlayAck = !pb.paused;
     this.sendJson({
       type: 'media_change',
       media: sm,
@@ -419,13 +533,10 @@ export class WatchPartyService {
       positionMs: posMs,
       speed: pb.speed,
     });
-    if (!pb.paused) {
-      this.sendJson({ type: 'play', positionMs: posMs, speed: pb.speed });
-    } else {
+    if (pb.paused) {
       this.sendJson({ type: 'pause', positionMs: posMs });
     }
-    this.sendJson({ type: 'presence', mode: 'watching' });
-    this.markSelfPresence('watching', false);
+    this.markSelfPresence('watching');
     this.wpLog(`推送本机片源 → 《${media.title}》@${fmtClockShort(pb.positionSec)}${pb.paused ? ' 暂停' : ''}（${reason}）`);
     return true;
   }
@@ -506,6 +617,28 @@ export class WatchPartyService {
     const c = normalizeRoomCodeFor(code || this.roomCode || this.config.lastRoomCode, proto);
     if (!c) return '';
     return formatWatchPartyInvite(c, this.config.serverUrl, this.config.serverToken, proto, this.config.nick);
+  }
+
+  /** 手动重回最近/置顶的专属房间（冷启动不自动连接，由主页面按钮或弹窗触发） */
+  async joinRemembered(): Promise<Result<WatchPartyState>> {
+    const rooms = this.config.savedRooms;
+    const saved = rooms.find((r) => r.code === this.config.lastRoomCode)
+      ?? rooms.find((r) => r.pinned)
+      ?? rooms[0];
+    const code = saved?.code || this.config.lastRoomCode;
+    if (!code) {
+      return fail(appError('BAD_INPUT', '还没有记住的专属房间，请先复制「STARBASE-SYNC://」口令完成绑定'));
+    }
+    const srv = saved?.serverUrl || this.config.serverUrl;
+    const proto = saved?.protocol ?? this.config.protocol;
+    const tok = saved?.serverToken !== undefined ? saved.serverToken : this.config.serverToken;
+    return this.connect({
+      code,
+      create: false,
+      ...(srv ? { serverUrl: srv } : {}),
+      ...(tok !== undefined ? { serverToken: tok } : {}),
+      protocol: proto,
+    });
   }
 
   /** 启动后按用户显式配置自动重回上次房间（离线模式严格禁止） */
@@ -633,6 +766,9 @@ export class WatchPartyService {
     this.clockSamples = 0;
     this.suppressMediaUntil = 0;
     this.suppressControlUntil = 0;
+    this.clearBarrierState();
+    this.lateJoining = false;
+    this.pendingMediaPlayAck = false;
     this.emitState();
 
     const mode: 'create' | 'join' = req.create ? 'create' : 'join';
@@ -665,6 +801,8 @@ export class WatchPartyService {
   private disconnectInternal(resetRoom: boolean): void {
     this.connSeq++;
     this.clearTimers();
+    this.clearBarrierState();
+    this.lateJoining = false;
     if (this.joinResolver) {
       const fn = this.joinResolver;
       this.joinResolver = null;
@@ -750,6 +888,7 @@ export class WatchPartyService {
             nickname: nick,
             /** 先以 idle 入房：收到 state_snapshot 后再决定推送本机片源或跟随房间观影，避免向待机设备误播旧 media */
             mode: 'idle',
+            caps: ['ready-barrier'],
           });
           this.wpLog(`已连接中继 host=${this.hostOf(srvUrl)}，请求入房 room=${this.roomTag(wantCode)}`);
           /** 建连瞬间做 3 次快速 NTP 采样（取最低 RTT 滤波），消除冷启动偏差 */
@@ -945,12 +1084,14 @@ export class WatchPartyService {
   }
 
   private buildStarbaseSyncPlayback(msg: Record<string, unknown>, actorNick: string): WatchPartyPlayback {
+    const startAt = Number(msg['startAtServerTime'] || 0);
     return {
       paused: msg['playing'] !== true,
       positionSec: Math.max(0, Number(msg['basePosMs'] || 0)) / 1000,
       speed: Math.max(0.25, Math.min(4, Number(msg['speed'] || 1))),
       serverTime: Number(msg['serverTime'] || Date.now()),
       updatedBy: actorNick,
+      ...(startAt > 0 ? { startAtServerTime: startAt } : {}),
     };
   }
 
@@ -996,6 +1137,47 @@ export class WatchPartyService {
     if (type === 'ack') {
       const rev = Number(msg['seq'] || 0);
       if (Number.isFinite(rev) && rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+      const bid = String(msg['barrierId'] || '');
+      const bar = msg['barrier'] as Record<string, unknown> | undefined;
+      if (bid && bar && typeof bar === 'object') {
+        this.pendingMediaPlayAck = false;
+        this.activateBarrier(bid, this.parseIdList(bar['ready']), this.parseIdList(bar['members']));
+        return;
+      }
+      if (String(msg['op'] || '') === 'media_change' && this.pendingMediaPlayAck) {
+        this.pendingMediaPlayAck = false;
+        if (this.isConnected() && this.activeProtocol === 'starbase-sync' && !this.lateJoining && !this.barrier) {
+          const pb = this.localPlaybackSnapshot();
+          if (!pb.paused) {
+            const posMs = Math.max(0, Math.round(pb.positionSec * 1000));
+            this.playback = {
+              paused: false,
+              positionSec: posMs / 1000,
+              speed: pb.speed,
+              serverTime: Math.round(Date.now() + this.clockOffsetMs),
+              updatedBy: this.config.nick,
+            };
+            this.sendJson({ type: 'play', positionMs: posMs, speed: pb.speed });
+          }
+        }
+      }
+      return;
+    }
+
+    if (type === 'barrier_status') {
+      const bid = String(msg['barrierId'] || '');
+      if (!bid) return;
+      if (msg['cancelled'] === true) {
+        if (this.barrier && this.barrier.id === bid) {
+          this.clearBarrierState();
+          this.wpLog(`起播屏障取消 barrier=${bid}`);
+          this.emitState();
+        }
+        return;
+      }
+      if (this.barrier && this.barrier.id === bid) {
+        this.activateBarrier(bid, this.parseIdList(msg['ready']), this.parseIdList(msg['members']));
+      }
       return;
     }
 
@@ -1008,6 +1190,8 @@ export class WatchPartyService {
       this.members = this.parseStarbaseSyncMembers(msg['members']);
       this.hostId = this.members[0]?.id ?? '';
       const partner = this.members.find((m) => m.id !== this.clientId);
+      const snapServerTime = Number(msg['serverTime'] || 0);
+      if (snapServerTime > 0 && this.clockSamples === 0) this.clockOffsetMs = snapServerTime - Date.now();
       const snapMedia = fromStarbaseSyncMedia(msg['media']);
       this.media = snapMedia;
       this.playback = snapMedia ? this.buildStarbaseSyncPlayback(msg, partner?.nick || '对方') : null;
@@ -1033,24 +1217,37 @@ export class WatchPartyService {
         + ` 本机片源=${local ? `《${local.title}》` : '无'}`,
       );
       if (otherWatching.length > 0 && snapMedia) {
-        if (local && isSameWatchPartyMedia(local, snapMedia)) {
-          if (this.playback) {
-            this.updateLocalHintFromPlayback(this.playback);
-            this.applyInboundControl(this.playback.paused ? 'pause' : 'seek', this.playback, watchingPeer?.nick || '对方');
+        const snapBarrier = msg['barrier'] as Record<string, unknown> | null | undefined;
+        if (snapBarrier && typeof snapBarrier === 'object') {
+          const bid = String(snapBarrier['barrierId'] || '');
+          const bMembers = this.parseIdList(snapBarrier['members']);
+          if (bid && bMembers?.includes(this.clientId)) {
+            this.activateBarrier(bid, this.parseIdList(snapBarrier['ready']), bMembers);
           }
+        }
+        if (local && isSameWatchPartyMedia(local, snapMedia) && this.playback?.paused) {
+          this.updateLocalHintFromPlayback(this.playback);
+          this.applyInboundControl('pause', this.playback, watchingPeer?.nick || '对方');
           if (this.members.find((m) => m.id === this.clientId)?.mode !== 'watching') {
             this.markSelfPresence('watching');
           }
         } else {
+          const roomPlaying = !!this.playback && !this.playback.paused;
+          this.lateJoining = roomPlaying;
           this.suppressMediaUntil = Date.now() + 20_000;
           if (this.playback) this.updateLocalHintFromPlayback(this.playback);
+          if (roomPlaying) this.wpLog(`后入预缓冲启动《${snapMedia.title}》，不暂停房内设备`);
+          this.emitState();
           this.emitEvent({
             kind: 'sync-media',
             actorNick: watchingPeer?.nick || '对方',
-            message: `💕 正在同步对方正在看的《${snapMedia.title}》…`,
+            message: roomPlaying
+              ? `正在缓冲并同步至房间进度…`
+              : `💕 正在同步对方正在看的《${snapMedia.title}》…`,
             media: snapMedia,
             ...(this.playback ? { playback: this.playback } : {}),
             action: 'media',
+            ...(roomPlaying ? { lateJoining: true } : {}),
           });
         }
       } else if (local) {
@@ -1158,10 +1355,29 @@ export class WatchPartyService {
         this.members = this.parseStarbaseSyncMembers(msg['members']);
         this.hostId = this.members[0]?.id ?? '';
       }
+      const incomingBarrierId = String(msg['barrierId'] || '');
+      const incomingBarrier = msg['barrier'] as Record<string, unknown> | undefined;
       if (fromId && fromId === this.clientId) {
-        if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
-        this.emitState();
-        return;
+        if (incomingBarrier && typeof incomingBarrier === 'object' && incomingBarrierId) {
+          const inc = fromStarbaseSyncMedia(msg['media']);
+          if (inc) this.media = inc;
+          this.playback = this.buildStarbaseSyncPlayback(msg, actorNick);
+          this.activateBarrier(
+            incomingBarrierId,
+            this.parseIdList(incomingBarrier['ready']),
+            this.parseIdList(incomingBarrier['members']),
+          );
+          if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+          this.emitState();
+          return;
+        }
+        const isBarrierReleasePlay = op === 'play'
+          && (!!incomingBarrierId || Number(msg['startAtServerTime'] || 0) > 0);
+        if (!isBarrierReleasePlay) {
+          if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
+          this.emitState();
+          return;
+        }
       }
       if (rev > 0 && rev < this.lastAppliedRev) return;
       if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
@@ -1171,6 +1387,13 @@ export class WatchPartyService {
       if (incoming) this.media = incoming;
       const pb = this.buildStarbaseSyncPlayback(msg, actorNick);
       this.playback = pb;
+      if (incomingBarrier && typeof incomingBarrier === 'object' && incomingBarrierId) {
+        this.activateBarrier(
+          incomingBarrierId,
+          this.parseIdList(incomingBarrier['ready']),
+          this.parseIdList(incomingBarrier['members']),
+        );
+      }
       if (op !== 'heartbeat') {
         this.wpLog(
           `收到 ${op} ← ${actorNick}`
@@ -1203,11 +1426,14 @@ export class WatchPartyService {
       if (op === 'media_change') {
         /** 同一集重复 media_change：只对齐播放态，不重新加载片源避免闪回流 */
         this.emitState();
-        if (incoming) this.applyInboundControl(pb.paused ? 'pause' : 'seek', pb, actorNick);
+        if (incoming) this.applyInboundControl(this.barrier || pb.paused ? 'pause' : 'seek', pb, actorNick);
         return;
       }
 
       if (op === 'play' || op === 'pause' || op === 'seek' || op === 'speed') {
+        if (op === 'play' && this.barrier && incomingBarrierId && this.barrier.id === incomingBarrierId) {
+          this.barrier.ready = new Set(this.barrier.participants);
+        }
         this.emitState();
         this.applyInboundControl(op, pb, actorNick);
       }
@@ -1372,6 +1598,46 @@ export class WatchPartyService {
     actorNick: string,
   ): void {
     const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    const releaseDelay = action === 'play' && pb.startAtServerTime
+      ? Math.max(0, pb.startAtServerTime - (Date.now() + this.clockOffsetMs))
+      : 0;
+    if (releaseDelay > 25) {
+      const pid = this.barrier?.id;
+      const actor = actorNick || pb.updatedBy || '对方';
+      const startPos = Math.max(0, pb.positionSec);
+      const speed = this.clampSpeed(pb.speed);
+      this.suppressControlUntil = Date.now() + releaseDelay + 900;
+      this.localHint = { positionSec: startPos, paused: true, speed, at: Date.now() };
+      if (this.barrierReleaseTimer) clearTimeout(this.barrierReleaseTimer);
+      this.barrierReleaseTimer = setTimeout(() => {
+        this.barrierReleaseTimer = null;
+        if (pid && this.barrier?.id === pid) {
+          this.clearBarrierState();
+          this.emitState();
+        }
+        if (!this.isConnected()) return;
+        const firePb: WatchPartyPlayback = {
+          paused: false,
+          positionSec: startPos,
+          speed,
+          serverTime: Math.round(Date.now() + this.clockOffsetMs),
+          updatedBy: actor,
+        };
+        this.suppressControlUntil = Date.now() + 850;
+        try {
+          this.onRemoteControl?.({ action: 'play', playback: firePb, targetPositionSec: startPos, actorNick: actor });
+        } catch { /* */ }
+        this.localHint = { positionSec: startPos, paused: false, speed, at: Date.now() };
+        this.emitEvent({ kind: 'sync-control', actorNick: actor, action: 'play', playback: firePb, message: `💕 ${actor} 开始了播放 (${fmtClockShort(startPos)})` });
+      }, releaseDelay);
+      this.barrierReleaseTimer.unref?.();
+      this.wpLog(`屏障就绪，${Math.round(releaseDelay)}ms 后同步开播 pos=${fmtClockShort(startPos)}`);
+      return;
+    }
+    if (action === 'play' && this.barrier) {
+      this.clearBarrierState();
+      this.emitState();
+    }
     this.suppressControlUntil = Date.now() + (action === 'heartbeat' ? 420 : 850);
     this.localHint = {
       positionSec: Math.max(0, targetSec),
@@ -1420,6 +1686,10 @@ export class WatchPartyService {
       return;
     }
     if (this.activeProtocol === 'starbase-sync') {
+      if (this.lateJoining) {
+        this.wpLog(`后入预缓冲加载《${media.title}》，暂不上报 media_change / pause / play / buffering`);
+        return;
+      }
       if (suppressedRemote) {
         /** 远端 sync-media 触发的本机起播：只补 watching 态，绝不反弹 media_change 形成回声 */
         this.markSelfPresence('watching');
@@ -1438,6 +1708,7 @@ export class WatchPartyService {
           serverTime: Math.round(Date.now() + this.clockOffsetMs),
           updatedBy: this.config.nick,
         };
+        this.pendingMediaPlayAck = !pb.paused;
         this.sendJson({
           type: 'media_change',
           media: sm,
@@ -1445,9 +1716,7 @@ export class WatchPartyService {
           positionMs: posMs,
           speed: pb.speed,
         });
-        if (!pb.paused) {
-          this.sendJson({ type: 'play', positionMs: posMs, speed: pb.speed });
-        } else {
+        if (pb.paused) {
           this.sendJson({ type: 'pause', positionMs: posMs });
         }
         this.wpLog(`发送 media_change → 《${media.title}》@${fmtClockShort(pb.positionSec)}${pb.paused ? ' 暂停' : ''}`);
@@ -1474,6 +1743,11 @@ export class WatchPartyService {
   notifyPlaybackStopped(): void {
     this.localMedia = null;
     this.localHint = null;
+    if (this.barrier || this.lateJoining) {
+      this.clearBarrierState();
+      this.lateJoining = false;
+      this.emitState();
+    }
     if (this.isConnected() && this.activeProtocol === 'starbase-sync') {
       this.markSelfPresence('idle');
       this.wpLog('本机停止播放 → presence idle');
@@ -1483,6 +1757,10 @@ export class WatchPartyService {
   /** 本机响应远端 `sync-media` 加载完毕后，补齐同步到房间此刻最新进度与暂停态 */
   syncAfterRemoteMediaReady(): void {
     if (!this.isConnected() || !this.playback) return;
+    if (this.lateJoining || this.barrier) {
+      this.notifyLocalPlayerReady();
+      return;
+    }
     const pb = this.playback;
     const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
     this.localHint = {
@@ -1514,6 +1792,19 @@ export class WatchPartyService {
     if (!this.isConnected()) return;
     if (this.activeProtocol === 'starbase-sync') {
       if (action === 'heartbeat') return;
+      if (this.lateJoining) return;
+      if (this.barrier) {
+        if (!force) return;
+        if (action === 'play') {
+          this.sendJson({ type: 'play', barrierId: this.barrier.id, positionMs: Math.round(Math.max(0, state.positionSec) * 1000) });
+          this.wpLog(`用户手动开播，提前解除等待 barrier=${this.barrier.id}`);
+          return;
+        }
+        if (action === 'pause' || action === 'seek') {
+          this.clearBarrierState();
+          this.emitState();
+        }
+      }
       if (!force && Date.now() < this.suppressControlUntil) return;
       const now = Date.now();
       this.lastOutboundAt = now;

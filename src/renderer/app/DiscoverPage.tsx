@@ -9,6 +9,7 @@ import {
 } from '../../shared/discover';
 import { formatErrorMessage } from '../../shared/format-error';
 import type { HistoryEntry } from '../../shared/library';
+import { WatchPartyHomeBanner } from './WatchPartyPill';
 import { bridge } from './bridge';
 import { PanResultList, PanSourcesDialog } from './PanSearch';
 import { posterSrc } from './poster-src';
@@ -705,6 +706,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
       ) : (
         <div className="app-scroll min-h-0 flex-1 overflow-y-auto" data-role="poster-grid">
           <div className="page">
+            <WatchPartyHomeBanner />
             {resumeRows.length > 0 ? (
               <div className="pt-2" data-role="resume-row">
                 <div className="sec-h" style={{ marginBottom: 12 }}>

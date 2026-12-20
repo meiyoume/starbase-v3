@@ -80,6 +80,10 @@ export function evtName(
 
 let activePlaybackCtrl: PlaybackController | null = null;
 
+export function syncCenterOverlayNow(): void {
+  try { activePlaybackCtrl?.syncCenterOverlay(); } catch { /* */ }
+}
+
 const registered = new Set<IpcChannel>();
 
 function handle<C extends IpcChannel>(
@@ -707,6 +711,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:state', () => (watchParty ? watchParty.getState() : INITIAL_WATCH_PARTY_STATE));
   handle('party:connect', (req) => (watchParty ? watchParty.connect(req) : noWp()));
   handle('party:leave', () => (watchParty ? watchParty.leave() : INITIAL_WATCH_PARTY_STATE));
+  handle('party:joinRemembered', () => (watchParty ? watchParty.joinRemembered() : noWp()));
   handle('party:updateConfig', (p) => (watchParty ? watchParty.updateConfig(p) : INITIAL_WATCH_PARTY_STATE));
   handle('party:updateSavedRoom', (c, p) => (watchParty ? watchParty.updateSavedRoom(c, p) : INITIAL_WATCH_PARTY_STATE));
   handle('party:removeSavedRoom', (c) => (watchParty ? watchParty.removeSavedRoom(c) : INITIAL_WATCH_PARTY_STATE));
@@ -747,6 +752,7 @@ function currentKey(ctx: IpcContext): string {
     const s = ctx.mpv.getState();
     return [
       s.playing ? 1 : 0, s.paused ? 1 : 0,
+      s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0,
       Math.round((s.positionSec ?? 0) * 10),
       s.durationSec ?? 0, s.volume ?? 0, s.muted ? 1 : 0,
       s.speed ?? 1, s.ready ? 1 : 0, s.width ?? 0, s.height ?? 0,

@@ -316,7 +316,8 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
       a.updateConfig({ autoReconnect: true });
       const aReloaded = new WatchPartyService({ userDataDir: dirA, wsImpl: MockWs, log: () => { /* */ } });
       expect(aReloaded.getState().lastRoomCode).toBe(code);
-      expect(aReloaded.getState().autoReconnect).toBe(true);
+      /* v4.6.2 起默认永不随启动自动重连（即使旧配置里 autoReconnect=true） */
+      expect(aReloaded.getState().autoReconnect).toBe(false);
       expect(aReloaded.getState().savedRooms[0]?.code).toBe(code);
 
       // A 推片 → B 收到 sync-media；B 暂停 → A 收到 pause 且激活防回声抑制窗口
@@ -366,7 +367,8 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     const modal = readSrc('src/renderer/app/WatchPartyModal.tsx');
     expect(modal).toContain('stage:setModalOpen');
     expect(modal).toContain('watch-party-rejoin-btn');
-    expect(modal).toContain('watch-party-auto-reconnect');
+    expect(modal).not.toContain('watch-party-auto-reconnect');
+    expect(modal).toContain('一键加入一起看');
     expect(modal).toContain('watch-party-copy-btn');
     expect(modal).toContain('watch-party-host-only');
 
@@ -556,6 +558,10 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
               { clientId: msg['clientId'], nickname: msg['nickname'], mode: 'idle', buffering: false },
             ],
           });
+          return;
+        }
+        if (msg['type'] === 'media_change') {
+          this.pushServer({ type: 'ack', op: 'media_change', seq: 7, serverTime: Date.now() });
         }
       }
       close(): void {
@@ -592,6 +598,13 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
       expect(svc.getState().roomCode).toBe('MixCaseRoom98765');
       expect(svc.getState().lastRoomCode).toBe('MixCaseRoom98765');
       expect(evs.some((e) => e.kind === 'sync-media' && e.media?.kind === 'quark-share' && e.media.shareId === 'PhoneShare99' && e.media.episodeFid === 'fid-s01e01')).toBe(true);
+      expect(evs.some((e) => e.kind === 'sync-media' && e.lateJoining === true)).toBe(true);
+
+      // 后入预缓冲完成（模拟本机首帧就绪）→ 再允许上报本地切集
+      expect(svc.getState().lateJoining).toBe(true);
+      svc.notifyLocalPlayerReady();
+      await new Promise((res) => setTimeout(res, 20));
+      expect(svc.getState().lateJoining).toBe(false);
 
       // 重启后仍保留大小写敏感的 roomCode 与 protocol
       const reloaded = new WatchPartyService({ userDataDir: dir, wsImpl: MockStarbaseSyncWs, log: () => { /* */ } });
@@ -622,6 +635,7 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
         episodeIndex: 1,
         episodeFid: 'fid-ep2',
       }, { positionSec: 12, paused: false, speed: 1 });
+      await new Promise((res) => setTimeout(res, 20));
       expect(sent.some((m) => m['type'] === 'media_change' && m['playing'] === true)).toBe(true);
       expect(sent.some((m) => m['type'] === 'play' && Number(m['positionMs']) >= 12_000)).toBe(true);
 

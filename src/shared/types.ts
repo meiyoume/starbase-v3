@@ -308,6 +308,10 @@ export interface PlaybackState {
   readonly height: number;
   /** mpv 的 idle / 起播是否就绪 */
   readonly ready: boolean;
+  /** 首帧/文件已加载完成（mpv file-loaded） */
+  readonly fileLoaded?: boolean;
+  /** mpv 正在因缓存不足自动暂停缓冲（paused-for-cache） */
+  readonly pausedForCache?: boolean;
 }
 
 export interface LoadOptions {

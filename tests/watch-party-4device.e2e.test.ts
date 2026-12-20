@@ -153,11 +153,29 @@ class SimAndroid {
   autoSwitches: WatchPartyMedia[] = [];
   errors: string[] = [];
   sent: Array<Record<string, unknown>> = [];
+  barrierId = '';
+  barrier: { id: string; members: string[]; ready: string[]; total: number } | null = null;
+  lateJoining = false;
+  readyDelayMs = 50;
+  holdReady = false;
+  readySentFor = '';
+  private readyTimer: NodeJS.Timeout | null = null;
+  private releaseTimer: NodeJS.Timeout | null = null;
   private onSnapshot?: (snap: SnapState) => void;
 
   constructor(readonly nickname: string) {}
 
+  private clearTimers(): void {
+    if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null; }
+    if (this.releaseTimer) { clearTimeout(this.releaseTimer); this.releaseTimer = null; }
+  }
+
   async join(url: string, roomId: string): Promise<SnapState> {
+    this.clearTimers();
+    this.barrier = null;
+    this.barrierId = '';
+    this.lateJoining = false;
+    this.readySentFor = '';
     this.ws = new WebSocket(url);
     this.sent = [];
     await new Promise<void>((res, rej) => {
@@ -177,6 +195,7 @@ class SimAndroid {
       secret: SECRET,
       nickname: this.nickname,
       mode: this.watching ? 'watching' : 'idle',
+      caps: ['ready-barrier'],
     });
     const snap = await Promise.race([
       snapPromise,
@@ -197,7 +216,7 @@ class SimAndroid {
     return s.basePosMs + Math.max(0, Date.now() - s.serverTime) * s.speed;
   }
 
-  private currentPositionMs(): number {
+  currentPositionMs(): number {
     if (!this.localPlaying) return this.localPosMs;
     return this.localPosMs + Math.max(0, Date.now() - this.localAtMs);
   }
@@ -214,7 +233,31 @@ class SimAndroid {
       this.errors.push(String(msg['code'] || msg['message'] || 'error'));
       return;
     }
+    if (type === 'barrier_status') {
+      const bid = String(msg['barrierId'] || '');
+      if (msg['cancelled'] === true) {
+        if (this.barrierId === bid) {
+          this.clearTimers();
+          this.barrier = null;
+          this.barrierId = '';
+          this.readySentFor = '';
+        }
+      } else if (bid && bid === this.barrierId && this.barrier) {
+        const ready = Array.isArray(msg['ready']) ? (msg['ready'] as string[]) : this.barrier.ready;
+        const members = Array.isArray(msg['members']) ? (msg['members'] as string[]) : this.barrier.members;
+        this.barrier = {
+          id: bid,
+          ready,
+          members,
+          total: Number(msg['total'] || members.length || this.barrier.total),
+        };
+      }
+      return;
+    }
     if (type === 'state_snapshot') {
+      const barrierRaw = parseBarrierWire(msg['barrier']);
+      this.barrier = barrierRaw && barrierRaw.members.includes(this.clientId) ? barrierRaw : null;
+      this.barrierId = this.barrier?.id || '';
       const snap: SnapState = {
         media: (msg['media'] as Record<string, unknown> | null) ?? null,
         playing: msg['playing'] === true,
@@ -228,10 +271,14 @@ class SimAndroid {
       this.snap = snap;
       this.lastSeq = Math.max(this.lastSeq, snap.seq);
       this.onSnapshot?.(snap);
-      const peerWatching = snap.members.find((m) => m.clientId !== this.clientId && m.mode === 'watching');
-      if (!this.watching && peerWatching && snap.media) {
-        const media = decodeWireMedia(snap.media);
-        if (media) this.scheduleAutoJoin(media, this.expectedMs(snap));
+      const selfWatching = snap.members.find((m) => m.clientId === this.clientId)?.mode === 'watching' || this.watching;
+      const hasWatchingOther = snap.members.some((m) => m.clientId !== this.clientId && m.mode === 'watching');
+      this.lateJoining = snap.playing && snap.media != null && hasWatchingOther && !selfWatching && !this.barrier;
+      const media = snap.media ? decodeWireMedia(snap.media) : null;
+      if (!this.watching && this.barrier && media) {
+        this.scheduleAutoJoin(media, snap.basePosMs);
+      } else if (!this.watching && hasWatchingOther && media) {
+        this.scheduleAutoJoin(media, this.expectedMs(snap));
       }
       return;
     }
@@ -266,8 +313,46 @@ class SimAndroid {
       const from = (msg['from'] ?? {}) as Record<string, unknown>;
       const fromId = String(from['clientId'] || '');
       const op = String(msg['op'] || '');
-      if (fromId === this.clientId) return;
       const media = decodeWireMedia(msg['media']);
+      const barrierRaw = parseBarrierWire(msg['barrier']);
+      const barrierId = String(msg['barrierId'] || barrierRaw?.id || '');
+      const startAt = Number(msg['startAtServerTime'] || 0);
+      if (barrierId) {
+        this.lateJoining = false;
+        if (barrierRaw && barrierRaw.members.includes(this.clientId)) {
+          this.barrier = barrierRaw;
+          this.barrierId = barrierRaw.id;
+        }
+        if (startAt > 0) {
+          if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null; }
+          if (media && !sameMedia(media, this.currentMedia)) {
+            if (this.watching) this.autoSwitches.push(media);
+            this.currentMedia = media;
+            this.watching = true;
+          }
+          this.localPlaying = false;
+          this.localPosMs = snap.basePosMs;
+          this.localAtMs = Date.now();
+          this.scheduleBarrierRelease(barrierId, startAt, snap.basePosMs);
+          this.applied.push({ op: 'play', at: Date.now(), basePosMs: snap.basePosMs });
+          return;
+        }
+        if (!this.watching) {
+          if (media) this.scheduleAutoJoin(media, snap.basePosMs);
+          return;
+        }
+        if (media && !sameMedia(media, this.currentMedia)) {
+          this.autoSwitches.push(media);
+          this.currentMedia = media;
+        }
+        this.localPlaying = false;
+        this.localPosMs = snap.basePosMs;
+        this.localAtMs = Date.now();
+        if (this.barrier && this.barrier.id === barrierId) this.scheduleReady();
+        this.applied.push({ op, at: Date.now(), basePosMs: snap.basePosMs });
+        return;
+      }
+      if (fromId === this.clientId) return;
       if (media && !sameMedia(media, this.currentMedia)) {
         if (this.watching) {
           this.currentMedia = media;
@@ -276,7 +361,7 @@ class SimAndroid {
           this.localPosMs = snap.playing ? this.expectedMs(snap) : snap.basePosMs;
           this.localAtMs = Date.now();
         } else if (op === 'media_change' || op === 'play') {
-          this.scheduleAutoJoin(media, this.expectedMs(snap));
+          this.scheduleAutoJoin(media, snap.playing ? this.expectedMs(snap) : snap.basePosMs);
         }
         return;
       }
@@ -304,9 +389,45 @@ class SimAndroid {
     }
   }
 
+  private scheduleReady(): void {
+    const id = this.barrier?.id;
+    if (!id || this.readySentFor === id || this.holdReady) return;
+    this.readySentFor = id;
+    const delay = this.readyDelayMs;
+    this.readyTimer = setTimeout(() => {
+      this.readyTimer = null;
+      if (!this.connected || this.barrier?.id !== id || this.holdReady) return;
+      this.send({ type: 'ready', barrierId: id });
+    }, delay);
+  }
+
+  private scheduleBarrierRelease(barrierId: string, startAt: number, targetBase: number): void {
+    this.clearTimers();
+    const delayMs = Math.max(0, startAt - Date.now());
+    this.releaseTimer = setTimeout(() => {
+      this.releaseTimer = null;
+      if (!this.connected || this.barrierId !== barrierId) return;
+      this.barrier = null;
+      this.barrierId = '';
+      this.readySentFor = '';
+      this.watching = true;
+      this.localPlaying = true;
+      this.localPosMs = targetBase;
+      this.localAtMs = Date.now();
+      this.applied.push({ op: 'play', at: Date.now(), basePosMs: targetBase });
+    }, delayMs);
+  }
+
   private scheduleAutoJoin(media: WatchPartyMedia, startPosMs: number): void {
     if (this.busy) { this.pendingJoin = { media, startPosMs }; return; }
     void this.runAutoJoin(media, startPosMs);
+  }
+
+  private finishBusy(): void {
+    this.busy = false;
+    const next = this.pendingJoin;
+    this.pendingJoin = null;
+    if (next && !sameMedia(next.media, this.currentMedia)) void this.runAutoJoin(next.media, next.startPosMs);
   }
 
   private async runAutoJoin(media: WatchPartyMedia, startPosMs: number): Promise<void> {
@@ -315,20 +436,44 @@ class SimAndroid {
     await sleep(40); // 模拟解析分享/转存耗时
     if (!this.connected) { this.busy = false; return; }
     const snap = this.snap;
-    /* 真实安卓在协程里用最新 state 计算起播点：media_change 后紧跟的 play 进度会生效 */
     const latestPos = snap && snap.media && sameMedia(decodeWireMedia(snap.media), media)
       ? this.expectedMs(snap)
       : startPosMs;
     this.watching = true;
     this.currentMedia = media;
+    if (this.lateJoining) {
+      this.localPlaying = false;
+      this.localPosMs = Math.max(0, latestPos);
+      this.localAtMs = Date.now();
+      this.finishBusy();
+      const delay = this.readyDelayMs;
+      this.readyTimer = setTimeout(() => {
+        this.readyTimer = null;
+        if (!this.connected || !this.lateJoining) return;
+        const latest = this.expectedMs(this.snap) + 200;
+        this.localPlaying = true;
+        this.localPosMs = latest;
+        this.localAtMs = Date.now();
+        this.lateJoining = false;
+        this.send({ type: 'presence', mode: 'watching' });
+        this.applied.push({ op: 'late-join', at: Date.now(), basePosMs: latest });
+      }, delay);
+      return;
+    }
+    if (this.barrier && snap && !snap.playing) {
+      this.localPlaying = false;
+      this.localPosMs = snap.basePosMs;
+      this.localAtMs = Date.now();
+      this.finishBusy();
+      this.send({ type: 'presence', mode: 'watching' });
+      if (this.barrier.members.includes(this.clientId)) this.scheduleReady();
+      return;
+    }
     this.localPlaying = snap?.playing ?? true;
     this.localPosMs = this.localPlaying ? latestPos : latestPos;
     this.localAtMs = Date.now();
     this.send({ type: 'presence', mode: 'watching' });
-    this.busy = false;
-    const next = this.pendingJoin;
-    this.pendingJoin = null;
-    if (next && !sameMedia(next.media, this.currentMedia)) void this.runAutoJoin(next.media, next.startPosMs);
+    this.finishBusy();
   }
 
   localStartMedia(media: WatchPartyMedia, posMs: number): void {
@@ -338,8 +483,7 @@ class SimAndroid {
     this.localPosMs = posMs;
     this.localAtMs = Date.now();
     this.send({ type: 'presence', mode: 'watching' });
-    this.send({ type: 'media_change', media: toAndroidWire(media), playing: true });
-    this.send({ type: 'play', positionMs: posMs, speed: 1 });
+    this.send({ type: 'media_change', media: toAndroidWire(media), playing: true, positionMs: posMs, speed: 1 });
   }
 
   localSwitchMedia(media: WatchPartyMedia, posMs: number): void {
@@ -347,8 +491,7 @@ class SimAndroid {
     this.localPlaying = true;
     this.localPosMs = posMs;
     this.localAtMs = Date.now();
-    this.send({ type: 'media_change', media: toAndroidWire(media), playing: true });
-    this.send({ type: 'play', positionMs: posMs, speed: 1 });
+    this.send({ type: 'media_change', media: toAndroidWire(media), playing: true, positionMs: posMs, speed: 1 });
   }
 
   localPause(): void {
@@ -378,8 +521,12 @@ class SimAndroid {
   }
 
   disconnect(): void {
+    this.clearTimers();
     this.connected = false;
     this.joined = false;
+    this.barrier = null;
+    this.barrierId = '';
+    this.lateJoining = false;
     try { this.ws?.close(); } catch { /* */ }
     this.ws = null;
   }
@@ -405,6 +552,16 @@ class SimAndroid {
     }
     return this.join(url, roomId);
   }
+}
+
+function parseBarrierWire(raw: unknown): { id: string; members: string[]; ready: string[]; total: number } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const id = String(o['barrierId'] || '');
+  if (!id) return null;
+  const members = Array.isArray(o['members']) ? (o['members'] as unknown[]).map(String) : [];
+  const ready = Array.isArray(o['ready']) ? (o['ready'] as unknown[]).map(String) : [];
+  return { id, members, ready, total: Number(o['total'] || members.length) };
 }
 
 function sameMedia(a: WatchPartyMedia | null, b: WatchPartyMedia | null): boolean {
@@ -459,9 +616,11 @@ interface PcHarness {
   dispose: () => void;
 }
 
-function makePc(root: string, nick: string, opts: { autoFollow?: boolean } = {}): PcHarness {
+function makePc(root: string, nick: string, opts: { autoFollow?: boolean; autoReady?: boolean; readyDelayMs?: number; seedConfig?: Record<string, unknown> } = {}): PcHarness {
   const autoFollow = opts.autoFollow !== false;
+  const autoReady = opts.autoReady ?? autoFollow;
   const dir = mkdtempSync(join(root, 'pc-'));
+  if (opts.seedConfig) writeFileSync(join(dir, 'watch-party.json'), JSON.stringify(opts.seedConfig, null, 2), 'utf8');
   const events: WatchPartyRemoteEvent[] = [];
   const controls: PcHarness['controls'] = [];
   const sent: PcHarness['sent'] = [];
@@ -481,6 +640,8 @@ function makePc(root: string, nick: string, opts: { autoFollow?: boolean } = {})
     }
   }
   let svcRef: WatchPartyService | null = null;
+  let readyTimer: NodeJS.Timeout | null = null;
+  let readyForBarrier = '';
   const player: PcHarness['player'] = { media: null, playing: false, posSec: 0, at: Date.now(), speed: 1 };
   const positionNow = (): number => {
     if (!player.playing) return player.posSec;
@@ -505,6 +666,20 @@ function makePc(root: string, nick: string, opts: { autoFollow?: boolean } = {})
     userDataDir: dir,
     wsImpl: TrackedWs as unknown as new (url: string) => WsLike,
     log: () => { /* */ },
+    onState: (st) => {
+      if (!st.barrier) { readyForBarrier = ''; return; }
+      const bid = st.barrier.id;
+      if (!autoReady || st.barrier.selfReady || readyForBarrier === bid) return;
+      readyForBarrier = bid;
+      readyTimer = setTimeout(() => {
+        readyTimer = null;
+        const cur = svcRef?.getState();
+        if (cur?.status === 'connected' && cur.barrier?.id === bid && !cur.barrier.selfReady) {
+          svcRef?.notifyLocalPlayerReady();
+        }
+      }, opts.readyDelayMs ?? 30);
+      readyTimer.unref?.();
+    },
     onRemoteEvent: (ev) => {
       events.push(ev);
       if (autoFollow && ev.kind === 'sync-media' && ev.media) {
@@ -538,7 +713,11 @@ function makePc(root: string, nick: string, opts: { autoFollow?: boolean } = {})
     player,
     positionNow,
     followRoomMedia,
-    dispose: () => { svc.dispose(); try { rmSync(dir, { recursive: true, force: true }); } catch { /* */ } },
+    dispose: () => {
+      if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
+      svc.dispose();
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* */ }
+    },
   };
 }
 
@@ -555,7 +734,7 @@ const tempRoot = mkdtempSync(join(tmpdir(), 'sb-wp-e2e-'));
 const harnesses: PcHarness[] = [];
 let relay: Relay;
 
-function newPc(nick: string, opts: { autoFollow?: boolean } = {}): PcHarness {
+function newPc(nick: string, opts: { autoFollow?: boolean; autoReady?: boolean; readyDelayMs?: number; seedConfig?: Record<string, unknown> } = {}): PcHarness {
   const h = makePc(tempRoot, nick, opts);
   harnesses.push(h);
   return h;
@@ -656,10 +835,22 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     expect(join.startPosMs).toBeGreaterThanOrEqual(41_000);
     expect(join.startPosMs).toBeLessThanOrEqual(46_000);
     const mediaChange = pc.sent.find((m) => m['type'] === 'media_change');
-    const play = pc.sent.find((m) => m['type'] === 'play');
     expect(mediaChange).toBeTruthy();
-    expect(play).toBeTruthy();
-    expect(Number(play?.['positionMs'])).toBeGreaterThanOrEqual(41_000);
+    expect(Number(mediaChange?.['positionMs'])).toBeGreaterThanOrEqual(41_000);
+    /* 有第二台在线设备 → 走 Ready Barrier，不立即发裸 play；就绪后由服务端统一开播 */
+    expect(pc.sent.some((m) => m['type'] === 'play')).toBe(false);
+    await waitFor(() => phone.localPlaying, 2500, 'phone released by barrier');
+    await waitFor(
+      () => pc.svc.getState().barrier === null && pc.svc.getState().playback?.paused === false,
+      2500,
+      'pc released by barrier',
+    );
+    const roomPos = pc.svc.getState().playback;
+    expect(roomPos).toBeTruthy();
+    if (roomPos) {
+      const expectMs = (roomPos.positionSec + ((Date.now() + pc.svc.getState().clockOffsetMs - roomPos.serverTime) / 1000) * roomPos.speed) * 1000;
+      expect(Math.abs(phone.currentPositionMs() - expectMs)).toBeLessThan(500);
+    }
     pc.svc.leave();
     phone.disconnect();
   }, TEST_TIMEOUT);
@@ -734,7 +925,7 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     const roomId = 'RoomIdleChurn01';
     const pcWatch = newPc('观影电脑');
     const phoneWatch = newPhone('观影手机');
-    const pcIdle = newPc('待机电脑', { autoFollow: false });
+    const pcIdle = newPc('待机电脑', { autoFollow: false, autoReady: true });
     const phoneIdle = newPhone('待机手机');
     await connectPc(pcWatch, relay, roomId, '观影电脑');
     await phoneWatch.join(relay.url, roomId);
@@ -744,6 +935,7 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     /* 观影电脑开播 → 观影手机与两台待机设备自动跟随；把待机设备重置为 idle（模拟未加入观影） */
     pcWatch.svc.notifyLocalMedia(EP1, { positionSec: 100, paused: false, speed: 1 });
     await waitFor(() => phoneWatch.currentMedia && sameMedia(phoneWatch.currentMedia, EP1), 2000, 'phoneWatch joins');
+    await waitFor(() => phoneWatch.localPlaying, 2500, 'phoneWatch barrier released');
     await waitFor(() => pcIdle.svc.getState().members.length === 4, 2000, '4 members');
     pcWatch.player.media = EP1;
     pcWatch.player.playing = true;
@@ -874,5 +1066,235 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     svc.dispose();
     reloaded.dispose();
     rmSync(dir, { recursive: true, force: true });
+  }, TEST_TIMEOUT);
+
+  it('Ready Barrier：A 就绪不跳进度，B 晚 2 秒就绪 → 服务端统一开播且双端误差 <0.5s', async () => {
+    const roomId = 'RoomBarrierTwo01';
+    const pcA = newPc('电脑A', { autoReady: true, readyDelayMs: 30 });
+    const phoneB = newPhone('手机B');
+    phoneB.readyDelayMs = 2000;
+    await connectPc(pcA, relay, roomId, '电脑A');
+    await phoneB.join(relay.url, roomId);
+
+    const tStart = Date.now();
+    pcA.svc.notifyLocalMedia(EP1, { positionSec: 30, paused: false, speed: 1 });
+    await waitFor(() => phoneB.barrier?.id, 1200, 'phone sees barrier');
+    const barrierId = phoneB.barrier!.id;
+    expect(pcA.sent.some((m) => m['type'] === 'media_change')).toBe(true);
+    await waitFor(() => pcA.svc.getState().barrier?.selfReady === true, 1200, 'A ready ack');
+
+    /* A 已 ready 后仍需等待 B：A 不进播放、不跳进度，barrier 仍保持 */
+    await sleep(600);
+    const mid = pcA.svc.getState();
+    expect(mid.barrier?.id).toBe(barrierId);
+    expect(mid.barrier?.selfReady).toBe(true);
+    expect(mid.barrier?.ready).toBe(1);
+    expect(mid.barrier?.total).toBe(2);
+    expect(mid.playback?.paused).toBe(true);
+    expect(mid.playback?.positionSec).toBeGreaterThanOrEqual(29.5);
+    expect(mid.playback?.positionSec).toBeLessThan(30.6);
+    expect(phoneB.localPlaying).toBe(false);
+    expect(phoneB.applied.some((a) => a.op === 'play')).toBe(false);
+
+    /* B 晚 2 秒 ready → 服务端统一 play(startAt=now+300)，双端对齐 */
+    await waitFor(() => phoneB.localPlaying, 2600, 'B ready + server release');
+    await waitFor(() => pcA.svc.getState().barrier === null && pcA.svc.getState().playback?.paused === false, 2000, 'A released');
+    expect(Date.now() - tStart).toBeGreaterThanOrEqual(1900);
+    await sleep(450);
+    const pb = pcA.svc.getState().playback!;
+    const pcPosMs = (pb.positionSec + ((Date.now() + pcA.svc.getState().clockOffsetMs - pb.serverTime) / 1000) * pb.speed) * 1000;
+    expect(Math.abs(phoneB.currentPositionMs() - pcPosMs)).toBeLessThan(500);
+    expect(phoneB.currentPositionMs()).toBeGreaterThan(30_000);
+    expect(phoneB.currentPositionMs()).toBeLessThan(34_000);
+
+    pcA.svc.leave();
+    phoneB.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('Ready Barrier：成员卡住 12 秒超时自动统一开播', async () => {
+    const roomId = 'RoomBarrierTmo01';
+    const pcA = newPc('电脑A', { autoReady: true, readyDelayMs: 20 });
+    const phoneB = newPhone('卡住手机');
+    phoneB.holdReady = true;
+    await connectPc(pcA, relay, roomId, '电脑A');
+    await phoneB.join(relay.url, roomId);
+    const t0 = Date.now();
+    pcA.svc.notifyLocalMedia(EP1, { positionSec: 12, paused: false, speed: 1 });
+    await waitFor(() => phoneB.barrier?.id, 1200, 'barrier created');
+    await waitFor(() => pcA.svc.getState().barrier?.selfReady === true, 1200, 'A ready');
+    await sleep(10_500);
+    expect(phoneB.localPlaying).toBe(false);
+    expect(pcA.svc.getState().playback?.paused).toBe(true);
+    await waitFor(() => phoneB.localPlaying, 3000, 'timeout auto release');
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeGreaterThanOrEqual(12_000);
+    expect(elapsed).toBeLessThan(15_000);
+    await waitFor(() => pcA.svc.getState().barrier === null && pcA.svc.getState().playback?.paused === false, 2000, 'A timeout release');
+    await sleep(350);
+    const pb = pcA.svc.getState().playback!;
+    const pcPosMs = (pb.positionSec + ((Date.now() + pcA.svc.getState().clockOffsetMs - pb.serverTime) / 1000) * pb.speed) * 1000;
+    expect(Math.abs(phoneB.currentPositionMs() - pcPosMs)).toBeLessThan(500);
+    pcA.svc.leave();
+    phoneB.disconnect();
+  }, 25_000);
+
+  it('Ready Barrier：手动开播可提前解除等待并按手动位置统一开播', async () => {
+    const roomId = 'RoomBarrierManual1';
+    const pcA = newPc('电脑A', { autoReady: false });
+    const phoneB = newPhone('手机B');
+    phoneB.holdReady = true;
+    await connectPc(pcA, relay, roomId, '电脑A');
+    await phoneB.join(relay.url, roomId);
+    pcA.svc.notifyLocalMedia(EP1, { positionSec: 10, paused: false, speed: 1 });
+    await waitFor(() => phoneB.barrier?.id, 1200, 'barrier created');
+    await sleep(150);
+    expect(phoneB.localPlaying).toBe(false);
+    pcA.svc.notifyLocalControl('play', { positionSec: 33, paused: false, speed: 1 }, { force: true });
+    await waitFor(() => phoneB.localPlaying, 1500, 'manual play releases barrier');
+    await sleep(400);
+    expect(phoneB.currentPositionMs()).toBeGreaterThanOrEqual(33_100);
+    expect(phoneB.currentPositionMs()).toBeLessThan(35_000);
+    pcA.svc.leave();
+    phoneB.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('Late-Joiner（安卓晚入）：房内 PC 零暂停零回退，手机静默预缓冲且对齐 <0.5s', async () => {
+    const roomId = 'RoomLateJoinAnd1';
+    const pcA = newPc('房内电脑', { autoReady: true });
+    const phoneB = newPhone('后入手机');
+    phoneB.readyDelayMs = 120;
+    await connectPc(pcA, relay, roomId, '房内电脑');
+    /* 单人开播：不足 2 台在线不触发 Barrier，直接播放 */
+    pcA.svc.notifyLocalMedia(EP1, { positionSec: 40, paused: false, speed: 1 });
+    await waitFor(() => pcA.svc.getState().playback?.paused === false && pcA.svc.getState().barrier === null, 1500, 'A alone playing');
+    const controlsBefore = pcA.controls.length;
+    const aPosBefore = (() => {
+      const pb = pcA.svc.getState().playback!;
+      return (pb.positionSec + ((Date.now() + pcA.svc.getState().clockOffsetMs - pb.serverTime) / 1000) * pb.speed) * 1000;
+    })();
+
+    await phoneB.join(relay.url, roomId);
+    expect(phoneB.lateJoining).toBe(true);
+    const sentMark = phoneB.sent.length;
+    await waitFor(() => phoneB.localPlaying, 2000, 'B prebuffer complete');
+    await sleep(100);
+    const during = phoneB.sent.slice(sentMark);
+    const forbidden = during.filter((m) => {
+      const t = String(m['type'] || '');
+      return t === 'media_change' || t === 'pause' || t === 'play' || t === 'seek' || t === 'speed' || t === 'ready'
+        || (t === 'buffering' && m['buffering'] === true);
+    });
+    expect(forbidden).toHaveLength(0);
+    expect(during.some((m) => m['type'] === 'presence' && m['mode'] === 'watching')).toBe(true);
+    expect(phoneB.lateJoining).toBe(false);
+
+    /* 房内 PC 零暂停/零 seek/零回退 */
+    const newControls = pcA.controls.slice(controlsBefore);
+    expect(newControls.filter((c) => c.action === 'pause' || c.action === 'seek')).toHaveLength(0);
+    const pb = pcA.svc.getState().playback!;
+    const aPosNow = (pb.positionSec + ((Date.now() + pcA.svc.getState().clockOffsetMs - pb.serverTime) / 1000) * pb.speed) * 1000;
+    expect(aPosNow).toBeGreaterThan(aPosBefore);
+    expect(pb.paused).toBe(false);
+    /* 手机对齐误差 <0.5s（含 +200ms 起播提前量） */
+    expect(Math.abs(phoneB.currentPositionMs() - aPosNow)).toBeLessThan(500);
+    pcA.svc.leave();
+    phoneB.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('Late-Joiner（PC 晚入）：房内安卓零暂停，PC 静默预缓冲不发禁用消息且对齐 <0.5s', async () => {
+    const roomId = 'RoomLateJoinPc01';
+    const phoneA = newPhone('房内手机');
+    const pcB = newPc('后入电脑');
+    await phoneA.join(relay.url, roomId);
+    phoneA.localStartMedia(EP1, 60_000);
+    await sleep(150);
+    const appliedBefore = phoneA.applied.length;
+    const sentBefore = phoneA.sent.length;
+    const b = await pcB.svc.connect({ code: inviteFor(relay, roomId, '后入电脑'), nick: '后入电脑' });
+    expect(b.ok).toBe(true);
+    expect(pcB.svc.getState().lateJoining).toBe(true);
+    await waitFor(() => pcB.svc.getState().lateJoining === false && pcB.player.playing, 2000, 'PC late join complete');
+    await sleep(100);
+    /* PC 静默预缓冲期间不得发 media_change / pause / play / buffering:true */
+    const pcSent = pcB.sent.filter((m) => {
+      const t = String(m['type'] || '');
+      return t === 'media_change' || t === 'pause' || t === 'play' || t === 'buffering' || t === 'seek';
+    });
+    expect(pcSent).toHaveLength(0);
+    /* 房内手机零暂停/零 seek */
+    const newApplied = phoneA.applied.slice(appliedBefore);
+    expect(newApplied.filter((a) => a.op === 'pause' || a.op === 'seek')).toHaveLength(0);
+    expect(phoneA.localPlaying).toBe(true);
+    /* 对齐误差 <0.5s */
+    const st = pcB.svc.getState();
+    const pb = st.playback!;
+    const roomPosMs = (pb.positionSec + ((Date.now() + st.clockOffsetMs - pb.serverTime) / 1000) * pb.speed) * 1000;
+    expect(Math.abs(phoneA.currentPositionMs() - roomPosMs)).toBeLessThan(500);
+    const newPresence = phoneA.sent.slice(sentBefore).filter((m) => m['type'] === 'presence' && m['mode'] === 'watching');
+    expect(newPresence.length).toBeGreaterThanOrEqual(0);
+    pcB.svc.leave();
+    phoneA.disconnect();
+  }, TEST_TIMEOUT);
+
+  it('冷启动默认不自动连线；一键加入后退出保留本地播放与房间记忆', async () => {
+    const roomId = 'RoomColdStart01';
+    void roomId;
+    const seed = {
+      serverUrl: relay.url,
+      serverToken: SECRET,
+      protocol: 'starbase-sync',
+      stableClientId: 'pc-coldstart0001',
+      nick: '冷启动电脑',
+      lastRoomCode: 'RoomColdStart01',
+      autoReconnect: true,
+      savedRooms: [{
+        code: 'RoomColdStart01',
+        label: '与 她 一起看',
+        serverUrl: relay.url,
+        serverToken: SECRET,
+        protocol: 'starbase-sync',
+        lastUsedAt: Date.now(),
+        pinned: true,
+      }],
+    };
+    const pc = newPc('冷启动电脑', { seedConfig: seed });
+    expect(pc.svc.getState().autoReconnect).toBe(false);
+    expect(pc.svc.getState().lastRoomCode).toBe('RoomColdStart01');
+    pc.svc.maybeAutoReconnect();
+    await sleep(250);
+    expect(pc.svc.getState().status).toBe('disconnected');
+    expect(pc.svc.getState().savedRooms).toHaveLength(1);
+
+    const joined = await pc.svc.joinRemembered();
+    expect(joined.ok).toBe(true);
+    expect(pc.svc.getState().status).toBe('connected');
+    expect(pc.svc.getState().roomCode).toBe('RoomColdStart01');
+    expect(pc.svc.getState().autoReconnect).toBe(false);
+
+    /* 本地播放中退出一起看：本地播放不停止，房间绑定与口令仍保留 */
+    pc.player.media = EP1;
+    pc.player.playing = true;
+    pc.player.posSec = 15;
+    pc.player.at = Date.now();
+    pc.player.speed = 1;
+    pc.svc.notifyLocalMedia(EP1, { positionSec: 15, paused: false, speed: 1 });
+    const beforeLeave = pc.positionNow();
+    const left = pc.svc.leave();
+    expect(left.status).toBe('disconnected');
+    expect(left.autoReconnect).toBe(false);
+    expect(left.lastRoomCode).toBe('RoomColdStart01');
+    expect(left.savedRooms.some((r) => r.code === 'RoomColdStart01' && r.serverToken === SECRET)).toBe(true);
+    expect(pc.player.playing).toBe(true);
+    expect(pc.player.media && sameMedia(pc.player.media, EP1)).toBe(true);
+    await sleep(120);
+    expect(pc.positionNow()).toBeGreaterThan(beforeLeave);
+
+    /* 重新冷启动加载配置：记忆仍在且仍不自动重连 */
+    const reloaded = new WatchPartyService({ userDataDir: pc.dir, log: () => { /* */ } });
+    expect(reloaded.getState().status).toBe('disconnected');
+    expect(reloaded.getState().autoReconnect).toBe(false);
+    expect(reloaded.getState().lastRoomCode).toBe('RoomColdStart01');
+    expect(reloaded.getState().savedRooms.some((r) => r.code === 'RoomColdStart01')).toBe(true);
+    reloaded.dispose();
   }, TEST_TIMEOUT);
 });

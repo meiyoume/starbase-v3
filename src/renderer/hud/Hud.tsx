@@ -20,7 +20,7 @@ import { SharedSubtitleMenu } from '../player/SharedSubtitleMenu';
 import { HudProgress } from '../player/HudProgress';
 import { HudLiveView } from '../player/HudLiveView';
 import { HudAudioMenu, HudQualityMenu, HudSpeedMenu } from '../player/HudMenus';
-import { HudWatchPartyBadge, HudWatchPartyToast } from '../player/HudWatchParty';
+import { HudCenterStatus, HudWatchPartyBadge, HudWatchPartyToast } from '../player/HudWatchParty';
 
 /* HUD preload 注入的桥（最小权限） */
 interface HudBridge {
@@ -223,7 +223,7 @@ export function Hud(): JSX.Element {
       const p = Number(s && s.positionSec);
       if (Number.isFinite(p) && p >= 0) { posRef.current = p; posAtRef.current = performance.now(); }
       const key = JSON.stringify([
-        s.playing, s.paused, s.ready, s.durationSec, s.volume, s.muted, s.speed, s.width, s.height,
+        s.playing, s.paused, s.ready, s.fileLoaded, s.pausedForCache, s.durationSec, s.volume, s.muted, s.speed, s.width, s.height,
       ]);
       if (key === hudDiscreteKey.current) {
         if (!s.playing || s.paused) hudProgressApiRef.current?.sync(posRef.current);
@@ -495,7 +495,8 @@ export function Hud(): JSX.Element {
         </div>
       ) : null}
 
-      <HudWatchPartyToast isFullscreen={isFullscreen} />
+      <HudWatchPartyToast />
+      <HudCenterStatus state={state} />
 
       {isFullscreen ? (
         <div

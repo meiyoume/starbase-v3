@@ -24,7 +24,7 @@ const ALLOWED = new Set<string>([
   'subtitle:search', 'subtitle:mountOnline', 'subtitle:pickLocal',
   'subtitle:setDelay', 'subtitle:getDelay', 'subtitle:state', 'subtitle:hudFocus',
   /* ---- v4.5.0 一起看（全屏顶栏展示房间在线人数）---- */
-  'party:state',
+  'party:state', 'party:leave',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -147,6 +147,7 @@ const bridge = {
     return () => ipcRenderer.removeListener('evt:fx', h as never);
   },
   partyState: () => call<import('../shared/watch-party').WatchPartyState>('party:state'),
+  leaveParty: () => call<import('../shared/watch-party').WatchPartyState>('party:leave'),
   onWatchParty: (cb: (s: import('../shared/watch-party').WatchPartyState) => void) => {
     const h = (_e: unknown, s: import('../shared/watch-party').WatchPartyState): void => cb(s);
     ipcRenderer.on('evt:watchParty', h as never);

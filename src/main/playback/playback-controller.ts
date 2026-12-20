@@ -114,8 +114,29 @@ export class PlaybackController {
         if (ev.kind !== 'file-loaded') return;
         const t = setTimeout(() => { this.pushHudSnapshot(); }, 180);
         t.unref?.();
+        const t2 = setTimeout(() => { try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ } }, 120);
+        t2.unref?.();
       });
     }
+  }
+
+  private isWatchPartyWaiting(): boolean {
+    const p = this.watchParty?.getState();
+    return !!p && p.status === 'connected' && !!(p.barrier || p.lateJoining);
+  }
+
+  /** 居中缓冲/暂停浮层是否显示（由 Stage 在窗口态与全屏都把 HUD 抬到 mpv 之上） */
+  syncCenterOverlay(s?: import('../../shared/types').PlaybackState): void {
+    let st: import('../../shared/types').PlaybackState;
+    try { st = s ?? this.mpv.getState(); } catch { return; }
+    const party = this.watchParty?.getState();
+    const waiting = !!party && party.status === 'connected' && !!(party.barrier || party.lateJoining);
+    const buffering = !!st.ready && (st.fileLoaded === false || st.pausedForCache === true);
+    const paused = !!st.ready && !buffering && !!st.paused && !waiting;
+    const active = !!st.ready && (waiting || buffering || paused);
+    try {
+      (this.stage as unknown as { setCenterOverlayActive?: (a: boolean) => void }).setCenterOverlayActive?.(active);
+    } catch { /* 单测替身 */ }
   }
 
   /** 向全屏 HUD 推送最新权威快照（换片 / 停播 / 切台 / 切画质 / 挂字幕后必须调用） */
@@ -235,6 +256,10 @@ export class PlaybackController {
     if (!this.isSessionCurrent(sessionSeq)) {
       this.cleanupIfStopped(sessionSeq);
       return { ok: false, error: '已取消本次播放' };
+    }
+    if (r.ok && this.isWatchPartyWaiting()) {
+      try { await this.mpv.setPaused(true); } catch { /* */ }
+      try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ }
     }
     if (r.ok) {
       this.fxController.resetMediaSizeCache();
@@ -430,10 +455,13 @@ export class PlaybackController {
     if (c2) return c2;
     this.log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
     if (!r.ok) return fail(appError('ENGINE', r.error ?? '播放器起不来'));
-
     try {
       this.progress?.begin({ title: prep.title, sourceType, fid: prep.fid, shareKey: shareKeyForHistory ?? '' });
     } catch { /* */ }
+    if (this.isWatchPartyWaiting()) {
+      try { await this.mpv.setPaused(true); } catch { /* */ }
+      try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ }
+    }
     this.resetWatchPartyTrack();
     if (this.watchParty?.isApplyingRemoteMedia()) {
       this.pendingWpAlign = true;
@@ -607,7 +635,8 @@ export class PlaybackController {
   /** 收到远端媒体后对齐进度：若 mpv 已出帧立即对齐，未出帧则挂起等待首帧就绪瞬间自动对齐 */
   syncWatchPartyWhenReady(): void {
     if (!this.watchParty?.isConnected()) return;
-    if (this.mpv.getState().ready) {
+    const s = this.mpv.getState();
+    if (s.ready && s.fileLoaded !== false && !s.pausedForCache) {
       this.pendingWpAlign = false;
       this.watchParty.syncAfterRemoteMediaReady();
     } else {
@@ -694,6 +723,7 @@ export class PlaybackController {
 
   /** 4Hz 状态泵回调：自动感知画面单击暂停、空格暂停、倍速变更与单房主 2s 时钟心跳 */
   onMpvStateTick(s: import('../../shared/types').PlaybackState): void {
+    this.syncCenterOverlay(s);
     if (!this.watchParty || !s.ready) return;
     const now = Date.now();
     const pos = Number(s.positionSec) || 0;
@@ -702,6 +732,21 @@ export class PlaybackController {
     if (!this.watchParty.isConnected()) {
       /** 未入房也持续刷新本机进度，供“先播片再入房 / 手动推送”带出真实秒数 */
       this.watchParty.noteLocalPlaybackFromTick({ positionSec: pos, paused, speed });
+      return;
+    }
+    const partyNow = this.watchParty.getState();
+    if (partyNow.barrier || partyNow.lateJoining) {
+      if (!s.paused) {
+        this.clearWpRateNudge(false);
+        void this.mpv.setPaused(true).catch(() => { /* */ });
+      }
+      if (s.fileLoaded === true && !s.pausedForCache) {
+        this.watchParty.notifyLocalPlayerReady();
+      }
+      this.lastWpPaused = true;
+      this.lastWpSpeed = this.wpNominalSpeed;
+      this.lastWpPos = pos;
+      this.lastWpAt = now;
       return;
     }
     if (this.pendingWpAlign) {

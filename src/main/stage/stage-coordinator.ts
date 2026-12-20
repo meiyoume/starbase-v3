@@ -222,6 +222,7 @@ export class StageCoordinator {
    * SWP_NOZORDER，非 topmost）。菜单一关就停，不常驻。
    */
   private menuZTimer: NodeJS.Timeout | null = null;
+  private centerOverlayActive = false;
 
   /** HUD 自动隐藏计时 */
   private hudTimer: NodeJS.Timeout | null = null;
@@ -2342,6 +2343,7 @@ export class StageCoordinator {
    */
   private shouldDeferHudHide(): boolean {
     try {
+      if (this.centerOverlayActive) return true;
       const typing = typeof (this.hud as unknown as { isTypingFocusable?: () => boolean }).isTypingFocusable === 'function'
         && (this.hud as unknown as { isTypingFocusable: () => boolean }).isTypingFocusable();
       if (typing) return true;
@@ -2357,12 +2359,35 @@ export class StageCoordinator {
 
   private armIdleTimer(): void {
     this.clearIdleTimer();
+    if (this.centerOverlayActive) return;
     this.hudTimer = setTimeout(() => {
       if (this.menuOpen) return;
       if (!this.fullscreen) return;
       if (this.shouldDeferHudHide()) { this.armIdleTimer(); return; }
       this.hideHudHard();
     }, HUD_IDLE_HIDE_MS);
+  }
+
+  /** 居中缓冲/暂停状态常驻时保持 HUD 可见（窗口态与全屏都压在 mpv 之上） */
+  setCenterOverlayActive(active: boolean): void {
+    const want = !!active;
+    if (this.centerOverlayActive === want) {
+      if (want && this.active?.kind === 'mpv' && !this.hud.isVisible()) {
+        this.presentHudAboveVideo();
+        this.onHudVisible?.(true);
+      }
+      return;
+    }
+    this.centerOverlayActive = want;
+    if (want) {
+      if (this.active?.kind !== 'mpv') { this.centerOverlayActive = false; return; }
+      this.clearIdleTimer();
+      this.presentHudAboveVideo();
+      this.onHudVisible?.(true);
+    } else if (!this.menuOpen) {
+      if (!this.fullscreen) this.setHudVisible(false);
+      else if (this.hud.isVisible()) this.armIdleTimer();
+    }
   }
 
   private clearIdleTimer(): void {
@@ -2612,6 +2637,7 @@ export class StageCoordinator {
    */
   hideHudForIdle(why = ''): void {
     this.menuOpen = false;
+    this.centerOverlayActive = false;
     this.clearIdleTimer();
     /**
      * ⚠ 这里**必须**停光标监听：光标轮询的唯一职责是把全屏 HUD 叫回来，

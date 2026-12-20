@@ -127,6 +127,7 @@ const OBSERVED_PROPS = [
   'height',
   'idle-active',
   'path',
+  'paused-for-cache',
 ] as const;
 
 type ObservedProp = typeof OBSERVED_PROPS[number];
@@ -300,6 +301,8 @@ export class MpvEngine {
     width: 0,
     height: 0,
     ready: false,
+    fileLoaded: false,
+    pausedForCache: false,
   };
 
   private tracksCache: MediaTrack[] = [];
@@ -736,6 +739,7 @@ export class MpvEngine {
         this.emit({ kind: 'playback-restart' });
         return;
       case 'file-loaded':
+        this.state = { ...this.state, fileLoaded: true };
         void this.refreshTracks();
         this.emit({ kind: 'file-loaded' });
         return;
@@ -787,7 +791,8 @@ export class MpvEngine {
       case 'speed': this.state = { ...this.state, speed: num(value) || 1 }; break;
       case 'width': this.state = { ...this.state, width: num(value) }; break;
       case 'height': this.state = { ...this.state, height: num(value) }; break;
-      case 'idle-active': this.state = { ...this.state, ready: value !== true }; break;
+      case 'idle-active': this.state = { ...this.state, ready: value !== true, ...(value === true ? { fileLoaded: false, pausedForCache: false } : {}) }; break;
+      case 'paused-for-cache': this.state = { ...this.state, pausedForCache: value === true }; break;
       /**
        * ⚠ **`path` 不能直接当片名**（v4.2.1 真机根治）。
        *
@@ -1122,7 +1127,7 @@ export class MpvEngine {
        */
       try { await this.setProp('pause', false); } catch { /* 老 mpv 不支持就靠状态兜底 */ }
 
-      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, width: 0, height: 0 };
+      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false };
       /**
        * **片名优先用调用方显式传的**（v4.2.1）。
        *
@@ -1276,7 +1281,7 @@ export class MpvEngine {
   }
 
   async stop(): Promise<void> {
-    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, width: 0, height: 0 };
+    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false };
     try { await this.command(['stop']); } catch { /* 已停 */ }
   }
 

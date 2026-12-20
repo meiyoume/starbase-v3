@@ -168,12 +168,14 @@ const CHANNELS: readonly string[] = [
   'party:state',
   'party:connect',
   'party:leave',
+  'party:joinRemembered',
   'party:updateConfig',
   'party:updateSavedRoom',
   'party:removeSavedRoom',
   'party:setHostOnly',
   'party:sendChat',
   'party:syncAfterMediaReady',
+  'party:pushCurrentMedia',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

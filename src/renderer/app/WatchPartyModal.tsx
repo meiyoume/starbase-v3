@@ -170,7 +170,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
       const next = await bridge().invoke('party:leave');
       watchPartyActions.setState(next);
       watchPartyActions.clearChat();
-      uiActions.pushToast('已退出一起看房间（房号已保存在记忆列表）');
+      uiActions.pushToast('已退出一起看，当前可单独观看（房间与口令仍已记住）');
     } catch (e) {
       uiActions.pushToast(formatErrorMessage(e), 'error');
     }
@@ -196,13 +196,6 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
     } catch {
       uiActions.pushToast(`分享码：${state.roomCode}（请手动复制）`);
     }
-  };
-
-  const toggleAutoReconnect = async (checked: boolean): Promise<void> => {
-    try {
-      const next = await bridge().invoke('party:updateConfig', { autoReconnect: checked });
-      watchPartyActions.setState(next);
-    } catch { /* */ }
   };
 
   const toggleHostOnly = async (hostOnly: boolean): Promise<void> => {
@@ -450,18 +443,9 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                   </div>
 
                   {state.lastRoomCode ? (
-                    <label
-                      className="flex cursor-pointer items-center gap-2 pt-0.5 text-[12px]"
-                      style={{ color: 'var(--ink-soft)' }}
-                    >
-                      <input
-                        type="checkbox"
-                        data-role="watch-party-auto-reconnect"
-                        checked={state.autoReconnect}
-                        onChange={(e) => void toggleAutoReconnect(e.currentTarget.checked)}
-                      />
-                      <span>下次打开星幕时自动重回房间 #{state.lastRoomCode}</span>
-                    </label>
+                    <div className="pt-0.5 text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
+                      已记住专属房间 #{state.lastRoomCode} 与口令；默认不随启动自动连入，请在首页点「一键加入一起看」
+                    </div>
                   ) : null}
                 </div>
               ) : null}
@@ -748,15 +732,6 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                   />
                 </label>
 
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <span>下次打开软件自动重连本房间（免输分享码）</span>
-                  <input
-                    type="checkbox"
-                    data-role="watch-party-auto-reconnect"
-                    checked={state.autoReconnect}
-                    onChange={(e) => void toggleAutoReconnect(e.currentTarget.checked)}
-                  />
-                </label>
               </div>
 
               {/* 快捷互动 / 实时弹幕提醒（legacy 中继支持；starbase-sync 跨端模式保持极简） */}
@@ -833,7 +808,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
               style={{ background: 'rgba(239,68,68,.12)', color: '#ef4444', border: '1px solid rgba(239,68,68,.28)' }}
               onClick={() => void handleLeave()}
             >
-              退出房间
+              退出一起看
             </button>
           </div>
         ) : null}

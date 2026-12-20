@@ -447,6 +447,7 @@ export interface IpcMap {
     ret: Result<import('./watch-party').WatchPartyState>;
   };
   'party:leave': { args: []; ret: import('./watch-party').WatchPartyState };
+  'party:joinRemembered': { args: []; ret: Result<import('./watch-party').WatchPartyState> };
   'party:updateConfig': {
     args: [{
       readonly nick?: string;
@@ -698,12 +699,14 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'party:state',
   'party:connect',
   'party:leave',
+  'party:joinRemembered',
   'party:updateConfig',
   'party:updateSavedRoom',
   'party:removeSavedRoom',
   'party:setHostOnly',
   'party:sendChat',
   'party:syncAfterMediaReady',
+  'party:pushCurrentMedia',
 ] as const;
 
 /* ============================================================

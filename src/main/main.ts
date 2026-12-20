@@ -32,7 +32,7 @@ import { WatchPartyService } from './watch-party/service';
 import { fxToProps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 import { ensureRifeReady, vsExtraEnv } from './fx/rife-runtime';
-import { assertHandlers, evtName, pushFullscreen, pushHudVisible, pushState, registerIpc, startStatePump, type IpcContext } from './ipc';
+import { assertHandlers, evtName, pushFullscreen, pushHudVisible, pushState, registerIpc, startStatePump, syncCenterOverlayNow, type IpcContext } from './ipc';
 import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
 /* ============================================================
@@ -794,6 +794,7 @@ app.whenReady().then(async () => {
       onState: (s) => {
         try { mainWindow?.webContents.send('evt:watchParty', s); } catch { /* */ }
         try { hud?.send?.('evt:watchParty', s); } catch { /* */ }
+        try { syncCenterOverlayNow(); } catch { /* */ }
       },
       onRemoteEvent: (ev) => {
         try { mainWindow?.webContents.send('evt:watchPartyEvent', ev); } catch { /* */ }
@@ -890,7 +891,7 @@ app.whenReady().then(async () => {
         });
       } catch { /* */ }
       try { live?.start(); } catch { /* */ }
-      try { watchParty?.maybeAutoReconnect(); } catch { /* */ }
+      /* 默认不随冷启动自动连入一起看房间，统一由主页面「一键加入一起看」手动触发 */
     }, 400);
     t.unref?.();
   };

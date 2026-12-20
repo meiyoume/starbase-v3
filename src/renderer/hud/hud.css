@@ -245,3 +245,16 @@ body {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2);
 }
 .hud-btn[data-role='sub-search-go']:disabled { opacity: .5; cursor: default; }
+
+.hud-center-spinner {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, .24);
+  border-top-color: #fff;
+  animation: hud-center-spin .8s linear infinite;
+  flex: none;
+}
+@keyframes hud-center-spin {
+  to { transform: rotate(360deg); }
+}

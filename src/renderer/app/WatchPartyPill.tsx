@@ -1,11 +1,14 @@
 /**
- * **一起看（Watch Party）状态入口胶囊按钮**（v4.5.0）。
+ * **一起看（Watch Party）状态入口胶囊按钮 + 首页醒目快捷条**（v4.6.2）。
  *
- * 独立订阅 `watchPartyStore`，挂载在应用顶栏右侧与播放器深色顶栏中，
- * 状态刷新（心跳/在线人数/重连）绝不触发 `App` 或 `PlayerStage` 重渲染。
+ * 独立订阅 `watchPartyStore`，挂载在应用顶栏右侧与播放器深色顶栏中；
+ * 默认不随启动自动连入，已记住房间时一键加入，已连接时可随时退出且不打断本地播放。
  */
-import { memo } from 'react';
+import { memo, useState } from 'react';
+import type { WatchPartyState } from '../../shared/watch-party';
+import { bridge as appBridge } from './bridge';
 import { useStore } from '../store/create-store';
+import { uiActions } from '../store/ui-store';
 import { watchPartyActions, watchPartyStore } from '../store/watch-party-store';
 
 export interface WatchPartyPillProps {
@@ -13,50 +16,98 @@ export interface WatchPartyPillProps {
   readonly compact?: boolean;
 }
 
+function rememberedRoomCode(s: WatchPartyState): string {
+  return s.lastRoomCode || s.savedRooms[0]?.code || '';
+}
+
+async function invokeJoinRemembered(): Promise<void> {
+  try {
+    const r = await appBridge().invoke('party:joinRemembered');
+    if (r.ok) {
+      watchPartyActions.setState(r.data);
+      uiActions.pushToast(`已加入一起看房间 #${r.data.roomCode}`);
+    } else {
+      uiActions.pushToast(r.error.message, 'error');
+    }
+  } catch (e) {
+    uiActions.pushToast(e instanceof Error ? e.message : '加入一起看失败', 'error');
+  }
+}
+
+async function invokeLeaveParty(): Promise<void> {
+  try {
+    const next = await appBridge().invoke('party:leave');
+    watchPartyActions.setState(next);
+    watchPartyActions.clearChat();
+    uiActions.pushToast('已退出一起看，当前可单独观看');
+  } catch (e) {
+    uiActions.pushToast(e instanceof Error ? e.message : '退出一起看失败', 'error');
+  }
+}
+
 export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPillProps): JSX.Element {
   const status = useStore(watchPartyStore, (s) => s.state.status);
   const roomCode = useStore(watchPartyStore, (s) => s.state.roomCode);
   const memberCount = useStore(watchPartyStore, (s) => s.state.members.length);
-  const lastRoomCode = useStore(watchPartyStore, (s) => s.state.lastRoomCode);
+  const lastRoomCode = useStore(watchPartyStore, (s) => rememberedRoomCode(s.state));
+  const [busy, setBusy] = useState(false);
 
   const connected = status === 'connected' && !!roomCode;
   const connecting = status === 'connecting' || status === 'reconnecting';
 
+  const join = async (): Promise<void> => {
+    if (busy || connecting) return;
+    setBusy(true);
+    try { await invokeJoinRemembered(); } finally { setBusy(false); }
+  };
+
   if (props.compact) {
     return (
-      <button
-        type="button"
-        data-role="stage-watch-party-btn"
-        data-connected={connected ? '1' : '0'}
-        className="pt-btn"
-        style={connected ? {
-          background: 'rgba(244, 63, 94, 0.18)',
-          borderColor: 'rgba(244, 63, 94, 0.42)',
-          color: '#fda4af',
-        } : undefined}
-        title={connected
-          ? `正在一起看 · 房间 ${roomCode}（${memberCount} 人在线）— 点击管理`
-          : lastRoomCode
-            ? `一起看（上次专属房 ${lastRoomCode}，点击一键重回）`
-            : '远程双人一起看电视 / 同步播放'}
-        onClick={() => watchPartyActions.open()}
-      >
-        <span
-          className="inline-block h-1.5 w-1.5 rounded-full"
-          style={{
-            background: connected ? '#fb7185' : connecting ? '#fbbf24' : '#7fb2ff',
-          }}
-        />
-        <span>{connected ? `${roomCode} · ${memberCount}人` : connecting ? '连接中…' : '一起看'}</span>
-      </button>
+      <span className="inline-flex items-center gap-1.5">
+        <button
+          type="button"
+          data-role="stage-watch-party-btn"
+          data-connected={connected ? '1' : '0'}
+          className="pt-btn"
+          style={connected ? {
+            background: 'rgba(244, 63, 94, 0.18)',
+            borderColor: 'rgba(244, 63, 94, 0.42)',
+            color: '#fda4af',
+          } : undefined}
+          title={connected
+            ? `一起看中 · ${memberCount} 台在线（点击管理）`
+            : lastRoomCode
+              ? `一键加入一起看（已记住房间 ${lastRoomCode}）`
+              : '绑定一起看'}
+          onClick={() => { if (connected || !lastRoomCode) watchPartyActions.open(); else void join(); }}
+        >
+          <span
+            className="inline-block h-1.5 w-1.5 rounded-full"
+            style={{ background: connected ? '#fb7185' : connecting ? '#fbbf24' : '#7fb2ff' }}
+          />
+          <span>{connected ? `一起看中 · ${memberCount}台` : connecting ? '连接中…' : lastRoomCode ? '一键加入一起看' : '一起看'}</span>
+        </button>
+        {connected ? (
+          <button
+            type="button"
+            data-role="stage-watch-party-leave"
+            className="pt-btn"
+            style={{ color: '#fda4af' }}
+            title="退出一起看（不停止当前播放）"
+            onClick={() => void invokeLeaveParty()}
+          >
+            退出一起看
+          </button>
+        ) : null}
+      </span>
     );
   }
 
   return (
-    <div className="app-no-drag flex items-center justify-end">
+    <div className="app-no-drag flex items-center justify-end gap-1.5">
       <button
         type="button"
-        data-role="watch-party-entry"
+        data-role={connected || !lastRoomCode ? 'watch-party-entry' : 'watch-party-oneclick-join'}
         data-connected={connected ? '1' : '0'}
         className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors"
         style={connected ? {
@@ -64,16 +115,17 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
           color: '#e11d48',
           border: '1px solid rgba(244, 63, 94, 0.36)',
         } : {
-          background: 'var(--surface-2)',
-          color: 'var(--ink)',
-          border: '1px solid var(--line)',
+          background: lastRoomCode ? 'rgba(244, 63, 94, 0.12)' : 'var(--surface-2)',
+          color: lastRoomCode ? '#e11d48' : 'var(--ink)',
+          border: '1px solid ' + (lastRoomCode ? 'rgba(244, 63, 94, 0.32)' : 'var(--line)'),
         }}
+        disabled={busy || connecting}
         title={connected
-          ? `已连接一起看房间 ${roomCode}（${memberCount} 人在线）`
+          ? `一起看中 · 房间 ${roomCode}（${memberCount} 台在线）— 点击管理`
           : lastRoomCode
-            ? `远程双人一起看（已记住房间 ${lastRoomCode}，点此一键重回）`
-            : '远程双人一起看电视 / 同步暂停与进度'}
-        onClick={() => watchPartyActions.open()}
+            ? `一键加入已记住的专属房间 ${lastRoomCode}`
+            : '绑定一起看（粘贴专属口令）'}
+        onClick={() => { if (connected || !lastRoomCode) watchPartyActions.open(); else void join(); }}
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
           strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -81,15 +133,130 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
         </svg>
         {connected ? (
           <>
-            <span className="font-mono font-semibold tracking-wider">{roomCode}</span>
-            <span className="text-[11px] opacity-80">{memberCount}人</span>
+            <span>一起看中</span>
+            <span className="text-[11px] opacity-80">· {memberCount} 台在线</span>
           </>
         ) : connecting ? (
-          <span>重连中…</span>
+          <span>连接中…</span>
+        ) : lastRoomCode ? (
+          <span>一键加入一起看</span>
         ) : (
-          <span>一起看</span>
+          <span>绑定一起看</span>
         )}
       </button>
+      {connected ? (
+        <button
+          type="button"
+          data-role="watch-party-topbar-leave"
+          className="inline-flex h-8 items-center rounded-full px-2.5 text-[12px] font-medium transition-colors"
+          style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
+          title="退出一起看（不停止当前播放，保留房间记忆）"
+          onClick={() => void invokeLeaveParty()}
+        >
+          退出一起看
+        </button>
+      ) : null}
+    </div>
+  );
+});
+
+/** 主页面醒目快捷条（DiscoverPage 顶部） */
+export const WatchPartyHomeBanner = memo(function WatchPartyHomeBanner(): JSX.Element {
+  const status = useStore(watchPartyStore, (s) => s.state.status);
+  const roomCode = useStore(watchPartyStore, (s) => s.state.roomCode);
+  const memberCount = useStore(watchPartyStore, (s) => s.state.members.length);
+  const lastRoomCode = useStore(watchPartyStore, (s) => rememberedRoomCode(s.state));
+  const [busy, setBusy] = useState(false);
+  const connected = status === 'connected' && !!roomCode;
+  const connecting = status === 'connecting' || status === 'reconnecting';
+
+  const join = async (): Promise<void> => {
+    if (busy || connecting) return;
+    setBusy(true);
+    try { await invokeJoinRemembered(); } finally { setBusy(false); }
+  };
+
+  return (
+    <div
+      data-role="watch-party-home-banner"
+      data-connected={connected ? '1' : '0'}
+      className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl px-4 py-3"
+      style={{
+        background: connected
+          ? 'linear-gradient(110deg, rgba(244,63,94,.16), rgba(244,63,94,.03))'
+          : lastRoomCode
+            ? 'linear-gradient(110deg, rgba(244,63,94,.10), transparent 70%)'
+            : 'var(--surface-2)',
+        border: `1px solid ${connected || lastRoomCode ? 'rgba(244,63,94,.30)' : 'var(--line)'}`,
+      }}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 text-[13px] font-semibold" style={{ color: connected ? '#e11d48' : 'var(--ink)' }}>
+          <span>💕 一起看</span>
+          {connected ? <span data-role="watch-party-home-status">一起看中 · {memberCount} 台在线</span> : null}
+        </div>
+        <div className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
+          {connected
+            ? `房间 ${roomCode} · 暂停、播放、进度与选集实时同步`
+            : lastRoomCode
+              ? `已记住专属房间 ${lastRoomCode}，点一下直接连入；若对方正在看会自动预缓冲无缝跟上`
+              : '支持手机 + 电脑最多 8 台设备同房，粘贴一次专属口令即可永久记住'}
+        </div>
+      </div>
+      {connected ? (
+        <>
+          <button
+            type="button"
+            data-role="watch-party-home-manage"
+            className="rounded-xl px-3 py-1.5 text-[12px] font-medium"
+            style={{ background: 'var(--surface)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+            onClick={() => watchPartyActions.open()}
+          >
+            管理房间
+          </button>
+          <button
+            type="button"
+            data-role="watch-party-home-leave"
+            className="rounded-xl px-3 py-1.5 text-[12px] font-semibold text-white"
+            style={{ background: '#e11d48' }}
+            onClick={() => void invokeLeaveParty()}
+          >
+            退出一起看
+          </button>
+        </>
+      ) : lastRoomCode ? (
+        <>
+          <button
+            type="button"
+            data-role="watch-party-home-join"
+            disabled={busy || connecting}
+            className="rounded-xl px-4 py-1.5 text-[12px] font-semibold text-white disabled:opacity-60"
+            style={{ background: '#e11d48' }}
+            onClick={() => void join()}
+          >
+            {busy || connecting ? '连接中…' : '一键加入一起看'}
+          </button>
+          <button
+            type="button"
+            data-role="watch-party-home-open"
+            className="rounded-xl px-3 py-1.5 text-[12px] font-medium"
+            style={{ background: 'var(--surface)', border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+            onClick={() => watchPartyActions.open()}
+          >
+            管理
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          data-role="watch-party-home-bind"
+          className="rounded-xl px-4 py-1.5 text-[12px] font-semibold text-white"
+          style={{ background: '#e11d48' }}
+          onClick={() => watchPartyActions.open()}
+        >
+          绑定一起看
+        </button>
+      )}
     </div>
   );
 });

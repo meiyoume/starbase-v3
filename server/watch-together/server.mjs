@@ -27,6 +27,7 @@ const SYNC_SECRET = process.env.SYNC_SECRET || ''
 const MAX_ROOM_SIZE = Math.max(1, Number(process.env.MAX_ROOM_SIZE || 2))
 const ROOM_IDLE_TTL_MS = Math.max(0, Number(process.env.ROOM_IDLE_TTL_MS ?? 300_000))
 const PING_INTERVAL_MS = Math.max(50, Number(process.env.PING_INTERVAL_MS || 25_000))
+const BARRIER_TIMEOUT_MS = Math.max(100, Number(process.env.BARRIER_TIMEOUT_MS || 12_000))
 
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{8,32}$/
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/
@@ -63,6 +64,18 @@ function membersOf(room) {
   return Array.from(room.members.values()).map(publicMember)
 }
 
+function barrierPublic(room) {
+  const b = room.barrier
+  if (!b) return null
+  return {
+    barrierId: b.id,
+    ready: Array.from(b.ready),
+    members: Array.from(b.participants),
+    total: b.participants.size,
+    timeoutMs: BARRIER_TIMEOUT_MS,
+  }
+}
+
 function snapshotOf(room) {
   return {
     type: 'state_snapshot',
@@ -74,6 +87,7 @@ function snapshotOf(room) {
     speed: room.state.speed,
     media: room.state.media,
     members: membersOf(room),
+    ...(room.barrier ? { barrier: barrierPublic(room) } : {}),
   }
 }
 
@@ -91,6 +105,7 @@ function getOrCreateRoom(roomId) {
       roomId,
       members: new Map(),
       state: { media: null, playing: false, basePosMs: 0, speed: 1, seq: 0, serverTime: now() },
+      barrier: null,
       idleTimer: null,
     }
     rooms.set(roomId, room)
@@ -138,6 +153,17 @@ function removeMember(ws) {
   if (!member || member.ws !== ws) return
   const leaving = publicMember(member)
   room.members.delete(clientId)
+  const b = room.barrier
+  if (b && b.participants.has(clientId)) {
+    b.participants.delete(clientId)
+    b.ready.delete(clientId)
+    if (b.participants.size === 0) clearBarrier(room)
+    else if (Array.from(b.participants).every((cid) => b.ready.has(cid))) {
+      finishBarrier(room, 'member-left', room.members.get(b.actorId))
+    } else {
+      broadcastBarrierStatus(room)
+    }
+  }
   broadcast(room, null, {
     type: 'peer_status',
     roomId: room.roomId,
@@ -190,6 +216,7 @@ function handleEnter(ws, msg) {
     nickname: cleanNickname(msg.nickname),
     mode: msg.mode === 'watching' ? 'watching' : 'idle',
     buffering: false,
+    barrierCap: Array.isArray(msg.caps) && msg.caps.includes('ready-barrier'),
     ws,
   }
   room.members.set(clientId, member)
@@ -206,18 +233,19 @@ function handleEnter(ws, msg) {
   if (member.mode === 'watching') notifyPeerWatching(room, member)
 }
 
-function bumpSeq(room) {
+function bumpSeq(room, at = now()) {
   room.state.seq += 1
-  room.state.serverTime = now()
+  room.state.serverTime = at
   return room.state.seq
 }
 
-function ack(ws, op, room) {
+function ack(ws, op, room, extra = {}) {
   safeSend(ws, {
     type: 'ack',
     op,
     seq: room.state.seq,
     serverTime: room.state.serverTime,
+    ...extra,
   })
 }
 
@@ -244,9 +272,99 @@ function finiteNumber(v) {
   return typeof v === 'number' && Number.isFinite(v)
 }
 
+function clearBarrier(room) {
+  if (room.barrier && room.barrier.timer) clearTimeout(room.barrier.timer)
+  room.barrier = null
+}
+
+function cancelBarrier(room) {
+  if (!room.barrier) return
+  const id = room.barrier.id
+  clearBarrier(room)
+  broadcast(room, null, { type: 'barrier_status', barrierId: id, cancelled: true, serverTime: now() })
+}
+
+function broadcastBarrierStatus(room) {
+  if (!room.barrier) return
+  broadcast(room, null, { type: 'barrier_status', ...barrierPublic(room), serverTime: now() })
+}
+
+function finishBarrier(room, reason, actor) {
+  const b = room.barrier
+  if (!b) return
+  clearBarrier(room)
+  const at = now() + 300
+  room.state.playing = true
+  room.state.basePosMs = b.basePosMs
+  room.state.speed = b.speed
+  room.state.media = b.media
+  const seq = bumpSeq(room, at)
+  const from = actor ? publicMember(actor) : { clientId: 'server', nickname: '一起看', mode: 'watching', buffering: false }
+  broadcast(room, null, {
+    type: 'state',
+    op: 'play',
+    seq,
+    serverTime: at,
+    playing: true,
+    basePosMs: b.basePosMs,
+    speed: b.speed,
+    media: b.media,
+    members: membersOf(room),
+    from,
+    barrierId: b.id,
+    startAtServerTime: at,
+    barrierReason: reason,
+  })
+}
+
+function startBarrier(room, media, basePosMs, speed, actorId) {
+  clearBarrier(room)
+  const online = Array.from(room.members.values())
+  if (online.length < 2 || !online.every((m) => m.barrierCap)) return null
+  const id = `b_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
+  const b = {
+    id,
+    media,
+    basePosMs,
+    speed,
+    actorId,
+    participants: new Set(online.map((m) => m.clientId)),
+    ready: new Set(),
+    startedAt: now(),
+    timer: null,
+  }
+  room.barrier = b
+  b.timer = setTimeout(() => {
+    if (room.barrier && room.barrier.id === id) finishBarrier(room, 'timeout', room.members.get(actorId))
+  }, BARRIER_TIMEOUT_MS)
+  if (b.timer.unref) b.timer.unref()
+  return b
+}
+
 function handleStateOp(ws, room, member, msg) {
   const type = msg.type
+  if (type === 'ready') {
+    const b = room.barrier
+    const id = String(msg.barrierId ?? '')
+    if (!b || b.id !== id || !b.participants.has(member.clientId)) return
+    b.ready.add(member.clientId)
+    ack(ws, 'ready', room, { barrierId: id })
+    if (Array.from(b.participants).every((cid) => b.ready.has(cid))) {
+      finishBarrier(room, 'all-ready', room.members.get(b.actorId))
+    } else {
+      broadcastBarrierStatus(room)
+    }
+    return
+  }
   if (type === 'play') {
+    if (room.barrier) {
+      if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) {
+        room.barrier.basePosMs = Math.floor(msg.positionMs)
+      }
+      finishBarrier(room, 'manual-play', member)
+      ack(ws, 'play', room)
+      return
+    }
     const patch = { playing: true }
     if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
     if (finiteNumber(msg.speed) && msg.speed > 0) patch.speed = msg.speed
@@ -257,6 +375,7 @@ function handleStateOp(ws, room, member, msg) {
     return
   }
   if (type === 'pause') {
+    cancelBarrier(room)
     const patch = { playing: false }
     if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
     const out = emitState(room, member, 'pause', patch)
@@ -269,6 +388,7 @@ function handleStateOp(ws, room, member, msg) {
       safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: 'seek 需要非负 positionMs' })
       return
     }
+    cancelBarrier(room)
     const out = emitState(room, member, 'seek', { basePosMs: Math.floor(msg.positionMs) })
     ack(ws, 'seek', room)
     broadcast(room, member.clientId, out)
@@ -279,6 +399,7 @@ function handleStateOp(ws, room, member, msg) {
       safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: 'speed 需要正数' })
       return
     }
+    if (room.barrier) room.barrier.speed = msg.speed
     const out = emitState(room, member, 'speed', { speed: msg.speed })
     ack(ws, 'speed', room)
     broadcast(room, member.clientId, out)
@@ -287,8 +408,35 @@ function handleStateOp(ws, room, member, msg) {
   if (type === 'media_change') {
     const media = msg.media && typeof msg.media === 'object' && !Array.isArray(msg.media) ? msg.media : null
     const playing = msg.playing === true
-    const patch = { media, basePosMs: 0, playing }
-    if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
+    const basePosMs = finiteNumber(msg.positionMs) && msg.positionMs >= 0 ? Math.floor(msg.positionMs) : 0
+    const speed = finiteNumber(msg.speed) && msg.speed > 0 ? msg.speed : room.state.speed
+    if (playing && media) {
+      const b = startBarrier(room, media, basePosMs, speed, member.clientId)
+      if (b) {
+        room.state.media = media
+        room.state.playing = false
+        room.state.basePosMs = basePosMs
+        room.state.speed = speed
+        const seq = bumpSeq(room)
+        broadcast(room, null, {
+          type: 'state',
+          op: 'media_change',
+          seq,
+          serverTime: room.state.serverTime,
+          playing: false,
+          basePosMs,
+          speed,
+          media,
+          members: membersOf(room),
+          from: publicMember(member),
+          barrierId: b.id,
+          barrier: barrierPublic(room),
+        })
+        ack(ws, 'media_change', room, { barrierId: b.id, barrier: barrierPublic(room) })
+        return
+      }
+    }
+    const patch = { media, basePosMs, playing }
     if (finiteNumber(msg.speed) && msg.speed > 0) patch.speed = msg.speed
     const out = emitState(room, member, 'media_change', patch)
     ack(ws, 'media_change', room)
