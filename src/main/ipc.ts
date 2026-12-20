@@ -534,6 +534,7 @@ export function registerIpc(ctx: IpcContext): void {
     return runQuarkPlay('分享起播', () => quark.playShare(req.rawText, {
       fast: req.fast === true,
       ...(typeof req.episodeIndex === 'number' ? { episodeIndex: req.episodeIndex } : {}),
+      ...(req.episodeFid ? { episodeFid: req.episodeFid } : {}),
     }), req.titleHint);
   });
 
@@ -710,7 +711,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:removeSavedRoom', (c) => (watchParty ? watchParty.removeSavedRoom(c) : INITIAL_WATCH_PARTY_STATE));
   handle('party:setHostOnly', (on) => (watchParty ? watchParty.setHostOnly(on) : noWp()));
   handle('party:sendChat', (text) => (watchParty ? watchParty.sendChat(text) : noWp()));
-  handle('party:syncAfterMediaReady', () => { watchParty?.syncAfterRemoteMediaReady(); });
+  handle('party:syncAfterMediaReady', () => { playback.syncWatchPartyWhenReady(); });
 }
 
 /* ============================================================

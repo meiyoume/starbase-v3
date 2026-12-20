@@ -27,6 +27,7 @@ export const watchPartyStore = createStore<WatchPartyStoreState>({
 });
 
 let chatSeq = 0;
+let syncRunner: (() => void) | null = null;
 
 export const watchPartyActions = {
   open(): void {
@@ -45,6 +46,14 @@ export const watchPartyActions = {
     watchPartyStore.setState({ state });
   },
 
+  registerSyncRunner(fn: (() => void) | null): void {
+    syncRunner = fn;
+  },
+
+  triggerSyncCurrentMedia(): void {
+    try { syncRunner?.(); } catch { /* */ }
+  },
+
   appendChat(actorNick: string, text: string, at: number): void {
     const id = ++chatSeq;
     watchPartyStore.setState((prev) => ({
@@ -58,6 +67,7 @@ export const watchPartyActions = {
 
   resetAllForTest(): void {
     chatSeq = 0;
+    syncRunner = null;
     watchPartyStore.reset();
   },
 };

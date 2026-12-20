@@ -85,6 +85,7 @@ export class PlaybackController {
   private lastWpSpeed = 1;
   private lastWpPos = 0;
   private lastWpAt = 0;
+  private pendingWpAlign = false;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -403,7 +404,7 @@ export class PlaybackController {
       reason: 'too-early' | 'finished' | 'invalid' | '';
     } = { resume: false, atSec: 0, percent: 0, currentTime: 0, duration: 0, reason: '' };
 
-    if (this.library) {
+    if (this.library && !this.watchParty?.isApplyingRemoteMedia()) {
       const h = this.library.getHistory(hId);
       if (h) {
         const d = decideResume(h.currentTime, h.duration);
@@ -432,6 +433,9 @@ export class PlaybackController {
       this.progress?.begin({ title: prep.title, sourceType, fid: prep.fid, shareKey: shareKeyForHistory ?? '' });
     } catch { /* */ }
     this.resetWatchPartyTrack();
+    if (this.watchParty?.isApplyingRemoteMedia()) {
+      this.pendingWpAlign = true;
+    }
     this.emitWatchPartyShareMedia(prep, startSec);
 
     await this.stage.relayoutActive();
@@ -586,6 +590,17 @@ export class PlaybackController {
     this.lastWpAt = 0;
   }
 
+  /** 收到远端媒体后对齐进度：若 mpv 已出帧立即对齐，未出帧则挂起等待首帧就绪瞬间自动对齐 */
+  syncWatchPartyWhenReady(): void {
+    if (!this.watchParty?.isConnected()) return;
+    if (this.mpv.getState().ready) {
+      this.pendingWpAlign = false;
+      this.watchParty.syncAfterRemoteMediaReady();
+    } else {
+      this.pendingWpAlign = true;
+    }
+  }
+
   private emitWatchPartyShareMedia(prep: SharePlayResult, startSec: number): void {
     if (!this.watchParty) return;
     const ctx = prep.browseContext;
@@ -635,6 +650,11 @@ export class PlaybackController {
   /** 4Hz 状态泵回调：自动感知画面单击暂停、空格暂停、倍速变更与心跳纠偏 */
   onMpvStateTick(s: import('../../shared/types').PlaybackState): void {
     if (!this.watchParty?.isConnected() || !s.ready) return;
+    if (this.pendingWpAlign) {
+      this.pendingWpAlign = false;
+      this.watchParty.syncAfterRemoteMediaReady();
+      return;
+    }
     const now = Date.now();
     const pos = Number(s.positionSec) || 0;
     const speed = Number(s.speed) || 1;

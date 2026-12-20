@@ -372,5 +372,29 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
 
     const stage = readSrc('src/main/stage/stage-coordinator.ts');
     expect(stage).toContain('setModalOpen(open: boolean)');
+    expect(stage).toContain('this.modalHidden = false;');
+  });
+
+  it('v4.5.1 · 一起看同步打开套壳/多层子目录夸克分享、自动收起弹窗、手动同步播放与首帧对齐', () => {
+    const syncHook = readSrc('src/renderer/app/use-watch-party-sync.ts');
+    // 根目录同步时不再强行禁用外壳穿透，并在多层子目录时回退 quark:playShare + episodeFid
+    expect(syncHook).toContain("const explicitSubdir = Boolean(media.pdirFid && media.pdirFid !== '0')");
+    expect(syncHook).toContain('...(useSubdir ? { noAutoUnwrap: true } : {})');
+    expect(syncHook).toContain("b.invoke('quark:playShare'");
+    expect(syncHook).toContain('episodeFid: media.episodeFid');
+    expect(syncHook).toContain('watchPartyActions.close()');
+    expect(syncHook).toContain('registerSyncRunner');
+
+    const modal = readSrc('src/renderer/app/WatchPartyModal.tsx');
+    expect(modal).toContain('同步播放');
+    expect(modal).toContain('triggerSyncCurrentMedia()');
+
+    const pc = readSrc('src/main/playback/playback-controller.ts');
+    expect(pc).toContain('private pendingWpAlign = false;');
+    expect(pc).toContain('syncWatchPartyWhenReady()');
+    expect(pc).toContain('!this.watchParty?.isApplyingRemoteMedia()');
+
+    const qs = readSrc('src/main/quark/service.ts');
+    expect(qs).toContain('episodeFid?: string');
   });
 });

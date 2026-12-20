@@ -16,7 +16,8 @@ import {
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
 import { useStore } from '../store/create-store';
-import { uiActions } from '../store/ui-store';
+import { uiActions, uiStore } from '../store/ui-store';
+import { playbackStore } from '../store/playback-store';
 import { watchPartyActions, watchPartyStore } from '../store/watch-party-store';
 
 const QUICK_PHRASES = ['等我一下~', '哈哈哈哈', '这里好好看！', '❤️', '换部片看？'] as const;
@@ -31,6 +32,8 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
   const open = useStore(watchPartyStore, (s) => s.open);
   const state = useStore(watchPartyStore, (s) => s.state);
   const chatLog = useStore(watchPartyStore, (s) => s.chatLog);
+  const localPlaying = useStore(playbackStore, (s) => s.playing);
+  const curNav = useStore(uiStore, (s) => s.nav);
 
   const [nickInput, setNickInput] = useState(state.nick);
   const [codeInput, setCodeInput] = useState('');
@@ -642,18 +645,21 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                     {state.media ? state.media.title : '任意一方打开电影、剧集或电视台，另一方会自动跟着播'}
                   </div>
                 </div>
-                {state.media && state.playback ? (
+                {state.media ? (
                   <button
                     type="button"
                     data-role="watch-party-resync-btn"
-                    className="shrink-0 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium"
-                    style={{ background: 'var(--surface)', border: '1px solid var(--line)', color: 'var(--accent)' }}
-                    onClick={() => {
-                      void bridge().invoke('party:syncAfterMediaReady');
-                      uiActions.pushToast('已向房间最新进度对齐');
-                    }}
+                    className="shrink-0 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold"
+                    style={
+                      (state.media.kind === 'live' ? curNav === 'live' : localPlaying && curNav === 'quark')
+                        ? { background: 'var(--surface)', border: '1px solid var(--line)', color: 'var(--accent)' }
+                        : { background: '#e11d48', color: '#fff', border: '1px solid #e11d48' }
+                    }
+                    onClick={() => watchPartyActions.triggerSyncCurrentMedia()}
                   >
-                    对齐进度
+                    {(state.media.kind === 'live' ? curNav === 'live' : localPlaying && curNav === 'quark')
+                      ? '对齐进度'
+                      : '同步播放'}
                   </button>
                 ) : null}
               </div>

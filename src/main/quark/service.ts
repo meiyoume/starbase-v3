@@ -558,7 +558,7 @@ export class QuarkService {
    * 而重复展开超大分享（600 条上限）还会白烧几十次请求 —— 风控最敏感的地方。
    * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
    */
-  async playShare(rawText: string, opts: { fast?: boolean; episodeIndex?: number } = {}): Promise<Result<SharePlayResult>> {
+  async playShare(rawText: string, opts: { fast?: boolean; episodeIndex?: number; episodeFid?: string } = {}): Promise<Result<SharePlayResult>> {
     await this.ensureStarted();
     /**
      * **历史记录里的裸 `shareId` 也要能播**（v3.3.1），多集历史带 `#ep=N` 也要直达对应集。
@@ -567,20 +567,30 @@ export class QuarkService {
     const wantIdx = typeof opts.episodeIndex === 'number' && Number.isFinite(opts.episodeIndex) && opts.episodeIndex >= 0
       ? Math.floor(opts.episodeIndex)
       : (keyEp ?? 0);
+    const wantFid = String(opts.episodeFid || '').trim();
     const normalized = normalizeShareKey(cleanKey);
     if (normalized !== cleanKey.trim()) {
       this.log(`[quark] shareKey 是裸 id，已补全为完整链接（${normalized.length} 字符）`);
     }
     const parsed = parseShareText(normalized);
     const lr = this.lastResolution;
-    if (parsed && lr && parsed.shareId === lr.pwdId && wantIdx < lr.res.episodes.length) {
-      this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
-      return this.playResolved(lr.res, wantIdx);
+    if (parsed && lr && parsed.shareId === lr.pwdId) {
+      if (wantFid) {
+        const hit = lr.res.episodes.findIndex((e) => e.fid === wantFid);
+        if (hit >= 0) {
+          this.log('[quark] 同一条分享，按 fid 复用上次解析结果');
+          return this.playResolved(lr.res, hit);
+        }
+      } else if (wantIdx < lr.res.episodes.length) {
+        this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
+        return this.playResolved(lr.res, wantIdx);
+      }
     }
-    /** 需要直达非首集时，必须做完整解析（不能 stopAtFirstVideo） */
-    const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 });
+    /** 需要直达非首集或精确匹配 fid 时，必须做完整解析（不能 stopAtFirstVideo） */
+    const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 && !wantFid });
     if (!res.ok) return res;
-    const safeIdx = Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
+    const fidIdx = wantFid ? res.data.episodes.findIndex((e) => e.fid === wantFid) : -1;
+    const safeIdx = fidIdx >= 0 ? fidIdx : Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
     return this.playResolved(res.data, safeIdx);
   }
 

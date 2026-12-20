@@ -139,7 +139,7 @@ export function App(): JSX.Element {
     openQuarkLogin, runCommand, startPanPlayback,
     findInQuark, askPasteLink, resumeFromHistory, resumeFromFavorite, exitFullscreen,
   } = actions;
-  useWatchPartySync({ playBrowsedEpisode });
+  useWatchPartySync({ playBrowsedEpisode, onQuarkPlayed });
 
   closePlaybackRef.current = () => { void exitPlaybackToOrigin(); };
   openCctvLoginRef.current = async () => {

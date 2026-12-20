@@ -511,7 +511,7 @@ export class WatchPartyService {
         if (seq !== this.connSeq) return;
         this.log(`WebSocket 连接错误（${srvUrl}）`);
         if (!settled) {
-          this.error = '连不上一起看同步服务器，请检查网络或服务器状态';
+          this.error = '连不上一起看同步服务器，请检查服务器地址、访问密钥或网络连接';
           this.status = 'disconnected';
           this.emitState();
           finish(fail(appError('NETWORK', this.error)));
@@ -645,7 +645,7 @@ export class WatchPartyService {
       /** 若刚进房时房间里对方已在看片，立即自动同步打开同一部片与进度！ */
       if (this.media && this.members.length > 1) {
         if (!isSameWatchPartyMedia(this.localMedia, this.media)) {
-          this.suppressMediaUntil = Date.now() + 5000;
+          this.suppressMediaUntil = Date.now() + 20_000;
           this.emitEvent({
             kind: 'sync-media',
             actorNick: partner?.nick || '对方',
@@ -732,7 +732,7 @@ export class WatchPartyService {
         const media = (msg['media'] as WatchPartyMedia | null) ?? null;
         if (!media) return;
         this.media = media;
-        this.suppressMediaUntil = Date.now() + 5000;
+        this.suppressMediaUntil = Date.now() + 20_000;
         this.emitState();
         this.emitEvent({
           kind: 'sync-media',

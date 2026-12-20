@@ -1,20 +1,22 @@
 /**
- * **一起看（Watch Party）全局事件订阅与跨端自动同步 Hook**（v4.5.0）。
+ * **一起看（Watch Party）全局事件订阅与跨端自动同步 Hook**（v4.5.1）。
  *
  * 职责：
  *  1. 订阅主进程推送的 `evt:watchParty` 与 `evt:watchPartyEvent`，保持 Store 实时一致；
- *  2. 收到对方切换夸克剧集（含子文件夹与精确集数）或央视/卫视直播频道时，
- *     自动打开同一部片 / 同一集 / 同一频道，并在起播就绪后精准对齐双方进度与暂停态；
- *  3. 收到对方的暂停/播放/跳转/倍速/入房/轻聊消息时弹出轻盈提示。
+ *  2. 收到对方切换夸克剧集（含外壳文件夹穿透、深层子文件夹如 `001-176` 及 `继续观看` 回退完整解析）
+ *     或央视/卫视直播频道时，自动收起「一起看」弹窗（释放 Airspace 视频层）并拉起同一集/同一频道；
+ *  3. 起播完成后通知主进程挂起首帧对齐（`party:syncAfterMediaReady`），首帧就绪瞬间精准落到对方时间戳；
+ *  4. 注册手动「同步播放 / 对齐进度」触发器，弹窗内一键即可拉起房间正在播放的内容。
  */
 import { useEffect, useRef } from 'react';
 import type { ShareBrowsePage } from '../../shared/ipc-contract';
-import type { WatchPartyRemoteEvent } from '../../shared/watch-party';
+import type { WatchPartyMedia, WatchPartyRemoteEvent } from '../../shared/watch-party';
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
-import { uiActions } from '../store/ui-store';
-import { playbackActions, type PlayOrigin } from '../store/playback-store';
-import { watchPartyActions } from '../store/watch-party-store';
+import type { QuarkPlayedPayload } from './use-playback-actions';
+import { uiActions, uiStore } from '../store/ui-store';
+import { playbackActions, playbackStore, type PlayOrigin } from '../store/playback-store';
+import { watchPartyActions, watchPartyStore } from '../store/watch-party-store';
 
 export interface WatchPartySyncDeps {
   readonly playBrowsedEpisode: (opts: {
@@ -23,11 +25,14 @@ export interface WatchPartySyncDeps {
     readonly mediaTitle?: string;
     readonly origin?: PlayOrigin;
   }) => Promise<void>;
+  readonly onQuarkPlayed: (r: QuarkPlayedPayload) => void;
 }
 
 export function useWatchPartySync(deps: WatchPartySyncDeps): void {
   const playBrowsedRef = useRef(deps.playBrowsedEpisode);
   playBrowsedRef.current = deps.playBrowsedEpisode;
+  const onQuarkPlayedRef = useRef(deps.onQuarkPlayed);
+  onQuarkPlayedRef.current = deps.onQuarkPlayed;
   const syncSeqRef = useRef(0);
 
   useEffect(() => {
@@ -42,20 +47,144 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       if (alive && s) watchPartyActions.setState(s);
     });
 
-    const handleRemoteMedia = async (ev: WatchPartyRemoteEvent): Promise<void> => {
+    const armPostStartAlign = (mySeq: number): void => {
+      void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
+      for (const ms of [800, 2200]) {
+        window.setTimeout(() => {
+          if (alive && mySeq === syncSeqRef.current) {
+            void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
+          }
+        }, ms);
+      }
+    };
+
+    const syncQuarkShare = async (
+      media: Extract<WatchPartyMedia, { readonly kind: 'quark-share' }>,
+      mySeq: number,
+      bannerMsg: string,
+    ): Promise<void> => {
+      /** 立刻关闭「一起看」弹窗，避免 Airspace 规则藏住即将出画的 mpv 窗口 */
+      watchPartyActions.close();
+      uiActions.pushToast(bannerMsg || `💕 正在同步打开《${media.title}》…`);
+
+      const explicitSubdir = Boolean(media.pdirFid && media.pdirFid !== '0');
+      const tryBrowse = async (useSubdir: boolean): Promise<ShareBrowsePage | 'auth' | null> => {
+        const br = await b.invoke('quark:browseShare', {
+          shareId: media.shareId,
+          passcode: media.passcode,
+          pdirFid: useSubdir ? (media.pdirFid || '0') : '0',
+          ...(useSubdir && media.crumbs && media.crumbs.length > 0 ? { crumbs: media.crumbs } : {}),
+          ...(useSubdir ? { noAutoUnwrap: true } : {}),
+        });
+        if (!alive || mySeq !== syncSeqRef.current) return null;
+        if (!br.ok) {
+          if (br.error.code === 'AUTH') {
+            uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
+              label: '立即扫码登录',
+              kind: 'quark-login',
+            });
+            return 'auth';
+          }
+          return null;
+        }
+        return br.data;
+      };
+
+      try {
+        /** 1) 先走精确子目录或自动穿透外壳目录的快路（~300ms） */
+        let page = await tryBrowse(explicitSubdir);
+        if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
+        if (explicitSubdir && (!page || page.videos.length === 0)) {
+          page = await tryBrowse(false);
+          if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
+        }
+
+        const fidMatched = Boolean(
+          page && page.videos.length > 0 && media.episodeFid
+          && page.videos.some((v) => v.fid === media.episodeFid),
+        );
+        const canPlayPage = Boolean(
+          page && page.videos.length > 0 && (fidMatched || !media.episodeFid || page.folders.length === 0),
+        );
+
+        if (page && canPlayPage) {
+          let idx = media.episodeFid ? page.videos.findIndex((v) => v.fid === media.episodeFid) : -1;
+          if (idx < 0) idx = Math.max(0, Math.min(page.videos.length - 1, Number(media.episodeIndex) || 0));
+          await playBrowsedRef.current({
+            page,
+            index: idx,
+            mediaTitle: media.title,
+            origin: 'discover',
+          });
+          if (!alive || mySeq !== syncSeqRef.current) return;
+          armPostStartAlign(mySeq);
+          return;
+        }
+
+        /**
+         * 2) 兜底完整分享解析（对方从「继续观看」起播、目标集藏在 `001-176` 等多层子文件夹中时）：
+         *    直接走 `quark:playShare` 带 `episodeFid` + `episodeIndex` 全目录精准定位同一集！
+         */
+        const rawText = media.passcode
+          ? `https://pan.quark.cn/s/${media.shareId} 提取码：${media.passcode}`
+          : `https://pan.quark.cn/s/${media.shareId}`;
+        uiActions.setNav('quark');
+        const playSeq = playbackActions.enterPending(media.title, 'discover');
+        const r = await b.invoke('quark:playShare', {
+          rawText,
+          fast: false,
+          titleHint: media.title,
+          episodeIndex: Math.max(0, Number(media.episodeIndex) || 0),
+          ...(media.episodeFid ? { episodeFid: media.episodeFid } : {}),
+        });
+        if (!alive || mySeq !== syncSeqRef.current || playSeq !== playbackActions.currentPlaySession()) return;
+        if (!r.ok) {
+          playbackActions.clearPlaybackUi();
+          if (r.error.code === 'AUTH') {
+            uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
+              label: '立即扫码登录',
+              kind: 'quark-login',
+            });
+          } else {
+            uiActions.pushToast(`同步打开《${media.title}》失败：${r.error.message}`, 'error');
+          }
+          return;
+        }
+        playbackActions.settlePending();
+        onQuarkPlayedRef.current({
+          title: media.title || r.data.title,
+          episodes: r.data.episodes,
+          index: r.data.index,
+          total: r.data.total,
+          browseContext: r.data.browseContext ?? null,
+        });
+        armPostStartAlign(mySeq);
+      } catch (e) {
+        if (alive && mySeq === syncSeqRef.current) {
+          uiActions.pushToast(`同步打开《${media.title}》失败：${formatErrorMessage(e)}`, 'error');
+        }
+      }
+    };
+
+    const handleRemoteMedia = async (ev: {
+      readonly actorNick: string;
+      readonly message: string;
+      readonly media?: WatchPartyMedia;
+    }): Promise<void> => {
       const media = ev.media;
       if (!media) return;
       const mySeq = ++syncSeqRef.current;
 
       if (media.kind === 'local') {
         uiActions.pushToast(
-          `💕 ${ev.actorNick || '对方'} 正在播本地视频「${media.title}」，打开同一部本地片后即可同步暂停与进度`,
+          `💕 ${ev.actorNick || '对方'} 正在播本地/私人网盘视频「${media.title}」，你打开同一部片后即可同步暂停与进度`,
           'info',
         );
         return;
       }
 
       if (media.kind === 'live') {
+        watchPartyActions.close();
         uiActions.pushToast(ev.message || `💕 ${ev.actorNick || '对方'} 切换到了 ${media.title}`);
         uiActions.setNav('live');
         try {
@@ -74,62 +203,30 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         return;
       }
 
-      if (media.kind === 'quark-share') {
-        uiActions.pushToast(ev.message || `💕 正在同步打开《${media.title}》…`);
-        try {
-          const br = await b.invoke('quark:browseShare', {
-            shareId: media.shareId,
-            passcode: media.passcode,
-            pdirFid: media.pdirFid || '0',
-            ...(media.crumbs && media.crumbs.length > 0 ? { crumbs: media.crumbs } : {}),
-            noAutoUnwrap: true,
-          });
-          if (!alive || mySeq !== syncSeqRef.current) return;
-          if (!br.ok) {
-            if (br.error.code === 'AUTH') {
-              uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
-                label: '立即扫码登录',
-                kind: 'quark-login',
-              });
-            } else {
-              uiActions.pushToast(`同步打开《${media.title}》失败：${br.error.message}`, 'error');
-            }
-            return;
-          }
-          const page = br.data;
-          if (!page.videos.length) {
-            uiActions.pushToast(`同步打开《${media.title}》失败：该目录下没有可播放的视频`, 'error');
-            return;
-          }
-          let idx = -1;
-          if (media.episodeFid) {
-            idx = page.videos.findIndex((v) => v.fid === media.episodeFid);
-          }
-          if (idx < 0) {
-            idx = Math.max(0, Math.min(page.videos.length - 1, Number(media.episodeIndex) || 0));
-          }
-          await playBrowsedRef.current({
-            page,
-            index: idx,
-            mediaTitle: media.title,
-            origin: 'discover',
-          });
-          if (!alive || mySeq !== syncSeqRef.current) return;
-          void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
-          window.setTimeout(() => {
-            if (alive && mySeq === syncSeqRef.current) {
-              void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
-            }
-          }, 950);
-        } catch (e) {
-          if (alive && mySeq === syncSeqRef.current) {
-            uiActions.pushToast(`同步打开《${media.title}》失败：${formatErrorMessage(e)}`, 'error');
-          }
-        }
-      }
+      await syncQuarkShare(media, mySeq, ev.message);
     };
 
-    const offEvent = b.on('evt:watchPartyEvent', (ev) => {
+    watchPartyActions.registerSyncRunner(() => {
+      const st = watchPartyStore.getState().state;
+      if (!st.media) return;
+      const localPlaying = playbackStore.getState().playing;
+      const curNav = uiStore.getState().nav;
+      const alreadyLive = st.media.kind === 'live' && curNav === 'live' && playbackStore.getState().liveMeta?.channelId === st.media.channelId;
+      const alreadyVod = st.media.kind !== 'live' && localPlaying && curNav === 'quark';
+      if (alreadyLive || alreadyVod) {
+        watchPartyActions.close();
+        void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
+        uiActions.pushToast('已向房间最新进度对齐');
+        return;
+      }
+      void handleRemoteMedia({
+        actorNick: st.playback?.updatedBy || '对方',
+        message: `💕 正在同步打开《${st.media.title}》…`,
+        media: st.media,
+      });
+    });
+
+    const offEvent = b.on('evt:watchPartyEvent', (ev: WatchPartyRemoteEvent) => {
       if (!alive || !ev) return;
       if (ev.kind === 'sync-media') {
         void handleRemoteMedia(ev);
@@ -154,6 +251,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
 
     return () => {
       alive = false;
+      watchPartyActions.registerSyncRunner(null);
       try { offState(); } catch { /* */ }
       try { offEvent(); } catch { /* */ }
     };

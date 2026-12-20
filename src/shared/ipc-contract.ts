@@ -1172,6 +1172,8 @@ export interface SharePlayRequest {
   readonly titleHint?: string;
   /** 多集分享续播时指定目标集下标 */
   readonly episodeIndex?: number;
+  /** 一起看同步精确匹配同一文件 fid（优先于 episodeIndex） */
+  readonly episodeFid?: string;
 }
 
 /** 分享目录里的一个子文件夹（按需懒加载浏览，类似安卓版选集弹窗） */

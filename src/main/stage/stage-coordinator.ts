@@ -643,6 +643,7 @@ export class StageCoordinator {
 
   /** 起播（同时保证引擎就绪 + 层级正确） */
   async play(opts: import('../../shared/types').LoadOptions): Promise<import('../../shared/types').LoadResult> {
+    this.modalHidden = false;
     if (!this.active || this.active.kind !== 'mpv') {
       const k = await this.setEngine('mpv');
       if (k !== 'mpv') return { ok: false, error: '播放内核启动失败' };
