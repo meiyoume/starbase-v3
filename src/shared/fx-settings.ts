@@ -480,18 +480,18 @@ export function fxToProps(
   out['dscale'] = k.dscale;
 
   /**
-   * **补帧开启时的 GPU 缩放保护**（v4.2.4）。
+   * **补帧开启时的 GPU 缩放保护**（v4.2.4；v4.5.0 同步覆盖 CPU MVTools）。
    *
-   * 真补帧（`rife`）会把画面插到流场分辨率（1080P/4K 是 1440×810），
-   * 最终上屏要靠 `mpv` 的 GPU 缩放器放大。用户如果停在默认 `eco`（bilinear），
-   * 那一步就会把补帧结果**再糊一遍** —— 这就是"开了显卡补帧明显发糊"的第二层原因。
-   *
-   * 只在「滤镜输出确实小于片源」时才接管缩放器（RTX 4060 上 spline36 几乎零开销）；
-   * 关掉补帧后 `fxToProps` 会用用户原设置重算，自动恢复。
+   * 真补帧（`rife` 与 4K `cpu-mci`）会把画面降到流场分辨率，最终上屏靠 `mpv` 的
+   * GPU 缩放器放大。若停在默认 `eco`（bilinear），那一步会把补帧结果再糊一遍。
+   * 当滤镜输出小于片源时自动升级到 `spline36` / `mitchell`；关掉补帧后自动恢复。
    */
-  if (realInterp && fx.scaleQuality === 'eco' && engine === 'rife') {
-    const flowW = rifeFlowWidth(size.width, targetFps);
-    if (flowW > 0 && flowW < size.width - 2) {
+  if (realInterp && fx.scaleQuality === 'eco') {
+    const downscaled = (engine === 'rife' && (() => {
+      const flowW = rifeFlowWidth(size.width, targetFps);
+      return flowW > 0 && flowW < size.width - 2;
+    })()) || (engine === 'cpu-mci' && size.width > 2200);
+    if (downscaled) {
       out['scale'] = 'spline36';
       out['cscale'] = 'spline36';
       /** 降采样仍用 mitchell（spline36 缩小会振铃），与 `cinema` 档一致 */

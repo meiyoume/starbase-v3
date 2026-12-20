@@ -173,6 +173,7 @@ export interface IpcMap {
    * 紧接着关掉播放。
    */
   'stage:escape': { args: []; ret: void };
+  'stage:setModalOpen': { args: [boolean]; ret: void };
 
   /* ---- 启动就绪（v4.0.2）---- */
   /** 渲染层首帧画完（主进程据此显示主窗口，0ms 纯白屏） */
@@ -438,6 +439,26 @@ export interface IpcMap {
   'library:stats': { args: []; ret: { history: number; favorites: number; dir: string } };
   /** 诊断：当前正在追踪进度的 id（真机验收断言"确实在记录"） */
   'library:trackingId': { args: []; ret: string | null };
+
+  /* ---- 一起看（异地情侣/好友同步观影，v4.5.0） ---- */
+  'party:state': { args: []; ret: import('./watch-party').WatchPartyState };
+  'party:connect': {
+    args: [import('./watch-party').WatchPartyJoinRequest];
+    ret: Result<import('./watch-party').WatchPartyState>;
+  };
+  'party:leave': { args: []; ret: import('./watch-party').WatchPartyState };
+  'party:updateConfig': {
+    args: [{ readonly nick?: string; readonly serverUrl?: string; readonly serverToken?: string; readonly autoReconnect?: boolean }];
+    ret: import('./watch-party').WatchPartyState;
+  };
+  'party:updateSavedRoom': {
+    args: [string, { readonly label?: string; readonly pinned?: boolean }];
+    ret: import('./watch-party').WatchPartyState;
+  };
+  'party:removeSavedRoom': { args: [string]; ret: import('./watch-party').WatchPartyState };
+  'party:setHostOnly': { args: [boolean]; ret: Result<void> };
+  'party:sendChat': { args: [string]; ret: Result<void> };
+  'party:syncAfterMediaReady': { args: []; ret: void };
 }
 
 /** 内嵌视图诊断信息（验收 + 真机排障共用） */export interface LiveEmbedDiag {
@@ -556,6 +577,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'stage:setEngine',
   'stage:layoutSnapshot',
   'stage:win32Snapshot',
+  'stage:setModalOpen',
   'ui:ready',
   'mpv:available',
   'mpv:load',
@@ -665,6 +687,16 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'library:toggleFavorite',
   'library:stats',
   'library:trackingId',
+  /* ---- 一起看（v4.5.0）---- */
+  'party:state',
+  'party:connect',
+  'party:leave',
+  'party:updateConfig',
+  'party:updateSavedRoom',
+  'party:removeSavedRoom',
+  'party:setHostOnly',
+  'party:sendChat',
+  'party:syncAfterMediaReady',
 ] as const;
 
 /* ============================================================
@@ -724,6 +756,10 @@ export interface IpcEvents {
    * `done=false` 时列表底部显示「已找到 X 条，正在继续补充更多源…」。
    */
   'evt:panPartial': PanPartialEvent;
+  /** 一起看状态完整快照（v4.5.0） */
+  'evt:watchParty': import('./watch-party').WatchPartyState;
+  /** 一起看远端动作事件（换片/暂停/切台/加入/聊天） */
+  'evt:watchPartyEvent': import('./watch-party').WatchPartyRemoteEvent;
 }
 
 /** 流式搜盘的增量推送载荷（v4.2.5） */
@@ -748,6 +784,7 @@ export const IPC_EVENTS: readonly IpcEventName[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
   'evt:quarkQuality', 'evt:updateState', 'evt:fx', 'evt:panPartial',
+  'evt:watchParty', 'evt:watchPartyEvent',
 ] as const;
 
 /* ============================================================

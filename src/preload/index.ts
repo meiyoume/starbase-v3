@@ -36,6 +36,7 @@ const CHANNELS: readonly string[] = [
    * `verify:real` 靠它断言"mpv 有没有真的压住底栏"，DIP 快照不足以判定。
    */
   'stage:win32Snapshot',
+  'stage:setModalOpen',
   'mpv:available',
   'mpv:load',
   'mpv:stop',
@@ -163,6 +164,16 @@ const CHANNELS: readonly string[] = [
   'live:embedDiag',
   /* ---- 首屏骨架退场（v4.0.2）---- */
   'ui:ready',
+  /* ---- 一起看（v4.5.0）---- */
+  'party:state',
+  'party:connect',
+  'party:leave',
+  'party:updateConfig',
+  'party:updateSavedRoom',
+  'party:removeSavedRoom',
+  'party:setHostOnly',
+  'party:sendChat',
+  'party:syncAfterMediaReady',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */
@@ -170,6 +181,7 @@ const EVENTS: readonly string[] = [
   'evt:state', 'evt:fullscreen', 'evt:hudVisible',
   'evt:openMenu', 'evt:closeMenu', 'evt:snapshot', 'evt:error', 'evt:closePlayback',
   'evt:quarkQuality', 'evt:updateState', 'evt:fx', 'evt:panPartial',
+  'evt:watchParty', 'evt:watchPartyEvent',
 ];
 
 const CHANNEL_SET = new Set(CHANNELS);

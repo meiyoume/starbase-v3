@@ -146,11 +146,12 @@ try:
 except Exception:
     pass
 
-# ---- 流场分辨率（v4.0.3 真机实测）----
-# FlowFPS 单实例吞吐（本机 16 线程实测）：1080P 55.7fps / 720P 209fps / 540P 338fps。
-# 但降采样会让**真实帧也变糊**（FlowFPS 的输出是从降采样帧插出来的），
-# 所以 1080P 走全分辨率 + 大块搜索（块数少 4 倍，实测吞吐 180fps+），
-# 只有 4K 才降到 1280 宽（4K 全分辨率分析成本是 1080P 的 4 倍，必卡）。
+# ---- 流场分辨率（v4.5.0 清晰度实测调优）----
+# 旧版 4K 降到 1280/960（相当于 720p/540p）且默认 eco 走 bilinear 放大，画面明显发糊。
+# 实测（本机 16 线程，sharp=2 + mask=2）：
+#   1080P 全分辨率 + pel=2 → 82~100fps；
+#   4K@48fps 1920 宽（真 1080p）+ pel=1 → 87.6fps；
+#   4K@60fps 1600 宽（像素量较旧版 960 提升 2.78×）+ pel=1 → 115.6fps。
 _SRC_W = int(src.width)
 _SRC_H = int(src.height)
 _FLOW_W = _SRC_W
@@ -158,9 +159,9 @@ try:
     if os.environ.get('STARBASE_MVT_FLOW_W'):
         _FLOW_W = int(os.environ.get('STARBASE_MVT_FLOW_W'))
     elif _SRC_W > 2200:
-        _FLOW_W = 1280
+        _FLOW_W = 1920
         if _cfg_fps > 48:
-            _FLOW_W = 960
+            _FLOW_W = 1600
 except Exception:
     _FLOW_W = _SRC_W
 _FLOW_W = max(320, min(_FLOW_W, _SRC_W))
@@ -168,9 +169,9 @@ _FLOW_H = int(round(_SRC_H * (_FLOW_W / float(_SRC_W)))) // 2 * 2
 _SCALE_FLOW = _FLOW_W < _SRC_W - 2
 
 
-# ---- 单帧计算量（v4.0.3 真机实测调优）----
-# pel=1 + 六边形搜索 + 不做 SATD：插入帧上肉眼几乎无差，速度翻倍。
-# 想要高质量可设 STARBASE_MVT_PEL=2 / SEARCH=5 / DCT=5。
+# ---- 单帧计算量（v4.5.0 清晰度实测调优）----
+# ≤1080p 默认 pel=2（半像素精度）+ sharp=2（Wiener 6-tap 锐利插值）+ mask=2（遮挡掩膜），
+# 彻底消除旧版 pel=1/sharp=0/mask=0 造成的运动边缘发糊与鬼影；4K 保持 pel=1 + sharp=2 + mask=2 保流畅。
 def _env_int(key, dflt):
     try:
         return int(os.environ.get(key) or dflt)
@@ -178,13 +179,11 @@ def _env_int(key, dflt):
         return dflt
 
 
-_pel = _env_int('STARBASE_MVT_PEL', 1)
+_pel = _env_int('STARBASE_MVT_PEL', 1 if _SRC_W > 2200 else 2)
+_sharp = _env_int('STARBASE_MVT_SHARP', 2)
 _search = _env_int('STARBASE_MVT_SEARCH', 4)
 _searchparam = _env_int('STARBASE_MVT_SEARCHPARAM', 2)
 _dct = _env_int('STARBASE_MVT_DCT', 0)
-# v4.0.3 二次调优：块 16→32（块数 1/4）、重叠 4→8（保持半块重叠）。
-# 1080P 全分辨率 + blksize=32 实测能在应用内跑到 ~48fps 不掉帧；
-# 小块在 1080P 上有几万块，光块调度就吃满 CPU。
 _blk = _env_int('STARBASE_MVT_BLK', 32 if _SRC_W >= 1000 else 16)
 _ovl = _env_int('STARBASE_MVT_OVL', _blk // 4)
 
@@ -192,7 +191,7 @@ work = src
 if _SCALE_FLOW:
     work = core.resize.Spline36(src, width=_FLOW_W, height=_FLOW_H)
 
-sup = core.mv.Super(work, pel=_pel, sharp=0)
+sup = core.mv.Super(work, pel=_pel, sharp=_sharp)
 mv_fw = core.mv.Analyse(sup, isb=False, blksize=_blk, overlap=_ovl,
                         search=_search, searchparam=_searchparam, dct=_dct)
 mv_bw = core.mv.Analyse(sup, isb=True, blksize=_blk, overlap=_ovl,
@@ -216,14 +215,14 @@ _target = int(round(_out_num / float(_out_den)))
 # 需要实验可设 `STARBASE_MVT_ALGO=block` 自行验证，不要写进产品默认。
 _algo = (os.environ.get('STARBASE_MVT_ALGO') or 'flow').strip().lower()
 # BlockFPS 的 mask: 0=不输出向量蒙版（快）
-_mask = _env_int('STARBASE_MVT_MASK', 0)
-_ml = _env_int('STARBASE_MVT_ML', 80)
+_mask = _env_int('STARBASE_MVT_MASK', 2)
+_ml = _env_int('STARBASE_MVT_ML', 100)
 
 if _algo == 'block':
     out = core.mv.BlockFPS(work, sup, mv_bw, mv_fw, num=_out_num, den=_out_den,
                            mask=_mask, ml=_ml)
 else:
-    out = core.mv.FlowFPS(work, sup, mv_bw, mv_fw, num=_out_num, den=_out_den, mask=0, ml=80)
+    out = core.mv.FlowFPS(work, sup, mv_bw, mv_fw, num=_out_num, den=_out_den, mask=_mask, ml=_ml)
 # ---- 输出尺寸（v4.0.4）----
 # 1080P：全分辨率进出，画质无损。
 # 4K：**直接输出 1280 宽，交给 mpv 的 GPU 缩放器全屏上屏**。

@@ -24,6 +24,9 @@ import type { ProgressTracker } from '../library/progress';
 import { getDelay as getSubtitleDelay, prepareBundled, resetLast as resetSubtitleLast } from '../subtitle/service';
 import type { HudWindow } from '../stage/hud-window';
 import type { FxController } from '../fx/fx-controller';
+import type { WatchPartyService } from '../watch-party/service';
+import type { WatchPartyPlayback } from '../../shared/watch-party';
+import { parseShareText } from '../quark/share-parser';
 import { rlog } from '../log/runtime-log';
 
 export function displayTitleOf(...cands: Array<string | null | undefined>): string {
@@ -48,6 +51,7 @@ export interface PlaybackControllerOptions {
   readonly progress?: ProgressTracker;
   readonly hud?: HudWindow;
   readonly ensureHud?: () => Promise<boolean>;
+  readonly watchParty?: WatchPartyService;
   readonly log: (msg: string) => void;
 }
 
@@ -62,6 +66,7 @@ export class PlaybackController {
   private readonly progress?: ProgressTracker;
   private readonly hud?: HudWindow;
   private readonly ensureHud?: () => Promise<boolean>;
+  private readonly watchParty?: WatchPartyService;
   private readonly log: (msg: string) => void;
 
   private readonly mpvIdleRecycleMs: number;
@@ -75,6 +80,12 @@ export class PlaybackController {
   private liveChain: Promise<unknown> = Promise.resolve();
   private liveReqSeq = 0;
 
+  /** 一起看本地播放状态差分追踪（自动捕获点击画面暂停、空格、倍速、拖动与 5s 心跳） */
+  private lastWpPaused: boolean | null = null;
+  private lastWpSpeed = 1;
+  private lastWpPos = 0;
+  private lastWpAt = 0;
+
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
     this.mpv = opts.mpv;
@@ -86,6 +97,7 @@ export class PlaybackController {
     this.progress = opts.progress;
     this.hud = opts.hud;
     this.ensureHud = opts.ensureHud;
+    this.watchParty = opts.watchParty;
     this.log = opts.log;
 
     const raw = Number(process.env['STARBASE_MPV_IDLE_MS'] || 0);
@@ -194,9 +206,23 @@ export class PlaybackController {
      mpv 点播起播与热待命停播
      ============================================================ */
 
+  private trackLocalStart(opts: LoadOptions): void {
+    const u = String(opts.url || '').trim();
+    const isLocal = /^file:\/\//i.test(u) || /^[a-z]:[\\/]/i.test(u);
+    if (!isLocal) return;
+    try {
+      const fp = /^file:\/\//i.test(u) ? decodeURIComponent(u.replace(/^file:\/\/\/?/i, '')).replace(/\//g, '\\') : u;
+      const title = displayTitleOf(opts.title, fp.replace(/^.*[\\/]/, ''));
+      this.progress?.begin({ title: title || '本地视频', sourceType: 'local', filePath: fp });
+      this.watchParty?.notifyLocalMedia({ kind: 'local', title: title || '本地视频' }, { positionSec: opts.startSec ?? 0, paused: false });
+    } catch { /* */ }
+  }
+
   async loadMpv(opts: LoadOptions): Promise<LoadResult> {
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
+    this.lastWpPaused = null;
+    this.lastWpAt = 0;
     const sessionSeq = ++this.playbackSessionSeq;
     await this.ensureHud?.().catch(() => false);
     if (!this.isSessionCurrent(sessionSeq)) return { ok: false, error: '已取消本次播放' };
@@ -208,18 +234,7 @@ export class PlaybackController {
     }
     if (r.ok) {
       this.fxController.resetMediaSizeCache();
-      /** 本地视频同样接入观影进度追踪 */
-      const u = String(opts.url || '').trim();
-      const isLocal = /^file:\/\//i.test(u) || /^[a-z]:[\\/]/i.test(u);
-      if (isLocal) {
-        try {
-          const fp = /^file:\/\//i.test(u)
-            ? decodeURIComponent(u.replace(/^file:\/\/\/?/i, '')).replace(/\//g, '\\')
-            : u;
-          const title = displayTitleOf(opts.title, fp.replace(/^.*[\\/]/, ''));
-          this.progress?.begin({ title: title || '本地视频', sourceType: 'local', filePath: fp });
-        } catch { /* */ }
-      }
+      this.trackLocalStart(opts);
       await this.afterLiveStarted();
       if (!this.isSessionCurrent(sessionSeq)) {
         this.cleanupIfStopped(sessionSeq);
@@ -237,6 +252,8 @@ export class PlaybackController {
     const mySeq = ++this.mpvStopSeq;
     const mySession = ++this.playbackSessionSeq;
     this.lastStoppedSessionSeq = mySession;
+    this.lastWpPaused = null;
+    this.lastWpAt = 0;
     const tStop0 = Date.now();
 
     /** 第一行同步作废一切在途的夸克分享转存/直链解析，彻底杜绝退出后后台偷播 */
@@ -308,6 +325,8 @@ export class PlaybackController {
     if (!r.ok) return r;
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
+    this.lastWpPaused = null;
+    this.lastWpAt = 0;
     const sessionSeq = ++this.playbackSessionSeq;
 
     const loaded = await this.stage.play({
@@ -412,6 +431,8 @@ export class PlaybackController {
     try {
       this.progress?.begin({ title: prep.title, sourceType, fid: prep.fid, shareKey: shareKeyForHistory ?? '' });
     } catch { /* */ }
+    this.resetWatchPartyTrack();
+    this.emitWatchPartyShareMedia(prep, startSec);
 
     await this.stage.relayoutActive();
     if (!this.isSessionCurrent(sessionSeq)) {
@@ -492,6 +513,7 @@ export class PlaybackController {
           rlog('live', `起播成功：${r.data.channelName}（${Date.now() - t0}ms，共 ${r.data.total} 台）`);
           await this.afterLiveStarted();
           this.pushHudSnapshot();
+          this.watchParty?.notifyLocalMedia({ kind: 'live', title: r.data.channelName, channelId: r.data.channelId }, { paused: false, positionSec: 0 });
         } else {
           rlog('live', `起播失败：${r.error.message}（${Date.now() - t0}ms）`);
           try { this.mainWindow.webContents.send('evt:error', `频道打不开：${r.error.message}`); } catch { /* */ }
@@ -522,6 +544,7 @@ export class PlaybackController {
       if (r.ok) {
         await this.afterLiveStarted();
         this.pushHudSnapshot();
+        this.watchParty?.notifyLocalMedia({ kind: 'live', title: r.data.channelName, channelId: r.data.channelId }, { paused: false, positionSec: 0 });
       }
       return r;
     });
@@ -550,6 +573,165 @@ export class PlaybackController {
       this.pushHudSnapshot();
       return r;
     });
+  }
+
+  /* ============================================================
+     一起看（Watch Party）双向播放同步桥接
+     ============================================================ */
+
+  private resetWatchPartyTrack(): void {
+    this.lastWpPaused = null;
+    this.lastWpSpeed = 1;
+    this.lastWpPos = 0;
+    this.lastWpAt = 0;
+  }
+
+  private emitWatchPartyShareMedia(prep: SharePlayResult, startSec: number): void {
+    if (!this.watchParty) return;
+    const ctx = prep.browseContext;
+    const ep = prep.episodes[prep.index];
+    if (ctx?.shareId) {
+      this.watchParty.notifyLocalMedia({
+        kind: 'quark-share',
+        title: prep.title,
+        shareId: ctx.shareId,
+        passcode: ctx.passcode || '',
+        pdirFid: ctx.pdirFid || '0',
+        crumbs: ctx.crumbs,
+        episodeIndex: prep.index,
+        ...(ep?.fid ? { episodeFid: ep.fid } : {}),
+        ...(ep?.name ? { episodeName: ep.name } : {}),
+      }, { positionSec: startSec, paused: false, speed: 1 });
+      return;
+    }
+    if (prep.shareKey) {
+      const parsed = parseShareText(prep.shareKey);
+      if (parsed?.shareId) {
+        this.watchParty.notifyLocalMedia({
+          kind: 'quark-share',
+          title: prep.title,
+          shareId: parsed.shareId,
+          passcode: parsed.passcode || '',
+          episodeIndex: prep.index,
+          ...(ep?.fid ? { episodeFid: ep.fid } : {}),
+          ...(ep?.name ? { episodeName: ep.name } : {}),
+        }, { positionSec: startSec, paused: false, speed: 1 });
+        return;
+      }
+    }
+    this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: 1 });
+  }
+
+  /** 显式 seek 上报（进度条拖动、方向键快进/快退立即同步给对方） */
+  notifyWatchPartySeek(targetSec?: number): void {
+    if (!this.watchParty?.isConnected() || this.watchParty.isApplyingRemoteControl()) return;
+    const st = this.mpv.getState();
+    const pos = typeof targetSec === 'number' && Number.isFinite(targetSec) ? Math.max(0, targetSec) : (st.positionSec ?? 0);
+    this.lastWpPos = pos;
+    this.lastWpAt = Date.now();
+    this.watchParty.notifyLocalControl('seek', { positionSec: pos, paused: !!st.paused, speed: st.speed || 1 });
+  }
+
+  /** 4Hz 状态泵回调：自动感知画面单击暂停、空格暂停、倍速变更与心跳纠偏 */
+  onMpvStateTick(s: import('../../shared/types').PlaybackState): void {
+    if (!this.watchParty?.isConnected() || !s.ready) return;
+    const now = Date.now();
+    const pos = Number(s.positionSec) || 0;
+    const speed = Number(s.speed) || 1;
+    const paused = !!s.paused;
+
+    if (this.watchParty.isApplyingRemoteControl()) {
+      this.lastWpPaused = paused;
+      this.lastWpSpeed = speed;
+      this.lastWpPos = pos;
+      this.lastWpAt = now;
+      return;
+    }
+
+    if (this.lastWpPaused === null) {
+      this.lastWpPaused = paused;
+      this.lastWpSpeed = speed;
+      this.lastWpPos = pos;
+      this.lastWpAt = now;
+      return;
+    }
+
+    if (paused !== this.lastWpPaused) {
+      this.lastWpPaused = paused;
+      this.lastWpPos = pos;
+      this.lastWpAt = now;
+      this.watchParty.notifyLocalControl(paused ? 'pause' : 'play', { positionSec: pos, paused, speed });
+      return;
+    }
+
+    if (Math.abs(speed - this.lastWpSpeed) > 0.01) {
+      this.lastWpSpeed = speed;
+      this.lastWpPos = pos;
+      this.lastWpAt = now;
+      this.watchParty.notifyLocalControl('speed', { positionSec: pos, paused, speed });
+      return;
+    }
+
+    if (this.lastWpAt > 0) {
+      const dt = (now - this.lastWpAt) / 1000;
+      const expected = paused ? this.lastWpPos : this.lastWpPos + dt * speed;
+      if (Math.abs(pos - expected) > 2.6) {
+        this.lastWpPos = pos;
+        this.lastWpAt = now;
+        this.watchParty.notifyLocalControl('seek', { positionSec: pos, paused, speed });
+        return;
+      }
+    }
+
+    this.lastWpPos = pos;
+    this.lastWpAt = now;
+    if (!paused) {
+      this.watchParty.notifyLocalControl('heartbeat', { positionSec: pos, paused, speed });
+    }
+  }
+
+  /** 执行来自对方的远端控制指令（带防回声与平滑漂移阈值） */
+  applyWatchPartyControl(opts: {
+    readonly action: 'play' | 'pause' | 'seek' | 'speed' | 'heartbeat';
+    readonly playback: WatchPartyPlayback;
+    readonly targetPositionSec: number;
+  }): void {
+    const kind = this.stage.activeKind();
+    if (kind === 'embed') {
+      if (opts.action === 'pause' || opts.action === 'play') {
+        void this.live?.toggleEmbedPause().catch(() => { /* */ });
+      }
+      return;
+    }
+    const st = this.mpv.getState();
+    if (!st.ready) return;
+    const curPos = Number(st.positionSec) || 0;
+    const drift = Math.abs(curPos - opts.targetPositionSec);
+    this.lastWpPaused = opts.playback.paused;
+    this.lastWpSpeed = opts.playback.speed;
+    this.lastWpPos = opts.targetPositionSec;
+    this.lastWpAt = Date.now();
+
+    void (async () => {
+      try {
+        if (Math.abs((st.speed || 1) - opts.playback.speed) > 0.01) {
+          await this.mpv.setSpeed(opts.playback.speed);
+        }
+        if (opts.action === 'pause') {
+          await this.mpv.setPaused(true);
+          if (drift > 0.6) await this.mpv.seek(opts.targetPositionSec);
+        } else if (opts.action === 'play') {
+          if (drift > 0.8) await this.mpv.seek(opts.targetPositionSec);
+          await this.mpv.setPaused(false);
+        } else if (opts.action === 'seek') {
+          if (drift > 0.5) await this.mpv.seek(opts.targetPositionSec);
+          if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
+        } else if (opts.action === 'heartbeat') {
+          if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
+          if (!opts.playback.paused && drift > 2.2) await this.mpv.seek(opts.targetPositionSec);
+        }
+      } catch { /* mpv 尚未就绪或已退播 */ }
+    })();
   }
 
   /* ============================================================

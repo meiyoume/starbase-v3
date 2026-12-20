@@ -14,6 +14,9 @@ import { LivePageMemo as LivePage } from './LivePage';
 import { DiscoverPageMemo as DiscoverPage, type DiscoverPageSnapshot, type PlayPanRequest } from './DiscoverPage';
 import { HistoryPageMemo as HistoryPage } from './HistoryPage';
 import { ShareBrowserModal } from './ShareBrowserModal';
+import { WatchPartyModal } from './WatchPartyModal';
+import { WatchPartyPill } from './WatchPartyPill';
+import { useWatchPartySync } from './use-watch-party-sync';
 import type { HistoryEntry, FavoriteEntry } from '../../shared/library';
 import type { ToastItem } from './toast-store';
 import { useStore } from '../store/create-store';
@@ -136,6 +139,7 @@ export function App(): JSX.Element {
     openQuarkLogin, runCommand, startPanPlayback,
     findInQuark, askPasteLink, resumeFromHistory, resumeFromFavorite, exitFullscreen,
   } = actions;
+  useWatchPartySync({ playBrowsedEpisode });
 
   closePlaybackRef.current = () => { void exitPlaybackToOrigin(); };
   openCctvLoginRef.current = async () => {
@@ -430,7 +434,7 @@ export function App(): JSX.Element {
             onPanDirect={cbCmdPanDirect} inputRef={cmdInputRef}
           />
 
-          <div />
+          <WatchPartyPill />
         </header>
 
         <div className="flex min-h-0 flex-1">
@@ -552,6 +556,8 @@ export function App(): JSX.Element {
 
       {/* 选集/文件夹浏览器弹窗（v4.4.0，对齐安卓版） */}
       <ShareBrowserModal onPlayEpisode={cbPlayBrowsed} />
+      {/* 异地双人一起看房间弹窗（v4.5.0） */}
+      <WatchPartyModal />
       {/* Toast：顶部居中，同时最多一条，3.5 秒淡出 */}
       <div className="toast-wrap">
         {toasts.items.map((t) => (

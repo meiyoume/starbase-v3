@@ -137,7 +137,8 @@ describe('v4.3.1 ①：音画同步、60fps 解锁与补帧管线', () => {
       expect(s).toContain('fpsnum=_in_num');
     }
     expect(rf).toContain("'2020ncl'");
-    expect(mv).toContain('_FLOW_W = 960');
+    /** v4.5.0：4K 60fps CPU 流场宽从糊的 960 提升至 1600（实测 115.6fps，配合 spline36 不再发糊） */
+    expect(mv).toContain('_FLOW_W = 1600');
   });
 
   it('mpv 与 FxController：hr-seek-framedrop=no、video-sync-max-video-change=1、avsync 监控与杜比视界旁路', () => {

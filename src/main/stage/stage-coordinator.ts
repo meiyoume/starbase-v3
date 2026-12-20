@@ -227,7 +227,10 @@ export class StageCoordinator {
   private hudTimer: NodeJS.Timeout | null = null;
   private cursorTimer: NodeJS.Timeout | null = null;
   private lastCursor = { x: 0, y: 0 };
+  private cursorTracked = false;
   private lastMoveAt = 0;
+  /** 最近一次主动隐藏全屏 HUD 的时刻（防 SW_HIDE 触发 Windows 合成 WM_MOUSEMOVE → 死循环呼出） */
+  private lastHudHideAt = 0;
   private disposed = false;
 
   /** 主窗生命周期跟随是否已绑定（幂等） */
@@ -240,6 +243,8 @@ export class StageCoordinator {
   private windowedVideoDip: DipRect | null = null;
   /** 是否因为主窗最小化而藏起了 mpv（恢复时要按坐标重新显示） */
   private mpvHiddenByMinimize = false;
+  /** 是否因渲染层全屏弹窗（如「一起看」房间管理弹窗）临时让位视频层（防 Airspace 遮挡弹窗） */
+  private modalHidden = false;
   /** 状态切换代次：切引擎 / 进退全屏 / 停播时自增，作废一切过期延迟摆位回调 */
   private transitionEpoch = 0;
   /** 全屏切换专用代次：只由 setFullscreen / dispose 自增，防止 play() / scheduleBoundsCheck() 误中止进行中的退全屏 */
@@ -1390,9 +1395,35 @@ export class StageCoordinator {
    *    主窗客户区做一次溢出检查并写日志，用于 `video-reconfig` / 主窗
    *    move/resize/maximize/restore 这些"必须立刻对齐"的时刻。
    */
+  /** 渲染层高层弹窗打开/关闭时临时让位原生视频层，防止 Airspace 盖住弹窗 */
+  setModalOpen(open: boolean): void {
+    const next = !!open;
+    if (next === this.modalHidden) return;
+    this.modalHidden = next;
+    if (next) {
+      try { this.hud.hideHard(); } catch { /* */ }
+      if (this.mpvHwnd && this.active?.kind === 'mpv') {
+        try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ }
+      }
+      if (this.active?.kind === 'embed') {
+        try { this.embed?.hideView?.(); } catch { /* */ }
+      }
+    } else if (!this.mpvHiddenByMinimize) {
+      if (this.active?.kind === 'mpv') {
+        this.syncMpvBounds('modal-close');
+        if (this.mpvHwnd) {
+          try { setWindowVisible(this.mpvHwnd, true); } catch { /* */ }
+        }
+      } else if (this.active?.kind === 'embed') {
+        this.applyEmbedBounds();
+        this.layoutHud();
+      }
+    }
+  }
+
   /** 按当前活跃引擎分流同步几何（mpv / embed 各走各路，空闲与最小化静默跳过） */
   private syncActiveBounds(why = ''): void {
-    if (this.disposed || this.mpvHiddenByMinimize) return;
+    if (this.disposed || this.mpvHiddenByMinimize || this.modalHidden) return;
     try { if (typeof this.main.isMinimized === 'function' && this.main.isMinimized()) return; } catch { /* */ }
     if (this.active?.kind === 'embed') {
       this.applyEmbedBounds();
@@ -1405,8 +1436,8 @@ export class StageCoordinator {
   }
 
   syncMpvBounds(why = ''): void {
-    /** 停播 / 切到内嵌 / 主窗最小化时绝不触发 SetWindowPos（否则 SWP_SHOWWINDOW 会把隐藏的 mpv 弹回桌面！） */
-    if (this.active?.kind !== 'mpv' || this.mpvHiddenByMinimize) return;
+    /** 停播 / 切到内嵌 / 主窗最小化 / 模态弹窗打开时绝不触发 SetWindowPos */
+    if (this.active?.kind !== 'mpv' || this.mpvHiddenByMinimize || this.modalHidden) return;
     try { if (typeof this.main.isMinimized === 'function' && this.main.isMinimized()) return; } catch { /* */ }
     this.claimMpvWindowIfNeeded();
     if (this.fullscreen) {
@@ -1756,6 +1787,7 @@ export class StageCoordinator {
    *  · 启动 2.5s 静止计时器 + 80ms 光标轮询
    */
   async setFullscreen(on: boolean): Promise<StageGeometry> {
+    if (on) this.modalHidden = false;
     /**
      * **绝不短路——这是"进全屏退不出来"的核心修复点之一。**
      *
@@ -2083,17 +2115,32 @@ export class StageCoordinator {
    * `sb-mouse-move`：鼠标在 mpv 画面上移动。
    * 全屏时把已隐藏的 HUD 立刻叫回来（mpv 是独立窗口，主窗收不到鼠标事件，
    * 这条 IPC 是**唯一**能在全屏 mpv 上唤醒 HUD 的信号）。
+   *
+   * ⚠ **防合成 WM_MOUSEMOVE 死循环**（v4.5.0）：
+   * HUD 执行 `SW_HIDE` 瞬间，Windows 会向底下露出的 mpv 窗合成一条坐标未变的 `WM_MOUSEMOVE`，
+   * mpv 随之发出 `sb-mouse-move`。现在先核对物理光标相对 `lastCursor` 是否真实移动超过抖动阈值，
+   * 静止或隐藏后 450ms 内微抖一律忽略，彻底根治全屏进度条每 2.5 秒反复弹出的问题。
    */
+  private cursorMovedEnough(cur: { x: number; y: number }): boolean {
+    const dx = Math.abs(cur.x - this.lastCursor.x);
+    const dy = Math.abs(cur.y - this.lastCursor.y);
+    const moved = dx > HUD_CURSOR_JITTER_PX || dy > HUD_CURSOR_JITTER_PX;
+    if (this.cursorTracked && !moved) return false;
+    if (Date.now() - this.lastHudHideAt < 450 && dx <= HUD_CURSOR_JITTER_PX * 2 && dy <= HUD_CURSOR_JITTER_PX * 2) return false;
+    return true;
+  }
+
   actMouseMove(): void {
-    this.lastMoveAt = Date.now();
     if (!this.fullscreen) return;
     if (!this.hudWakeAllowed()) return;
+    const cur = getCursorPos();
+    if (!this.cursorMovedEnough(cur)) return;
+    this.lastCursor = cur;
+    this.cursorTracked = true;
+    this.lastMoveAt = Date.now();
     if (!this.hud.isVisible()) {
       this.presentHudAboveVideo();
       this.onHudVisible?.(true);
-    } else {
-      /** 已经可见也要再抬一次：mpv 重建视频链会把它顶回下面 */
-      this.presentHudAboveVideo();
     }
     this.armIdleTimer();
   }
@@ -2287,12 +2334,17 @@ export class StageCoordinator {
     if (this.menuZTimer) { clearInterval(this.menuZTimer); this.menuZTimer = null; }
   }
 
-  /** 正在全屏输入框打字或鼠标停留在顶/底控制栏区域时推迟 HUD 自动隐藏 */
+  /**
+   * 正在全屏输入框打字或鼠标**刚移动并停留在**顶/底控制栏区域时短暂推迟 HUD 自动隐藏。
+   * v4.5.0：鼠标在控制栏上完全静止超过 5 秒后同样自动隐藏（例如刚点完「全屏」按钮松手），
+   * 不再因为指针留在底部就永久挡住进度条。
+   */
   private shouldDeferHudHide(): boolean {
     try {
       const typing = typeof (this.hud as unknown as { isTypingFocusable?: () => boolean }).isTypingFocusable === 'function'
         && (this.hud as unknown as { isTypingFocusable: () => boolean }).isTypingFocusable();
       if (typing) return true;
+      if (Date.now() - this.lastMoveAt >= HUD_IDLE_HIDE_MS * 2) return false;
       const cur = getCursorPos();
       const fs = this.fullscreenPhysical();
       const scale = Math.max(1, Number(this.currentDisplay().scaleFactor) || 1);
@@ -2332,6 +2384,9 @@ export class StageCoordinator {
    * 要 Alt+Tab 一下或点窗口才行。轮询必须一直跑：它的职责就是"把 HUD 叫回来"。
    */
   private hideHudHard(): void {
+    this.lastHudHideAt = Date.now();
+    this.lastCursor = getCursorPos();
+    this.cursorTracked = true;
     this.hud.hideHard();
     this.onHudVisible?.(false);
     // 继续盯着光标：用户一动就立刻 show 回来
@@ -2348,6 +2403,7 @@ export class StageCoordinator {
   private startCursorWatch(): void {
     if (this.cursorTimer) return;
     this.lastCursor = getCursorPos();
+    this.cursorTracked = true;
     this.lastMoveAt = Date.now();
     this.cursorTimer = setInterval(() => {
       if (this.disposed) return;

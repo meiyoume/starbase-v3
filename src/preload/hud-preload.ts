@@ -23,6 +23,8 @@ const ALLOWED = new Set<string>([
   /* ---- v4.2.0 字幕（全屏菜单里要能搜/挂/调延迟）---- */
   'subtitle:search', 'subtitle:mountOnline', 'subtitle:pickLocal',
   'subtitle:setDelay', 'subtitle:getDelay', 'subtitle:state', 'subtitle:hudFocus',
+  /* ---- v4.5.0 一起看（全屏顶栏展示房间在线人数）---- */
+  'party:state',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -143,6 +145,17 @@ const bridge = {
     const h = (_e: unknown, s: import('../shared/types').FxSettings): void => cb(s);
     ipcRenderer.on('evt:fx', h as never);
     return () => ipcRenderer.removeListener('evt:fx', h as never);
+  },
+  partyState: () => call<import('../shared/watch-party').WatchPartyState>('party:state'),
+  onWatchParty: (cb: (s: import('../shared/watch-party').WatchPartyState) => void) => {
+    const h = (_e: unknown, s: import('../shared/watch-party').WatchPartyState): void => cb(s);
+    ipcRenderer.on('evt:watchParty', h as never);
+    return () => ipcRenderer.removeListener('evt:watchParty', h as never);
+  },
+  onWatchPartyEvent: (cb: (ev: import('../shared/watch-party').WatchPartyRemoteEvent) => void) => {
+    const h = (_e: unknown, ev: import('../shared/watch-party').WatchPartyRemoteEvent): void => cb(ev);
+    ipcRenderer.on('evt:watchPartyEvent', h as never);
+    return () => ipcRenderer.removeListener('evt:watchPartyEvent', h as never);
   },
 };
 

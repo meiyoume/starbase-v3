@@ -20,6 +20,7 @@ import { SharedSubtitleMenu } from '../player/SharedSubtitleMenu';
 import { HudProgress } from '../player/HudProgress';
 import { HudLiveView } from '../player/HudLiveView';
 import { HudAudioMenu, HudQualityMenu, HudSpeedMenu } from '../player/HudMenus';
+import { HudWatchPartyBadge, HudWatchPartyToast } from '../player/HudWatchParty';
 
 /* HUD preload 注入的桥（最小权限） */
 interface HudBridge {
@@ -494,6 +495,8 @@ export function Hud(): JSX.Element {
         </div>
       ) : null}
 
+      <HudWatchPartyToast isFullscreen={isFullscreen} />
+
       {isFullscreen ? (
         <div
           className="hud-top"
@@ -504,6 +507,7 @@ export function Hud(): JSX.Element {
         >
           <div className="hud-title">{snap?.title ? shortTitle(snap.title) : '星幕影院'}</div>
           {state && state.height > 0 ? <span className="hud-tag">{state.width}x{state.height}</span> : null}
+          <HudWatchPartyBadge />
           <div style={{ flex: 1 }} />
           <button className="hud-btn" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">
             退出全屏

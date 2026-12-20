@@ -28,6 +28,7 @@ import { LibraryStore } from './library/store';
 import { ProgressTracker } from './library/progress';
 import { FxStore } from './stage/fx-store';
 import { UpdateService } from './updater/service';
+import { WatchPartyService } from './watch-party/service';
 import { fxToProps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 import { ensureRifeReady, vsExtraEnv } from './fx/rife-runtime';
@@ -228,6 +229,7 @@ let fx: FxStore | null = null;
 /** v4.2.7：退出前同步 flush 记录/收藏的防抖写盘 */
 let libraryStoreForExit: LibraryStore | null = null;
 let progressForExit: ProgressTracker | null = null;
+let watchPartyForExit: WatchPartyService | null = null;
 /**
  * 应用内更新引擎（v3.5.0）。
  *
@@ -728,6 +730,12 @@ app.whenReady().then(async () => {
   let panSearch: PanSearchService | null = null;
   let library: LibraryStore | null = null;
   let progress: ProgressTracker | null = null;
+  let watchParty: WatchPartyService | null = null;
+  let watchPartyControlHandler: ((opts: {
+    readonly action: 'play' | 'pause' | 'seek' | 'speed' | 'heartbeat';
+    readonly playback: import('../shared/watch-party').WatchPartyPlayback;
+    readonly targetPositionSec: number;
+  }) => void) | null = null;
   /** v3.3.0：画面增强 / 丝滑补帧配置（持久化到 userData/fx-settings.json） */
   try {
     discover = new DiscoverService({
@@ -780,6 +788,22 @@ app.whenReady().then(async () => {
       quit: () => { try { app.quit(); } catch { /* */ } },
     });
     logLine(`[main] 更新目录：${join(app.getPath('userData'), 'updates')}`);
+    watchParty = new WatchPartyService({
+      userDataDir: app.getPath('userData'),
+      log: logLine,
+      onState: (s) => {
+        try { mainWindow?.webContents.send('evt:watchParty', s); } catch { /* */ }
+        try { hud?.send?.('evt:watchParty', s); } catch { /* */ }
+      },
+      onRemoteEvent: (ev) => {
+        try { mainWindow?.webContents.send('evt:watchPartyEvent', ev); } catch { /* */ }
+        try { hud?.send?.('evt:watchPartyEvent', ev); } catch { /* */ }
+      },
+      onRemoteControl: (opts) => {
+        try { watchPartyControlHandler?.(opts); } catch { /* */ }
+      },
+    });
+    watchPartyForExit = watchParty;
   } catch (e) {
     console.error('[main] 发现大厅/记录初始化失败: ' + (e instanceof Error ? e.message : String(e)));
   }
@@ -866,6 +890,7 @@ app.whenReady().then(async () => {
         });
       } catch { /* */ }
       try { live?.start(); } catch { /* */ }
+      try { watchParty?.maybeAutoReconnect(); } catch { /* */ }
     }, 400);
     t.unref?.();
   };
@@ -883,6 +908,8 @@ app.whenReady().then(async () => {
     ...(progress ? { progress } : {}),
     ...(fx ? { fx } : {}),
     ...(updater ? { updater } : {}),
+    ...(watchParty ? { watchParty } : {}),
+    onBindWatchPartyControl: (fn) => { watchPartyControlHandler = fn; },
     mpvExePath: MPV_EXE,
     version: app.getVersion(),
     log: logLine,
@@ -1104,6 +1131,7 @@ app.on('before-quit', (event) => {
   rlog('main', '=== 退出 ===');
   try { flushRuntimeLogSync(); } catch { /* */ }
   hudCleanup();
+  try { watchPartyForExit?.dispose(); } catch { /* 退出路径不抛 */ }
   try { live?.dispose(); } catch { /* 退出路径不抛 */ }
   if (quark && !exitCleanupDone) {
     exitCleanupDone = true;

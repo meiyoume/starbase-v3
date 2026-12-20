@@ -89,13 +89,14 @@ describe('v4.0.4 ①：hasVs 解锁 4K CPU 补帧', () => {
     expect(vf).toContain('vapoursynth=starbase_mvtools_48.vpy');
   });
 
-  it('vpy：4K 直出 1280 不做 CPU 反向放大', () => {
+  it('vpy：4K 直出流场图交由 GPU 放大，不做 CPU 反向放大', () => {
     const vpy = read('assets/vs/starbase_mvtools.vpy');
-    /** 4K 分支必须 pass（保持小尺寸输出），1080P 才 resize 回原尺寸 */
+    /** 4K 分支必须 pass（保持流场输出由 GPU spline36 放大），1080P 才 resize 回原尺寸 */
     expect(vpy).toContain('if _SCALE_FLOW and _SRC_W > 2200:');
-    expect(vpy).toContain('pass  # 保持 1280 输出，让 GPU 放大');
+    expect(vpy).toContain('pass  # 保持');
     expect(vpy).toContain('elif _SCALE_FLOW:');
-    expect(vpy).toContain('_FLOW_W = 1280');
+    /** v4.5.0 清晰度实测调优：4K 流场提升至 1920（48fps）/ 1600（60fps） */
+    expect(vpy).toContain('_FLOW_W = 1920');
   });
 
   it('ipc.ts：所有 decideEngine 调用都带上 hasVs', () => {

@@ -12,6 +12,7 @@ import { EnhancePanel } from './EnhancePanel';
 import { SubtitlePanel } from './SubtitlePanel';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
 import { LiveProgressStrip } from './LiveProgressStrip';
+import { WatchPartyPill } from './WatchPartyPill';
 import { useOptimisticBool } from './use-optimistic';
 
 /**
@@ -552,8 +553,9 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           {shortTitle(displayTitle) || '未命名影片'}
         </div>
 
-        {/* 右：清晰度 + 真实分辨率 → 选集（**不再有「× 关闭」**，v4.2.2） */}
+        {/* 右：清晰度 + 真实分辨率 → 一起看 → 选集（**不再有「× 关闭」**，v4.2.2） */}
         <div className="flex shrink-0 items-center gap-1.5">
+          <WatchPartyPill compact />
           {!ready ? (
             <span
               className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] sm:inline-flex"

@@ -15,6 +15,8 @@ import { isRealDeadShare, type PanResource } from '../../shared/discover';
 import { decideResume, explainResumeFailure, formatClock, type FavoriteEntry, type HistoryEntry } from '../../shared/library';
 import { normalizeShareKey, splitShareKeyEpisode } from '../../shared/share-link';
 import { formatErrorMessage } from '../../shared/format-error';
+import { parseWatchPartyInvite } from '../../shared/watch-party';
+import { watchPartyActions } from '../store/watch-party-store';
 import { bridge } from './bridge';
 import type { NavKey } from './Sidebar';
 import type { PlayPanRequest } from './DiscoverPage';
@@ -42,6 +44,34 @@ export interface QuarkPlayedPayload {
 export interface PlaybackActionsDeps {
   readonly reportVideoRect: () => Promise<void>;
   readonly clearDiscoverSnap: () => void;
+}
+
+/** 命令条识别「星幕一起看 #XXXXXX / 房间码 / 分享码 / 口令」邀请文本并直连加入（不误伤《2012》《1917》等纯数字电影名） */
+async function tryHandleWatchPartyInvite(raw: string): Promise<boolean> {
+  if (!/(?:星幕一起看|房间码|分享码|口令|#\s*[A-Za-z0-9]{4,12})/.test(raw)) return false;
+  const invite = parseWatchPartyInvite(raw);
+  if (!invite) return false;
+  uiActions.clearToasts();
+  uiActions.setGlobalPaste('');
+  uiActions.pushToast(`正在加入一起看房间 #${invite.code}…`);
+  try {
+    const r = await bridge().invoke('party:connect', {
+      create: false,
+      code: invite.code,
+      ...(invite.serverUrl ? { serverUrl: invite.serverUrl } : {}),
+      ...(invite.serverToken ? { serverToken: invite.serverToken } : {}),
+    });
+    if (!r.ok) {
+      uiActions.pushToast(r.error.message, 'error');
+      watchPartyActions.open();
+      return true;
+    }
+    watchPartyActions.setState(r.data);
+    uiActions.pushToast(`已加入一起看房间 #${r.data.roomCode}（已自动记住，下次免输入）`);
+  } catch (e) {
+    uiActions.pushError(e);
+  }
+  return true;
 }
 
 export function usePlaybackActions(deps: PlaybackActionsDeps) {
@@ -291,6 +321,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
   const runCommand = useCallback(async (text: string) => {
     const raw = text.trim();
     if (!raw) return;
+    if (await tryHandleWatchPartyInvite(raw)) return;
     if (/pan\.quark\.cn\/s\//.test(raw) || /^https?:\/\//i.test(raw)) {
       uiActions.clearToasts();
       const origin: PlayOrigin = uiStore.getState().nav === 'quark' ? 'quark' : 'discover';

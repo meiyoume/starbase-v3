@@ -31,6 +31,8 @@ import type { LibraryStore } from './library/store';
 import type { ProgressTracker } from './library/progress';
 import type { UpdateService } from './updater/service';
 import { INITIAL_UPDATE_STATE } from './updater/service';
+import type { WatchPartyService } from './watch-party/service';
+import { INITIAL_WATCH_PARTY_STATE } from '../shared/watch-party';
 import {
   getDelay as getSubtitleDelay, mountOnline, prepareLocalFile,
   resetLast as resetSubtitleLast, searchOnline, setDelay as setSubtitleDelay,
@@ -54,6 +56,12 @@ export interface IpcContext {
   readonly progress?: ProgressTracker;
   readonly fx?: FxStore;
   readonly updater?: UpdateService;
+  readonly watchParty?: WatchPartyService;
+  readonly onBindWatchPartyControl?: (fn: (opts: {
+    readonly action: 'play' | 'pause' | 'seek' | 'speed' | 'heartbeat';
+    readonly playback: import('../shared/watch-party').WatchPartyPlayback;
+    readonly targetPositionSec: number;
+  }) => void) => void;
   readonly mpvExePath: string;
   readonly version: string;
   readonly log: (msg: string) => void;
@@ -65,10 +73,12 @@ export interface IpcContext {
 
 /** 事件名（内联字符串常量，preload 也内联了一份，测试会比对） */
 export function evtName(
-  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality' | 'fx' | 'panPartial',
+  k: 'state' | 'fullscreen' | 'hudVisible' | 'openMenu' | 'closeMenu' | 'snapshot' | 'error' | 'quarkQuality' | 'fx' | 'panPartial' | 'watchParty' | 'watchPartyEvent',
 ): string {
   return 'evt:' + k;
 }
+
+let activePlaybackCtrl: PlaybackController | null = null;
 
 const registered = new Set<IpcChannel>();
 
@@ -91,7 +101,7 @@ export function assertHandlers(): void {
 
 export function registerIpc(ctx: IpcContext): void {
   const { mainWindow, mpv, stage, mpvExePath, version, log } = ctx;
-  const { discover, library, progress, panSearch, quark, live, updater } = ctx;
+  const { discover, library, progress, panSearch, quark, live, updater, watchParty } = ctx;
 
   const fxCtrl = new FxController({
     mainWindow,
@@ -113,8 +123,11 @@ export function registerIpc(ctx: IpcContext): void {
     progress,
     hud: ctx.hud,
     ensureHud: ctx.ensureHud,
+    watchParty,
     log,
   });
+  activePlaybackCtrl = playback;
+  ctx.onBindWatchPartyControl?.((opts) => playback.applyWatchPartyControl(opts));
 
   /** 央视画面双击（单向 preload 通道，只注册一次） */
   ipcMain.on('cctv:dblclick', (evt) => {
@@ -163,39 +176,17 @@ export function registerIpc(ctx: IpcContext): void {
     let okUrl = false;
     try { okUrl = new URL(url).protocol === 'https:'; } catch { okUrl = false; }
     if (!okUrl) return fail(appError('BAD_INPUT', '只允许打开 https 链接'));
-    try {
-      await shell.openExternal(url);
-      return ok(undefined);
-    } catch (e) {
-      return fail(appError('NATIVE', '打开浏览器失败：' + (e instanceof Error ? e.message : String(e))));
-    }
+    try { await shell.openExternal(url); return ok(undefined); }
+    catch (e) { return fail(appError('NATIVE', '打开浏览器失败：' + (e instanceof Error ? e.message : String(e)))); }
   });
-
-  handle('app:quit', () => {
-    setImmediate(() => { try { app.quit(); } catch { /* 退出路径不抛 */ } });
-  });
+  handle('app:quit', () => { setImmediate(() => { try { app.quit(); } catch { /* */ } }); });
 
   /* ---------------- 应用内更新 ---------------- */
-  handle('updater:state', () => (updater
-    ? updater.getState()
-    : { ...INITIAL_UPDATE_STATE, currentVersion: version }));
-  handle('updater:check', async (silent: boolean) => {
-    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
-    return updater.check({ silent: !!silent });
-  });
-  handle('updater:download', async () => {
-    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
-    return updater.download();
-  });
-  handle('updater:cancel', () => {
-    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
-    updater.cancel();
-    return ok(updater.getState());
-  });
-  handle('updater:install', async () => {
-    if (!updater) return fail(appError('ENGINE', '更新服务未就绪。'));
-    return updater.install();
-  });
+  handle('updater:state', () => (updater ? updater.getState() : { ...INITIAL_UPDATE_STATE, currentVersion: version }));
+  handle('updater:check', async (silent: boolean) => (updater ? updater.check({ silent: !!silent }) : fail(appError('ENGINE', '更新服务未就绪。'))));
+  handle('updater:download', async () => (updater ? updater.download() : fail(appError('ENGINE', '更新服务未就绪。'))));
+  handle('updater:cancel', () => { if (!updater) return fail(appError('ENGINE', '更新服务未就绪。')); updater.cancel(); return ok(updater.getState()); });
+  handle('updater:install', async () => (updater ? updater.install() : fail(appError('ENGINE', '更新服务未就绪。'))));
 
   /* ---------------- 舞台与窗口栈 ---------------- */
   handle('stage:geometry', () => stage.getGeometry());
@@ -274,6 +265,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('stage:escape', () => {
     try { stage.actEscape(); } catch { /* */ }
   });
+  handle('stage:setModalOpen', (open: boolean) => { stage.setModalOpen(!!open); });
 
   /* ---------------- 首屏就绪 ---------------- */
   handle('ui:ready', () => {
@@ -297,8 +289,12 @@ export function registerIpc(ctx: IpcContext): void {
   handle('mpv:seek', async (s: number) => {
     rlog('seek', `mpv:seek → ${Number(s).toFixed(2)}s`);
     await mpv.seek(s);
+    playback.notifyWatchPartySeek(s);
   });
-  handle('mpv:seekBy', async (d: number) => { await mpv.seekBy(Number(d) || 0); });
+  handle('mpv:seekBy', async (d: number) => {
+    await mpv.seekBy(Number(d) || 0);
+    playback.notifyWatchPartySeek();
+  });
   handle('mpv:setVolume', (v: Volume) => mpv.setVolume(mkVolume(Number(v))));
   handle('mpv:setMuted', (m: boolean) => mpv.setMuted(!!m));
   handle('mpv:setSpeed', (r: number) => mpv.setSpeed(Number(r)));
@@ -583,7 +579,10 @@ export function registerIpc(ctx: IpcContext): void {
   handle('live:togglePause', async (): Promise<boolean | null> => {
     try {
       const r = live ? await live.toggleEmbedPause() : null;
-      if (r !== null) return r;
+      if (r !== null) {
+        watchParty?.notifyLocalControl(r ? 'pause' : 'play', { positionSec: 0, paused: r, speed: 1 });
+        return r;
+      }
       return mpv.togglePause();
     } catch { return null; }
   });
@@ -700,6 +699,18 @@ export function registerIpc(ctx: IpcContext): void {
     ? library.stats()
     : { history: 0, favorites: 0, dir: '' }));
   handle('library:trackingId', () => (progress ? progress.currentId() : null));
+
+  /* ---------------- 一起看（v4.5.0） ---------------- */
+  const noWp = () => fail(appError('UNKNOWN', '一起看模块未启动'));
+  handle('party:state', () => (watchParty ? watchParty.getState() : INITIAL_WATCH_PARTY_STATE));
+  handle('party:connect', (req) => (watchParty ? watchParty.connect(req) : noWp()));
+  handle('party:leave', () => (watchParty ? watchParty.leave() : INITIAL_WATCH_PARTY_STATE));
+  handle('party:updateConfig', (p) => (watchParty ? watchParty.updateConfig(p) : INITIAL_WATCH_PARTY_STATE));
+  handle('party:updateSavedRoom', (c, p) => (watchParty ? watchParty.updateSavedRoom(c, p) : INITIAL_WATCH_PARTY_STATE));
+  handle('party:removeSavedRoom', (c) => (watchParty ? watchParty.removeSavedRoom(c) : INITIAL_WATCH_PARTY_STATE));
+  handle('party:setHostOnly', (on) => (watchParty ? watchParty.setHostOnly(on) : noWp()));
+  handle('party:sendChat', (text) => (watchParty ? watchParty.sendChat(text) : noWp()));
+  handle('party:syncAfterMediaReady', () => { watchParty?.syncAfterRemoteMediaReady(); });
 }
 
 /* ============================================================
@@ -748,6 +759,7 @@ export function pushState(ctx: IpcContext): void {
   let s: PlaybackState;
   try { s = ctx.mpv.getState(); } catch { return; }
   try { ctx.progress?.onState(s); } catch { /* */ }
+  try { activePlaybackCtrl?.onMpvStateTick(s); } catch { /* */ }
   both(ctx, evtName('state'), s);
 }
 
