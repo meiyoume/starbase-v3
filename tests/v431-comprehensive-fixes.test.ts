@@ -89,58 +89,6 @@ function buildRawZip(nameBytes: Uint8Array, payload: Uint8Array, utf8Flag = fals
 }
 
 describe('v4.3.1 ①：音画同步、60fps 解锁与补帧管线', () => {
-  it('decideEngine：独显 + 60fps 在 4K 上放行 60fps（RIFE 与 MVTools），核显仍受保护', () => {
-    const rife4k = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'discrete',
-      sourceFps: 23.976, width: 3840, height: 2160, drops: 0, hasRife: true, hasVs: true,
-    });
-    expect(rife4k.engine).toBe('rife');
-    expect(rife4k.targetFps).toBe(60);
-    expect(rife4k.downgraded).toBe(false);
-
-    const mv4k = decideEngine({
-      mode: 'fps60', prefer: 'cpu-mci', tier: 'discrete',
-      sourceFps: 23.976, width: 3840, height: 2160, drops: 0, hasRife: false, hasVs: true,
-    });
-    expect(mv4k.engine).toBe('cpu-mci');
-    expect(mv4k.targetFps).toBe(60);
-    expect(mv4k.downgraded).toBe(false);
-
-    const integ4kNoVs = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'integrated',
-      sourceFps: 23.976, width: 3840, height: 2160, drops: 0, hasRife: true, hasVs: false,
-    });
-    expect(integ4kNoVs.engine).toBe('gpu-smooth');
-
-    const integ4kVs = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'integrated',
-      sourceFps: 23.976, width: 3840, height: 2160, drops: 0, hasRife: true, hasVs: true,
-    });
-    expect(integ4kVs.targetFps).toBe(48);
-    expect(integ4kVs.downgraded).toBe(true);
-
-    const adaptive4k = decideEngine({
-      mode: 'adaptive', prefer: 'auto', tier: 'discrete',
-      sourceFps: 23.976, width: 3840, height: 2160, drops: 0, hasRife: true, hasVs: true,
-    });
-    expect(adaptive4k.engine).toBe('rife');
-    expect(adaptive4k.targetFps).toBe(48);
-  });
-
-  it('VapourSynth 脚本使用精确有理数帧率（24000/1001）、非零 container_fps 兜底与 BT.2020 色彩矩阵', () => {
-    const mv = read('assets/vs/starbase_mvtools.vpy');
-    const rf = read('assets/vs/starbase_rife.vpy');
-    for (const s of [mv, rf]) {
-      expect(s).toContain('def _exact_fps_frac');
-      expect(s).toContain('24000, 1001');
-      expect(s).toContain('container_fps');
-      expect(s).toContain('fpsnum=_in_num');
-    }
-    expect(rf).toContain("'2020ncl'");
-    /** v4.5.0：4K 60fps CPU 流场宽从糊的 960 提升至 1600（实测 115.6fps，配合 spline36 不再发糊） */
-    expect(mv).toContain('_FLOW_W = 1600');
-  });
-
   it('mpv 与 FxController：hr-seek-framedrop=no、video-sync-max-video-change=1、avsync 监控与杜比视界旁路', () => {
     const mpv = read('src/main/stage/mpv-engine.ts');
     const fx = read('src/main/fx/fx-controller.ts');
@@ -236,14 +184,15 @@ describe('v4.3.1 ③：字幕清洗、相关性门禁、IMDb 年份消歧、ZIP 
     expect(entries[0]?.name).toBe('中文.srt');
   });
 
-  it('多集分享历史键保留 #ep=N 区分各集进度，同时可无损剥离用于分享链接解析', () => {
+  it('多集分享历史键可无损剥离 #ep=N（v4.6.7 起主键不再按集拆分）', () => {
     const key = 'https://pan.quark.cn/s/abc123def456#ep=4';
     expect(splitShareKeyEpisode(key)).toEqual({
       cleanKey: 'https://pan.quark.cn/s/abc123def456',
       episodeIndex: 4,
     });
     expect(shareIdOf(key)).toBe('abc123def456');
-    expect(shareKeyId(key)).toBe('abc123def456#ep=4');
+    /* v4.6.7：主键不再拼 #ep（同剧合并成一条记录），仍能无损剥离集号 */
+    expect(shareKeyId(key)).toBe('abc123def456');
     expect(normalizeShareKey('abc123def456#ep=4')).toBe('https://pan.quark.cn/s/abc123def456#ep=4');
     expect(shareKeyId('https://pan.quark.cn/s/abc123def456')).toBe('abc123def456');
   });

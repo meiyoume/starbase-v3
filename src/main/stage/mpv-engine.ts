@@ -927,12 +927,12 @@ export class MpvEngine {
    *
    * 真机踩过：4K 上挂 `vf=lavfi=[minterpolate...]` 时 mpv 主线程被 CPU 光流
    * 吃满，`set_property` 的应答要等好几秒甚至不回。旧实现 `await` 到底，
-   * 于是**后面所有按钮（关补帧、切锐化、切色彩）全排在它后面** ——
+   * 于是**后面所有按钮（关补帧、切档位、开关浮标）全排在它后面** ——
    * 用户看到的就是"点了半天没反应"。
    *
    * 现在每项独立超时：超时就记 `failed` 继续下一项。
    * `vf` 排在 diff 最前（`ipc.ts` 已保证），所以它超时也**不会**阻塞
-   * 后面的 `sharpen` / `contrast` / `glsl-shaders`。
+   * 后面的 `video-sync` / `interpolation` / `osd-msg1`。
    */
   async applyProps(
     props: Readonly<Record<string, unknown>>,
@@ -1288,8 +1288,8 @@ export class MpvEngine {
   /**
    * **释放补帧滤镜链占用的内存/显存**（v4.1.0 热保活配套）。
    *
-   * 热保活时 mpv 进程留着（省掉 2 秒冷启动），但 RIFE/MVTools 那套
-   * `vapoursynth` 链会一直占着几百 MB 显存和 VS 线程池 —— 关播后没理由
+   * 热保活时 mpv 进程留着（省掉 2 秒冷启动），但 MVTools 那套
+   * `vapoursynth` 链会一直占着几百 MB 内存和 VS 线程池 —— 关播后没理由
    * 继续占。把 `vf` 清空即可让 mpv 释放整条链；下次 `loadfile` 会按
    * `fxToProps` 重新挂上。
    */

@@ -575,12 +575,20 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         uiActions.pushToast(`「${h.title}」缺少播放信息，无法续播。可以点卡片右上角 × 清掉这条记录。`, 'error');
         return;
       }
+      /** v4.6.7：续播优先按 fid/规范化文件名直达上次那一集，其次才是下标 */
+      const epIndex = typeof h.episodeIndex === 'number' ? h.episodeIndex : parsedKey.episodeIndex;
+      const epMatch = {
+        ...(typeof epIndex === 'number' ? { episodeIndex: epIndex } : {}),
+        ...(h.episodeFid ? { episodeFid: h.episodeFid } : {}),
+        ...(h.episodeName ? { episodeName: h.episodeName } : {}),
+      };
       let r = useShare
         ? await bridge().invoke('quark:playShare', {
           rawText: shareKey,
-          fast: true,
+          /** 已知具体集就必须完整解析，快速模式只会返回第一个视频 */
+          fast: Object.keys(epMatch).length === 0,
           ...(h.title ? { titleHint: h.title } : {}),
-          ...(parsedKey.episodeIndex !== undefined ? { episodeIndex: parsedKey.episodeIndex } : {}),
+          ...epMatch,
         })
         : await bridge().invoke('quark:playFile', h.fid);
       if (seq !== playbackActions.currentPlaySession()) return;

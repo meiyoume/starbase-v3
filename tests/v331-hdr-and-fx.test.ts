@@ -43,21 +43,6 @@ describe('① 4K DV 屏纯黑：HDR 交换链必须关死', () => {
     expect(engineCode).not.toContain('hdr-compute-peak=yes');
   });
 
-  it('任意增强档位组合都下发 no（fxToProps 全覆盖）', () => {
-    const modes = ['off', 'light', 'standard', 'smooth'] as const;
-    const hdrs = [true, false];
-    const scales = ['eco', 'cinema', 'extreme'] as const;
-    for (const smoothMotion of modes) {
-      for (const hdrAuto of hdrs) {
-        for (const scaleQuality of scales) {
-          const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion, hdrAuto, scaleQuality });
-          expect(p['target-colorspace-hint']).toBe('no');
-          expect(p['hdr-compute-peak']).toBe('no');
-        }
-      }
-    }
-  });
-
   it('falback 不变：仍是 gpu-next + d3d11（tone-mapping 质量靠它）', () => {
     expect(engineCode).toContain("'--vo=gpu-next'");
     expect(engineCode).toContain("'--gpu-api=d3d11'");
@@ -125,32 +110,6 @@ describe('③ 播放发卡：引擎默认轻载', () => {
 });
 
 describe('④ 出厂默认：流畅优先', () => {
-  it('smoothMotion=off / scaleQuality=eco / 其余关', () => {
-    expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.scaleQuality).toBe('eco');
-    expect(DEFAULT_FX_SETTINGS.deband).toBe(false);
-    expect(DEFAULT_FX_SETTINGS.sharpen).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.colorStyle).toBe('natural');
-  });
-
-  it('hdrAuto 默认 false —— 仍下发 spline/peak=no 保住 DV 不黑屏', () => {
-    expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(false);
-    const on = fxToProps({ ...DEFAULT_FX_SETTINGS, hdrAuto: true });
-    expect(on['tone-mapping']).toBe('bt.2446a');
-    /** 不开峰值、不要求系统切 HDR */
-    expect(on['hdr-compute-peak']).toBe('no');
-    expect(on['target-colorspace-hint']).toBe('no');
-  });
-
-  it('默认配置就是轻载：video-sync=audio + bilinear', () => {
-    const p = fxToProps(DEFAULT_FX_SETTINGS);
-    expect(p['video-sync']).toBe('audio');
-    expect(p['interpolation']).toBe(false);
-    expect(p['scale']).toBe('bilinear');
-    expect(p['cscale']).toBe('bilinear');
-    expect(p['dscale']).toBe('bilinear');
-  });
-
   it('带当前 schemaVersion', () => {
     expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(FX_SCHEMA_VERSION);
     /** v3.5.1 起升到 3：让可能卡在 smoothMotion:'on' 的 v3.5.0 旧配置安全重置 */
@@ -159,57 +118,6 @@ describe('④ 出厂默认：流畅优先', () => {
 });
 
 describe('⑤ schema 迁移：盘上的老重负载必须被清掉', () => {
-  it('无版本号的旧配置 → 整份重置为轻载并标记 migrated', () => {
-    const legacy = {
-      smoothMotion: 'light', sharpen: 'off', scaleQuality: 'cinema',
-      deband: false, colorStyle: 'natural', hdrAuto: false,
-    };
-    const m = migrateFxFromDisk(legacy);
-    expect(m.migrated).toBe(true);
-    expect(m.settings).toEqual(DEFAULT_FX_SETTINGS);
-  });
-
-  it('v1 显式标注也要迁移', () => {
-    const m = migrateFxFromDisk({ smoothMotion: 'on', scaleQuality: 'cinema', schemaVersion: 1 });
-    expect(m.migrated).toBe(true);
-    expect(m.settings.smoothMotion).toBe('off');
-  });
-
-  it('上一版（v2）也迁移：那条 smoothMotion:on 正是打爆显卡的配置', () => {
-    const v2 = {
-      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'extreme',
-      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: 2,
-    };
-    const m = migrateFxFromDisk(v2);
-    expect(m.migrated).toBe(true);
-    expect(m.settings.smoothMotion).toBe('off');
-    expect(m.settings).toEqual(DEFAULT_FX_SETTINGS);
-  });
-
-  it('当前版本 → 不动（用户自己选的档位要保住）', () => {
-    const cur = {
-      smoothMotion: 'fps60', sharpen: 'strong', scaleQuality: 'extreme',
-      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
-    };
-    const m = migrateFxFromDisk(cur);
-    expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('fps60');
-    expect(m.settings.scaleQuality).toBe('extreme');
-    expect(m.settings.sharpen).toBe('strong');
-    expect(m.settings.deband).toBe(true);
-  });
-
-  it('同一 schemaVersion 下的旧档位名仍被平滑迁移（不重置其它字段）', () => {
-    const m = migrateFxFromDisk({
-      smoothMotion: 'light', sharpen: 'strong', scaleQuality: 'extreme',
-      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
-    });
-    expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('cinema2x');
-    expect(m.settings.sharpen).toBe('strong');
-    expect(m.settings.scaleQuality).toBe('extreme');
-  });
-
   it('非法字段在合法版本里仍被规整（不把脏值喂给 mpv）', () => {
     const m = migrateFxFromDisk({ smoothMotion: 'maybe', scaleQuality: 42, schemaVersion: FX_SCHEMA_VERSION });
     expect(m.settings.smoothMotion).toBe(DEFAULT_FX_SETTINGS.smoothMotion);

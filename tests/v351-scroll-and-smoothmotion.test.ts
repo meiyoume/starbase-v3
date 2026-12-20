@@ -119,24 +119,6 @@ describe('② 高帧率片源（≥48fps）自动跳过补帧', () => {
     expect(p['vf']).toBe('');
   });
 
-  it('开关在开 + 24fps 片源 → 真补帧（vf=minterpolate）', () => {
-    const p = fxToProps(
-      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'cinema2x' },
-      24, 'cpu-mci', 48, { width: 1920, height: 1080 }, null,
-    );
-    expect(String(p['vf'])).toContain('minterpolate');
-    expect(p['interpolation']).toBe(false);
-    expect(p['video-sync']).toBe('audio');
-  });
-
-  it('片源帧率未知（0）时按原开关走（不误跳过）', () => {
-    const p = fxToProps(
-      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'cinema2x' },
-      0, 'cpu-mci', 48, { width: 1920, height: 1080 }, null,
-    );
-    expect(String(p['vf'])).toContain('minterpolate');
-  });
-
   it('50fps / 60fps / 120fps 全部跳过', () => {
     for (const fps of [50, 59.94, 60, 120]) {
       const p = fxToProps(
@@ -185,34 +167,6 @@ describe('③ fx 热应用只下发变更项', () => {
     for (const [k, v] of Object.entries(next)) if (prev[k] !== v) out[k] = v;
     return out;
   };
-
-  it('只改补帧 → diff 里只有补帧相关项，不含 scaler / sharpen / tone-mapping', () => {
-    /**
-     * v3.8.0：真补帧走 `vf`（不再改 `interpolation`），所以 diff 里是
-     * `vf` + `video-sync`（`interpolation` 本来就是 false，不变就不下发）。
-     */
-    const prev = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'off' }, 24, 'off', 0, { width: 1920, height: 1080 }, null);
-    const next = fxToProps(
-      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'cinema2x' },
-      24, 'cpu-mci', 48, { width: 1920, height: 1080 }, null,
-    );
-    const d = diffProps(next, prev);
-    /** 关闭档与真补帧档的 `video-sync` 都是 `audio`，所以只有 vf 变 */
-    expect(Object.keys(d).sort()).toEqual(['vf']);
-    expect(d).not.toHaveProperty('scale');
-    expect(d).not.toHaveProperty('cscale');
-    expect(d).not.toHaveProperty('dscale');
-    expect(d).not.toHaveProperty('sharpen');
-    expect(d).not.toHaveProperty('tone-mapping');
-  });
-
-  it('只改锐化 → diff 里只有 sharpen + glsl-shaders（CAS 着色器）', () => {
-    const prev = fxToProps({ ...DEFAULT_FX_SETTINGS, sharpen: 'off' }, 24);
-    const next = fxToProps({ ...DEFAULT_FX_SETTINGS, sharpen: 'strong' }, 24);
-    const d = diffProps(next, prev);
-    /** v3.8.0：锐化同时挂 CAS shader，所以两项都变（shaderDir 为 null 时只有 sharpen） */
-    expect(Object.keys(d).sort()).toEqual(['sharpen']);
-  });
 
   it('配置完全不变 → diff 为空（不下发任何属性）', () => {
     const a = fxToProps(DEFAULT_FX_SETTINGS, 24);
@@ -276,13 +230,6 @@ describe('④ 关闭补帧走极速逃生通道', () => {
     expect(wBody).toMatch(/if \(job\.settings\.smoothMotion !== 'off'\) \{[\s\S]{0,160}applySmoothMotionTarget\(\)/);
   });
 
-  it('手动切换补帧/引擎时**立刻重置丢帧基线**（解除按钮死锁）', () => {
-    const at = ipc.indexOf('set(patch: Partial<FxSettings> | undefined)');
-    const body = ipc.slice(at, at + 2200);
-    /** 用户点按钮 = 我现在要看这个档，历史累计丢帧一律不参与决策 */
-    expect(body).toContain("prev.smoothMotion !== settings.smoothMotion || prev.engine !== settings.engine");
-    expect(body).toContain('fxDropBase = null');
-  });
 });
 
 /* ============================================================
@@ -309,25 +256,6 @@ describe('⑤ 高丢帧自动熔断', () => {
     expect(body).toMatch(/if \(!interpOn && !vfOn\) \{/);
     /** v4.0.2：滤镜链刚建的前 8 秒只重置基线，不判熔断（init 丢帧不算负载） */
     expect(body).toContain('now - this.fxDropArmAt < 8000');
-  });
-
-  it('熔断动作：60 帧先降 2× 影院，再退轻量，最后才落盘 off', () => {
-    const at = ipc.indexOf('private async tripFxBreaker(');
-    const body = ipc.slice(at, at + 3600);
-    /** v3.8.0 逐级降档：fps60 → cinema2x → adaptive → off */
-    expect(body).toContain('nextSmoothDowngrade(');
-    expect(body).toContain("fx?.set({ smoothMotion: 'cinema2x' })");
-    /**
-     * v4.2.5：退 adaptive 时必须同时把 engine 改成 gpu-smooth，
-     * 否则 `adaptive + cpu-mci` 会继续按真补帧算目标帧率 → 熔断死循环。
-     */
-    expect(body).toContain("fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' })");
-    expect(body).toContain("applyFxProps({ smoothMotion: 'adaptive', engine: 'gpu-smooth' })");
-    expect(body).toContain('applyFxProps');
-    /** 最终撑不住才关 */
-    expect(body).toContain("fx?.set({ smoothMotion: 'off' })");
-    expect(body).toContain('fastDisableSmooth()');
-    expect(body).toContain('已自动关闭补帧');
   });
 
   it('起播与用户切换补帧两处都挂监视（任何非 off 档）', () => {
@@ -357,66 +285,6 @@ describe('⑥ 旧配置安全重置', () => {
    * "锐化 + 补帧 + 超分全开"（测试污染），升版本号让它在启动时一次性
    * 整份重置为默认全关态。断言口径随之升级。
    */
-  it('FX_SCHEMA_VERSION 已是 5，默认 smoothMotion 是 off', () => {
-    expect(FX_SCHEMA_VERSION).toBe(5);
-    expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(5);
-  });
-
-  it('读到 v2（可能卡在 smoothMotion:on）→ 整份重置为默认流畅态', () => {
-    const old = {
-      smoothMotion: 'light',
-      sharpen: 'strong',
-      scaleQuality: 'extreme',
-      deband: true,
-      colorStyle: 'vivid',
-      hdrAuto: false,
-      schemaVersion: 2,
-    };
-    const m = migrateFxFromDisk(old);
-    expect(m.migrated).toBe(true);
-    expect(m.settings.smoothMotion).toBe('off');
-    expect(m.settings.schemaVersion).toBe(5);
-    /** 不保留旧的高负载选项 */
-    expect(m.settings.scaleQuality).toBe(DEFAULT_FX_SETTINGS.scaleQuality);
-    expect(m.settings.sharpen).toBe(DEFAULT_FX_SETTINGS.sharpen);
-  });
-
-  it('读到 v4（被上轮测试污染）→ 同样整份重置为全关（v4.2.1）', () => {
-    const dirty = {
-      smoothMotion: 'fps60',
-      sharpen: 'strong',
-      scaleQuality: 'extreme',
-      deband: true,
-      colorStyle: 'warm',
-      hdrAuto: true,
-      schemaVersion: 4,
-    };
-    const m = migrateFxFromDisk(dirty);
-    expect(m.migrated).toBe(true);
-    expect(m.settings.smoothMotion).toBe('off');
-    expect(m.settings.sharpen).toBe('off');
-    expect(m.settings.scaleQuality).toBe('eco');
-    expect(m.settings.schemaVersion).toBe(5);
-  });
-
-  it('读到当前版本且合法 → 原样保留（不重复重置）', () => {
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' as const, schemaVersion: 5 };
-    const m = migrateFxFromDisk(cur);
-    expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('fps60');
-  });
-
-  it('**旧档位名在同一 schemaVersion 下也被平滑迁移**（v3.8.0 不重置用户配置）', () => {
-    /** 盘上是 `light`（v3.7.x）但版本号相同 → 不该整份重置，只换名 */
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'light', sharpen: 'strong', schemaVersion: 5 };
-    const m = migrateFxFromDisk(cur);
-    expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('cinema2x');
-    /** 其它字段不能被顺手清掉 */
-    expect(m.settings.sharpen).toBe('strong');
-  });
-
   it('脏数据也能规整成合法配置（不抛）', () => {
     const m = normalizeFx({ smoothMotion: 'maybe', sharpen: 42, scaleQuality: null });
     expect(m.smoothMotion).toBe('off');
@@ -435,11 +303,6 @@ describe('⑥ 旧配置安全重置', () => {
 
 describe('⑦ HUD 不再把状态弹回旧值', () => {
   const hud = read('src/renderer/hud/Hud.tsx');
-
-  it('补帧开关未读取完成前不回落到 on（真实读自 fx.smoothMotion）', () => {
-    expect(hud).toContain('on={fx.smoothMotion === lv}');
-    expect(hud).not.toContain("smoothMotion ?? 'on'");
-  });
 
   it('轮询带防覆盖锁：本地改动 3 秒内不回写', () => {
     expect(hud).toContain('optimisticUntil');

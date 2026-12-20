@@ -121,17 +121,6 @@ describe('v4.2.2 ②：热保活回收不误杀在播 mpv', () => {
     expect(lBody).toContain('mpvStopSeq++');
   });
 
-  it('writeRifeConfig 保证 rife/mvtools 脚本存在（源缺失时不炸）', () => {
-    const main = codeOnly(read('src/main/main.ts'));
-    const at = main.indexOf('function writeRifeConfigAsync(');
-    expect(at).toBeGreaterThan(-1);
-    const body = main.slice(at, at + 2400);
-    expect(body).toContain('const rifeSrc = join(vsDir,');
-    expect(body).toContain("existsSync(rifeSrc)");
-    expect(body).toMatch(/else if \(!existsSync\(named\)\)/);
-    expect(body).toContain('RIFE 脚本缺失');
-    expect(body).toContain("existsSync(mvSrc)");
-  });
 });
 
 /* ============================================================

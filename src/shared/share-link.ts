@@ -85,11 +85,16 @@ export function shareIdOf(key: string): string {
 }
 
 /**
- * **续播去重用的稳定键**：能取出裸 id 就用裸 id，多集时保留 `#ep=N`，否则退回原串。
- * （原串兜底是为了不让"奇形怪状的旧数据"从列表里消失。）
+ * **续播去重用的稳定键**：能取出裸 id 就用裸 id，否则退回原串。
+ *
+ * ⚠ **v4.6.7：不再拼接 `#ep=N`**。
+ *
+ * 旧实现把集号并进主键，结果同一部剧每看一集就多一条历史记录
+ * （真机账单：`凡人修仙传` 37 条）。现在主键只认分享维度，
+ * 集号作为 `HistoryEntry.episodeIndex` / `episodeLabel` 存在同一条记录里，
+ * 切集即覆盖更新该条 —— 这才符合"一部剧一条记录"的直觉。
  */
 export function shareKeyId(key: string): string {
-  const { cleanKey, episodeIndex } = splitShareKeyEpisode(key);
-  const base = shareIdOf(cleanKey) || cleanKey;
-  return episodeIndex !== undefined && base ? `${base}#ep=${episodeIndex}` : base;
+  const { cleanKey } = splitShareKeyEpisode(key);
+  return shareIdOf(cleanKey) || cleanKey;
 }

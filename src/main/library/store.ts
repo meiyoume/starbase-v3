@@ -18,7 +18,8 @@ import { join } from 'node:path';
 import type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
 import { HISTORY_LIMIT, percentOf } from '../../shared/library';
 import { decodeHtmlEntities } from '../../shared/html-entities';
-import { shareKeyId, normalizeShareKey } from '../../shared/share-link';
+import { isWeakTitle, pickRealTitle, formatEpisodeLabel } from '../../shared/episode-titles';
+import { shareIdOf, shareKeyId, normalizeShareKey } from '../../shared/share-link';
 
 export type { FavoriteEntry, HistoryEntry, SourceType } from '../../shared/library';
 export { formatClock, percentOf, decideResume, RESUME_MAX_PERCENT, RESUME_MIN_SEC } from '../../shared/library';
@@ -110,6 +111,95 @@ export class LibraryStore {
     this.history = this.readList<HistoryEntry>(this.historyPath, 'history');
     this.favorites = this.readList<FavoriteEntry>(this.favPath, 'favorites');
     this.migrateShareKeys();
+    this.mergeSameShareHistory();
+  }
+  /**
+   * **同剧合并去重**（v4.6.7）。
+   *
+   * 旧版把集号编进主键（`quark-share|<id>#ep=23`），同一部剧每看一集就多一条
+   * 记录 —— 真机账单里 `凡人修仙传` 出现 37 条，全都显示 `Season 1` 或
+   * `S01E0...`。这里在首次读盘时做一次性迁移：
+   *
+   *  ① 主键统一成 `quark-share|<pwdId>`（无 `#ep`）；
+   *  ② 同一 `pwdId` 的多条按 `updatedAt` 只保留**最新**一条（它的进度最接近真实）；
+   *  ③ 顺手清洗脏标题（`Season 1` / `001-176` 等弱名）并补齐 `episodeLabel`。
+   */
+  private mergeSameShareHistory(): void {
+    let dirty = false;
+    const byKey = new Map<string, number>();
+
+    /* 第一轮：清洗标题 + 统一主键 + 补集数标签 */
+    for (let i = 0; i < this.history.length; i++) {
+      const h = this.history[i];
+      if (!h) continue;
+      if (h.sourceType !== 'quark-share' && h.sourceType !== 'quark') continue;
+
+      const rawShare = String(h.shareKey ?? '');
+      const pwdId = shareIdOf(rawShare) || (h.sourceType === 'quark' ? String(h.fid ?? '') : '');
+      const cleanTitle = isWeakTitle(h.title)
+        ? pickRealTitle({
+          shareTitle: '',
+          crumbs: [String(h.title ?? '')],
+          fileName: String(h.episodeName ?? ''),
+          fallback: h.sourceType === 'quark' ? '夸克网盘' : '夸克分享',
+        })
+        : decodeHtmlEntities(String(h.title || '')).trim() || h.title;
+      /* 弱名全不可得时 pickRealTitle 会回落到 fallback，不该把记录改成 "夸克分享" */
+      const title = cleanTitle && !isWeakTitle(cleanTitle) ? cleanTitle : h.title;
+      const episodeLabel = h.episodeLabel
+        || formatEpisodeLabel(h.episodeName || rawShare, typeof h.episodeIndex === 'number' ? h.episodeIndex : 0);
+      const id = pwdId ? `${h.sourceType}|${pwdId}` : h.id;
+
+      if (title !== h.title || episodeLabel !== h.episodeLabel || id !== h.id || (pwdId && h.pwdId !== pwdId)) {
+        this.history[i] = {
+          ...h,
+          id,
+          title,
+          episodeLabel,
+          ...(pwdId ? { pwdId } : {}),
+        };
+        dirty = true;
+      }
+    }
+
+    /* 第二轮：同主键只留最新一条 */
+    const merged: HistoryEntry[] = [];
+    for (const h of this.history) {
+      const at = byKey.get(h.id);
+      if (at === undefined) {
+        byKey.set(h.id, merged.length);
+        merged.push(h);
+        continue;
+      }
+      const keep = merged[at]!;
+      /* 保留更新的一条；新纪录的 updatedAt 更大就替换 */
+      if ((h.updatedAt || 0) > (keep.updatedAt || 0)) {
+        merged[at] = h;
+        dirty = true;
+      } else {
+        dirty = true;
+      }
+      /* 合并集元信息：新记录有而旧记录缺失的字段补齐 */
+      const best = merged[at]!;
+      const filled: HistoryEntry = {
+        ...best,
+        episodeIndex: typeof best.episodeIndex === 'number' ? best.episodeIndex
+          : (typeof keep.episodeIndex === 'number' ? keep.episodeIndex : undefined),
+        episodeName: best.episodeName || keep.episodeName,
+        episodeFid: best.episodeFid || keep.episodeFid,
+        pdirFid: best.pdirFid || keep.pdirFid,
+      };
+      if (JSON.stringify(filled) !== JSON.stringify(best)) {
+        merged[at] = filled;
+        dirty = true;
+      }
+    }
+    if (merged.length !== this.history.length) dirty = true;
+    this.history = merged;
+
+    if (!dirty) return;
+    this.write(this.historyPath, this.history);
+    this.log(`[library] v4.6.7 同剧合并：记录收敛为 ${this.history.length} 条`);
   }
 
   /**
@@ -282,10 +372,43 @@ export class LibraryStore {
       percent: pct,
       poster: input.poster ?? '',
       updatedAt: this.now(),
+      ...(typeof input.episodeIndex === 'number' && input.episodeIndex >= 0
+        ? { episodeIndex: Math.floor(input.episodeIndex) } : {}),
+      ...(input.episodeLabel ? { episodeLabel: input.episodeLabel } : {}),
+      ...(input.episodeName ? { episodeName: input.episodeName } : {}),
+      ...(input.episodeFid ? { episodeFid: input.episodeFid } : {}),
+      ...(input.pdirFid ? { pdirFid: input.pdirFid } : {}),
+      ...(input.pwdId ? { pwdId: input.pwdId } : {}),
     };
     const at = this.history.findIndex((h) => h.id === id);
-    if (at >= 0) this.history[at] = entry;
-    else this.history.unshift(entry);
+    if (at >= 0) {
+      /**
+       * **切集时保留上一条的集元信息**（v4.6.7）。
+       *
+       * `ProgressTracker` 在播放中只带进度，不知道集号；若这里用"新条目整体替换"，
+       * 集号会被抹成 undefined，续播就回不到正确的集。所以把旧值补齐。
+       */
+      const old = this.history[at]!;
+      const merged: HistoryEntry = {
+        ...entry,
+        episodeIndex: entry.episodeIndex ?? old.episodeIndex,
+        episodeLabel: entry.episodeLabel ?? old.episodeLabel,
+        episodeName: entry.episodeName ?? old.episodeName,
+        episodeFid: entry.episodeFid ?? old.episodeFid,
+        pdirFid: entry.pdirFid ?? old.pdirFid,
+        pwdId: entry.pwdId ?? old.pwdId,
+        poster: entry.poster || old.poster,
+        dirFid: entry.dirFid || old.dirFid,
+      };
+      this.history[at] = merged;
+      if (this.history.length > this.limit) {
+        this.history.sort((a, b) => b.updatedAt - a.updatedAt);
+        this.history = this.history.slice(0, this.limit);
+      }
+      this.write(this.historyPath, this.history);
+      return merged;
+    }
+    this.history.unshift(entry);
 
     if (this.history.length > this.limit) {
       this.history.sort((a, b) => b.updatedAt - a.updatedAt);

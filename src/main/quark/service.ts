@@ -39,6 +39,7 @@ import {
   buildEpisodes, buildShareLink, cleanDirectoryEntries, guessTitle, normalizeShareKey, parseShareText,
 } from './share-parser';
 import { splitShareKeyEpisode } from '../../shared/share-link';
+import { isWeakTitle, pickRealTitle } from '../../shared/episode-titles';
 import { normalizeEpisodeFileName } from '../../shared/watch-party';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
@@ -512,6 +513,20 @@ export class QuarkService {
     return r;
   }
 
+  /**
+   * **已知文件体积**（字节，0 = 未知）。
+   *
+   * 从最近一次解析结果里按 fid 找那一集。有这个值就能在起播前判断
+   * "要不要跳过 `file/download`"，不用先吃一次 23018 再降级。
+   */
+  private knownSizeBytes(fid: string): number {
+    const lr = this.lastResolution;
+    if (!lr) return 0;
+    const ep = lr.res.episodes.find((e) => e.fid === fid);
+    const n = Number(ep?.sizeBytes);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
   /* ============================================================
      粘贴即播
      ============================================================ */
@@ -723,15 +738,19 @@ export class QuarkService {
         if (!rSub.ok) break;
         curFid = only.fid;
         crumbs = [...crumbs, { fid: only.fid, name: only.name }];
-        if (!shareTitle) shareTitle = only.name;
+        /* v4.6.7：自动穿透遇到的目录名可能是 `Season 1` / `001-176`，
+           这种弱名不能当成分享标题，否则记录页全是 `Season 1` */
+        if (!shareTitle && !isWeakTitle(only.name)) shareTitle = only.name;
         parsedDir = parseEntries(rSub.data);
       }
     }
 
     if (!shareTitle) {
-      shareTitle = guessTitle(parsedDir.videos.map((v) => v.name), '')
-        || (crumbs.length > 1 ? crumbs[crumbs.length - 1]!.name : '')
-        || '夸克分享';
+      shareTitle = pickRealTitle({
+        crumbs: crumbs.filter((c) => c.fid !== '0').map((c) => c.name),
+        fileName: parsedDir.videos[0]?.name,
+        fallback: guessTitle(parsedDir.videos.map((v) => v.name), '') || '夸克分享',
+      });
     }
 
     this.log(`[share-browse] ${shareId} pdir=${curFid} → ${parsedDir.folders.length} 文件夹 · ${parsedDir.videos.length} 集`);
@@ -885,8 +904,8 @@ export class QuarkService {
    */
   private async resolveStreamFor(
     fid: string,
-  ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {
-    /**
+    knownSize = 0,
+  ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {    /**
      * **命中过 23018 就直接走播放接口，不再白等一次必败请求**。
      *
      * 真机账单：点 `02.mp4`（964MB）→ `06:02:13.764` 点击 → `06:02:14.625`
@@ -901,6 +920,22 @@ export class QuarkService {
       }
       /** 记忆不等于必然成功：v2/play 也失败时回退完整链路再试一次 */
       this.log('[quark] 直连 v2/play 失败，回退完整链路：' + direct.error.message);
+    }
+    /**
+     * **v4.6.7：已知文件体积超过 100MB 时直接走 v2/play**，不再先喂一次必败的
+     * `file/download`。上面那条会话级记忆只在"已经撞过一次"后才生效，
+     * 而每个新会话的第一部大片都要白等 600–900ms —— 一键加入的感知延迟里
+     * 这一发就占了大头。
+     */
+    const sizeBytes = knownSize > 0 ? knownSize : this.knownSizeBytes(fid);
+    if (sizeBytes > QUARK_DOWNLOAD_LIMIT_HINT_BYTES) {
+      this.log(`[quark] 文件 ${Math.round(sizeBytes / 1048576)}MB > 100MB，直接走 v2/play（省一次必败）`);
+      const direct = await this.api.getPlayUrl(fid);
+      if (direct.ok) {
+        this.downloadSizeLimitHit = true;
+        return ok({ link: direct.data, viaPlayApi: true });
+      }
+      this.log('[quark] 大文件 v2/play 失败，回退完整链路：' + direct.error.message);
     }
     const dl = await this.api.getDownloadUrl(fid);
     if (dl.ok) {
@@ -1144,7 +1179,7 @@ export class QuarkService {
     if (stale()) return STALE();
 
     // ---- ④ 直链（失败则无感降级到 file/v2/play）----
-    const dl = await this.resolveStreamFor(cloudFid);
+    const dl = await this.resolveStreamFor(cloudFid, ep.sizeBytes ?? 0);
     if (!dl.ok) {
       /**
        * **`file not found` = 这个 fid 在云盘里不存在，必须作废并重新转存**（v3.7.0）。

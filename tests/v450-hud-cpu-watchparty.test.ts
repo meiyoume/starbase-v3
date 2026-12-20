@@ -206,20 +206,6 @@ describe('v4.5.0 · 2. CPU 补帧防模糊与高清晰度流场参数', () => {
     expect(vpy).toContain("_mask = _env_int('STARBASE_MVT_MASK', 2)");
   });
 
-  it('4K 下开启 CPU 补帧（即使省电 eco 档）也会自动启用 spline36 放缩与 mitchell 降采样', () => {
-    const props = fxToProps(
-      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'cinema2x', smoothEngine: 'cpu', sharpen: 'off', scaleQuality: 'eco' },
-      24,
-      'cpu-mci',
-      48,
-      { width: 3840, height: 2160 },
-      null,
-      { hasVs: true },
-    );
-    expect(props['scale']).toBe('spline36');
-    expect(props['cscale']).toBe('spline36');
-    expect(props['dscale']).toBe('mitchell');
-  });
 });
 
 describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红线）', () => {
@@ -415,9 +401,13 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     expect(pc).toContain("if (!paused && (this.watchParty.isHost() || this.watchParty.getState().protocol === 'starbase-sync'))");
     expect(pc).toContain('{ exact: true }');
     expect(pc).toContain('this.wpRateNudging = true');
-    expect(pc).toContain('driftMs > 650');
-    expect(pc).toContain('driftMs >= 300');
-    expect(pc).toContain('driftMs >= 100');
+    /* v4.6.7：四级纠偏阶梯（120ms 死区 / 350ms ±12–15% / 1800ms 硬跳 + 4.5s 冷却）
+       常量在嵌套闭包里引用，必须带 PlaybackController. 前缀（裸名编译不过） */
+    expect(pc).toMatch(/driftMs >= (?:PlaybackController\.)?HARD_SEEK_DRIFT_MS/);
+    expect(pc).toMatch(/driftMs >= (?:PlaybackController\.)?GENTLE_DRIFT_MS/);
+    expect(pc).toMatch(/driftMs >= (?:PlaybackController\.)?DEADZONE_MS/);
+    expect(pc).toContain('HARD_SEEK_COOLDOWN_MS');
+    expect(pc).toContain('mpvSeekLeadSec');
     expect(pc).toContain('this.wpSpeedSuppressUntil');
     expect(pc).toContain('scheduleWpRecheck(350)');
     expect(pc).toContain('this.lastWpSpeed = this.wpNominalSpeed');

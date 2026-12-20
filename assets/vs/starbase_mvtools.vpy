@@ -34,16 +34,16 @@ except Exception:
     pass
 if _cfg_fps <= 0:
     try:
-        _cfg_fps = float(globals().get('rifeFps') or 0)
+        _cfg_fps = float(globals().get('mvtFps') or 0)
     except Exception:
         _cfg_fps = 0.0
 
-# ---- 片源帧率：与 starbase_rife.vpy 统一，读主进程写的 rife-config.json ----
+# ---- 片源帧率：读主进程写的 mvtools-config.json（mpv 的 video_in 没有 fps 元数据）----
 # 旧版这里写死 24.0，25/30fps 片源会被按 24 算倍率，FlowFPS 的 num/den
 # 就错了（25fps 片补出来仍是 24 的时间轴，音画不同步）。
 _cfg_src_fps = 0.0
 try:
-    with open(os.path.join(_here, 'rife-config.json'), 'r', encoding='utf-8') as _f:
+    with open(os.path.join(_here, 'mvtools-config.json'), 'r', encoding='utf-8') as _f:
         _jc = json.load(_f)
     _cfg_src_fps = float(_jc.get('srcFps') or 0)
 except Exception:

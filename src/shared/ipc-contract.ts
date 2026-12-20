@@ -262,8 +262,6 @@ export interface IpcMap {
   'fx:reset': { args: []; ret: { settings: FxSettings; applied: string[] } };
   /** 实时帧率/丢帧数据（"原片 24 → 补帧 60 (+36 帧) · 丢帧 0"） */
   'fx:fps': { args: []; ret: FxFpsInfo };
-  /** 硬件检测 + 引擎能力（v3.8.0：有独显/无独显自动分档） */
-  'fx:hardware': { args: []; ret: FxHardwareInfo };
 
   /* ---- 主窗口控制栏（窗口态）---- */
   'ui:pickLocalVideo': { args: []; ret: PickResult };
@@ -624,7 +622,6 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'fx:set',
   'fx:reset',
   'fx:fps',
-  'fx:hardware',
   'ui:pickLocalVideo',
   'ui:openHudMenu',
   'ui:closeMenus',
@@ -897,29 +894,6 @@ export interface FxFpsInfo {
   readonly compact?: string;
 }
 
-/**
- * **硬件检测 + 引擎能力**（v3.8.0，`fx:hardware`）。
- *
- * 增强面板顶部据此渲染一句话：
- *  · 独显：`检测到独显（NVIDIA ...）· 显卡光流补帧就绪`
- *  · 核显：`检测到核显模式 · 已自动启用 CPU 光流补帧（无需独显）`
- */
-export interface FxHardwareInfo {
-  readonly tier: 'discrete' | 'integrated';
-  readonly gpuName: string;
-  readonly cpuCores: number;
-  readonly adapters: readonly { readonly name: string; readonly vendor: string; readonly discrete: boolean }[];
-  /** 当前生效引擎 id */
-  readonly activeEngine: string;
-  readonly activeLabel: string;
-  /** 本机可用的引擎 id 列表（`rife` 只在运行时存在时出现） */
-  readonly availableEngines: readonly string[];
-  readonly availableLabels: readonly string[];
-  /** VapourSynth/RIFE 运行时是否就绪 */
-  readonly hasRife: boolean;
-  /** 白话总结（面板顶部直接显示） */
-  readonly summary: string;
-}
 
 export interface QuarkPlayMeta {
   /** 片名里的分享 id（诊断用，不含凭据） */

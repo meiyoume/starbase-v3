@@ -260,7 +260,9 @@ describe('⑤ 新 UI 骨架与交互（设计稿 1:1）', () => {
 
   it('顶栏是 64px 三列网格（标题 / 命令栏 / 右侧留白）', () => {
     expect(css).toMatch(/\.top\s*\{[^}]*height:\s*var\(--topbar-h\)/);
-    expect(css).toMatch(/\.top\s*\{[^}]*grid-template-columns:\s*1fr minmax\(320px, 560px\) 1fr/);
+    /* v4.6.7：左列改 minmax(0,1fr)、右列改 auto ——
+       原来两侧都是 1fr，一起看胶囊被等分宽度挤到折行 */
+    expect(css).toMatch(/\.top\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) minmax\(320px, 560px\) auto/);
   });
 
   it('侧栏有品牌 + 分组导航 + 账号卡 + 底脚', () => {

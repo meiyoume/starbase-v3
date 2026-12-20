@@ -29,6 +29,13 @@ export interface NowPlaying {
   readonly dirFid?: string;
   readonly shareKey?: string;
   readonly poster?: string;
+  /** v4.6.7：集元信息（同剧合并后必须随进度一起更新） */
+  readonly episodeIndex?: number;
+  readonly episodeLabel?: string;
+  readonly episodeName?: string;
+  readonly episodeFid?: string;
+  readonly pdirFid?: string;
+  readonly pwdId?: string;
 }
 
 export class ProgressTracker {
@@ -133,6 +140,12 @@ export class ProgressTracker {
       currentTime: s.positionSec,
       duration: s.durationSec,
       poster: this.current.poster ?? '',
+      ...(typeof this.current.episodeIndex === 'number' ? { episodeIndex: this.current.episodeIndex } : {}),
+      ...(this.current.episodeLabel ? { episodeLabel: this.current.episodeLabel } : {}),
+      ...(this.current.episodeName ? { episodeName: this.current.episodeName } : {}),
+      ...(this.current.episodeFid ? { episodeFid: this.current.episodeFid } : {}),
+      ...(this.current.pdirFid ? { pdirFid: this.current.pdirFid } : {}),
+      ...(this.current.pwdId ? { pwdId: this.current.pwdId } : {}),
     });
     this.lastSavedAt = this.now();
     this.log(`[progress] 已保存 ${this.current.title} ${s.positionSec.toFixed(1)}s/${s.durationSec.toFixed(1)}s（${reason}）`);

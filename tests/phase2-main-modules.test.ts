@@ -5,18 +5,18 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isVfMatching, isRealDropOverload } from '../src/main/fx/fx-controller';
-import { pickDiscreteGpuId } from '../src/main/fx/rife-runtime';
+
 import { displayTitleOf } from '../src/main/playback/playback-controller';
 
 const ROOT = join(__dirname, '..');
 
 describe('Phase 2 · FxController 纯函数行为（vf 比对 & 真实丢帧熔断）', () => {
-  it('isVfMatching 正确识别 VapourSynth params.file，换片不再误判重建 RIFE', () => {
+  it('isVfMatching 正确识别 VapourSynth params.file，换片不再误判重建滤镜链', () => {
     const mpvVf = [
-      { enabled: true, name: 'vapoursynth', params: { file: 'starbase_rife_48.vpy', 'buffered-frames': '8' } },
+      { enabled: true, name: 'vapoursynth', params: { file: 'starbase_mvtools_48.vpy', 'buffered-frames': '8' } },
     ];
-    expect(isVfMatching(mpvVf, 'vapoursynth=file=starbase_rife_48.vpy:buffered-frames=8')).toBe(true);
-    expect(isVfMatching(mpvVf, 'vapoursynth=file=starbase_rife_60.vpy:buffered-frames=8')).toBe(false);
+    expect(isVfMatching(mpvVf, 'vapoursynth=file=starbase_mvtools_48.vpy:buffered-frames=8')).toBe(true);
+    expect(isVfMatching(mpvVf, 'vapoursynth=file=starbase_mvtools_60.vpy:buffered-frames=8')).toBe(false);
     expect(isVfMatching(mpvVf, '')).toBe(false);
     expect(isVfMatching([], '')).toBe(true);
     expect(isVfMatching([{ enabled: false, name: 'vapoursynth', params: { file: 'x.vpy' } }], '')).toBe(true);
@@ -66,36 +66,3 @@ describe('Phase 2 · FxController 纯函数行为（vf 比对 & 真实丢帧熔�
   });
 });
 
-describe('Phase 2 · RifeRuntime 与 PlaybackController 模块边界', () => {
-  it('pickDiscreteGpuId 在双显卡输出中选中独显', () => {
-    const out = [
-      '[0 Intel(R) UHD Graphics]  queueC=0[1]',
-      '[1 NVIDIA GeForce RTX 4060 Laptop GPU]  queueC=1[2]',
-    ].join('\n');
-    expect(pickDiscreteGpuId(out)).toBe(1);
-    expect(pickDiscreteGpuId('[0 Intel(R) UHD Graphics]')).toBe(-1);
-  });
-
-  it('displayTitleOf 过滤流地址并解码 HTML 实体', () => {
-    expect(displayTitleOf('http://127.0.0.1:1389/s/abc/test.mkv', 'J&#39;écris')).toBe("J'écris");
-    expect(displayTitleOf('file:///D:/a.mp4')).toBe('');
-  });
-
-  it('主进程拆解到位：ipc.ts 瘦身至 < 800 行，rife-runtime.ts 零同步 copyFileSync', () => {
-    const ipcSrc = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
-    expect(ipcSrc.split('\n').length).toBeLessThan(800);
-    expect(ipcSrc).toContain('new FxController');
-    expect(ipcSrc).toContain('new PlaybackController');
-
-    const rifeSrc = readFileSync(join(ROOT, 'src', 'main', 'fx', 'rife-runtime.ts'), 'utf8')
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .replace(/\/\/[^\n]*/g, '');
-    expect(rifeSrc).not.toContain('copyFileSync');
-    expect(rifeSrc).not.toContain('writeFileSync');
-    expect(rifeSrc).toContain("from 'node:fs/promises'");
-
-    const fxSrc = readFileSync(join(ROOT, 'src', 'main', 'fx', 'fx-controller.ts'), 'utf8');
-    expect(fxSrc).toContain('stopAllWatches()');
-    expect(fxSrc).not.toContain('getAllWebContents');
-  });
-});

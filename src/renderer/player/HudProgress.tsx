@@ -160,6 +160,15 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   }, [commitSeek]);
 
   const hoverSec = hover !== null ? hover * dur : null;
+  /**
+   * v4.6.7：**hover 只用布尔**驱动 DOM 加粗/旋钮显隐，
+   * 秒值（`hoverSec`）只喂气泡文本。
+   *
+   * 旧写法 `thick = drag !== null || hover !== null` 在每次 `pointermove`
+   * 都会因 hover 秒值变化而重渲染整个进度条（含 `transform` 重算）；
+   * 一秒钟 60 次 pointermove 就是 60 次 React 提交，鼠标横扫进度条时
+   * 主线程直接被占满 —— 表现为"拖动时画面掉帧"。
+   */
   const thick = drag !== null || hover !== null;
   const ratio = drag !== null ? drag : ratioRef.current;
 

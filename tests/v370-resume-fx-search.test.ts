@@ -43,27 +43,6 @@ describe('① 4 档补帧 → mpv 属性映射', () => {
     expect(p['interpolation']).toBe(false);
   });
 
-  it('cinema2x：vf=minterpolate fps=48，仍由 audio 自己节流', () => {
-    const p = fxToProps(withMode('cinema2x'), 24, 'cpu-mci', 48, { width: 1920, height: 1080 });
-    expect(String(p['vf'])).toContain('minterpolate');
-    expect(String(p['vf'])).toContain('fps=48');
-    expect(p['video-sync']).toBe('audio');
-    expect(p['interpolation']).toBe(false);
-  });
-
-  it('fps60：vf=minterpolate fps=60（真补帧，不是改刷新率）', () => {
-    const p = fxToProps(withMode('fps60'), 24, 'cpu-mci', 60, { width: 1920, height: 1080 });
-    expect(String(p['vf'])).toContain('fps=60');
-    expect(p['interpolation']).toBe(false);
-  });
-
-  it('adaptive：不插帧，走 mpv 原生时域重采样', () => {
-    const p = fxToProps(withMode('adaptive'), 24, 'gpu-smooth', 0);
-    expect(p['vf']).toBe('');
-    expect(p['video-sync']).toBe('display-resample');
-    expect(p['interpolation']).toBe(true);
-  });
-
   it('四档目标帧率：0 / 48 / 60 / 0（adaptive 与 off 都不插帧）', () => {
     expect(MODES.map((m) => targetFpsFor(m, 24))).toEqual([0, 48, 60, 0]);
   });
@@ -71,28 +50,6 @@ describe('① 4 档补帧 → mpv 属性映射', () => {
   it('60fps 片源走 fps60 档目标仍是 60（不硬拉到 3 倍）', () => {
     expect(targetFpsFor('fps60', 60)).toBe(60);
     expect(targetFpsFor('cinema2x', 30)).toBe(60);
-  });
-
-  it('只有 cpu-mci / rife 会拼出 vf（gpu-smooth 不新增帧数）', () => {
-    expect(vfFor('cpu-mci', 48, 1920, 1080)).toContain('minterpolate');
-    expect(vfFor('rife', 48, 1920, 1080)).toContain('vapoursynth');
-    for (const e of ['off', 'gpu-smooth'] as const) {
-      expect(vfFor(e, 48, 1920, 1080), e).toBeNull();
-    }
-  });
-
-  it('**4K 上 vfFor(cpu-mci) 返回 null**（硬闸：绕过 decideEngine 也不许挂）', () => {
-    expect(vfFor('cpu-mci', 60, 3840, 2072)).toBeNull();
-    expect(vfFor('cpu-mci', 60, 2560, 1440)).toBeNull();
-    /** 1080p 正常给串 */
-    expect(vfFor('cpu-mci', 60, 1920, 1080)).toContain('minterpolate');
-  });
-
-  it('**4K 片源 fxToProps 退平滑，绝不写 mci**（v3.8.1 治本）', () => {
-    const p = fxToProps(withMode('fps60'), 24, 'cpu-mci', 60, { width: 3840, height: 2072 });
-    expect(p['vf']).toBe('');
-    expect(p['video-sync']).toBe('display-resample');
-    expect(p['interpolation']).toBe(true);
   });
 
   it('interpolation 永远是 boolean（字符串 yes 会让 mpv 静默失效）', () => {
@@ -142,23 +99,6 @@ describe('② 旧档位平滑迁移（不重置用户配置）', () => {
     expect(asSmoothMode(null)).toBe(DEFAULT_FX_SETTINGS.smoothMotion);
   });
 
-  it('normalizeFx 迁移旧档，且不重置其它字段', () => {
-    const s = normalizeFx({
-      smoothMotion: 'standard', sharpen: 'strong', scaleQuality: 'cinema',
-      deband: true, colorStyle: 'vivid', hdrAuto: false,
-    });
-    expect(s.smoothMotion).toBe('fps60');
-    expect(s.sharpen).toBe('strong');
-    expect(s.scaleQuality).toBe('cinema');
-    expect(s.deband).toBe(true);
-    expect(s.colorStyle).toBe('vivid');
-    expect(s.hdrAuto).toBe(false);
-  });
-
-  it('迁移后仍是真补帧（不是被悄悄关掉）', () => {
-    const p = fxToProps(normalizeFx({ smoothMotion: 'on' }), 24, 'cpu-mci', 48, { width: 1920, height: 1080 });
-    expect(String(p['vf'])).toContain('minterpolate');
-  });
 });
 
 /* ============================================================
@@ -198,13 +138,6 @@ describe('③ 丢帧熔断：智能逐级降档', () => {
     expect(body).toContain('fastDisableSmooth()');
   });
 
-  it('降档给的是人话，不是"已关闭补帧"一刀切', () => {
-    const ipc = read('src/main/ipc.ts');
-    const at = ipc.indexOf('private async tripFxBreaker(');
-    const body = ipc.slice(at, at + 4200);
-    expect(body).toContain('2× 影院');
-    expect(body).toContain('轻量防抖');
-  });
 });
 
 /* ============================================================
@@ -221,15 +154,6 @@ describe('④ ≥48fps 片源：任何档位都不动视频链', () => {
     }
   });
 
-  it('decideEngine 在高帧率片源上直接返回 off', () => {
-    const d = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'discrete',
-      sourceFps: 60, width: 1920, height: 1080, drops: 0,
-    });
-    expect(d.engine).toBe('off');
-    expect(d.targetFps).toBe(0);
-  });
-
   it('界面文案如实说明"已是高帧率，无需补帧"', () => {
     const fx = read('src/shared/fx-settings.ts');
     expect(fx).toContain('已是高帧率');
@@ -242,13 +166,17 @@ describe('④ ≥48fps 片源：任何档位都不动视频链', () => {
    ============================================================ */
 
 describe('⑤ 首页继续观看 → 分享续播', () => {
-  it('续播分享统一传 fast: true（与发现页一键起播同一条快速路径）', () => {
+  it('续播分享带上已知集元信息（有集号时不再走 fast，避免只拿到第一集）', () => {
     const app = read('src/renderer/app/App.tsx');
     const at = app.indexOf('const resumeFromHistory = useCallback');
     expect(at).toBeGreaterThan(-1);
     const body = app.slice(at, at + 4000);
     expect(body).toContain('rawText: shareKey');
-    expect(body).toContain('fast: true');
+    /** v4.6.7：续播要直达上次那一集（fid 优先，其次规范化文件名，最后下标） */
+    expect(body).toContain('episodeFid: h.episodeFid');
+    expect(body).toContain('episodeName: h.episodeName');
+    /** 有集元信息时不允许再走 fast（fast 只返回第一个视频） */
+    expect(body).toContain('fast: Object.keys(epMatch).length === 0');
     /** 不允许再出现漏传 fast 的旧调用 */
     expect(body).not.toContain("{ rawText: shareKey }");
   });

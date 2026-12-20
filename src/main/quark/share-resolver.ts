@@ -20,6 +20,7 @@
 import { QUARK_SHARE_MAX_DEPTH, QUARK_SHARE_MAX_ENTRIES } from '../../shared/constants';
 import type { QuarkEntry, ShareEpisode, ShareResolution } from '../../shared/ipc-contract';
 import type { Result } from '../../shared/types';
+import { pickRealTitle } from '../../shared/episode-titles';
 import { appError, fail, ok } from '../../shared/types';
 import type { QuarkApi } from './api';
 import {
@@ -167,22 +168,17 @@ export async function resolveShare(
   const kind = classifyResolution(episodes);
 
   const guessed = guessTitle(episodes.map((e) => e.name), '');
-  const isWeakTitle = (t: string): boolean => {
-    const s = String(t || '').trim();
-    if (!s) return true;
-    const stripped = s
-      .replace(/\.[^.]{2,5}$/, '')
-      .replace(/\b(?:19|20)\d{2}\b[\s\S]*$/, '')
-      .replace(/\b(?:S\d{1,2}E\d{1,3}|E(?:P)?\d{1,3}|2160p|1080p|720p|4k|uhd|hdr\w*|dv|web-?dl|h\.?26[45]|hevc|ddp\d?\.?\d?)\b/gi, '')
-      .replace(/[^\p{L}\p{N}]/gu, '');
-    return stripped.length < 2;
-  };
-  const dirFallback = acc.videos.find((v) => v.dirName && !isWeakTitle(v.dirName))?.dirName ?? '';
-  const title = parsed.title
-    || (guessed && !isWeakTitle(guessed) ? guessed : '')
-    || dirFallback
-    || guessed
-    || '夸克分享';
+  /**
+   * v4.6.7：剧名优先级统一到 `episode-titles.ts`（双端同规矩）。
+   * 旧版这里自带一份 `isWeakTitle`，认不出 `Season 1` / `001-176`，
+   * 于是分享进分季子目录后标题被写成叶目录名，记录页 37 条同名。
+   */
+  const title = pickRealTitle({
+    shareTitle: parsed.title,
+    crumbs: acc.videos.map((v) => v.dirName).filter(Boolean),
+    fileName: episodes[0]?.name,
+    fallback: guessed || '夸克分享',
+  });
 
   if (kind === 'empty') {
     return ok({

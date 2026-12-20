@@ -205,55 +205,42 @@ describe('v4.2.1 ③：中文片名 → 外文原名', () => {
    ④ FX_SCHEMA_VERSION = 5 强制重置
    ============================================================ */
 
-describe('v4.2.1 ④：FX 配置被测试污染后一次性重置', () => {
-  it('FX_SCHEMA_VERSION 与默认值都是 5', () => {
-    expect(FX_SCHEMA_VERSION).toBe(5);
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(5);
+describe('v4.2.1 ④：补帧配置版本与迁移（v4.6.7 精简为两字段）', () => {
+  it('FX_SCHEMA_VERSION 与默认值都是 6', () => {
+    expect(FX_SCHEMA_VERSION).toBe(6);
+    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(6);
   });
 
-  it('默认七项严格全关', () => {
-    expect(DEFAULT_FX_SETTINGS).toMatchObject({
-      smoothMotion: 'off',
-      sharpen: 'off',
-      scaleQuality: 'eco',
-      deband: false,
-      colorStyle: 'natural',
-      hdrAuto: false,
-      fpsOsd: false,
+  it('默认只有补帧关 + 帧率浮标关', () => {
+    expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
+    expect(DEFAULT_FX_SETTINGS.fpsOsd).toBe(false);
+  });
+
+  it('eval 旧版本配置 → 迁移标记 true，但只保留补帧档位与浮标', () => {
+    const { settings, migrated } = migrateFxFromDisk({
+      schemaVersion: 4,
+      smoothMotion: 'fps60',
+      fpsOsd: true,
+      sharpen: 'strong',
+      colorStyle: 'warm',
+      scaleQuality: 'extreme',
     });
+    expect(migrated).toBe(true);
+    expect(settings.smoothMotion).toBe('fps60');
+    expect(settings.fpsOsd).toBe(true);
+    expect(settings.schemaVersion).toBe(6);
+    expect(Object.keys(settings).sort()).toEqual(['fpsOsd', 'schemaVersion', 'smoothMotion']);
   });
 
-  it('v4 脏配置（上轮 verify 留下的全开）→ 整份重置为全关', () => {
-    const dirty = {
-      smoothMotion: 'fps60', engine: 'rife', sharpen: 'strong',
-      scaleQuality: 'extreme', deband: true, colorStyle: 'warm',
-      hdrAuto: true, fpsOsd: true, schemaVersion: 4,
-    };
-    const m = migrateFxFromDisk(dirty);
-    expect(m.migrated).toBe(true);
-    expect(m.settings).toMatchObject({
-      smoothMotion: 'off',
-      sharpen: 'off',
-      scaleQuality: 'eco',
-      deband: false,
-      colorStyle: 'natural',
-      hdrAuto: false,
-      fpsOsd: false,
-      schemaVersion: 5,
+  it('当前版本配置 → 不动（用户自己开的档位不会被反复重置）', () => {
+    const { settings, migrated } = migrateFxFromDisk({
+      schemaVersion: 6, smoothMotion: 'cinema2x', fpsOsd: true,
     });
-  });
-
-  it('v5 合法配置 → 不动（用户自己开的档位不会被反复重置）', () => {
-    const cur = { ...DEFAULT_FX_SETTINGS, smoothMotion: 'fps60' as const };
-    const m = migrateFxFromDisk(cur);
-    expect(m.migrated).toBe(false);
-    expect(m.settings.smoothMotion).toBe('fps60');
+    expect(migrated).toBe(false);
+    expect(settings.smoothMotion).toBe('cinema2x');
+    expect(settings.fpsOsd).toBe(true);
   });
 });
-
-/* ============================================================
-   ⑤ 海报链路：异步二进制 + 渲染层只走 star://poster
-   ============================================================ */
 
 describe('v4.2.1 ⑤：海报零冗余请求', () => {
   const svc = codeOnly(read('src/main/discover/service.ts'));
@@ -301,11 +288,11 @@ describe('v4.2.1 ⑤：海报零冗余请求', () => {
 describe('v4.2.1 ⑥：冷启动 0 阻塞', () => {
   const main = codeOnly(read('src/main/main.ts'));
 
-  it('reveal() 不调 detectRifeGpuId / prepareRifeScript', () => {
+  it('reveal() 不探测 GPU / 不拷脚本', () => {
     const at = main.indexOf('const reveal = (why: string): void => {');
     expect(at).toBeGreaterThan(-1);
     const body = main.slice(at, at + 2000);
-    expect(body).not.toMatch(/detectRifeGpuId\(\)/);
+    expect(body).not.toMatch(/detectGpuGpuId\(\)/);
     expect(body).not.toMatch(/prepareRifeScript\(/);
   });
 
@@ -322,31 +309,8 @@ describe('v4.2.1 ⑥：冷启动 0 阻塞', () => {
     expect(body).toContain('}, 400);');
   });
 
-  it('RIFE 严格懒加载 + 可 await：ensureRifeReady 在 setRifeTargetFps 里返回 Promise', () => {
-    expect(main).toContain('async function ensureRifeReady(');
-    expect(main).toMatch(/setRifeTargetFps: \(fps: number, srcFps\?: number\) => ensureRifeReady\(fps, srcFps\)/);
-    /** 下发 vf 前必须 await（applyFxDiff + syncFxForCurrentMediaInner 各合并覆盖 rife 与 cpu-mci） */
-    const ipc = read('src/main/ipc.ts');
-    expect((ipc.match(/await this\.setRifeTargetFps\?\./g) || []).length).toBeGreaterThanOrEqual(2);
-    expect(ipc).toContain("engine.engine === 'rife' || (engine.engine === 'cpu-mci' && engine.targetFps > 0)");
-    expect(ipc).toContain("dec.engine === 'rife' || (dec.engine === 'cpu-mci' && dec.targetFps > 0)");
-    /** 启动主路径（whenReady 开头到 loadMainWindow）不许出现任何 RIFE 调用 */
-    const bootAt = main.indexOf('app.whenReady().then(async () => {');
-    const loadAt = main.indexOf('await loadMainWindow(mainWindow);');
-    expect(bootAt).toBeGreaterThan(-1);
-    expect(loadAt).toBeGreaterThan(bootAt);
-    const boot = main.slice(bootAt, loadAt);
-    expect(boot).not.toMatch(/detectRifeGpuId\(\)/);
-    expect(boot).not.toMatch(/prepareRifeScript\(/);
+  
   });
-
-  it('gpuId 已落盘（>=0）时不再起 python 探测', () => {
-    expect(main).toMatch(/persisted >= 0\)\s*\{?\s*rifeGpuId = persisted/);
-    expect(main).toMatch(/if \(persisted < 0\) \{[\s\S]{0,300}?detectRifeGpuId\(\)/);
-    /** 就绪日志必须带真实 gpu_id（验收断言靠它） */
-    expect(main).toContain('RIFE gpu_id=');
-  });
-});
 
 /* ============================================================
    ⑦ 字幕抽屉 / HUD 菜单

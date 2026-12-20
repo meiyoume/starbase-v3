@@ -176,7 +176,7 @@ describe('发现大厅与记录页接线', () => {
   it('记录页整行点击 → resumeFromHistory（一键续播）', () => {
     expect(app).toContain('resumeFromHistory');
     const at = app.indexOf('const resumeFromHistory');
-    const body = app.slice(at, at + 2000);
+    const body = app.slice(at, at + 3600);
     expect(body).toContain("invoke('quark:playFile'");
     expect(body).toContain("invoke('quark:playShare'");
     expect(body).toContain('decideResume');
@@ -344,8 +344,9 @@ describe('主进程续播接线', () => {
   });
 
   it('起播成功后开始追踪进度', () => {
-    const at = ipc.indexOf('async playPrepared(');
-    const body = ipc.slice(at, at + 2600);
+    /* v4.6.7：playPrepared 已拆到 playback-controller.ts */
+    const ctrl = read('src/main/playback/playback-controller.ts');    const at = ctrl.indexOf('async playPrepared(');
+    const body = ctrl.slice(at, at + 3600);
     expect(body).toContain('progress?.begin');
   });
 

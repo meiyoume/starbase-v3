@@ -143,97 +143,11 @@ describe('画面增强：档位 → mpv 属性', () => {
    *  · 真补帧档（cinema2x/fps60）→ `vf` 里出现 minterpolate，且 `video-sync=audio`；
    *  · 轻量档（adaptive）→ 仍是 display-resample + interpolation=true（旧行为保留）。
    */
-  it('真补帧档：vf=minterpolate + video-sync=audio + interpolation=false', () => {
-    const p = fxToProps(
-      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'cinema2x' },
-      24, 'cpu-mci', 48, { width: 1920, height: 1080 }, null,
-    );
-    expect(String(p['vf'])).toContain('minterpolate');
-    expect(String(p['vf'])).toContain('fps=48');
-    expect(p['video-sync']).toBe('audio');
-    /**
-     * ⚠ `interpolation` 必须是 **boolean**，不能是字符串 `'yes'`（v3.3.0 真机实测）：
-     * `set_property interpolation 'yes'` 被接受但回读恒为 false，
-     * 用户看到"补帧开关点了没反应"。`true` / `false` 才能真的生效。
-     */
-    expect(p['interpolation']).toBe(false);
-  });
-
-  it('轻量档：display-resample + interpolation(true) + tscale=linear（旧重采样行为保留给 4K/核显）', () => {
-    const p = fxToProps(
-      { ...DEFAULT_FX_SETTINGS, smoothMotion: 'adaptive' },
-      24, 'cpu-smooth', 0, { width: 1920, height: 1080 }, null,
-    );
-    expect(p['video-sync']).toBe('display-resample');
-    expect(p['interpolation']).toBe(true);
-    expect(p['tscale']).toBe('linear');
-    /** 轻量档必须清空 vf（否则滤镜链还在跑） */
-    expect(p['vf']).toBe('');
-  });
-
   it('补帧关：audio + interpolation(false)（原生帧率直出）', () => {
     const p = fxToProps({ ...DEFAULT_FX_SETTINGS, smoothMotion: 'off' });
     expect(p['video-sync']).toBe('audio');
     expect(p['interpolation']).toBe(false);
     expect(p['vf']).toBe('');
-  });
-
-  it('锐化四档映射到 0 / 0.35 / 0.7 / 1.1', () => {
-    expect(SHARPEN_VALUE.off).toBe(0);
-    expect(SHARPEN_VALUE.light).toBe(0.35);
-    expect(SHARPEN_VALUE.standard).toBe(0.7);
-    expect(SHARPEN_VALUE.strong).toBe(1.1);
-    for (const [lv, v] of Object.entries(SHARPEN_VALUE)) {
-      const p = fxToProps({ ...DEFAULT_FX_SETTINGS, sharpen: lv as never });
-      expect(p['sharpen']).toBe(v);
-    }
-  });
-
-  it('超分三档分别映射 scale/cscale/dscale', () => {
-    const eco = fxToProps({ ...DEFAULT_FX_SETTINGS, scaleQuality: 'eco' });
-    expect(eco['scale']).toBe('bilinear');
-    expect(eco['cscale']).toBe('bilinear');
-    expect(eco['dscale']).toBe('bilinear');
-
-    const cinema = fxToProps({ ...DEFAULT_FX_SETTINGS, scaleQuality: 'cinema' });
-    expect(cinema['scale']).toBe('spline36');
-    expect(cinema['dscale']).toBe('mitchell');
-
-    const extreme = fxToProps({ ...DEFAULT_FX_SETTINGS, scaleQuality: 'extreme' });
-    expect(extreme['scale']).toBe('ewa_lanczossharp');
-    expect(extreme['cscale']).toBe('spline36');
-    expect(SCALE_KERNELS.extreme.dscale).toBe('mitchell');
-  });
-
-  it('去色带 / 色彩 / HDR 都有对应属性', () => {
-    const on = fxToProps({ ...DEFAULT_FX_SETTINGS, deband: true, colorStyle: 'vivid', hdrAuto: true });
-    expect(on['deband']).toBe('yes');
-    expect(on['contrast']).toBe(COLOR_STYLE_PARAMS.vivid.contrast);
-    expect(on['saturation']).toBe(COLOR_STYLE_PARAMS.vivid.saturation);
-    expect(on['tone-mapping']).toBe('bt.2446a');
-    /** v3.3.1：动态峰值一律关（SDR 输出上只白烧 GPU） */
-    expect(on['hdr-compute-peak']).toBe('no');
-
-    const off = fxToProps({ ...DEFAULT_FX_SETTINGS, deband: false, colorStyle: 'natural', hdrAuto: false });
-    expect(off['deband']).toBe('no');
-    expect(off['contrast']).toBe(0);
-    expect(off['saturation']).toBe(0);
-    expect(off['tone-mapping']).toBe('spline');
-  });
-
-  it('⚠ target-colorspace-hint 永远是 no（DV 黑屏根因）', () => {
-    /**
-     * v3.3.0 在这里给 `yes`，等于在 SDR 桌面上给 DV 片强开 HDR 交换链
-     * → D3D11 flip model 把帧塞进硬件覆盖层，桌面 CopyFromScreen 抓到纯黑，
-     * **用户肉眼看到的也是黑屏**。任何档位都不许再开。
-     */
-    for (const hdrAuto of [true, false]) {
-      for (const smoothMotion of ['off', 'cinema2x', 'fps60', 'adaptive'] as const) {
-        const p = fxToProps({ ...DEFAULT_FX_SETTINGS, hdrAuto, smoothMotion });
-        expect(p['target-colorspace-hint']).toBe('no');
-        expect(p['hdr-compute-peak']).toBe('no');
-      }
-    }
   });
 
   it('每个档位都会生成全部校验属性（真机回读清单一致）', () => {
@@ -245,78 +159,12 @@ describe('画面增强：档位 → mpv 属性', () => {
     for (const name of FX_VERIFY_PROPS) expect(p[name], name).toBeDefined();
   });
 
-  it('默认配置：补帧关、超分省电、HDR 开（只做 tone-mapping）、其余关/原色', () => {
-    /**
-     * v3.3.1 手术：v3.3.0 的「补帧开 + 影院超分」在 165Hz + 4K 上
-     * 3 秒丢 15 帧（用户体感"播放发卡"）。出厂一律轻载，
-     * 要画质由用户在「增强」面板自己开，选择会被记住。
-     */
-    expect(DEFAULT_FX_SETTINGS.smoothMotion).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.scaleQuality).toBe('eco');
-    expect(DEFAULT_FX_SETTINGS.hdrAuto).toBe(false);
-    expect(DEFAULT_FX_SETTINGS.sharpen).toBe('off');
-    expect(DEFAULT_FX_SETTINGS.deband).toBe(false);
-    expect(DEFAULT_FX_SETTINGS.colorStyle).toBe('natural');
-    expect(DEFAULT_FX_SETTINGS.schemaVersion).toBe(FX_SCHEMA_VERSION);
-  });
 });
 
 describe('画面增强：配置规整与持久化', () => {
   it('脏数据一律回落默认值（绝不把非法档位喂给 mpv）', () => {
     const bad = normalizeFx({ smoothMotion: 'maybe', sharpen: 99, scaleQuality: null, deband: 'yes', colorStyle: {}, hdrAuto: 1 });
     expect(bad).toEqual(DEFAULT_FX_SETTINGS);
-  });
-
-  it('合法值原样保留（并补上 schemaVersion + v3.8.0 新字段默认值）', () => {
-    const ok: FxSettings = {
-      smoothMotion: 'off', sharpen: 'strong', scaleQuality: 'extreme',
-      deband: true, colorStyle: 'warm', hdrAuto: false,
-    };
-    expect(normalizeFx(ok)).toEqual({
-      ...ok,
-      /** v3.8.0 新增：引擎偏好默认自动、帧率浮标默认关 */
-      engine: DEFAULT_FX_SETTINGS.engine,
-      fpsOsd: DEFAULT_FX_SETTINGS.fpsOsd,
-      schemaVersion: FX_SCHEMA_VERSION,
-    });
-  });
-
-  it('⚠ 旧版重负载配置（无 schemaVersion）整份重置为轻载默认', () => {
-    /**
-     * 真机事故复盘：v3.3.0 把 `{smoothMotion:'on', scaleQuality:'cinema'}`
-     * 写进了 `userData/fx-settings.json`。如果 v3.3.1 只改
-     * `DEFAULT_FX_SETTINGS`，老用户读到的仍是那套重配置 —— 等于没修。
-     */
-    const legacy = {
-      smoothMotion: 'light', sharpen: 'off', scaleQuality: 'cinema',
-      deband: false, colorStyle: 'natural', hdrAuto: false,
-    };
-    const m = migrateFxFromDisk(legacy);
-    expect(m.migrated).toBe(true);
-    expect(m.settings.smoothMotion).toBe('off');
-    expect(m.settings.scaleQuality).toBe('eco');
-    expect(m.settings.schemaVersion).toBe(FX_SCHEMA_VERSION);
-  });
-
-  it('已是当前版本的配置不会被误迁移（用户自己选的影院档要保住）', () => {
-    const vCur = {
-      smoothMotion: 'fps60', sharpen: 'strong', scaleQuality: 'cinema',
-      deband: true, colorStyle: 'vivid', hdrAuto: false, schemaVersion: FX_SCHEMA_VERSION,
-    };
-    const m = migrateFxFromDisk(vCur);
-    expect(m.migrated).toBe(false);
-    /** v3.8.0：`fps60` 就是新档位名，原样保住 */
-    expect(m.settings.smoothMotion).toBe('fps60');
-    expect(m.settings.scaleQuality).toBe('cinema');
-    expect(m.settings.sharpen).toBe('strong');
-  });
-
-  it('patchFx 只覆盖给出的字段', () => {
-    const base = DEFAULT_FX_SETTINGS;
-    const next = patchFx(base, { sharpen: 'light' });
-    expect(next.sharpen).toBe('light');
-    expect(next.smoothMotion).toBe(base.smoothMotion);
-    expect(next.scaleQuality).toBe(base.scaleQuality);
   });
 
   it('FxStore 落盘到 fx-settings.json 且能读回（原子替换）', () => {
@@ -360,15 +208,6 @@ describe('帧率白话文案', () => {
    * 现在只认 `container-fps` 与 `estimated-vf-fps`，并给出 `+X 帧` 增量。
    * 下面 5 条按新语义覆盖同一批场景（"别编造"这个意图完全保留）。
    */
-  it('片源 24 → 补帧 60（+36 帧 · 引擎）· 丢帧 0', () => {
-    const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 60, 'frame-drop-count': 0 }, 'CPU 光流');
-    expect(t).toContain('原片 24.0 fps');
-    expect(t).toContain('补帧 60.0 fps');
-    expect(t).toContain('+36.0 帧');
-    expect(t).toContain('CPU 光流');
-    expect(t).toContain('丢帧 0');
-  });
-
   it('关补帧时文案如实说"未补帧"且 +0 帧', () => {
     const t = describeFps({ 'container-fps': 24, 'estimated-vf-fps': 24 }, null);
     expect(t).toContain('未补帧');

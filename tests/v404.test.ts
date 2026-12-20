@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { decideEngine, vfFor } from '../src/shared/fx-settings';
-import { allowsCpuMci, pickEngine } from '../src/shared/gpu-detect';
+
 
 const ROOT = join(__dirname, '..');
 /** 去掉 UTF-8 BOM（渲染层文件带 BOM，`toContain` 首行会因此失配） */
@@ -28,96 +28,6 @@ function codeOnly(src: string): string {
     .replace(/<!--[\s\S]*?-->/g, '');
 }
 
-describe('v4.0.4 ①：hasVs 解锁 4K CPU 补帧', () => {
-  it('pickEngine：hasVs=true 时 4K 宽度也返回 cpu-mci', () => {
-    /** 无运行时：4K 被宽度闸拦回 gpu-smooth */
-    expect(pickEngine('integrated', 24, 3840, 'cpu-mci', false, false)).toBe('gpu-smooth');
-    /** 有 MVTools 运行时：4K 也允许 cpu-mci */
-    expect(pickEngine('integrated', 24, 3840, 'cpu-mci', false, true)).toBe('cpu-mci');
-    /** auto 轨同样受益 */
-    expect(pickEngine('integrated', 24, 3840, 'auto', false, true)).toBe('cpu-mci');
-  });
-
-  it('decideEngine：hasVs=true 时 4K 走 cpu-mci 且锁 2× 48fps，不降成 +0 帧', () => {
-    const d = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'integrated',
-      sourceFps: 24, width: 3840, height: 2160, drops: 0,
-      hasRife: false, hasVs: true,
-    });
-    /** 关键：拿到真的插帧引擎，不是 +0 帧的 gpu-smooth */
-    expect(d.engine).toBe('cpu-mci');
-    /** 4K 一律锁 48（60 帧过载） */
-    expect(d.targetFps).toBe(48);
-    expect(d.downgraded).toBe(true);
-    /** 理由必须解释"降档"，不能是"4K 不跑 CPU 补帧"那种拒绝 */
-    expect(d.reason).not.toContain('不跑 CPU 补帧');
-  });
-
-  it('decideEngine：hasVs=false 时 4K 仍然安全退回 gpu-smooth（不冒险）', () => {
-    const d = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'integrated',
-      sourceFps: 24, width: 3840, height: 2160, drops: 0,
-      hasRife: false, hasVs: false,
-    });
-    expect(d.engine).toBe('gpu-smooth');
-    expect(d.targetFps).toBe(0);
-  });
-
-  it('decideEngine：1080P + hasVs 不受影响（仍按原逻辑走 cpu-mci 48fps）', () => {
-    const d = decideEngine({
-      mode: 'cinema2x', prefer: 'auto', tier: 'integrated',
-      sourceFps: 24, width: 1920, height: 1080, drops: 0,
-      hasRife: false, hasVs: true,
-    });
-    expect(d.engine).toBe('cpu-mci');
-    expect(d.targetFps).toBe(48);
-  });
-
-  it('decideEngine：独显 + RIFE 优先，4K 也走 rife（hasVs 不抢）', () => {
-    const d = decideEngine({
-      mode: 'cinema2x', prefer: 'auto', tier: 'discrete',
-      sourceFps: 24, width: 3840, height: 2160, drops: 0,
-      hasRife: true, hasVs: true,
-    });
-    expect(d.engine).toBe('rife');
-  });
-
-  it('vfFor：cpu-mci + hasVs 时 4K 不再被 allowsCpuMci 拦成 null', () => {
-    expect(allowsCpuMci(3840, 2160)).toBe(false);
-    expect(vfFor('cpu-mci', 48, 3840, 2160, { hasVs: false })).toBeNull();
-    const vf = vfFor('cpu-mci', 48, 3840, 2160, { hasVs: true });
-    expect(vf).toContain('vapoursynth=starbase_mvtools_48.vpy');
-  });
-
-  it('vpy：4K 直出流场图交由 GPU 放大，不做 CPU 反向放大', () => {
-    const vpy = read('assets/vs/starbase_mvtools.vpy');
-    /** 4K 分支必须 pass（保持流场输出由 GPU spline36 放大），1080P 才 resize 回原尺寸 */
-    expect(vpy).toContain('if _SCALE_FLOW and _SRC_W > 2200:');
-    expect(vpy).toContain('pass  # 保持');
-    expect(vpy).toContain('elif _SCALE_FLOW:');
-    /** v4.5.0 清晰度实测调优：4K 流场提升至 1920（48fps）/ 1600（60fps） */
-    expect(vpy).toContain('_FLOW_W = 1920');
-  });
-
-  it('ipc.ts：所有 decideEngine 调用都带上 hasVs', () => {
-    const ipc = codeOnly(read('src/main/ipc.ts'));
-    const calls = (ipc.match(/decideEngine\(\{/g) || []).length;
-    const hasVsCount = (ipc.match(/decideEngine\(\{[\s\S]{0,360}?\bhasVs\b/g) || []).length;
-    expect(calls).toBeGreaterThanOrEqual(4);
-    /** 每个调用点都要传 hasVs */
-    expect(hasVsCount).toBeGreaterThanOrEqual(calls);
-  });
-
-  it('rife 脚本保留独显选择，vf 拼装未回退', () => {
-    const vpy = read('assets/vs/starbase_rife.vpy');
-    expect(vpy).toContain("get('gpuId'");
-    /** v4.2.4：流场宽度改由实测表决定（960 一刀切是发糊根因） */
-    expect(vpy).toContain('_FLOW_TABLE');
-    expect(vpy).not.toContain('_FLOW_W = 960');
-    const fx = codeOnly(read('src/shared/fx-settings.ts'));
-    expect(fx).toContain('starbase_rife_${Math.round(targetFps)}.vpy');
-  });
-});
 
 describe('v4.0.4 ②：EmbedEngine 黑底护罩生命周期（有流却纯黑）', () => {
   const embed = codeOnly(read('src/main/cctv/embed-engine.ts'));
@@ -233,31 +143,8 @@ describe('v4.0.4 ③④⑤：直播频道名 / 暂停键 / LiveService 幂等', 
 });
 
 describe('v4.0.4 ⑥：HDR 假文案 / 重复帧率行 / OSD 边距 / 面板同步 / 快捷键', () => {
-  it('EnhancePanel：hdrAuto=false 显示「已关闭」，不再无条件「生效中」', () => {
-    const src = codeOnly(read('src/renderer/app/EnhancePanel.tsx'));
-    expect(src).toContain('!fx.hdrAuto');
-    expect(src).toContain('已关闭（使用标准色调映射）');
-    /** 生效中只允许出现在 hdrAuto 为真的分支里 */
-    const at = src.indexOf('已关闭（使用标准色调映射）');
-    const seg = src.slice(at, at + 420);
-    expect(seg).toContain('防发灰生效中');
-  });
 
-  it('Hud：hdrAuto=false 显示「已关闭」', () => {
-    const hud = codeOnly(read('src/renderer/hud/Hud.tsx'));
-    const at = hud.indexOf('title="HDR 自动防发灰"');
-    expect(at).toBeGreaterThan(-1);
-    const seg = hud.slice(at, at + 520);
-    expect(seg).toContain('!fx.hdrAuto');
-    expect(seg).toContain('已关闭（使用标准色调映射）');
-  });
 
-  it('Hud：不再有重复的 data-role="fx-fps" 行', () => {
-    const hud = codeOnly(read('src/renderer/hud/Hud.tsx'));
-    expect(hud).not.toContain('data-role="fx-fps"');
-    /** 状态卡第 1 行仍在（它才是唯一帧率来源） */
-    expect(hud).toContain('data-role="fx-status-line1"');
-  });
 
   it('OSD 左上角 margin-y = 46（避让片名/HUD 顶栏）', () => {
     const fx = codeOnly(read('src/shared/fx-settings.ts'));
@@ -297,15 +184,4 @@ describe('v4.0.4 ⑥：HDR 假文案 / 重复帧率行 / OSD 边距 / 面板同�
     expect(app).not.toContain("seekBy(5)");
   });
 
-  it('引擎副文案单行短句（5 字），不再折行', () => {
-    const src = read('src/renderer/app/EnhancePanel.tsx');
-    expect(src).toContain('ENGINE_SHORT_HINT');
-    expect(src).toContain("'CPU 光流补帧': '当前：CPU 补帧'");
-    expect(src).toContain("'GPU 防抖平滑': '当前：GPU 防抖'");
-    expect(src).toContain("'显卡 AI 补帧': '当前：显卡 AI'");
-    /** 旧的「当前生效：」长前缀不再作为引擎行 hint 使用 */
-    const at = src.indexOf('title="引擎"');
-    const seg = src.slice(at, at + 320);
-    expect(seg).not.toContain('当前生效：');
-  });
 });

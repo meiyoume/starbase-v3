@@ -164,23 +164,3 @@ describe('v3.8.2 ③：抽屉不裁切 + 报错完整', () => {
     expect(src).toContain('s.error || ');
   });
 });
-
-describe('v3.8.2 ④：引擎行与状态卡同源', () => {
-  it('「当前生效」读 fps.engineLabel，不读快照 hw.activeLabel', () => {
-    const src = read('src/renderer/app/EnhancePanel.tsx');
-    /**
-     * v4.0.4：文案从「当前生效：XXX」缩短成 5 字短句（`ENGINE_SHORT_HINT`），
-     * 因为长前缀在 320px 窄列里折成三行还被截断。**同源约束不变**：
-     * 仍然只读实时 `fps.engineLabel`，映射成短句显示。
-     */
-    expect(src).toContain('ENGINE_SHORT_HINT[fps.engineLabel]');
-    /** 旧写法（挂载时取一次的静态快照）必须消失 */
-    expect(src).not.toContain('当前生效：${hw.activeLabel}');
-  });
-
-  it('状态卡第 2 行也读 fps.engineLabel（两条同源）', () => {
-    const src = read('src/renderer/app/EnhancePanel.tsx');
-    /** v4.1.0：变量改名为 engineLabelNow（文案转白话），来源仍是同一个 fps.engineLabel */
-    expect(src).toContain('const engineLabelNow = fps?.engineLabel');
-  });
-});

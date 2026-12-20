@@ -767,7 +767,11 @@ body[data-fullscreen='1'] .stage-pad { padding: 0 !important; gap: 0 !important;
 .top {
   height: var(--topbar-h);
   display: grid;
-  grid-template-columns: 1fr minmax(320px, 560px) 1fr;
+  /* 第三列从 1fr 改成 auto（v4.6.7）：
+     1fr 会把"一键加入一起看 / 退出"这一对按钮按等分宽度裁掉，
+     于是胶囊里的文字被迫折行、按钮高度被撑成两行。
+     第三列按内容取宽后胶囊永远单行；左列 minmax(0,1fr) 保证标题仍可省略。 */
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 560px) auto;
   align-items: center;
   padding: 0 0 0 36px;
   flex: none; position: relative; z-index: 20;

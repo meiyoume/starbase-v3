@@ -88,7 +88,8 @@ describe('② 控件分组与冗余清理', () => {
 
   it('音量滑块 84px 且支持滚轮微调', () => {
     expect(bar()).toContain('onWheel=');
-    expect(bar()).toContain("apply(local + (e.deltaY < 0 ? 5 : -5))");
+    /* v4.6.7：滚轮读 localRef（回调身份恒定，不再随父组件重渲染重建） */
+    expect(bar()).toContain("apply(localRef.current + (e.deltaY < 0 ? 5 : -5))");
     const c = css();
     expect(c).toMatch(/\.pbar-vol\s*\{[^}]*width:\s*84px/);
   });

@@ -126,68 +126,6 @@ describe('v4.0.2 ②：选集精确命中目标集 + 0ms 高亮', () => {
 });
 
 /* ============================================================ */
-describe('v4.0.2 ③：RIFE 吞吐（独显 + 低分辨率流场 + 并发管线）', () => {
-  it('vf 带并发参数；脚本名带帧率', () => {
-    expect(vfFor('rife', 60, 1920, 1080)).toBe(
-      'vapoursynth=starbase_rife_60.vpy:buffered-frames=8:concurrent-frames=4',
-    );
-    expect(vfFor('rife', 48, 1920, 1080)).toContain('starbase_rife_48.vpy');
-  });
-
-  it('1080P 与独显 RIFE 4K 均放行 60 帧；核显无 RIFE 4K 锁 2× 48fps 并标降档', () => {
-    const hd = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'discrete', sourceFps: 24, width: 1920, height: 1080,
-      drops: 0, hasRife: true,
-    });
-    expect(hd.engine).toBe('rife');
-    expect(hd.targetFps).toBe(60);
-    const uhdRife = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'discrete', sourceFps: 24, width: 3840, height: 2160,
-      drops: 0, hasRife: true,
-    });
-    expect(uhdRife.engine).toBe('rife');
-    expect(uhdRife.targetFps).toBe(60);
-    expect(uhdRife.downgraded).toBe(false);
-    const uhdIgpu = decideEngine({
-      mode: 'fps60', prefer: 'auto', tier: 'integrated', sourceFps: 24, width: 3840, height: 2160,
-      drops: 0, hasRife: false, hasVs: true,
-    });
-    expect(uhdIgpu.targetFps).toBe(48);
-    expect(uhdIgpu.downgraded).toBe(true);
-  });
-
-  it('vpy：显式 gpu_id（核显陷阱）+ 按片源查表的流场 + gpu_thread 3 + sc', () => {
-    const vpy = read('assets/vs/starbase_rife.vpy');
-    /** ncnn 默认取 device 0＝核显（1.6fps），必须读主进程探测的 gpuId */
-    expect(vpy).toContain("get('gpuId'");
-    expect(vpy).toContain("STARBASE_RIFE_GPU_ID");
-    expect(vpy).toContain('_rife_kwargs[\'gpu_id\'] = _gpu_id');
-    /**
-     * v4.2.4：**不再一刀切 540P**。旧断言把 `_FLOW_W = 960` 当成契约，
-     * 而那正是"开了显卡补帧画面明显发糊"的根因；现在按片源宽度 + 目标帧率
-     * 查实测表（1440 / 1024，见 tests/v424.test.ts 与 vpy 里的实测表）。
-     */
-    expect(vpy).toContain('_FLOW_TABLE');
-    expect(vpy).toContain('width=_FLOW_W, height=_FLOW_H');
-    expect(vpy).not.toContain('_FLOW_W = 960');
-    /** 旧实现的 CPU 反向放大（_OUT_W 封顶 1080p/720p）已删除，放大交给 GPU */
-    expect(vpy).not.toContain('_OUT_W = 1280 if _SRC_W >= 2560');
-    expect(vpy).toContain('core.num_threads = max(2, min(8');
-    expect(vpy).toContain('_gpu_thread = 3');
-    expect(vpy).toContain('sc=_sc');
-  });
-
-  it('main.ts：独显探测 + gpuId 落 rife-config.json（保住 fps/srcFps）', () => {
-    expect(main0()).toContain('function detectRifeGpuId()');
-    expect(main0()).toContain('function pickDiscreteGpuId(');
-    expect(main0()).toContain('gpuId: gpu');
-    expect(main0()).toContain('rifeGpuId = id');
-  });
-
-  function main0(): string {
-    return codeOnly(read('src/main/main.ts'));
-  }
-});
 
 /* ============================================================ */
 describe('v4.0.2 ③b：熔断监控 vf + init 预热保护', () => {

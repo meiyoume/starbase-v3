@@ -1100,12 +1100,17 @@ export class WatchPartyService {
       const nowWall = Date.now();
       if (nowWall < this.suppressControlUntil) return;
       const targetSec = predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
-      /* v4.6.6：只有真要纠偏（>100ms 微调或硬跳）才占抑制窗；正常同步绝不吞本地点击 */
+      /*
+        v4.6.7：阈值与播放器侧四级阶梯对齐（120ms 死区 / 350ms / 1800ms）。
+        旧值 100/650 会让"350–650ms 的可见偏差"走硬跳路径判定（打出 700ms 抑制窗），
+        而播放器实际只会微调 —— 抑制窗白占，用户这期间的点击被吞掉。
+      */
       const drift = this.watchPartyDriftSec(targetSec);
       if (drift === null) return;
       const driftMs = Math.abs(drift) * 1000;
-      if (driftMs < 100) return;
-      this.markDriftCorrection(driftMs > 650 ? 700 : 400);
+      if (driftMs < 120) return;
+      /* 只有硬跳才占长抑制窗；变速追平只占 400ms（一次微调的量级） */
+      this.markDriftCorrection(driftMs >= 1_800 ? 700 : 400);
       try {
         this.onRemoteControl?.({
           action: 'heartbeat',
@@ -1146,11 +1151,22 @@ export class WatchPartyService {
     if (!pos) return false;
     if (!respondTo && pos.paused) return false;
     this.lastReportPosAt = localNowMs();
+    /*
+      v4.6.7：**按 halfRtt 把锚点位置外推到"到达服务端那一刻"**。
+      服务端收到 anchor 时用 `now()` 打时间戳（见 server.mjs 的 handleStateOp），
+      而位置是我们本地采样的 —— 两者差了单向延迟。
+      不补偿的话房主越远，跟随方就越"落后半个 RTT"（跨省实测 40–80ms，
+      正好吃掉 0.5s 目标里的 8–16%）。播放中才需要外推；暂停时位置是静止的。
+    */
+    const halfRttSec = (this.rttMs > 0 ? this.rttMs : 0) / 1000 / 2;
+    const pushAhead = pos.paused ? 0 : halfRttSec * this.clampSpeed(pos.speed);
     this.sendJson({
       type: 'anchor',
-      positionMs: Math.max(0, Math.round(pos.positionSec * 1000)),
+      positionMs: Math.max(0, Math.round((pos.positionSec + pushAhead) * 1000)),
       playing: !pos.paused,
       speed: this.clampSpeed(pos.speed),
+      /* 采样时刻（服务端时间轴）。当前服务端用 now()，此字段留给后续兼容 */
+      sampledAt: Math.round(localNowMs() + this.clockOffsetMs),
       ...(respondTo ? { respondTo } : {}),
     });
     return true;

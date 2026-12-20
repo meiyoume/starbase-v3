@@ -135,30 +135,6 @@ describe('v4.2.5 ② 迅雷：hosts 0.0.0.0 绕过 + 中文字幕识别', () => 
 });
 
 describe('v4.2.5 ③ 补帧：adaptive + cpu-mci 锁 2×，熔断不再死循环', () => {
-  it('独显机 adaptive + cpu-mci 目标 2×（48fps），不是 60', () => {
-    const d = decideEngine({
-      mode: 'adaptive', prefer: 'cpu-mci', tier: 'discrete',
-      sourceFps: 24, width: 1920, height: 1080, drops: 0, hasVs: true,
-    });
-    expect(d.engine).toBe('cpu-mci');
-    expect(d.targetFps).toBe(48);
-  });
-
-  it('rife 引擎的 adaptive 仍按独显 60 帧口径', () => {
-    const d = decideEngine({
-      mode: 'adaptive', prefer: 'rife', tier: 'discrete',
-      sourceFps: 24, width: 1920, height: 1080, drops: 0, hasRife: true,
-    });
-    expect(d.engine).toBe('rife');
-    expect(d.targetFps).toBe(60);
-  });
-
-  it('熔断退 adaptive 时同步把引擎改成 gpu-smooth', () => {
-    const src = read('src/main/ipc.ts');
-    expect(src).toContain("fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' })");
-    expect(src).toContain("applyFxProps({ smoothMotion: 'adaptive', engine: 'gpu-smooth' })");
-  });
-
   it('diff 以真实已写入属性为基线（连点不漏 vf）', () => {
     const src = codeOnly(read('src/main/ipc.ts'));
     expect(src).toContain('lastAppliedProps');

@@ -497,14 +497,23 @@ export class StageCoordinator {
   private currentDisplay() {
     const mb = this.main.getBounds();
     const want = dipRect(mb.x, mb.y, mb.width, mb.height);
-    const picked = pickDisplayForDip(want, screen.getAllDisplays().map((d) => ({
+    /*
+      v4.6.7：只取一次 `getAllDisplays()`。
+      旧实现让 pickDisplayForDip 拿一份映射，再用返回的 id **再查一遍**屏幕列表 ——
+      每次调用两趟 IPC 到主进程（同步、约 0.3–1ms），而这个方法在
+      每帧跟随/每 100ms 心跳的路径上被调了 8 处。
+      这里只取一趟，且优先用**对象引用**（Electron 返回同一批 Display 实例），
+      id 比对降级为兜底。
+    */
+    const displays = screen.getAllDisplays();
+    const picked = pickDisplayForDip(want, displays.map((d) => ({
       id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor,
     })));
     if (picked) {
-      const real = screen.getAllDisplays().find((d) => d.id === picked.id);
+      const real = displays.find((d) => d.id === picked.id);
       if (real) return real;
     }
-    return screen.getPrimaryDisplay();
+    return displays[0] ?? screen.getPrimaryDisplay();
   }
 
   /**
@@ -2772,18 +2781,14 @@ export class StageCoordinator {
     this.mpvHwnd = null;
     const tTotal = Date.now() - t0;
     this.log(`[stage] 退出清理（${reason}）：隐藏+强杀 ${tKill}ms，总计 ${tTotal}ms`);
-    /**
-     * **同步落一行退出计时到磁盘**（v3.8.2）。
-     *
-     * `rlog` 是异步缓冲，进程退出太快时这行会丢 —— 而这条计时正是
-     * 排查「关窗后 mpv 多久归零」的唯一现场证据。
-     * 这里用一次同步 append（几十字节，成本可忽略）。
-     */
-    try {
-      const p = join(app.getPath('userData'), 'logs', 'exit-timing.log');
-      mkdirSync(join(app.getPath('userData'), 'logs'), { recursive: true });
-      writeFileSync(p, `${new Date().toISOString()} ${reason} hide+kill=${tKill}ms total=${tTotal}ms\n`, { flag: 'a' });
-    } catch { /* 写不进去不影响退出 */ }
+    /*
+      v4.6.7：**删掉退出路径上的同步 writeFileSync**。
+      旧实现为了"把这行计时留在磁盘上"做了一次同步 append —— 但这是**关窗瞬间**
+      的主线程写盘（要 mkdir + open + write + close），实测偶发 20–60ms 卡顿，
+      而这正是用户能感知到"窗口关得慢"的那一段。计时本身已由上面的
+      `this.log(...)` 进运行时日志（异步缓冲），磁盘副本只用于事后排查，
+      不值得让每次退出都付这个代价。
+    */
     /**
      * ⚠ **`hud.dispose()` 不在这里做**（v3.8.2 实测）。
      *

@@ -15,7 +15,14 @@ export const SOURCE_LABEL: Readonly<Record<SourceType, string>> = {
   local: '本地视频',
 };
 
-/** 一条观看记录 */
+/**
+ * 一条观看记录。
+ *
+ * **v4.6.7 同剧合并**：同一分享（按 `pwdId` / 规范化分享 URL）只保留一条，
+ * 切集时更新这条记录的集数与进度 —— 不再为每集各存一条（旧版会把
+ * `凡人修仙传` 拆成 37 条记录）。因此需要额外持久化集数与子目录信息，
+ * 续播时才能准确回到「哪一集、哪个子目录的哪个文件」。
+ */
 export interface HistoryEntry {
   readonly id: string;
   readonly title: string;
@@ -30,6 +37,18 @@ export interface HistoryEntry {
   readonly percent: number;
   readonly poster: string;
   readonly updatedAt: number;
+  /** 集索引（0 起）；-1 / 缺省 = 未知 */
+  readonly episodeIndex?: number;
+  /** 人类可读集数（如 `第 23 集` / `S02 · 第 5 集`） */
+  readonly episodeLabel?: string;
+  /** 该集的原始名（文件名或集标题），续播定位用 */
+  readonly episodeName?: string;
+  /** 该集在网盘里的 fid（转存后 / 分享内） */
+  readonly episodeFid?: string;
+  /** 该集所在子目录 fid（`Season 1` / `001-176` 这类） */
+  readonly pdirFid?: string;
+  /** 分享的 pwdId（同剧合并键，也用于续播直达） */
+  readonly pwdId?: string;
 }
 
 /** 一条收藏 */

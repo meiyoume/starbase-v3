@@ -1,29 +1,29 @@
 /**
- * **画面增强 / 补帧控制器**（从 `ipc.ts` 独立拆出）。
+ * **补帧控制器**（v4.6.7 精简版）。
  *
  * 集中管理：
- *  1. 串行队列（`fx:set` 合并最新 + `fx:reset` + `syncFxForCurrentMedia` + `tripFxBreaker` 共享同一串行锁，杜绝并发覆盖）；
- *  2. 高丢帧自动熔断（修复旧版同轮覆写 `fxProgressAt` 导致 `tripFxBreaker` 永远不可达的死代码缺陷）；
- *  3. VapourSynth `vf` 精确比对（同时核对 `params.file` 与 `params.graph`，修复换片/起播必重建 RIFE 管线）；
- *  4. 左上角帧率 OSD 轮询与 `fx:fps` 单飞缓存（停播时由 `stopAllWatches()` 一起停掉，热待命 0 空转）；
- *  5. 硬件能力汇总 `hardwareInfo()`。
+ *  1. 串行队列（`fx:set` 合并最新 + `fx:reset` + `syncFxForCurrentMedia` + `tripFxBreaker` 共享同一串行锁）；
+ *  2. 高丢帧 / 音画不同步 / 吞吐不足三路自动熔断，逐级降档；
+ *  3. `vf` 精确比对（同时核对 `params.file` 与 `params.graph`，避免换片必重建滤镜链）；
+ *  4. 左上角帧率 OSD 轮询与 `fx:fps` 单飞缓存。
+ *
+ * v4.6.7 已删除：显卡探测、RIFE 运行时、GLSL 着色器、锐化/超分/去色带/色彩/HDR。
+ * 产品只有**纯 CPU 多核补帧**一条链路。
  */
 import type { BrowserWindow } from 'electron';
-import type { FxFpsInfo, FxHardwareInfo } from '../../shared/ipc-contract';
+import type { FxFpsInfo } from '../../shared/ipc-contract';
 import type { FxSettings } from '../../shared/types';
 import { DEFAULT_FX_SETTINGS } from '../../shared/types';
 import {
   decideEngine, describeFps, fxToProps, isHighFrameSource,
   nextSmoothDowngrade, normalizeFx, smoothMotionTargetFps,
 } from '../../shared/fx-settings';
-import { ENGINE_LABELS, isRealInterpolation, type FxEngineId } from '../../shared/gpu-detect';
 import type { MpvEngine } from '../stage/mpv-engine';
 import type { StageCoordinator } from '../stage/stage-coordinator';
 import type { HudWindow } from '../stage/hud-window';
 import type { FxStore } from '../stage/fx-store';
-import { detectGpu } from '../stage/gpu-info';
 import { rlog } from '../log/runtime-log';
-import { mvtoolsRuntimeAvailable, resolveShaderDir, rifeRuntimeAvailable } from './rife-runtime';
+import { mvtoolsRuntimeAvailable } from './vs-mvtools-runtime';
 
 export const FX_DROP_WINDOW_MS = 3000;
 export const FX_DROP_THRESHOLD = 25;
@@ -34,14 +34,14 @@ export interface FxControllerOptions {
   readonly stage: StageCoordinator;
   readonly hud: HudWindow;
   readonly fx?: FxStore;
-  readonly setRifeTargetFps?: (fps: number, srcFps?: number) => Promise<number> | number;
+  readonly setSmoothTargetFps?: (fps: number, srcFps?: number) => Promise<unknown> | unknown;
 }
 
 /**
  * 判断 mpv 当前 `vf` 属性与目标 `wantVf` 字符串是否一致（纯函数，便于单测）。
  *
- * 修复旧缺陷：mpv 返回 VapourSynth 滤镜为 `{ name: 'vapoursynth', params: { file: '...' } }`，
- * 旧实现只读 `params.graph` 导致恒判不匹配、每次换片重建整条 RIFE/MVTools 链。
+ * mpv 返回 VapourSynth 滤镜为 `{ name: 'vapoursynth', params: { file: '...' } }`，
+ * 旧实现只读 `params.graph` 导致恒判不匹配、每次换片重建整条滤镜链。
  */
 export function isVfMatching(curVf: unknown, wantVf: string): boolean {
   const norm = (s: string): string => s.replace(/\\/g, '/').toLowerCase().trim();
@@ -62,12 +62,10 @@ export function isVfMatching(curVf: unknown, wantVf: string): boolean {
       .map((f) => `${f.name ?? ''}:${f.params?.file ?? f.params?.graph ?? ''}`)
       .join(';');
     const curNorm = norm(curStr);
-    // lavfi=[...] → 核对 graph
     if (want.startsWith('lavfi=')) {
       const wantGraph = norm(want.replace(/^lavfi=\[/, '').replace(/\]$/, ''));
       return !!wantGraph && curNorm.includes(wantGraph);
     }
-    // vapoursynth=starbase_rife_60.vpy:buffered-frames=... 或 vapoursynth=file=...:buffered-frames=...
     const vsMatch = /vapoursynth=(?:file=)?((?:[a-z]:)?[^:]+)/i.exec(want);
     if (vsMatch && vsMatch[1]) {
       const wantFile = norm(vsMatch[1]);
@@ -82,7 +80,7 @@ export function isVfMatching(curVf: unknown, wantVf: string): boolean {
 }
 
 /**
- * 判定 3 秒丢帧窗口是否属于“播放时钟真落后”的真实过载（纯函数，便于单测）。
+ * 判定 3 秒丢帧窗口是否属于"播放时钟真落后"的真实过载（纯函数，便于单测）。
  *
  * 只有窗口耗时 ≥ 2000ms 且播放进度推进 < 墙钟时间的 80% 才算真卡；
  * 隐藏/最小化窗口呈现层假丢帧时播放进度 ≈ 1.0×，不会误熔断。
@@ -107,7 +105,7 @@ export class FxController {
   private readonly stage: StageCoordinator;
   private readonly hud: HudWindow;
   private readonly fx?: FxStore;
-  private readonly setRifeTargetFps?: (fps: number, srcFps?: number) => Promise<number> | number;
+  private readonly setSmoothTargetFps?: (fps: number, srcFps?: number) => Promise<unknown> | unknown;
 
   private fxDropTimer: NodeJS.Timeout | null = null;
   private fxDropBusy = false;
@@ -144,13 +142,13 @@ export class FxController {
     this.stage = opts.stage;
     this.hud = opts.hud;
     this.fx = opts.fx;
-    this.setRifeTargetFps = opts.setRifeTargetFps;
+    this.setSmoothTargetFps = opts.setSmoothTargetFps;
 
     if (this.getSettings().fpsOsd) this.startFpsOsd();
     /**
      * 监听 mpv `file-loaded`：大体积夸克 4K 片首次探测常需 8~14 秒，
      * 远超起播时的短轮询窗口。在 `file-loaded` 到达后自动重算真实分辨率与帧率，
-     * 彻底杜绝 1080P 被误判为 4K、或以 `srcFps=0` 盲挂补帧导致音画漂移。
+     * 彻底杜绝以 `srcFps=0` 盲挂补帧导致音画漂移。
      */
     if (typeof this.mpv.onEvent === 'function') {
       this.unsubMpvEvents = this.mpv.onEvent((ev) => {
@@ -170,14 +168,14 @@ export class FxController {
     return this.fx ? this.fx.get() : DEFAULT_FX_SETTINGS;
   }
 
-  /** 换片时作废上一部的尺寸缓存，防止 1080P → 4K 切换时读超时误判 1080P */
+  /** 换片时作废上一部的尺寸缓存，防止 1080P → 4K 切换时读超时误判 */
   resetMediaSizeCache(): void {
     this.lastKnownSize = null;
     this.lastAppliedProps = null;
     this.lastEngine = null;
   }
 
-  /** 停播/回收时同步停掉所有定时采样，杜绝热待命期间每秒 14+ 次 mpv IPC 空转 */
+  /** 停播/回收时同步停掉所有定时采样，杜绝热待命期间 mpv IPC 空转 */
   stopAllWatches(): void {
     this.stopFxDropWatch();
     if (this.fileLoadedSyncTimer) {
@@ -237,7 +235,7 @@ export class FxController {
   } {
     const prev = this.fx ? this.fx.get() : null;
     const settings = this.fx ? this.fx.set(patch ?? {}) : normalizeFx({ ...DEFAULT_FX_SETTINGS, ...patch });
-    if (!prev || prev.smoothMotion !== settings.smoothMotion || prev.engine !== settings.engine) {
+    if (!prev || prev.smoothMotion !== settings.smoothMotion) {
       this.fxDropBase = null;
       this.fxDropBaseAt = 0;
       this.fxProgressAt = null;
@@ -271,34 +269,7 @@ export class FxController {
     return this.readFpsInfoCached();
   }
 
-  async hardwareInfo(): Promise<FxHardwareInfo> {
-    const hw = await detectGpu();
-    const hasRife = rifeRuntimeAvailable();
-    const engines: FxEngineId[] = ['off', 'cpu-mci', 'gpu-smooth'];
-    if (hasRife) engines.splice(1, 0, 'rife');
-    const activeEngine = this.lastEngine?.engine ?? (hasRife ? 'rife' : 'cpu-mci');
-    const hasVs = mvtoolsRuntimeAvailable();
-    const cpuScope = hasVs ? '4K/1080P 都可跑 CPU 真补帧' : '1080P 可跑 CPU 真补帧，4K 走 GPU 防抖';
-    const summary = hw.tier === 'discrete'
-      ? (hasRife
-        ? `检测到独显（${hw.gpuName}）· 显卡 AI 补帧就绪`
-        : `检测到独显（${hw.gpuName}）· ${cpuScope}`)
-      : `检测到核显（${hw.gpuName}）· ${cpuScope}`;
-    return {
-      tier: hw.tier,
-      gpuName: hw.gpuName,
-      cpuCores: hw.cpuCores,
-      adapters: hw.adapters,
-      activeEngine,
-      activeLabel: ENGINE_LABELS[activeEngine],
-      availableEngines: engines,
-      availableLabels: engines.map((e) => ENGINE_LABELS[e]),
-      hasRife,
-      summary,
-    };
-  }
-
-  /** 按当前真实片源异步重算并补齐整条增强链（串行进入队列） */
+  /** 按当前真实片源异步重算并补齐整条补帧链（串行进入队列） */
   syncForCurrentMedia(): Promise<void> {
     return this.enqueue(() => this.syncFxForCurrentMediaInner());
   }
@@ -371,8 +342,8 @@ export class FxController {
   }
 
   private async applyFxDiff(
-    next: ReturnType<typeof normalizeFx>,
-    prev: ReturnType<typeof normalizeFx> | null,
+    next: FxSettings,
+    prev: FxSettings | null,
   ): Promise<{ applied: string[]; failed: { name: string; error: string }[] }> {
     if (!this.mpv.isReady()) return { applied: [], failed: [] };
     let srcFps = 0;
@@ -407,60 +378,28 @@ export class FxController {
     const sizeKnown = vw > 0 && vh > 0;
     const effW = sizeKnown ? vw : 3840;
     const effH = sizeKnown ? vh : 2160;
-    if (!sizeKnown) rlog('fx', '片源尺寸从未读到过 → 按 4K 安全档处理，不挂 CPU 软补帧');
+    if (!sizeKnown) rlog('fx', '片源尺寸从未读到过 → 按 4K 安全档处理');
 
     const drops = this.fxDropBase === null ? 0 : Math.max(0, dropsTotal - this.fxDropBase);
-    const hw = await detectGpu();
-    const hasRife = rifeRuntimeAvailable();
     const hasVs = mvtoolsRuntimeAvailable();
     const engine = decideEngine({
       mode: next.smoothMotion,
-      prefer: next.engine,
-      tier: hw.tier,
       sourceFps: srcFps,
       width: effW,
       height: effH,
-      drops,
-      hasRife,
       hasVs,
     });
-    if (engine.downgraded) rlog('fx', `引擎保护降级：${engine.reason}`);
-    if (engine.engine === 'rife' || (engine.engine === 'cpu-mci' && engine.targetFps > 0)) {
-      try { await this.setRifeTargetFps?.(engine.targetFps, srcFps); } catch { /* */ }
-    }
-
-    const wantReal = next.engine === 'auto' || isRealInterpolation(next.engine as Exclude<typeof next.engine, 'auto'>);
-    if (wantReal && next.smoothMotion !== 'off' && engine.engine === 'gpu-smooth' && next.smoothMotion !== 'adaptive') {
-      try {
-        this.fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' });
-        this.pushFxToUi();
-        rlog('fx', '4K 硬保护：已把配置落成 adaptive + gpu-smooth（界面与实际一致）');
-      } catch { /* */ }
-    } else if (next.engine === 'cpu-mci' && engine.engine === 'gpu-smooth') {
-      try {
-        this.fx?.set({ engine: 'gpu-smooth' });
-        this.pushFxToUi();
-      } catch { /* */ }
+    if (engine.downgraded) rlog('fx', `补帧保护降级：${engine.reason}`);
+    if (engine.smooth && engine.targetFps > 0) {
+      try { await this.setSmoothTargetFps?.(engine.targetFps, srcFps); } catch { /* */ }
     }
     this.lastEngine = engine;
 
-    const shaderDir = resolveShaderDir();
-    const nextProps = fxToProps(next, srcFps, engine.engine, engine.targetFps, { width: effW, height: effH }, shaderDir, { hasVs });
+    const nextProps = fxToProps(next, srcFps, engine, { hasVs });
     const prevProps = prev
-      ? (() => {
-        const pe = decideEngine({
-          mode: prev.smoothMotion,
-          prefer: prev.engine,
-          tier: hw.tier,
-          sourceFps: srcFps,
-          width: effW,
-          height: effH,
-          drops,
-          hasRife,
-          hasVs,
-        });
-        return fxToProps(prev, srcFps, pe.engine, pe.targetFps, { width: effW, height: effH }, shaderDir, { hasVs });
-      })()
+      ? fxToProps(prev, srcFps, decideEngine({
+        mode: prev.smoothMotion, sourceFps: srcFps, width: effW, height: effH, hasVs,
+      }), { hasVs })
       : null;
 
     const baseline = this.lastAppliedProps ?? prevProps;
@@ -468,9 +407,6 @@ export class FxController {
     for (const [k, v] of Object.entries(nextProps)) {
       if (!baseline || baseline[k] !== v) diff[k] = v;
     }
-    const downgradedToSmooth = engine.downgraded
-      || (engine.engine === 'gpu-smooth' && (next.smoothMotion === 'fps60' || next.smoothMotion === 'cinema2x'));
-    if (downgradedToSmooth && 'vf' in nextProps) diff['vf'] = nextProps['vf'];
     const keys = Object.keys(diff);
     if (!keys.length) {
       rlog('fx', '配置无实际变化，不下发任何 mpv 属性');
@@ -509,7 +445,7 @@ export class FxController {
       if (!failedNames.has(k)) nextBaseline[k] = v;
     }
     this.lastAppliedProps = nextBaseline;
-    rlog('fx', `热应用（仅变更 ${keys.length}/${Object.keys(nextProps).length} 项 · 引擎=${engine.engine}`
+    rlog('fx', `热应用（仅变更 ${keys.length}/${Object.keys(nextProps).length} 项`
       + ` 目标=${engine.targetFps}fps）：${keys.join(', ')}`
       + ` · 片源 ${Number.isFinite(srcFps) ? srcFps.toFixed(1) : '?'}fps`);
     if (r.failed.length) {
@@ -518,7 +454,7 @@ export class FxController {
     return r;
   }
 
-  private async applyFxProps(patch: Partial<ReturnType<typeof normalizeFx>>): Promise<void> {
+  private async applyFxProps(patch: Partial<FxSettings>): Promise<void> {
     const cur = this.getSettings();
     const next = normalizeFx({ ...cur, ...patch });
     this.lastAppliedProps = null;
@@ -551,69 +487,58 @@ export class FxController {
 
     const sizeKnown = vw > 0 && vh > 0;
     /**
-     * 若流尚未加载完成（width/height 或 container-fps 未知），绝不再拿假 3840x2160 + srcFps=0
-     * 盲目挂载 vapoursynth（会污染 1080P 为 4K、并在 `file-loaded` 前以错误帧率引发音画漂移）；
-     * 等 `file-loaded` 事件到来时自动重进本流程一次挂载到位。
+     * 若流尚未加载完成（width/height 未知），绝不拿假 3840x2160 盲目挂载
+     * vapoursynth（会以错误帧率引发音画漂移）；等 `file-loaded` 事件到来时
+     * 自动重进本流程一次挂载到位。
      */
     if (!sizeKnown && cur0.smoothMotion !== 'off') {
-      rlog('fx', '片源尚未完成探测（width/fps 未知），延后至 file-loaded 后再挂载补帧链');
+      rlog('fx', '片源尚未完成探测（width 未知），延后至 file-loaded 后再挂载补帧链');
       return;
     }
     const effW = sizeKnown ? vw : 3840;
     const effH = sizeKnown ? vh : 2160;
-    const hwI = await detectGpu();
     const hasVs = mvtoolsRuntimeAvailable();
     let dec = decideEngine({
-      mode: cur0.smoothMotion, prefer: cur0.engine, tier: hwI.tier,
-      sourceFps: sFps, width: effW, height: effH, drops: 0,
-      hasRife: rifeRuntimeAvailable(), hasVs,
+      mode: cur0.smoothMotion, sourceFps: sFps,
+      width: effW, height: effH, hasVs,
     });
-    /** Dolby Vision Profile 5 经 VapourSynth 会丢 RPU 变紫绿 → 自动退回 gpu-smooth 保护色彩 */
-    if (colorMatrix === 'dolbyvision' && isRealInterpolation(dec.engine)) {
+    /** Dolby Vision Profile 5 经 VapourSynth 会丢 RPU 变紫绿 → 自动退回原片直出 */
+    if (colorMatrix === 'dolbyvision' && dec.smooth) {
       dec = {
-        engine: 'gpu-smooth',
+        smooth: false,
         targetFps: 0,
         downgraded: true,
-        reason: 'Dolby Vision Profile 5 片源经插帧会丢失 RPU 色彩，自动切 GPU 防抖平滑',
+        reason: 'Dolby Vision Profile 5 片源经插帧会丢失 RPU 色彩，自动关闭补帧',
       };
       rlog('fx', dec.reason);
     }
     this.lastEngine = dec;
-    if (dec.engine === 'rife' || (dec.engine === 'cpu-mci' && dec.targetFps > 0)) {
-      try { await this.setRifeTargetFps?.(dec.targetFps, sFps); } catch { /* */ }
+    if (dec.smooth && dec.targetFps > 0) {
+      try { await this.setSmoothTargetFps?.(dec.targetFps, sFps); } catch { /* */ }
     }
 
-    const dir = resolveShaderDir();
-    const want = fxToProps(cur0, sFps, dec.engine, dec.targetFps, { width: effW, height: effH }, dir, { hasVs });
-    const now = await this.mpv.readProps(['vf', 'sharpen', 'scale', 'glsl-shaders']).catch(() => ({} as Record<string, unknown>));
+    const want = fxToProps(cur0, sFps, dec, { hasVs });
+    const now = await this.mpv.readProps(['vf']).catch(() => ({} as Record<string, unknown>));
     const patch: Record<string, unknown> = {};
     if ('vf' in want && !isVfMatching(now['vf'], String(want['vf'] ?? ''))) {
       patch['vf'] = want['vf'];
     }
     for (const [k, v] of Object.entries(want)) {
-      if (k === 'vf' || k === 'sharpen' || k === 'scale' || k === 'glsl-shaders') continue;
+      if (k === 'vf') continue;
       patch[k] = v;
-    }
-    const rawSharpen = Number(now['sharpen']);
-    if (!Number.isFinite(rawSharpen) || Math.abs(rawSharpen - Number(want['sharpen'])) > 0.01) {
-      patch['sharpen'] = want['sharpen'];
-    }
-    if (String(now['scale'] ?? '') !== String(want['scale'] ?? '')) patch['scale'] = want['scale'];
-    if (String(now['glsl-shaders'] ?? '') !== String(want['glsl-shaders'] ?? '')) {
-      patch['glsl-shaders'] = want['glsl-shaders'];
     }
     const ordered: Record<string, unknown> = {};
     if ('vf' in patch) ordered['vf'] = patch['vf'];
     for (const [k, v] of Object.entries(patch)) if (k !== 'vf') ordered[k] = v;
 
-    let syncFailed = new Set<string>();
+    const syncFailed = new Set<string>();
     if (Object.keys(ordered).length) {
       const pr = await this.mpv.applyProps(ordered);
       if (pr.failed.length) {
-        syncFailed = new Set(pr.failed.map((f) => f.name));
-        rlog('fx', `重算增强链失败：${pr.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+        for (const f of pr.failed) syncFailed.add(f.name);
+        rlog('fx', `重算补帧链失败：${pr.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
       } else {
-        rlog('fx', `已按当前片源重算增强链（${effW}x${effH} · ${sFps.toFixed(1)}fps · ${dec.engine}）：${pr.applied.join(', ')}`);
+        rlog('fx', `已按当前片源重算补帧链（${effW}x${effH} · ${sFps.toFixed(1)}fps）：${pr.applied.join(', ')}`);
       }
     }
     this.lastAppliedProps = { ...want };
@@ -629,8 +554,8 @@ export class FxController {
     try {
       if (!this.mpv.isReady()) return;
       const st = this.getSettings();
-      /** 关补帧或走真插帧（RIFE / MVTools，video-sync=audio）时绝不覆盖 display-fps-override，避免扰乱 VSync 时钟 */
-      if (st.smoothMotion === 'off' || (this.lastEngine && isRealInterpolation(this.lastEngine.engine))) {
+      /** 关补帧或走真插帧（video-sync=audio）时绝不覆盖 display-fps-override */
+      if (st.smoothMotion === 'off' || (this.lastEngine && this.lastEngine.smooth)) {
         await this.mpv.applyProps({ 'display-fps-override': 0 });
         return;
       }
@@ -659,7 +584,7 @@ export class FxController {
   }
 
   /* ============================================================
-     高丢帧自动熔断（修复旧版每轮覆写时间戳的死代码缺陷）
+     高丢帧/音画不同步/吞吐不足 三路自动熔断
      ============================================================ */
 
   private stopFxDropWatch(): void {
@@ -740,8 +665,8 @@ export class FxController {
 
         /**
          * 1) 真实音画不同步检测（avsync 连续 ≥ 250ms 超过 3 秒）：
-         * 在 video-sync=audio 下，VapourSynth 算力不足时音频仍以 1.0× 推进导致 playback-time 看似正常，
-         * 旧版只看 frame-drop-count 会完全漏掉音画脱轨；此处直接盯住 avsync 及时降档保同步。
+         * 在 video-sync=audio 下，CPU 算力不足时音频仍以 1.0× 推进导致
+         * playback-time 看似正常，只看 frame-drop-count 会完全漏掉音画脱轨。
          */
         const avsync = Number(p['avsync']);
         if (presenting && Number.isFinite(avsync) && Math.abs(avsync) >= 0.25) {
@@ -758,11 +683,11 @@ export class FxController {
         }
 
         /**
-         * 2) 预热宽限（前 12s 内允许 estimated-vf-fps 爬坡），但超过 12s 仍持续跑不到目标 80%
-         * （连续 6 秒）属于真实算力过载，不再无限跳过而是主动降档（修复旧版 < 0.92 永久跳过导致越卡越不熔断）。
+         * 2) 预热宽限（前 12s 内允许 estimated-vf-fps 爬坡），但超过 12s 仍持续
+         * 跑不到目标 80%（连续 6 秒）属于真实算力过载，主动降档。
          */
         const le = this.lastEngine;
-        if (le && isRealInterpolation(le.engine) && le.targetFps > 0) {
+        if (le && le.smooth && le.targetFps > 0) {
           const outFps = Number(p['estimated-vf-fps']);
           if (now - this.fxDropArmAt < 12000 && (!Number.isFinite(outFps) || outFps < le.targetFps * 0.92)) {
             this.fxDropBase = null;
@@ -838,7 +763,7 @@ export class FxController {
       rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：60 帧档负载过高 → 自动降为 2× 影院（48fps）`);
       try { this.fx?.set({ smoothMotion: 'cinema2x' }); } catch { /* */ }
       try { await this.applyFxProps({ smoothMotion: 'cinema2x' }); } catch { /* */ }
-      this.sendToastError('当前画面负载较高，已自动从 60 帧降为 2× 影院（48fps），真补帧保留');
+      this.sendToastError('当前画面负载较高，已自动从 60 帧降为 2× 影院（48fps），补帧保留');
       this.pushFxToUi();
       this.pushMpvStateToMain();
       this.fxBreakerTripped = false;
@@ -848,10 +773,10 @@ export class FxController {
       return;
     }
     if (next === 'adaptive') {
-      rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：48fps 也撑不住 → 退轻量防抖`);
-      try { this.fx?.set({ smoothMotion: 'adaptive', engine: 'gpu-smooth' }); } catch { /* */ }
-      try { await this.applyFxProps({ smoothMotion: 'adaptive', engine: 'gpu-smooth' }); } catch { /* */ }
-      this.sendToastError('当前片源补帧负载过高，已自动切换 GPU 防抖平滑（不再新增帧数）');
+      rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}：48fps 也撑不住 → 退自适应`);
+      try { this.fx?.set({ smoothMotion: 'adaptive' }); } catch { /* */ }
+      try { await this.applyFxProps({ smoothMotion: 'adaptive' }); } catch { /* */ }
+      this.sendToastError('当前片源补帧负载过高，已自动切到自适应档');
       this.pushFxToUi();
       this.pushMpvStateToMain();
       this.fxBreakerTripped = false;
@@ -869,11 +794,7 @@ export class FxController {
     rlog('fx', `⚠ 3 秒内新增丢帧 ${dropped} 帧 ≥ ${FX_DROP_THRESHOLD}（当前 ${cur.smoothMotion}），自动关闭补帧`);
     try { this.fx?.set({ smoothMotion: 'off' }); } catch { /* */ }
     try { await this.fastDisableSmooth(); } catch { /* */ }
-    this.sendToastError(
-      cur.smoothMotion === 'adaptive'
-        ? '当前画面负载过高，防抖平滑也撑不住，已自动关闭补帧'
-        : '当前高帧/4K 画面开启补帧负载过高，已自动关闭以恢复流畅',
-    );
+    this.sendToastError('当前画面负载过高，已自动关闭补帧以恢复流畅');
     this.pushFxToUi();
     this.pushMpvStateToMain();
   }
@@ -895,17 +816,7 @@ export class FxController {
     const rawOut = p['estimated-vf-fps'];
     const outputFps = typeof rawOut === 'object' && rawOut !== null ? 0 : num(rawOut);
     const highFps = isHighFrameSource(sourceFps);
-    let engine: FxEngineId = 'off';
-    if (this.lastEngine && cur.smoothMotion !== 'off') engine = this.lastEngine.engine;
-    else if (cur.smoothMotion !== 'off') {
-      const hw = await detectGpu();
-      engine = decideEngine({
-        mode: cur.smoothMotion, prefer: cur.engine, tier: hw.tier,
-        sourceFps, width: 0, height: 0, drops: this.fxDropBase === null ? 0 : Math.max(0, num(p['frame-drop-count']) - this.fxDropBase),
-        hasRife: rifeRuntimeAvailable(), hasVs: mvtoolsRuntimeAvailable(),
-      }).engine;
-    }
-    const engineLabel = engine === 'off' ? null : ENGINE_LABELS[engine];
+    const smoothOn = cur.smoothMotion !== 'off' && (this.lastEngine ? this.lastEngine.smooth : true);
     const delta = sourceFps > 0 && outputFps > 0 ? outputFps - sourceFps : 0;
     const realDelta = Math.abs(delta) >= 2 ? delta : 0;
 
@@ -939,14 +850,14 @@ export class FxController {
       realDeltaFrames: realFps > 0 && sourceFps > 0 ? Math.max(0, realFps - sourceFps) : 0,
       droppedFrames: effectiveDropped,
       decoderDropped: num(p['decoder-frame-drop-count']),
-      engine,
-      engineLabel,
-      smoothMotion: isRealInterpolation(engine) && !highFps && realDelta > 0,
-      lightMode: engine === 'gpu-smooth',
+      engine: smoothOn ? 'cpu-mvtools' : 'off',
+      engineLabel: smoothOn ? 'CPU 多核补帧' : null,
+      smoothMotion: smoothOn && !highFps && realDelta > 0,
+      lightMode: false,
       smoothSkippedByHighFps: cur.smoothMotion !== 'off' && highFps,
       downgradeReason: this.lastEngine?.downgraded ? this.lastEngine.reason : '',
-      text: describeFps(props, engineLabel, highFps, 'full', engine),
-      compact: describeFps(props, engineLabel, highFps, 'compact', engine),
+      text: describeFps(props, smoothOn, highFps, 'full'),
+      compact: describeFps(props, smoothOn, highFps, 'compact'),
     };
   }
 
@@ -981,6 +892,35 @@ export class FxController {
 
   private startFpsOsd(): void {
     if (this.osdTimer) return;
+    /**
+     * **开 OSD 时先把基础属性补齐**（v4.6.7 修）。
+     *
+     * 真机账单：⑧c 换回 1080P 时 `syncForCurrentMediaInner` 会按那时的
+     * `fpsOsd=false` 走一遍 `stopFpsOsd()`（写 `osd-level:0`），而随后的
+     * `fx:set{ fpsOsd:true }` 与它并发。两者落盘顺序不定，
+     * 一度出现「界面显示已开、mpv 里 level 还是 0、字号还是默认 30」。
+     *
+     * 这里不依赖 diff 基线，开的时候**无条件重写**一遍这几个基础属性：
+     * 幂等、开销一次、比"猜谁先谁后"可靠得多。
+     */
+    const base: Record<string, unknown> = {
+      'osd-level': 1,
+      'osd-duration': 0,
+      'osd-align-x': 'left',
+      'osd-align-y': 'top',
+      'osd-font-size': 13,
+      'osd-scale-by-window': 'no',
+      'osd-color': '#E6FFFFFF',
+      'osd-border-size': 1.0,
+      'osd-border-color': '#99000000',
+      'osd-margin-x': 12,
+      'osd-margin-y': 46,
+    };
+    if (this.mpv.isReady()) {
+      void this.enqueue(async () => {
+        try { await this.mpv.applyProps(base); } catch { /* 停播时忽略 */ }
+      });
+    }
     this.osdTimer = setInterval(() => {
       void (async () => {
         try {

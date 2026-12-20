@@ -1048,10 +1048,10 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             data-menu-btn={props.fullscreen ? 'enhance' : undefined}
             data-role="enhance-btn"
             data-on={props.fullscreen ? activeMenu === 'enhance' : panel === 'enhance'}
-            title="画面增强（Windows 丝滑补帧 / 锐化 / 超分 / 去色带 / 色彩 / HDR）"
+            title="补帧（CPU 多核补帧 / 实时帧率）"
             onClick={(e) => toggleEnhance(e.currentTarget)}
           >
-            增强
+            补帧
             {fxActive ? <span className="pbtn-dot" data-role="enhance-dot" /> : null}
           </button>
 

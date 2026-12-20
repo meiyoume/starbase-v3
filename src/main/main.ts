@@ -31,7 +31,7 @@ import { UpdateService } from './updater/service';
 import { WatchPartyService } from './watch-party/service';
 import { fxToProps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
-import { ensureRifeReady, vsExtraEnv } from './fx/rife-runtime';
+import { ensureMvtoolsReady, vsExtraEnv } from './fx/vs-mvtools-runtime';
 import { assertHandlers, evtName, pushFullscreen, pushHudVisible, pushState, registerIpc, startStatePump, syncCenterOverlayNow, type IpcContext } from './ipc';
 import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
@@ -550,8 +550,8 @@ app.whenReady().then(async () => {
 
   registerAppProtocol(() => discover);
   /**
-   * v4.2.1：**启动期不碰 RIFE**。脚本复制 + 独显探测都在
-   * `setRifeTargetFps`（用户真的开补帧那一刻）里懒加载，见 `ensureRifeRuntime`。
+   * v4.6.7：**启动期不碰补帧运行时**。脚本复制只在
+   * `setSmoothTargetFps`（用户真的开补帧那一刻）里懒加载，见 `ensureMvtoolsReady`。产品已无 GPU 引擎，这里也不起任何子进程。
    */
 
   /** **只建壳**：此时还不加载页面，避免首屏请求撞上未注册的 IPC（v4.0.1） */
@@ -813,12 +813,12 @@ app.whenReady().then(async () => {
    * **首屏就绪 → 亮窗 → 后台服务**（v4.0.2 启动重排，v4.2.1 再次大幅瘦身）。
    *
    * 真机问题（v4.2.0 用户实测「刚打开卡住几秒」）：启动期并发跑
-   * `loadMainWindow` + `hud.create` + **独显 Vulkan 探测**（`python.exe` 起停）
-   * + `prepareRifeScript`（拷 VS 脚本），主线程与 GPU 抢成一团。
+   * `loadMainWindow` + `hud.create` + **子进程探测**
+   * + 拷 VS 脚本，主线程与 GPU 抢成一团。
    *
-   * v4.2.1 的三条硬规矩：
-   *   ① **绝不**在启动期探测独显 / 拷 RIFE 脚本 —— 只在用户真的开补帧、
-   *      真的起 mpv 那一刻做，且 `gpuId` 落盘后永不再探；
+   * v4.6.7 的三条硬规矩：
+   *   ① **绝不**在启动期起子进程 / 拷 VS 脚本 —— 只在用户真的开补帧、
+   *      真的起 mpv 那一刻做；
    *   ② **绝不**在启动期建 HUD —— 删掉原来那个 2 秒定时器。逛发现大厅时
    *      只跑 1 个渲染进程，0 后台抢 GPU；
    *   ③ 夸克流代理 / 直播服务**让出首屏交互帧**（`setTimeout 400ms`）再起。
@@ -876,8 +876,8 @@ app.whenReady().then(async () => {
     /**
      * ⚠ **这里刻意什么都不做**（v4.2.1）：
      *  · 不建 HUD（旧版 2 秒后强建 → 多一个 renderer 抢 GPU）；
-     *  · 不拷 RIFE 脚本（`prepareRifeScript` 首次补帧时才做）；
-     *  · 不探独显（`detectRifeGpuId` 要起 `python.exe`，启动期最大冻结元凶）。
+     *  · 不拷 VS 脚本（`ensureMvtoolsReady` 首次补帧时才做）；
+     *  · 不起任何子进程（旧版独显探测要起 `python.exe`，是启动期最大冻结元凶）。
      * 用户打开软件的那一刻，进程里只有主窗口一个 renderer。
      */
     /**
@@ -917,11 +917,11 @@ app.whenReady().then(async () => {
     /** 输入框焦点 → 快捷键放行（v4.0.0） */
     setTypingFocus: (typing: boolean) => { typingInInput = typing; },
     /**
-     * RIFE 目标帧率落盘（v4.0.1，供 VS 脚本读取）。
-     * **只有走到这里才是"用户真的要补帧"** —— 严格懒加载的唯一入口（v4.2.1）：
-     * 首次拷脚本 + 首次（且仅一次）独显探测都发生在这里，启动期零开销。
+     * 补帧目标帧率落盘（供 MVTools 脚本读取）。
+     * **只有走到这里才是"用户真的要补帧"** —— 严格懒加载的唯一入口：
+     * 首次拷脚本发生在这里，启动期零开销、零子进程。
      */
-    setRifeTargetFps: (fps: number, srcFps?: number) => ensureRifeReady(fps, srcFps),
+    setSmoothTargetFps: (fps: number, srcFps?: number) => ensureMvtoolsReady(fps, srcFps),
     /** 渲染层首帧画完（v4.0.2）：此刻才显示窗口，0ms 纯白屏 */
     onUiReady: () => { if (uiFallback) clearTimeout(uiFallback); reveal('ui:ready'); },
     /** 首次进入播放/直播前按需建 HUD（懒创建的第二道保险） */

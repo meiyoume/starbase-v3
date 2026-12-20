@@ -202,6 +202,8 @@ function HistoryRow(props: {
       <div className="hr-main">
         <div className="hr-t">
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={h.title}>{h.title}</span>
+          {/* v4.6.7：真剧名 + 第 XX 集（同剧只剩一条后，集号必须能看见） */}
+          {h.episodeLabel ? <span className="tag" data-role="history-ep">{h.episodeLabel}</span> : null}
           <span className="tag">{SOURCE_LABEL[h.sourceType] ?? h.sourceType}</span>
         </div>
         <div className="hr-s">

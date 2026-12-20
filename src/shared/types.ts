@@ -62,172 +62,46 @@ export type EngineKind = 'mpv' | 'embed';
    ============================================================ */
 
 /**
- * **补帧档位 = 目标帧率档**（v3.8.0 重构；旧值是模糊的柔和/标准/强力）。
+ * **补帧档位 = 目标帧率档**（全部走纯 CPU MVTools 链路）。
  *
  * ```
- * off        关闭：原片直出，video-sync=audio             最省电
- * cinema2x   2× 影院：24 → 48 fps，均衡省资源
- * fps60      60 帧：24 → 60 fps，高刷电视级丝滑
- * adaptive   流畅自适应：4K/低配自动走零掉帧防抖平滑
+ * off        关闭：原片直出，video-sync=audio
+ * cinema2x   2× 影院：24 → 48 fps
+ * fps60      60 帧：24 → 60 fps
+ * adaptive   自适应：按片源尺寸自动挑 2× 或高刷目标
  * ```
- *
- * **实现层**：前两档与 `fps60` 走真运动补偿（mpv `minterpolate=mci`，
- * `estimated-vf-fps` 会真的上升）；`adaptive` 在 4K/高负载时退回
- * mpv 原生 `interpolation` 时域重采样（+0 帧，如实标注"轻量模式"）。
- *
- * **兼容旧配置**：v3.7.x 盘上是 `'off' | 'light' | 'standard' | 'smooth'`
- * （以及更早的 `'on'`），`asSmoothMode` 逐个映射到最接近的新档，
- * 不重置用户偏好。语义上旧的 `light` 最轻 → `cinema2x`，
- * `standard` → `fps60`，`smooth` → `adaptive`。
  */
 export type SmoothMotionMode = 'off' | 'cinema2x' | 'fps60' | 'adaptive';
 
 /**
- * **补帧引擎偏好**（v3.8.1 诚实版）。
+ * **补帧配置**（持久化到 `userData/fx-settings.json`）。
  *
- * ```
- * auto       → 按硬件 + 片源自动选（见 pickEngine）
- * rife       → 真·显卡 AI 补帧（VapourSynth + rife-ncnn-vulkan，需 assets/vs 运行时）
- * cpu-mci    → 真 CPU 光流插帧（仅 ≤1200p，4K 一律不挂）
- * gpu-smooth → GPU 防抖平滑（+0 帧，不新增帧数，4K 也流畅）
- * ```
- *
- * ⚠ v3.8.0 的 `gpu-mci` **已删除**：它本质就是同一份 CPU `minterpolate`，
- * 却挂着"显卡"的名义。用户在 RTX 4060 上实测 4K 纯 CPU 丢 64 帧 + IPC 堵死。
- * 旧配置里的 `gpu-mci` / `cpu-smooth` 由 `asEngine` 平滑迁移（不重置其它设置）。
- */
-export type FxEngine = 'auto' | 'rife' | 'cpu-mci' | 'gpu-smooth';
-
-/** 清晰度锐化档（对应 mpv `sharpen` 属性 + GLSL CAS 着色器） */
-export type SharpenLevel = 'off' | 'light' | 'standard' | 'strong';
-
-/** 缩放/超分档（决定 mpv 的 scale/cscale/dscale + clarity 着色器） */
-export type ScaleQuality = 'eco' | 'cinema' | 'extreme';
-
-/** 色彩风格预设 */
-export type ColorStyle = 'natural' | 'vivid' | 'warm';
-
-/**
- * 画面增强全量配置（持久化到 `userData/fx-settings.json`）。
- *
- * 每一项都能在播放中热切换：`set_property` 对 mpv 即时生效；
- * `scale/cscale/dscale` 这类缩放器会让 mpv 在下一帧重建缩放链
- * （不重开文件、不重启进程），实测 4K 上不掉帧。
+ * v4.6.7 起只剩两个字段：补帧档位与左上角帧率浮标。
+ * 锐化 / 超分 / 去色带 / 色彩风格 / HDR 映射 / 引擎切换全部移除 ——
+ * 产品只提供**纯 CPU 多核补帧**，没有任何 GPU 模型或 GLSL 着色器。
  */
 export interface FxSettings {
   readonly smoothMotion: SmoothMotionMode;
-  /** 补帧引擎偏好（v3.8.0） */
-  readonly engine: FxEngine;
-  readonly sharpen: SharpenLevel;
-  readonly scaleQuality: ScaleQuality;
-  /** 暗部去色带（mpv `deband=yes/no`） */
-  readonly deband: boolean;
-  readonly colorStyle: ColorStyle;
-  /** HDR 自动防发灰（tone-mapping + hdr-compute-peak） */
-  readonly hdrAuto: boolean;
-  /** 画面左上角帧率浮标（mpv 原生 OSD，v3.8.0） */
+  /** 画面左上角帧率浮标（mpv 原生 OSD） */
   readonly fpsOsd: boolean;
-  /**
-   * **配置结构版本**（v3.3.1 新增）。
-   *
-   * 老版本（schemaVersion 缺失 = 1）的默认值是"影院重载"：
-   * `smoothMotion:'on'` + `scaleQuality:'cinema'` —— 真机 165Hz 屏 + 4K 上
-   * 3 秒丢 15 帧。光改 `DEFAULT_FX_SETTINGS` 不够：老用户盘上已经有
-   * `fx-settings.json`，读出来就是那套重配置，永远不会回落到新默认。
-   * 所以带版本号，读到 `< 2` 就整份重置成新的轻载默认。
-   */
+  /** 配置结构版本；低于当前版本时整份重置（见 migrateFxFromDisk） */
   readonly schemaVersion?: number;
 }
 
-/** 锐化档 → mpv `sharpen` 数值（0 / 0.35 / 0.7 / 1.1） */
-export const SHARPEN_VALUE: Readonly<Record<SharpenLevel, number>> = {
-  off: 0,
-  light: 0.35,
-  standard: 0.7,
-  strong: 1.1,
-};
-
-/** 缩放档 → mpv 缩放器三元组 */
-export const SCALE_KERNELS: Readonly<Record<ScaleQuality, { scale: string; cscale: string; dscale: string }>> = {
-  eco: { scale: 'bilinear', cscale: 'bilinear', dscale: 'bilinear' },
-  cinema: { scale: 'spline36', cscale: 'spline36', dscale: 'mitchell' },
-  extreme: { scale: 'ewa_lanczossharp', cscale: 'spline36', dscale: 'mitchell' },
-};
-
-/**
- * **色彩风格 → mpv 对比度/饱和度/gamma 偏移**（v3.8.0 拉大梯度）。
- *
- * 用户反馈"点了影院暖色还是原色" —— 旧值 `warm: contrast=2, saturation=4`
- * 在大多数片源上肉眼完全看不出来。新值把梯度拉开到一眼可见：
- *
- * | 档位 | contrast | saturation | gamma | 视觉 |
- * |---|---|---|---|---|
- * | natural | 0 | 0 | 0 | 原色 |
- * | vivid | 9 | 20 | 4 | 去灰、提亮、通透 |
- * | warm | 5 | 8 | -2 | 暖红黄高光、微降蓝 |
- *
- * `warm` 另外挂 `warm-cinema.glsl`（真色温矩阵），三重叠加才明显。
- */
-export const COLOR_STYLE_PARAMS: Readonly<Record<ColorStyle, { contrast: number; saturation: number; gamma: number }>> = {
-  natural: { contrast: 0, saturation: 0, gamma: 0 },
-  vivid: { contrast: 9, saturation: 20, gamma: 4 },
-  warm: { contrast: 5, saturation: 8, gamma: -2 },
-};
-
-/**
- * **默认增强配置：一律轻载**（v3.3.1 手术式修正）。
- *
- * v3.3.0 的默认值是 `smoothMotion:'on'` + `scaleQuality:'cinema'`，
- * 真机账单：165Hz 屏 + 2160p DV 源，3 秒丢 15 帧、体感明显发卡。
- * 补帧在 4K 上是"用 GPU 性能换一点点抖动改善"，不该作为出厂默认 ——
- * 用户要的话在「增强」面板一键开，且选择会被记住。
- *
- * `hdrAuto: true` 仍然保留（但语义已收窄，见 `fxToProps`）：
- * 它现在只意味着"用 bt.2446a 做稳定的 HDR→SDR 映射，
- * **不**计算动态峰值、**不**要求系统切 HDR 交换链"。
- */
-/**
- * **出厂默认：画面增强一律全关**（v4.0.1）。
- *
- * 真机手测结论：v4.0.0 还留着 `hdrAuto: true`，用户看到的是"一开播画面就被改过"。
- * 现在打开就是原片，任何增强都必须自己点开。
- *
- * ⚠ `hdrAuto: false` **不等于关掉 HDR 保护**：`fxToProps` 在 false 分支仍下发
- * `tone-mapping=spline` / `hdr-compute-peak=no` / `target-colorspace-hint=no`，
- * 4K DV 片源不会黑屏，只是不做 bt.2446a 映射。
- */
+/** **出厂默认：补帧全关**（打开就是原片，任何补帧都必须自己点开）。 */
 export const DEFAULT_FX_SETTINGS: FxSettings = {
   smoothMotion: 'off',
-  engine: 'auto',
-  sharpen: 'off',
-  scaleQuality: 'eco',
-  deband: false,
-  colorStyle: 'natural',
-  hdrAuto: false,
   fpsOsd: false,
-  schemaVersion: 5,
+  schemaVersion: 6,
 };
-
 
 /**
  * 当前配置结构版本；读到更低版本时整份重置为默认。
  *
- * **v3 → v3.5.1**：v3.5.0 及更早的用户可能把 `smoothMotion:'on'` 持久化在
- * `userData/fx-settings.json` 里。那种配置在 4K 60fps + 高刷屏上会直接
- * 打爆显卡（实测丢 2839 帧，且卡到关不掉）。升版本号让旧文件整份重置回
- * 默认流畅态（`smoothMotion:'off'`），用户主动再开才会生效。
- *
- * **4 → 5（v4.2.1）**：上一轮的 `verify:silent` 会把用户真机的
- * `fx-settings.json` 改成"锐化+补帧+超分全开"（测试自己要验增强效果），
- * 那是**测试污染**，不是用户的选择 —— 真机上就表现为"一开软件画面被强行
- * 锐化、4K 卡"。升到 5 让这类脏配置在启动时**一次性全部重置为干净的全关态**：
- * ```
- * smoothMotion: 'off', sharpen: 'off', scaleQuality: 'eco',
- * deband: false, colorStyle: 'natural', hdrAuto: false, fpsOsd: false
- * ```
- * 同时所有 `verify-*.cjs` 必须备份并还原本文件（见 `_fx-settings-guard.cjs`）。
+ * **5 → 6（v4.6.7）**：删除了锐化/超分/去色带/色彩/HDR/引擎字段，
+ * 旧盘上的配置在启动时一次性迁移成「只留补帧档位 + 帧率浮标」的干净态。
  */
-export const FX_SCHEMA_VERSION = 5;
+export const FX_SCHEMA_VERSION = 6;
 
 /* ============================================================
    构造器（唯一合法的生产入口）

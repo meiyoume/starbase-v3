@@ -276,14 +276,6 @@ describe('v4.1.0 ⑤：丢帧口径 / 补帧管线 / 文案', () => {
     expect(ipc).toContain('return this.readFpsInfoCached();');
   });
 
-  it('MVTools 管线 8/4（与 RIFE 同口径）', () => {
-    const vf = vfFor('cpu-mci', 48, 1920, 1080, { hasVs: true });
-    expect(vf).toContain('buffered-frames=8:concurrent-frames=4');
-    expect(vf).not.toContain('buffered-frames=4:concurrent-frames=2');
-    const rife = vfFor('rife', 60, 1920, 1080, { hasVs: true, hasRife: true });
-    expect(rife).toContain('buffered-frames=8:concurrent-frames=4');
-  });
-
   it('vpy：FlowFPS 为默认，BlockFPS 保留开关（A/B 实测它不出补帧）', () => {
     const vpy = read('assets/vs/starbase_mvtools.vpy');
     expect(vpy).toContain("(os.environ.get('STARBASE_MVT_ALGO') or 'flow')");
@@ -311,20 +303,6 @@ describe('v4.1.0 ⑤：丢帧口径 / 补帧管线 / 文案', () => {
     expect(full).not.toContain('丢帧 149');
   });
 
-  it('状态卡第 2 行白话：「当前计算：显卡 AI（…）」/「CPU 多线程」', () => {
-    const panel = codeOnly(read('src/renderer/app/EnhancePanel.tsx'));
-    expect(panel).toContain('当前计算：显卡 AI');
-    expect(panel).toContain('当前计算：CPU 多线程');
-    expect(panel).toContain('独显');
-    /** 旧的「引擎：… · 硬件：…」术语串不再作为状态行拼装 */
-    expect(panel).not.toContain('`引擎：${engineText} · 硬件：${hwText}`');
-  });
-
-  it('左上角帧率副文案去掉 Markdown 反引号', () => {
-    const panel = read('src/renderer/app/EnhancePanel.tsx');
-    expect(panel).toContain('角标显示：24 → 60 fps (+36)');
-    expect(panel).not.toContain('小角标：`24 → 60 fps (+36)`');
-  });
 });
 
 describe('v4.1.0 ⑥：直播底栏不折行 + 登录胶囊去重', () => {

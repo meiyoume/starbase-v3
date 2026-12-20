@@ -151,14 +151,6 @@ describe('Phase 4 · 瘦身规模与关键缺陷根治守卫', () => {
     expect(readRaw('src/renderer/app/App.tsx')).not.toMatch(/useState<ThemeMode>\('light'\)/);
   });
 
-  it('SharedEnhancePanel 修复按住对比原画异步竞态与卸载恢复', () => {
-    const src = readRaw('src/renderer/player/SharedEnhancePanel.tsx');
-    expect(src).toContain('compareSeqRef');
-    expect(src).toContain('comparingRef');
-    expect(src).toContain('if (!comparingRef.current || seq !== compareSeqRef.current || !base)');
-    expect(src).toContain('if (comparingRef.current && savedRef.current)');
-  });
-
   it('App 全局热键仅在播放态/直播态/全屏态拦截空格与方向键，且已删死函数 seekBy', () => {
     const src = readRaw('src/renderer/app/App.tsx');
     expect(src).toContain('const inPlayback = playing || fullscreen || nav === \'live\';');

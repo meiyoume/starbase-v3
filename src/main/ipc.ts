@@ -67,7 +67,7 @@ export interface IpcContext {
   readonly version: string;
   readonly log: (msg: string) => void;
   readonly setTypingFocus?: (typing: boolean) => void;
-  readonly setRifeTargetFps?: (fps: number, srcFps?: number) => Promise<number> | number;
+  readonly setSmoothTargetFps?: (fps: number, srcFps?: number) => Promise<unknown> | unknown;
   readonly onUiReady?: () => void;
   readonly ensureHud?: () => Promise<boolean>;
 }
@@ -114,7 +114,7 @@ export function registerIpc(ctx: IpcContext): void {
     stage,
     hud: ctx.hud,
     fx: ctx.fx,
-    setRifeTargetFps: ctx.setRifeTargetFps,
+    setSmoothTargetFps: ctx.setSmoothTargetFps,
   });
 
   const playback = new PlaybackController({
@@ -419,7 +419,6 @@ export function registerIpc(ctx: IpcContext): void {
   handle('fx:set', async (patch) => fxCtrl.set(patch));
   handle('fx:reset', () => fxCtrl.reset());
   handle('fx:fps', () => fxCtrl.fps());
-  handle('fx:hardware', () => fxCtrl.hardwareInfo());
 
   /* ---------------- 主界面控制 & HUD ---------------- */
   handle('ui:pickLocalVideo', async () => {
@@ -723,21 +722,53 @@ export function startStatePump(ctx: IpcContext): () => void {
   let lastKey = '';
   let lastPaused: boolean | null = null;
   let dirty = false;
+  let timer: NodeJS.Timeout | null = null;
+
+  /*
+    v4.6.7：**空闲时不排定时器**。
+    旧版是 `setInterval(250ms)` 常驻：即使暂停在首页、根本没在播，
+    每秒也要被唤醒 4 次去算一次 key。这在笔记本电池上白耗，
+    而且每次唤醒都要跨 IPC 读一遍 mpv 状态。
+    现在改成"有事件才续命"的自续定时器：事件来了排一次，
+    仍然在播就继续排；暂停后自然停摆，等下一条事件重新点火。
+  */
+  const arm = (): void => {
+    if (timer) return;
+    timer = setTimeout(tick, PUMP_THROTTLE_MS);
+    timer.unref?.();
+  };
+
+  const tick = (): void => {
+    timer = null;
+    if (!dirty) return;
+    dirty = false;
+    let playing = false;
+    let paused = true;
+    try {
+      const s = ctx.mpv.getState();
+      playing = !!s.playing && !!s.fileLoaded;
+      paused = !!s.paused;
+    } catch { /* mpv 已销毁 */ }
+    const k = currentKey(ctx);
+    lastPaused = paused;
+    if (k !== lastKey) { lastKey = k; pushState(ctx); }
+    /* 只有真正在播（且没暂停）才继续泵；否则交给下一条事件 */
+    if (playing && !paused) arm();
+  };
+
   const unsub = ctx.mpv.onEvent(() => {
     dirty = true;
     const p = !!ctx.mpv.getState().paused;
-    if (lastPaused !== null && p !== lastPaused) { lastPaused = p; lastKey = currentKey(ctx); dirty = false; pushState(ctx); }
+    if (lastPaused !== null && p !== lastPaused) {
+      lastPaused = p;
+      lastKey = currentKey(ctx);
+      dirty = false;
+      pushState(ctx);
+      return;
+    }
+    arm();
   });
-  const timer = setInterval(() => {
-    if (!dirty) return;
-    const k = currentKey(ctx);
-    lastPaused = !!ctx.mpv.getState().paused;
-    if (k === lastKey) { dirty = false; return; }
-    lastKey = k;
-    pushState(ctx);
-  }, PUMP_THROTTLE_MS);
-  timer.unref?.();
-  return () => { unsub(); clearInterval(timer); };
+  return () => { unsub(); if (timer) clearTimeout(timer); timer = null; };
 }
 
 function currentKey(ctx: IpcContext): string {

@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
 import type {
-  FullscreenState, FxFpsInfo, FxHardwareInfo, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality,
+  FullscreenState, FxFpsInfo, HudMenuKind, HudSnapshot, LivePlayMeta, LiveQuality,
   ShareBrowsePage, ShareBrowseRequest,
 } from '../../shared/ipc-contract';
 import type { FxSettings, MediaTrack, PlaybackState, Result } from '../../shared/types';
@@ -16,6 +16,7 @@ import { createHudFxBridge } from '../player/player-bridge';
 import { SharedEnhancePanel } from '../player/SharedEnhancePanel';
 import { SharedSubtitleMenu } from '../player/SharedSubtitleMenu';
 import { HudProgress } from '../player/HudProgress';
+import { EMPTY_DISCRETE, discreteOf, sameDiscrete } from './hud-discrete';
 import { HudLiveView } from '../player/HudLiveView';
 import { HudAudioMenu, HudQualityMenu, HudSpeedMenu } from '../player/HudMenus';
 import { HudCenterStatus, HudWatchPartyBadge, HudWatchPartyToast } from '../player/HudWatchParty';
@@ -48,7 +49,6 @@ interface HudBridge {
   }>;
   fxReset(): Promise<{ settings: FxSettings; applied: string[] }>;
   fxFps(): Promise<FxFpsInfo>;
-  fxHardware(): Promise<FxHardwareInfo>;
   subtitleSearch(kw: string): Promise<import('../../shared/subtitle').SubtitleSearchResult>;
   subtitleMountOnline(id: string): Promise<import('../../shared/types').Result<import('../../shared/subtitle').SubtitleMountResult>>;
   subtitlePickLocal(stem?: string): Promise<import('../../shared/types').Result<import('../../shared/subtitle').SubtitleMountResult>>;
@@ -135,7 +135,8 @@ export function Hud(): JSX.Element {
   const posAtRef = useRef(0);
   const hudTimeRef = useRef<HTMLSpanElement | null>(null);
   const hudProgressApiRef = useRef<{ sync: (sec: number) => void } | null>(null);
-  const hudDiscreteKey = useRef('');
+  /** 离散字段上一次取值（v4.6.7：替代 `hudDiscreteKey` 的 JSON 串） */
+  const hudDiscreteRef = useRef<readonly unknown[]>(EMPTY_DISCRETE);
 
   const [tracks, setTracks] = useState<readonly MediaTrack[]>([]);
   const [menu, setMenu] = useState<MenuKind | null>(null);
@@ -229,14 +230,13 @@ export function Hud(): JSX.Element {
     const offState = window.hud.onState((s) => {
       const p = Number(s && s.positionSec);
       if (Number.isFinite(p) && p >= 0) { posRef.current = p; posAtRef.current = performance.now(); }
-      const key = JSON.stringify([
-        s.playing, s.paused, s.ready, s.fileLoaded, s.pausedForCache, s.durationSec, s.volume, s.muted, s.speed, s.width, s.height,
-      ]);
-      if (key === hudDiscreteKey.current) {
+      /* v4.6.7：逐字段比较替代 JSON.stringify（4Hz × 11 字段的字符串分配） */
+      const next = discreteOf(s);
+      if (sameDiscrete(hudDiscreteRef.current, next)) {
         if (!s.playing || s.paused) hudProgressApiRef.current?.sync(posRef.current);
         return;
       }
-      hudDiscreteKey.current = key;
+      hudDiscreteRef.current = next;
       setState(s);
     });
     const offFs = window.hud.onFullscreen((f) => {
@@ -262,7 +262,8 @@ export function Hud(): JSX.Element {
     const offSnap = window.hud.onSnapshot((s) => {
       /* v4.6.6：切集/换片后进度基准必须跟着换，否则进度条沿用上一集旧秒数 */
       applySnapshot(s);
-      hudDiscreteKey.current = '';
+      /* 切集/换片后强制重新比对一次离散字段 */
+      hudDiscreteRef.current = EMPTY_DISCRETE;
     });
     const offQ = window.hud.onQuarkQuality((u) => {
       setSnap((old) => (old && old.quark
@@ -455,7 +456,7 @@ export function Hud(): JSX.Element {
     return hit ? hit.label.replace(/（.*?）/g, '') : '原画';
   })();
   const qualityBtnText = quarkQualityLabel || (videoTracks.length > 1 ? '画质' : '画质·单档');
-  const fxActive = !!(fxState && (fxState.smoothMotion !== 'off' || fxState.sharpen !== 'off'));
+  const fxActive = !!(fxState && fxState.smoothMotion !== 'off');
 
   const quarkNote = (() => {
     const q = snap?.quark;
@@ -629,9 +630,9 @@ export function Hud(): JSX.Element {
               data-on={menu === 'enhance'}
               data-role="hud-enhance-btn"
               onClick={(e) => openMenu('enhance', e.currentTarget)}
-              title="画面增强（补帧 / 锐化 / 超分 / 去色带 / 色彩）"
+              title="补帧（CPU 多核补帧 / 实时帧率）"
             >
-              增强
+              补帧
               {fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
             </button>
             <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={(e) => openMenu('audio', e.currentTarget)} title="音轨">音轨</button>

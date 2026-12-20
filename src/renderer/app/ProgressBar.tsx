@@ -399,19 +399,45 @@ export function VolumeSlider(props: {
   const lastSent = useRef(0);
   const lockUntil = useRef(0);
   const [dragging, setDragging] = useState(false);
+  /*
+    v4.6.7：`apply` 的依赖从 `[props]` 改成恒定的两个 ref。
+    `props` 每次父组件重渲染都是新对象，旧写法的 `apply` 因此每次重建 ——
+    滚轮/拖动回调身份不停变，React 只能每次重新挂事件。
+    同时补一个**尾随发送**：30ms 节流会把快速滑动过程中的最后一个值丢掉，
+    松手时滑块停在 62% 而 mpv 还在 58%，要等下一次状态泵才对齐。
+  */
+  const onChangeRef = useRef(props.onChange);
+  onChangeRef.current = props.onChange;
+  const localRef = useRef(props.value);
+  const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (dragging || Date.now() < lockUntil.current) return;
     setLocal(props.value);
+    localRef.current = props.value;
   }, [props.value, dragging]);
+
+  useEffect(() => () => { if (flushTimer.current) clearTimeout(flushTimer.current); }, []);
 
   const apply = useCallback((v: number): void => {
     const nv = Math.min(100, Math.max(0, Math.round(v)));
     setLocal(nv);
+    localRef.current = nv;
     lockUntil.current = Date.now() + 350;
     const now = Date.now();
-    if (now - lastSent.current >= 30) { lastSent.current = now; props.onChange(nv); }
-  }, [props]);
+    if (now - lastSent.current >= 30) {
+      lastSent.current = now;
+      onChangeRef.current(nv);
+      if (flushTimer.current) { clearTimeout(flushTimer.current); flushTimer.current = null; }
+    } else if (!flushTimer.current) {
+      /* 尾随：节流窗口结束时补发最后一值，保证松手后滑块与 mpv 一致 */
+      flushTimer.current = setTimeout(() => {
+        flushTimer.current = null;
+        lastSent.current = Date.now();
+        onChangeRef.current(localRef.current);
+      }, 30);
+    }
+  }, []);
 
   return (
     <input
@@ -423,13 +449,13 @@ export function VolumeSlider(props: {
        */
       onWheel={(e) => {
         e.preventDefault();
-        apply(local + (e.deltaY < 0 ? 5 : -5));
+        apply(localRef.current + (e.deltaY < 0 ? 5 : -5));
       }}
       className="pbar-vol"
       aria-label="音量"
       data-role="volume-slider"
       onPointerDown={() => setDragging(true)}
-      onPointerUp={() => { setDragging(false); props.onChange(local); }}
+      onPointerUp={() => { setDragging(false); onChangeRef.current(localRef.current); }}
       onChange={(e) => apply(Number(e.target.value))}
     />
   );

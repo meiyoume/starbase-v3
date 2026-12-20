@@ -246,40 +246,6 @@ describe('v4.0.3 ④：增强面板点外收起 + 点视频关菜单吞暂停', 
 
 /* ============================================================ */
 describe('v4.0.3 ⑤：MVTools 多线程 CPU 补帧', () => {
-  it('CPU 档在运行时可用时走 MVTools 脚本（8/4 并发；v4.1.0 起与 RIFE 同口径）', () => {
-    const vf = vfFor('cpu-mci', 48, 1920, 1080, { hasVs: true });
-    /**
-     * v4.1.0：旧值 4/2 在 1080P 上 VS 喂帧赶不上 mpv 出帧，稳态丢帧明显更高；
-     * 统一成 8/4（与 RIFE 那条一致）。
-     */
-    expect(vf).toBe('vapoursynth=starbase_mvtools_48.vpy:buffered-frames=8:concurrent-frames=4');
-    expect(vfFor('cpu-mci', 48, 1920, 1080)).toContain('minterpolate');
-  });
-
-  it('4K 闸只在**没有 MVTools 运行时**时拦（v4.0.4 解除）', () => {
-    /** 无运行时：4K CPU 光流一律不认（单线程 minterpolate 必卡死） */
-    expect(vfFor('cpu-mci', 48, 3840, 2160, { hasVs: false })).toBeNull();
-    expect(vfFor('cpu-mci', 48, 3840, 2160)).toBeNull();
-    /** 有 MVTools：4K 走 vpy（内部 1280 流场 + 直出，GPU 放大） */
-    expect(vfFor('cpu-mci', 48, 3840, 2160, { hasVs: true }))
-      .toBe('vapoursynth=starbase_mvtools_48.vpy:buffered-frames=8:concurrent-frames=4');
-  });
-
-  it('fxToProps 透传 runtime 给 vfFor', () => {
-    const props = fxToProps(
-      { ...({ smoothMotion: 'cinema2x', engine: 'cpu-mci', sharpen: 'off', scaleQuality: 'eco', deband: false, colorStyle: 'natural', hdrAuto: false, fpsOsd: false } as never) },
-      24, 'cpu-mci', 48, { width: 1920, height: 1080 }, null, { hasVs: true },
-    );
-    expect(String(props['vf'])).toContain('starbase_mvtools_48.vpy');
-  });
-
-  it('ipc 探测 libmvtools.dll 并把 hasVs 传给 fxToProps', () => {
-    const ipc = codeOnly(read('src/main/ipc.ts'));
-    expect(ipc).toContain('export function mvtoolsRuntimeAvailable(): boolean');
-    expect(ipc).toContain("join(d, 'plugins', 'libmvtools.dll')");
-    expect((ipc.match(/mvtoolsRuntimeAvailable\(\)/g) || []).length).toBeGreaterThanOrEqual(4);
-  });
-
   it('vpy 脚本：Super/Analyse/FlowFPS + AssumeFPS 兜底 + 线程数', () => {
     const vpy = read('assets/vs/starbase_mvtools.vpy');
     expect(vpy).toContain('core.mv.Super(');
@@ -294,21 +260,6 @@ describe('v4.0.3 ⑤：MVTools 多线程 CPU 补帧', () => {
     expect(vpy).toContain('libmvtools.dll');
   });
 
-  it('RIFE 脚本保留 4060 已验证的硬参数（gpu_id / gpu_thread / sc），流场按表取值', () => {
-    const vpy = read('assets/vs/starbase_rife.vpy');
-    expect(vpy).toContain("get('gpuId'");
-    /** v4.2.4 把「960 一刀切」换成实测表；这里改为钉住"按表取值"这个行为契约 */
-    expect(vpy).toContain('_FLOW_TABLE');
-    expect(vpy).not.toContain('_FLOW_W = 960');
-    expect(vpy).toContain('_gpu_thread = 3');
-    expect(vpy).toContain('sc=_sc');
-  });
-
-  it('main.ts 把 mvtools 脚本按帧率命名复制到工作目录', () => {
-    const main = read('src/main/main.ts');
-    expect(main).toContain("const mvFrom = join(dir, 'starbase_mvtools.vpy');");
-    expect(main).toContain('starbase_mvtools_${fps}.vpy');
-  });
 });
 
 /* ============================================================ */

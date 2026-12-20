@@ -76,8 +76,8 @@ export class FxStore {
       const m = migrateFxFromDisk(JSON.parse(txt) as unknown);
       this.cur = m.settings;
       if (m.migrated) {
-        this.log('[fx] 检测到旧版重负载配置（无 schemaVersion），已重置为流畅优先默认：'
-          + `补帧=${this.cur.smoothMotion} 超分=${this.cur.scaleQuality}`);
+        this.log('[fx] 检测到旧版配置，已迁移为 v6 精简结构（只保留补帧档位与帧率浮标）：'
+          + `补帧=${this.cur.smoothMotion} 帧率浮标=${this.cur.fpsOsd ? '开' : '关'}`);
         this.save();
       }
     } catch (e) {

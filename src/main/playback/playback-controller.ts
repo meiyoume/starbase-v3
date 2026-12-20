@@ -14,6 +14,7 @@ import { appError, fail, ok } from '../../shared/types';
 import type { SubtitleMountResult } from '../../shared/subtitle';
 import { decideResume, formatClock } from '../../shared/library';
 import { decodeHtmlEntities } from '../../shared/html-entities';
+import { formatEpisodeLabel, pickRealTitle } from '../../shared/episode-titles';
 import type { MpvEngine } from '../stage/mpv-engine';
 import type { StageCoordinator } from '../stage/stage-coordinator';
 import type { QuarkService } from '../quark/service';
@@ -93,6 +94,20 @@ export class PlaybackController {
   private wpSpeedSuppressUntil = 0;
   private wpRecheckTimer: NodeJS.Timeout | null = null;
   private wpRecheckTimer2: NodeJS.Timeout | null = null;
+  /* v4.6.7 纠偏阶梯参数（毫秒） */
+  /** 死区：小于这个偏差一律不动（再调只会让画面持续微抖） */
+  private static readonly DEADZONE_MS = 120;
+  /** 温和追平区间下界（±4%） */
+  private static readonly GENTLE_DRIFT_MS = 350;
+  /** 硬跳阈值（≥ 这个值直接 seek） */
+  private static readonly HARD_SEEK_DRIFT_MS = 1_800;
+  /** 硬跳后的冷却窗口：期间不硬跳也不改速率，等 mpv 稳定 */
+  private static readonly HARD_SEEK_COOLDOWN_MS = 4_500;
+  /** 硬跳冷却截止时刻 */
+  private wpHardSeekCooldownUntil = 0;
+  /** 最近一次心跳间隔（ms），用于估算硬跳补偿量 */
+  private wpHeartbeatGapMs = 1_000;
+  private wpLastHeartbeatAt = 0;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -456,8 +471,34 @@ export class PlaybackController {
     resetSubtitleLast();
     const t0 = Date.now();
     const sourceType = prep.shareKey ? 'quark-share' : 'quark';
-    const shareKeyForHistory = prep.shareKey ? (prep.total > 1 ? `${prep.shareKey}#ep=${prep.index}` : prep.shareKey) : undefined;
+    /**
+     * **v4.6.7 同剧合并**：主键只认分享维度，不再把 `#ep=N` 拼进去
+     * （旧实现让同一部剧每集一条记录 —— 真机账单里 37 条）。集号改存进
+     * `episodeIndex` / `episodeLabel`，切集时覆盖更新同一条。
+     */
+    const ep = prep.episodes[prep.index];
+    const ctx = prep.browseContext;
+    const pwdId = ctx?.shareId
+      || (prep.shareKey ? (parseShareText(prep.shareKey)?.shareId ?? '') : '');
+    /** 真实剧名：分享标题 → 面包屑首个非弱目录 → 文件名去噪 → 兜底 */
+    const realTitle = pickRealTitle({
+      shareTitle: ctx?.shareTitle || prep.title,
+      crumbs: (ctx?.crumbs ?? []).map((c) => c.name),
+      fileName: ep?.name,
+      fallback: sourceType === 'quark' ? '夸克网盘' : '夸克分享',
+    });
+    const shareKeyForHistory = prep.shareKey ?? undefined;
     const hId = historyId({ sourceType, fid: prep.fid, shareKey: shareKeyForHistory });
+    const epLabel = formatEpisodeLabel(ep?.name, prep.index);
+    /** 集元信息：随进度一起写入，续播才能回到正确的集与子目录 */
+    const epMeta = {
+      episodeIndex: prep.index,
+      episodeLabel: epLabel,
+      ...(ep?.name ? { episodeName: ep.name } : {}),
+      ...(ep?.fid ? { episodeFid: ep.fid } : {}),
+      ...(ctx?.pdirFid ? { pdirFid: ctx.pdirFid } : {}),
+      ...(pwdId ? { pwdId } : {}),
+    };
     let startSec = 0;
     let resumeHint: {
       resume: boolean; atSec: number; percent: number; currentTime: number; duration: number;
@@ -490,7 +531,13 @@ export class PlaybackController {
     this.log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);
     if (!r.ok) return fail(appError('ENGINE', r.error ?? '播放器起不来'));
     try {
-      this.progress?.begin({ title: prep.title, sourceType, fid: prep.fid, shareKey: shareKeyForHistory ?? '' });
+      this.progress?.begin({
+        title: realTitle,
+        sourceType,
+        fid: prep.fid,
+        shareKey: shareKeyForHistory ?? '',
+        ...epMeta,
+      });
     } catch { /* */ }
     this.resetWatchPartyTrack();
     this.emitWatchPartyShareMedia(prep, startSec);
@@ -703,6 +750,37 @@ export class PlaybackController {
         void this.mpv.setSpeed(this.wpNominalSpeed).catch(() => { /* */ });
       }
     }
+  }
+
+  /**
+   * **设置一次速率微调**（v4.6.7 从 heartbeat 分支抽出来，去掉三处重复）。
+   *
+   * @param baseSpeed 房间标称速率（1.0 或用户设的倍速）
+   * @param factor    1.04 / 0.96 / 1.12 / 0.85 之类的倍率
+   */
+  private nudgeWpRate(baseSpeed: number, factor: number): void {
+    const nudged = Number(Math.max(0.5, Math.min(2.5, baseSpeed * factor)).toFixed(3));
+    this.wpRateNudging = true;
+    if (this.wpRateResetTimer) clearTimeout(this.wpRateResetTimer);
+    this.wpRateResetTimer = setTimeout(() => { this.clearWpRateNudge(true); }, 3600);
+    this.wpRateResetTimer.unref?.();
+    void this.mpv.setSpeed(nudged).catch(() => { /* */ });
+  }
+
+  /**
+   * **硬跳的动态补偿量**（秒，v4.6.7）。
+   *
+   * `targetPositionSec` 已经是"按本地时钟外推的此刻应在位置"，
+   * 固定再叠 `0.20 × speed` 就是**双重提前** —— 实测每次硬跳过冲 200ms，
+   * 刚对齐就反向纠偏，形成 1Hz 抖动。
+   *
+   * 这里按心跳间隔估补偿：间隔稳定在 1s 附近说明链路好，只需补播放器
+   * 本身的 seek→出画延迟（约 0.10s）；间隔拉长说明网络抖，多补一点（上限 0.18s）。
+   */
+  private mpvSeekLeadSec(baseSpeed: number): number {
+    const gap = this.wpHeartbeatGapMs;
+    const t = Math.max(0, Math.min(1, (gap - 900) / 900));
+    return (0.10 + 0.08 * t) * baseSpeed;
   }
 
   private resetWatchPartyTrack(): void {
@@ -972,6 +1050,11 @@ export class PlaybackController {
     this.lastWpPaused = opts.playback.paused;
     this.lastWpSpeed = baseSpeed;
     this.lastWpPos = opts.targetPositionSec;
+    /* 记心跳间隔（用于估算硬跳补偿量） */
+    if (this.wpLastHeartbeatAt > 0) {
+      this.wpHeartbeatGapMs = Math.max(200, Math.min(5_000, Date.now() - this.wpLastHeartbeatAt));
+    }
+    this.wpLastHeartbeatAt = Date.now();
     this.lastWpAt = Date.now();
 
     /**
@@ -1015,21 +1098,40 @@ export class PlaybackController {
             this.clearWpRateNudge(true);
             return;
           }
-          if (driftMs > 650) {
+          /*
+           * v4.6.7：**四级纠偏阶梯**（目标：稳态偏差锁在 0.5s 内且不抖）。
+           *
+           *   <120ms          死区，1.0x 不动（再调只会让画面持续微抖）
+           *   120–350ms       ±4%   温和追平
+           *   350–1800ms      ±12–15% 快速追平（按偏差大小线性取值）
+           *   ≥1800ms         硬跳 + 动态补偿 + 4.5s 冷却
+           *
+           * **动态补偿**：硬跳的目标点不能再叠加固定提前量（旧版 +0.20×speed），
+           * 因为 `targetPositionSec` 已经是按本地时钟外推出来的"此刻应在的位置"，
+           * 再提前一次就是双重提前 —— 实测表现为每次硬跳都过冲 200ms，
+           * 于是刚对齐就又开始往回纠，形成 1Hz 抖动。
+           * 现在按本机解码/seek 往返延迟（[mpvSeekLeadSec]）只补一次。
+           */
+          if (driftMs >= PlaybackController.HARD_SEEK_DRIFT_MS) {
             this.clearWpRateNudge(false);
             if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-            await this.mpv.seek(opts.targetPositionSec + 0.20 * baseSpeed, { exact: true });
+            const lead = this.mpvSeekLeadSec(baseSpeed);
+            await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
+            /* 硬跳后 4.5s 冷却：这段时间既不硬跳也不改速率，让 mpv 稳定下来 */
+            this.wpHardSeekCooldownUntil = Date.now() + PlaybackController.HARD_SEEK_COOLDOWN_MS;
             this.scheduleWpRecheck(350);
             this.scheduleWpRecheck2(1_200);
-          } else if (driftMs >= 100) {
-            const mag = driftMs >= 300 ? 0.10 : 0.04;
-            const factor = signedErr > 0 ? (1 + mag) : (1 - mag);
-            const nudged = Number(Math.max(0.5, Math.min(2.5, baseSpeed * factor)).toFixed(3));
-            this.wpRateNudging = true;
-            if (this.wpRateResetTimer) clearTimeout(this.wpRateResetTimer);
-            this.wpRateResetTimer = setTimeout(() => { this.clearWpRateNudge(true); }, 3600);
-            this.wpRateResetTimer.unref?.();
-            await this.mpv.setSpeed(nudged);
+          } else if (Date.now() < this.wpHardSeekCooldownUntil) {
+            /* 冷却期内只做死区判断，不调速率 */
+            if (driftMs < PlaybackController.DEADZONE_MS && this.wpRateNudging) this.clearWpRateNudge(true);
+          } else if (driftMs >= PlaybackController.GENTLE_DRIFT_MS) {
+            /* 350–1800ms：±12% ~ ±15% 线性插值，偏差越大追得越狠 */
+            const t = Math.min(1, (driftMs - PlaybackController.GENTLE_DRIFT_MS) / (PlaybackController.HARD_SEEK_DRIFT_MS - PlaybackController.GENTLE_DRIFT_MS));
+            const mag = 0.12 + 0.03 * t;
+            this.nudgeWpRate(baseSpeed, signedErr > 0 ? 1 + mag : 1 - mag);
+          } else if (driftMs >= PlaybackController.DEADZONE_MS) {
+            /* 120–350ms：±4% 温和追平 */
+            this.nudgeWpRate(baseSpeed, signedErr > 0 ? 1.04 : 0.96);
           } else if (this.wpRateNudging) {
             this.clearWpRateNudge(true);
           } else if (!this.wpRateNudging && Math.abs((st.speed || 1) - baseSpeed) > 0.01) {

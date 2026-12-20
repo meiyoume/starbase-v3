@@ -184,7 +184,7 @@ describe('400 自动降级：file/download → file/v2/play', () => {
   it('service 有 resolveStreamFor：download 优先、失败降级 play', () => {
     expect(svc).toMatch(/private async resolveStreamFor\(/);
     const at = svc.indexOf('private async resolveStreamFor(');
-    const body = svc.slice(at, at + 2400);
+    const body = svc.slice(at, at + 6000);
     // 首选 download
     expect(body).toMatch(/this\.api\.getDownloadUrl\(fid\)/);
     // 失败才走 play
@@ -194,13 +194,13 @@ describe('400 自动降级：file/download → file/v2/play', () => {
 
   it('频控 / 登录失效**绝不降级**（守住防风控红线）', () => {
     const at = svc.indexOf('private async resolveStreamFor(');
-    const body = svc.slice(at, at + 2400);
+    const body = svc.slice(at, at + 6000);
     expect(body).toMatch(/error\.code === 'RATE_LIMIT' \|\| dl\.error\.code === 'AUTH'\) return dl/);
   });
 
   it('两条路都失败时，两条原因都记日志、提示用 v2/play 的真实原因', () => {
     const at = svc.indexOf('private async resolveStreamFor(');
-    const body = svc.slice(at, at + 3000);
+    const body = svc.slice(at, at + 6000);
     /**
      * 旧行为是 `return dl`（直接吞掉 v2/play 的失败，只报 file/download 的 400）——
      * 那正是"改了接口还是看到同一条 400"的原因。现在两条都记、提示取 v2/play。
@@ -234,7 +234,8 @@ describe('400 自动降级：file/download → file/v2/play', () => {
      */
     const at = svc.indexOf('// ---- ⑥ 销毁旧流会话，建新的 ----');
     expect(at).toBeGreaterThan(-1);
-    expect(svc).toMatch(/const dl = await this\.resolveStreamFor\(cloudFid\)/);
+    /* v4.6.7：起播时把已知体积传给 resolveStreamFor（>100MB 直接走 v2/play） */
+    expect(svc).toMatch(/const dl = await this\.resolveStreamFor\(cloudFid/);
     const body = svc.slice(at, at + 2600);
     expect(body).not.toMatch(/if \(dl\.data\.viaPlayApi\)/);
     expect(body).toContain('this.proxy.createSession(');

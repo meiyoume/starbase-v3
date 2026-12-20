@@ -160,17 +160,6 @@ describe('全屏 HUD 底栏与窗口态统一（v3.7.2）', () => {
     expect(hudCode.slice(at, at + 620)).toContain("replace(/（.*?）/g, '')");
   });
 
-  it('增强按钮改用小蓝点，不再拼「·补帧」', () => {
-    expect(hudCode).toContain('const fxActive');
-    expect(hudCode).toContain('data-role="hud-enhance-dot"');
-    expect(hudCode).not.toContain("'·补帧'");
-    /** 点亮条件是"补帧非关 或 锐化非关"，与窗口态同口径 */
-    const at = hudCode.indexOf('const fxActive');
-    const block = hudCode.slice(at, at + 200);
-    expect(block).toContain("fxState.smoothMotion !== 'off'");
-    expect(block).toContain("fxState.sharpen !== 'off'");
-  });
-
   it('全部菜单按钮都带 data-role（门禁能精确定位）', () => {
     for (const r of ['hud-speed-btn', 'hud-quality-btn', 'hud-enhance-btn', 'hud-audio-btn', 'hud-subtitle-btn', 'hud-exit-fs']) {
       expect(hudCode, `缺少 data-role="${r}"`).toContain(`data-role="${r}"`);

@@ -137,11 +137,6 @@ describe('③ 增强面板：不溢出 + 失败不静默', () => {
     expect(body).toContain('api.fxReset()');
   });
 
-  it('缩放质量真实读自 fx.scaleQuality（不再 cinema 兜底写错档）', () => {
-    const s = hud();
-    expect(s).toContain('on={fx.scaleQuality === lv}');
-    expect(s).not.toContain("scaleQuality ?? 'cinema'");
-  });
 });
 
 describe('④ 画质菜单：只有真实档位，没有「推荐」', () => {

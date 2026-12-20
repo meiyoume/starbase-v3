@@ -52,8 +52,26 @@ function parseEnvProxy(raw: string | undefined): ProxyEndpoint | null {
   }
 }
 
+/**
+ * **代理解析结果缓存**（v4.6.7）。
+ *
+ * `session.resolveProxy()` 在 Electron 里是**跨进程同步调用**（走 PAC 脚本求值），
+ * 单次实测 40–180ms；而 WS 每次重连、每个房间都要解析一次。
+ *
+ * 真机账单：代理关着时（`resolveProxy` 返回 `DIRECT`）每次重连仍要付这 ~100ms，
+ * 一键加入的"感知延迟"里它占了一截。这里按 host 缓存 60s：
+ *  · 命中直接返回，零 IPC；
+ *  · 失败/超时也缓存（null），避免反复踩同一个慢 PAC。
+ */
+const PROXY_CACHE_TTL_MS = 60_000;
+const proxyCache = new Map<string, { at: number; endpoint: ProxyEndpoint | null }>();
+
 async function resolveHttpProxy(wsUrl: URL): Promise<ProxyEndpoint | null> {
   if (isLoopbackHost(wsUrl.hostname)) return null;
+  const cacheKey = `${wsUrl.protocol}//${wsUrl.host}`;
+  const hit = proxyCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < PROXY_CACHE_TTL_MS) return hit.endpoint;
+
   const httpUrl = `${wsUrl.protocol === 'wss:' ? 'https:' : 'http:'}//${wsUrl.host}${wsUrl.pathname || '/'}`;
   if (process.versions['electron']) {
     try {
@@ -61,15 +79,30 @@ async function resolveHttpProxy(wsUrl: URL): Promise<ProxyEndpoint | null> {
       const electron = require('electron') as {
         session?: { defaultSession?: { resolveProxy?: (u: string) => Promise<string> } };
       };
-      const pac = await electron.session?.defaultSession?.resolveProxy?.(httpUrl);
-      const parsed = pac ? parseProxyPacResult(pac) : null;
-      if (parsed) return parsed;
+      const rp = electron.session?.defaultSession?.resolveProxy;
+      if (rp) {
+        /*
+          超时兜底：PAC 脚本本身可能挂住（实测代理软件退出后残留 PAC 会卡 3s+）。
+          500ms 内没回就按"无代理"处理并立刻尝试直连，绝不把重连拖死。
+        */
+        const pac = await Promise.race([
+          rp.call(electron.session!.defaultSession, httpUrl).catch(() => ''),
+          new Promise<string>((resolve) => { const t = setTimeout(() => resolve(''), 500); t.unref?.(); }),
+        ]);
+        const parsed = pac ? parseProxyPacResult(pac) : null;
+        proxyCache.set(cacheKey, { at: Date.now(), endpoint: parsed });
+        if (parsed) return parsed;
+        /* PAC 明确给 DIRECT / 空 → 不用再看环境变量 */
+        if (pac) return null;
+      }
     } catch { /* fallback to env/direct */ }
   }
   const envRaw = wsUrl.protocol === 'wss:'
     ? (process.env['HTTPS_PROXY'] || process.env['https_proxy'] || process.env['HTTP_PROXY'] || process.env['http_proxy'])
     : (process.env['HTTP_PROXY'] || process.env['http_proxy'] || process.env['HTTPS_PROXY'] || process.env['https_proxy']);
-  return parseEnvProxy(envRaw);
+  const fromEnv = parseEnvProxy(envRaw);
+  proxyCache.set(cacheKey, { at: Date.now(), endpoint: fromEnv });
+  return fromEnv;
 }
 
 export interface WsLike {
@@ -260,8 +293,17 @@ export class NodeWebSocket implements WsLike {
       headers: { Host: authority },
     });
     this.req = proxyReq;
+    /*
+      v4.6.7：**代理不可达要快速回落直连**。
+      代理软件退出/端口变了时，CONNECT 会一直挂到系统 TCP 超时（默认 30s+），
+      期间 WS 永远停在 CONNECTING —— 用户看到"一直在连接"。
+      3s 还没建立隧道就走 fallbackDirect（本地直连通常 100ms 内就出结果）。
+    */
+    const tunnelTimer = setTimeout(() => { fallbackDirect(); }, 3_000);
+    tunnelTimer.unref?.();
 
     proxyReq.on('connect', (res, tunnelSocket, head) => {
+      clearTimeout(tunnelTimer);
       this.req = null;
       if (this.abortedBeforeOpen || this.readyState !== 0) {
         try { tunnelSocket.destroy(); } catch { /* */ }
@@ -347,15 +389,19 @@ export class NodeWebSocket implements WsLike {
     });
 
     proxyReq.on('error', () => {
+      clearTimeout(tunnelTimer);
       this.req = null;
       fallbackDirect();
     });
 
     proxyReq.on('response', (res) => {
+      clearTimeout(tunnelTimer);
       res.resume();
       this.req = null;
       fallbackDirect();
     });
+
+    proxyReq.on('close', () => { clearTimeout(tunnelTimer); });
 
     proxyReq.end();
   }

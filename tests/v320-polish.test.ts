@@ -216,10 +216,15 @@ describe('操控延迟：单击 0ms / 双击 240 / 泵 100ms / 同步 16ms', () 
    */
   it('状态泵 250ms（4Hz）且只在值变化时推送', () => {
     expect(ipc).toContain('PUMP_THROTTLE_MS = 250');
-    expect(ipc).toContain('}, PUMP_THROTTLE_MS);');
+    /**
+     * v4.6.7：定时器从常驻 `setInterval(…, PUMP_THROTTLE_MS)` 改成
+     * **有事件才续命**的自续 `setTimeout(…, PUMP_THROTTLE_MS)` ——
+     * 暂停/空闲时不再每秒白醒 4 次跨 IPC 读 mpv 状态。
+     */
+    expect(ipc).toContain('setTimeout(tick, PUMP_THROTTLE_MS)');
     expect(ipc).toContain('function currentKey(');
     /** 指纹相同就不推（v4.2.0 写成 `if (k === lastKey) { dirty = false; return; }`） */
-    expect(ipc).toMatch(/if \(k === lastKey\) \{?[^}]*return;?/);
+    expect(ipc).toMatch(/if \(k !== lastKey\) \{ lastKey = k; pushState\(ctx\); \}/);
     /** 不能回退到 100ms */
     expect(ipc).not.toContain('PUMP_THROTTLE_MS = 100');
     /**
