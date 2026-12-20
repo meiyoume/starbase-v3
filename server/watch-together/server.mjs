@@ -1,0 +1,431 @@
+/*
+  星幕影院 v4.1.0 · 一起看（Watch Together）VPS 中继服务
+
+  设计取向：
+  - **永久房间**：roomId 由客户端固定保存，服务端只是"忘了再按原名重建"。
+    没有数据库、没有落盘 —— 内存里 Map<roomId, room>，全员离开 N 分钟后回收，
+    下次 anyone enter 同一个 roomId 时自动重建。
+  - **隐私**：服务器不解析媒体描述符内容，只把 `media` 对象原样转发。
+    日志不打印 secret / passcode / 邀请链接原文。
+  - **单依赖**：只依赖 ws（Node ≥ 18）。
+
+  环境变量：
+    HOST              监听地址（默认 127.0.0.1）
+    PORT              监听端口（默认 8787；0 = 随机）
+    SYNC_SECRET       非空即开启口令鉴权（enter.secret 必须匹配）
+    MAX_ROOM_SIZE     单房人数上限（默认 2）
+    ROOM_IDLE_TTL_MS  全员离开后回收房间的延迟（默认 5 分钟）
+    PING_INTERVAL_MS  WebSocket 心跳间隔（默认 25s）
+*/
+import http from 'node:http'
+import crypto from 'node:crypto'
+import { WebSocketServer } from 'ws'
+
+const HOST = process.env.HOST || '127.0.0.1'
+const PORT = Number(process.env.PORT ?? 8787)
+const SYNC_SECRET = process.env.SYNC_SECRET || ''
+const MAX_ROOM_SIZE = Math.max(1, Number(process.env.MAX_ROOM_SIZE || 2))
+const ROOM_IDLE_TTL_MS = Math.max(0, Number(process.env.ROOM_IDLE_TTL_MS ?? 300_000))
+const PING_INTERVAL_MS = Math.max(50, Number(process.env.PING_INTERVAL_MS || 25_000))
+
+const ROOM_ID_RE = /^[A-Za-z0-9_-]{8,32}$/
+const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/
+
+/** @type {Map<string, any>} */
+const rooms = new Map()
+let connectionCount = 0
+
+const now = () => Date.now()
+
+/** 定长比较，避免按字节早退泄露口令前缀 */
+function secretMatches(provided, expected) {
+  const a = crypto.createHash('sha256').update(String(provided)).digest()
+  const b = crypto.createHash('sha256').update(String(expected)).digest()
+  return crypto.timingSafeEqual(a, b)
+}
+
+function safeSend(ws, obj) {
+  if (ws && ws.readyState === ws.OPEN) {
+    try { ws.send(JSON.stringify(obj)) } catch { /* 掉线由 close 处理 */ }
+  }
+}
+
+function cleanNickname(raw) {
+  const s = String(raw ?? '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 24)
+  return s || '影友'
+}
+
+function publicMember(m) {
+  return { clientId: m.clientId, nickname: m.nickname, mode: m.mode, buffering: m.buffering }
+}
+
+function membersOf(room) {
+  return Array.from(room.members.values()).map(publicMember)
+}
+
+function snapshotOf(room) {
+  return {
+    type: 'state_snapshot',
+    roomId: room.roomId,
+    seq: room.state.seq,
+    serverTime: room.state.serverTime,
+    playing: room.state.playing,
+    basePosMs: room.state.basePosMs,
+    speed: room.state.speed,
+    media: room.state.media,
+    members: membersOf(room),
+  }
+}
+
+function broadcast(room, exceptClientId, obj) {
+  for (const m of room.members.values()) {
+    if (exceptClientId && m.clientId === exceptClientId) continue
+    safeSend(m.ws, obj)
+  }
+}
+
+function getOrCreateRoom(roomId) {
+  let room = rooms.get(roomId)
+  if (!room) {
+    room = {
+      roomId,
+      members: new Map(),
+      state: { media: null, playing: false, basePosMs: 0, speed: 1, seq: 0, serverTime: now() },
+      idleTimer: null,
+    }
+    rooms.set(roomId, room)
+  }
+  if (room.idleTimer) {
+    clearTimeout(room.idleTimer)
+    room.idleTimer = null
+  }
+  return room
+}
+
+function titleOf(media) {
+  if (!media || typeof media !== 'object') return ''
+  const t = media.title ?? media.channelName ?? ''
+  return typeof t === 'string' ? t.slice(0, 80) : ''
+}
+
+/** 一方进入 watching / 开始播片时，通知仍在 idle 的另一方（不劫持） */
+function notifyPeerWatching(room, actor) {
+  const payload = {
+    type: 'peer_watching',
+    roomId: room.roomId,
+    from: publicMember(actor),
+    media: room.state.media,
+    title: titleOf(room.state.media),
+    serverTime: now(),
+  }
+  for (const m of room.members.values()) {
+    if (m.clientId === actor.clientId) continue
+    if (m.mode !== 'idle') continue
+    safeSend(m.ws, payload)
+  }
+}
+
+function sendError(ws, code, message) {
+  safeSend(ws, { type: 'error', code, message })
+  try { ws.close(4000 + (code === 'AUTH_FAILED' ? 1 : code === 'ROOM_FULL' ? 3 : 2), code) } catch { /* ignore */ }
+}
+
+function removeMember(ws) {
+  const room = rooms.get(ws._roomId)
+  if (!room) return
+  const clientId = ws._clientId
+  const member = clientId ? room.members.get(clientId) : null
+  if (!member || member.ws !== ws) return
+  const leaving = publicMember(member)
+  room.members.delete(clientId)
+  broadcast(room, null, {
+    type: 'peer_status',
+    roomId: room.roomId,
+    members: membersOf(room),
+    changed: leaving,
+  })
+  if (room.members.size === 0) {
+    if (room.idleTimer) clearTimeout(room.idleTimer)
+    room.idleTimer = setTimeout(() => {
+      const cur = rooms.get(room.roomId)
+      if (cur && cur.members.size === 0) rooms.delete(room.roomId)
+    }, ROOM_IDLE_TTL_MS)
+    if (room.idleTimer.unref) room.idleTimer.unref()
+  }
+}
+
+function handleEnter(ws, msg) {
+  if (ws._roomId) {
+    sendError(ws, 'BAD_MESSAGE', '已经 enter，不要重复 enter')
+    return
+  }
+  const roomId = String(msg.roomId ?? '')
+  const clientId = String(msg.clientId ?? '')
+  if (!ROOM_ID_RE.test(roomId)) {
+    sendError(ws, 'INVALID_ROOM', 'roomId 必须是 8-32 位字母数字或 -_')
+    return
+  }
+  if (!CLIENT_ID_RE.test(clientId)) {
+    sendError(ws, 'BAD_MESSAGE', 'clientId 非法')
+    return
+  }
+  if (SYNC_SECRET && !secretMatches(msg.secret ?? '', SYNC_SECRET)) {
+    sendError(ws, 'AUTH_FAILED', '口令不匹配')
+    return
+  }
+  const existingRoom = rooms.get(roomId)
+  const replacing = existingRoom ? existingRoom.members.get(clientId) : null
+  if (existingRoom && !replacing && existingRoom.members.size >= MAX_ROOM_SIZE) {
+    sendError(ws, 'ROOM_FULL', '房间已满')
+    return
+  }
+
+  const room = getOrCreateRoom(roomId)
+  if (replacing && replacing.ws !== ws) {
+    /* 同一 clientId 重连：顶替旧连接，不占额外名额 */
+    try { replacing.ws.close(4004, 'replaced') } catch { /* ignore */ }
+  }
+  const member = {
+    clientId,
+    nickname: cleanNickname(msg.nickname),
+    mode: msg.mode === 'watching' ? 'watching' : 'idle',
+    buffering: false,
+    ws,
+  }
+  room.members.set(clientId, member)
+  ws._roomId = roomId
+  ws._clientId = clientId
+
+  safeSend(ws, snapshotOf(room))
+  broadcast(room, clientId, {
+    type: 'peer_status',
+    roomId: room.roomId,
+    members: membersOf(room),
+    changed: publicMember(member),
+  })
+  if (member.mode === 'watching') notifyPeerWatching(room, member)
+}
+
+function bumpSeq(room) {
+  room.state.seq += 1
+  room.state.serverTime = now()
+  return room.state.seq
+}
+
+function ack(ws, op, room) {
+  safeSend(ws, {
+    type: 'ack',
+    op,
+    seq: room.state.seq,
+    serverTime: room.state.serverTime,
+  })
+}
+
+/** 应用一次播放状态变更并向对方广播；返回广播负载 */
+function emitState(room, actor, op, patch) {
+  const st = room.state
+  Object.assign(st, patch)
+  const seq = bumpSeq(room)
+  return {
+    type: 'state',
+    op,
+    seq,
+    serverTime: st.serverTime,
+    playing: st.playing,
+    basePosMs: st.basePosMs,
+    speed: st.speed,
+    media: st.media,
+    members: membersOf(room),
+    from: publicMember(actor),
+  }
+}
+
+function finiteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v)
+}
+
+function handleStateOp(ws, room, member, msg) {
+  const type = msg.type
+  if (type === 'play') {
+    const patch = { playing: true }
+    if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
+    if (finiteNumber(msg.speed) && msg.speed > 0) patch.speed = msg.speed
+    const out = emitState(room, member, 'play', patch)
+    ack(ws, 'play', room)
+    broadcast(room, member.clientId, out)
+    notifyPeerWatching(room, member)
+    return
+  }
+  if (type === 'pause') {
+    const patch = { playing: false }
+    if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
+    const out = emitState(room, member, 'pause', patch)
+    ack(ws, 'pause', room)
+    broadcast(room, member.clientId, out)
+    return
+  }
+  if (type === 'seek') {
+    if (!finiteNumber(msg.positionMs) || msg.positionMs < 0) {
+      safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: 'seek 需要非负 positionMs' })
+      return
+    }
+    const out = emitState(room, member, 'seek', { basePosMs: Math.floor(msg.positionMs) })
+    ack(ws, 'seek', room)
+    broadcast(room, member.clientId, out)
+    return
+  }
+  if (type === 'speed') {
+    if (!finiteNumber(msg.speed) || msg.speed <= 0) {
+      safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: 'speed 需要正数' })
+      return
+    }
+    const out = emitState(room, member, 'speed', { speed: msg.speed })
+    ack(ws, 'speed', room)
+    broadcast(room, member.clientId, out)
+    return
+  }
+  if (type === 'media_change') {
+    const media = msg.media && typeof msg.media === 'object' && !Array.isArray(msg.media) ? msg.media : null
+    const playing = msg.playing === true
+    const patch = { media, basePosMs: 0, playing }
+    if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) patch.basePosMs = Math.floor(msg.positionMs)
+    if (finiteNumber(msg.speed) && msg.speed > 0) patch.speed = msg.speed
+    const out = emitState(room, member, 'media_change', patch)
+    ack(ws, 'media_change', room)
+    broadcast(room, member.clientId, out)
+    if (playing) notifyPeerWatching(room, member)
+    return
+  }
+  if (type === 'buffering') {
+    member.buffering = msg.buffering === true
+    const seq = bumpSeq(room)
+    ack(ws, 'buffering', room)
+    broadcast(room, member.clientId, {
+      type: 'peer_buffering',
+      from: publicMember(member),
+      buffering: member.buffering,
+      serverTime: room.state.serverTime,
+    })
+    broadcast(room, member.clientId, {
+      type: 'peer_status',
+      roomId: room.roomId,
+      members: membersOf(room),
+      changed: publicMember(member),
+      seq,
+    })
+    return
+  }
+  if (type === 'presence') {
+    member.mode = msg.mode === 'watching' ? 'watching' : 'idle'
+    const seq = bumpSeq(room)
+    ack(ws, 'presence', room)
+    broadcast(room, member.clientId, {
+      type: 'peer_status',
+      roomId: room.roomId,
+      members: membersOf(room),
+      changed: publicMember(member),
+      seq,
+    })
+    if (member.mode === 'watching') notifyPeerWatching(room, member)
+    return
+  }
+  if (type === 'leave') {
+    ack(ws, 'leave', room)
+    removeMember(ws)
+    try { ws.close(1000, 'leave') } catch { /* ignore */ }
+    return
+  }
+  safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: '未知消息类型' })
+}
+
+function onMessage(ws, raw) {
+  let msg
+  try {
+    msg = JSON.parse(raw)
+  } catch {
+    sendError(ws, 'BAD_MESSAGE', '不是合法 JSON')
+    return
+  }
+  if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
+    sendError(ws, 'BAD_MESSAGE', '缺少 type')
+    return
+  }
+  if (msg.type === 'ping') {
+    safeSend(ws, {
+      type: 'pong',
+      clientTime: finiteNumber(msg.clientTime) ? msg.clientTime : 0,
+      serverTime: now(),
+    })
+    return
+  }
+  if (msg.type === 'enter') {
+    handleEnter(ws, msg)
+    return
+  }
+  const room = ws._roomId ? rooms.get(ws._roomId) : null
+  const member = room && ws._clientId ? room.members.get(ws._clientId) : null
+  if (!room || !member || member.ws !== ws) {
+    safeSend(ws, { type: 'error', code: 'NOT_ENTERED', message: '请先 enter' })
+    return
+  }
+  handleStateOp(ws, room, member, msg)
+}
+
+const server = http.createServer((req, res) => {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname
+  if (req.method === 'GET' && pathname === '/healthz') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end('ok')
+    return
+  }
+  if (req.method === 'GET' && pathname === '/__stats') {
+    /* 仅计数，不含任何房间内容 */
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ rooms: rooms.size, connections: connectionCount }))
+    return
+  }
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+  res.end('not found')
+})
+
+const wss = new WebSocketServer({ server })
+
+wss.on('connection', (ws) => {
+  connectionCount += 1
+  ws.isAlive = true
+  ws.on('pong', () => { ws.isAlive = true })
+  ws.on('message', (data) => {
+    try { onMessage(ws, data.toString()) } catch { /* 异常消息不崩进程 */ }
+  })
+  ws.on('close', () => {
+    connectionCount -= 1
+    removeMember(ws)
+  })
+  ws.on('error', () => { /* close 会跟着来 */ })
+})
+
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { try { ws.terminate() } catch { /* ignore */ } continue }
+    ws.isAlive = false
+    try { ws.ping() } catch { /* ignore */ }
+  }
+}, PING_INTERVAL_MS)
+if (heartbeat.unref) heartbeat.unref()
+
+server.listen(PORT, HOST, () => {
+  const addr = server.address()
+  const p = typeof addr === 'object' && addr ? addr.port : PORT
+  console.log(`watch-together listening on ws://${HOST}:${p}`)
+  console.log(`WATCH_TOGETHER_LISTENING port=${p}`)
+})
+
+function shutdown() {
+  clearInterval(heartbeat)
+  for (const ws of wss.clients) { try { ws.terminate() } catch { /* ignore */ } }
+  wss.close()
+  server.close(() => process.exit(0))
+  setTimeout(() => process.exit(0), 500).unref()
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)

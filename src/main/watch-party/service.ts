@@ -1,5 +1,5 @@
 /**
- * **星幕一起看（Watch Party）主进程服务**（v4.6.0）。
+ * **星幕一起看（Watch Party）主进程服务**（v4.6.1）。
  *
  * 职责：
  *  1. 持久化房间记忆（`%APPDATA%/starbase-v3/watch-party.json`：昵称、稳定 clientId、最近房间码、置顶专属房间、自动重连开关）；
@@ -130,6 +130,7 @@ export class WatchPartyService {
   private suppressMediaUntil = 0;
   private lastAppliedRev = 0;
   private localMedia: WatchPartyMedia | null = null;
+  private localHint: { positionSec: number; paused: boolean; speed: number; at: number } | null = null;
   private lastOutboundAt = 0;
 
   constructor(opts: WatchPartyServiceOptions) {
@@ -320,6 +321,128 @@ export class WatchPartyService {
     try { this.onRemoteEvent?.(ev); } catch { /* */ }
   }
 
+  private wpLog(msg: string): void {
+    try { this.log(`[watch-party] ${msg}`); } catch { /* */ }
+  }
+
+  private hostOf(url: string): string {
+    try { return new URL(url).host; } catch { return 'invalid-url'; }
+  }
+
+  private roomTag(code: string): string {
+    const c = String(code || '');
+    if (c.length <= 8) return c;
+    return `${c.slice(0, 4)}…${c.slice(-4)}`;
+  }
+
+  private clampSpeed(v: unknown): number {
+    return Math.max(0.25, Math.min(4, Number(v) || 1));
+  }
+
+  private noteLocalPlayback(state: { readonly positionSec: number; readonly paused: boolean; readonly speed?: number }): void {
+    const pos = Math.max(0, Number(state.positionSec) || 0);
+    this.localHint = {
+      positionSec: pos,
+      paused: !!state.paused,
+      speed: this.clampSpeed(state.speed ?? this.localHint?.speed ?? 1),
+      at: Date.now(),
+    };
+  }
+
+  /** 播放控制器 4Hz 状态泵在未入房时也会喂位置，保证“先播片再入房”能带出真实秒数 */
+  noteLocalPlaybackFromTick(state: { readonly positionSec: number; readonly paused: boolean; readonly speed?: number }): void {
+    if (!this.localMedia) return;
+    this.noteLocalPlayback(state);
+  }
+
+  private localPositionNowSec(): number {
+    const h = this.localHint;
+    if (!h) return 0;
+    if (h.paused) return Math.max(0, h.positionSec);
+    const elapsed = Math.max(0, Math.min(6 * 3600, (Date.now() - h.at) / 1000));
+    return Math.max(0, h.positionSec + elapsed * h.speed);
+  }
+
+  private localPlaybackSnapshot(): { positionSec: number; paused: boolean; speed: number } {
+    return {
+      positionSec: this.localPositionNowSec(),
+      paused: !!this.localHint?.paused,
+      speed: this.clampSpeed(this.localHint?.speed ?? 1),
+    };
+  }
+
+  private updateLocalHintFromPlayback(pb: WatchPartyPlayback): void {
+    const target = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    this.localHint = {
+      positionSec: Math.max(0, target),
+      paused: !!pb.paused,
+      speed: this.clampSpeed(pb.speed),
+      at: Date.now(),
+    };
+  }
+
+  private markSelfPresence(mode: 'watching' | 'idle', send = true): void {
+    if (!this.clientId) return;
+    let changed = false;
+    this.members = this.members.map((m) => {
+      if (m.id !== this.clientId || m.mode === mode) return m;
+      changed = true;
+      return { ...m, mode };
+    });
+    if (send && this.isConnected() && this.activeProtocol === 'starbase-sync') {
+      this.sendJson({ type: 'presence', mode });
+    }
+    if (changed) this.emitState();
+  }
+
+  /** 把本机当前片源（含实时进度）推到房间；房间残留旧 media 时也会强制覆盖 */
+  private pushLocalMediaToRoom(reason: string): boolean {
+    const media = this.localMedia;
+    if (!media || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return false;
+    const sm = toStarbaseSyncMedia(media);
+    if (!sm) return false;
+    if (!this.clientId) this.clientId = this.config.stableClientId;
+    const pb = this.localPlaybackSnapshot();
+    const posMs = Math.max(0, Math.round(pb.positionSec * 1000));
+    this.media = media;
+    this.playback = {
+      paused: pb.paused,
+      positionSec: posMs / 1000,
+      speed: pb.speed,
+      serverTime: Math.round(Date.now() + this.clockOffsetMs),
+      updatedBy: this.config.nick,
+    };
+    this.sendJson({
+      type: 'media_change',
+      media: sm,
+      playing: !pb.paused,
+      positionMs: posMs,
+      speed: pb.speed,
+    });
+    if (!pb.paused) {
+      this.sendJson({ type: 'play', positionMs: posMs, speed: pb.speed });
+    } else {
+      this.sendJson({ type: 'pause', positionMs: posMs });
+    }
+    this.sendJson({ type: 'presence', mode: 'watching' });
+    this.markSelfPresence('watching', false);
+    this.wpLog(`推送本机片源 → 《${media.title}》@${fmtClockShort(pb.positionSec)}${pb.paused ? ' 暂停' : ''}（${reason}）`);
+    return true;
+  }
+
+  /** 手动推送当前正在播放的内容（UI 按钮）；清掉抑制窗保证同片也重新广播 */
+  pushLocalMedia(): Result<void> {
+    if (!this.isConnected()) return fail(appError('BAD_INPUT', '当前未加入一起看房间'));
+    if (this.activeProtocol !== 'starbase-sync') return fail(appError('BAD_INPUT', '当前房间不支持跨端推送'));
+    if (!this.localMedia) return fail(appError('BAD_INPUT', '当前没有正在播放的内容可推送'));
+    if (!toStarbaseSyncMedia(this.localMedia)) {
+      return fail(appError('BAD_INPUT', '当前内容不支持跨端同步（仅支持夸克分享与电视台直播）'));
+    }
+    this.suppressMediaUntil = 0;
+    this.pushLocalMediaToRoom('手动推送');
+    return ok(undefined);
+  }
+
   updateConfig(patch: {
     readonly nick?: string;
     readonly serverUrl?: string;
@@ -414,13 +537,23 @@ export class WatchPartyService {
     let srvUrl = String(req.serverUrl ?? '').trim().replace(/\/+$/, '') || this.config.serverUrl;
     let srvToken = req.serverToken !== undefined ? String(req.serverToken).trim() : this.config.serverToken;
     if (req.code) {
-      const parsed = parseWatchPartyInvite(req.code);
-      if (parsed) {
-        parsedCode = parsed.code;
-        if (parsed.serverUrl) srvUrl = parsed.serverUrl.replace(/\/+$/, '');
-        if (parsed.serverToken !== undefined) srvToken = parsed.serverToken.trim();
-        if (parsed.protocol) parsedProto = parsed.protocol;
-        if (parsed.inviterName) parsedInviter = parsed.inviterName;
+      const rawCode = String(req.code).trim();
+      const provisionalProto = req.protocol ?? detectWatchPartyProtocol(srvUrl);
+      const bareCrossEnd = provisionalProto === 'starbase-sync'
+        && /^[A-Za-z0-9_-]{8,32}$/.test(rawCode)
+        && !/STARBASE-SYNC:\/\/|@wss?:\/\/|#|星幕一起看|房间码|分享码|口令/i.test(rawCode);
+      if (bareCrossEnd) {
+        parsedCode = rawCode;
+        parsedProto = 'starbase-sync';
+      } else {
+        const parsed = parseWatchPartyInvite(rawCode);
+        if (parsed) {
+          parsedCode = parsed.code;
+          if (parsed.serverUrl) srvUrl = parsed.serverUrl.replace(/\/+$/, '');
+          if (parsed.serverToken !== undefined) srvToken = parsed.serverToken.trim();
+          if (parsed.protocol) parsedProto = parsed.protocol;
+          if (parsed.inviterName) parsedInviter = parsed.inviterName;
+        }
       }
     }
     /** 若用户在服务器地址栏直接贴入了带 ?token= 的地址，自动拆出密钥并清洗地址 */
@@ -465,15 +598,30 @@ export class WatchPartyService {
     }
 
     const nick = String(req.nick || '').trim().slice(0, 20) || this.config.nick;
+    const crossEndInvite = parsedProto === 'starbase-sync';
+    let nextConfig = this.config;
+    if (crossEndInvite) {
+      const keep = this.config.savedRooms.filter((r) => (
+        (r.protocol ?? 'legacy') === 'starbase-sync' && (!r.serverUrl || r.serverUrl === srvUrl)
+      ));
+      const lastStill = keep.some((r) => r.code === this.config.lastRoomCode);
+      nextConfig = {
+        ...nextConfig,
+        savedRooms: keep,
+        lastRoomCode: lastStill ? nextConfig.lastRoomCode : '',
+      };
+    }
     if (
-      nick !== this.config.nick
-      || srvUrl !== this.config.serverUrl
-      || srvToken !== this.config.serverToken
-      || proto !== this.config.protocol
+      nick !== nextConfig.nick
+      || srvUrl !== nextConfig.serverUrl
+      || srvToken !== nextConfig.serverToken
+      || proto !== nextConfig.protocol
+      || nextConfig !== this.config
     ) {
-      this.config = { ...this.config, nick, serverUrl: srvUrl, serverToken: srvToken, protocol: proto };
+      this.config = { ...nextConfig, nick, serverUrl: srvUrl, serverToken: srvToken, protocol: proto };
       this.saveConfig();
     }
+    this.wpLog(`发起连接 host=${this.hostOf(srvUrl)} proto=${proto} mode=${req.create ? 'create' : 'join'} room=${this.roomTag(wantCode)}`);
 
     this.disconnectInternal(false);
     this.activeProtocol = proto;
@@ -483,6 +631,8 @@ export class WatchPartyService {
     this.status = 'connecting';
     this.lastAppliedRev = 0;
     this.clockSamples = 0;
+    this.suppressMediaUntil = 0;
+    this.suppressControlUntil = 0;
     this.emitState();
 
     const mode: 'create' | 'join' = req.create ? 'create' : 'join';
@@ -598,8 +748,10 @@ export class WatchPartyService {
             clientId: this.config.stableClientId,
             secret: srvToken,
             nickname: nick,
-            mode: this.localMedia ? 'watching' : 'idle',
+            /** 先以 idle 入房：收到 state_snapshot 后再决定推送本机片源或跟随房间观影，避免向待机设备误播旧 media */
+            mode: 'idle',
           });
+          this.wpLog(`已连接中继 host=${this.hostOf(srvUrl)}，请求入房 room=${this.roomTag(wantCode)}`);
           /** 建连瞬间做 3 次快速 NTP 采样（取最低 RTT 滤波），消除冷启动偏差 */
           this.sendJson({ type: 'ping', clientTime: Date.now() });
           for (const delay of [500, 1100]) {
@@ -648,7 +800,7 @@ export class WatchPartyService {
 
       ws.addEventListener('error', () => {
         if (seq !== this.connSeq) return;
-        this.log(`WebSocket 连接错误（${srvUrl}）`);
+        this.wpLog(`WebSocket 连接错误 host=${this.hostOf(srvUrl)}`);
         if (!settled) {
           this.error = '连不上一起看同步服务器，请检查服务器地址、访问密钥或网络连接';
           this.status = 'disconnected';
@@ -661,6 +813,7 @@ export class WatchPartyService {
         if (seq !== this.connSeq) return;
         this.clearTimers();
         this.ws = null;
+        this.wpLog(`连接关闭 host=${this.hostOf(srvUrl)}${this.roomCode ? ` room=${this.roomTag(this.roomCode)}` : ''}`);
         if (!settled) {
           this.error = this.error || '同步连接已断开';
           this.status = 'disconnected';
@@ -784,6 +937,8 @@ export class WatchPartyService {
         id,
         nick: String(m['nickname'] || '影友').trim() || '影友',
         isHost: i === 0,
+        mode: m['mode'] === 'watching' ? 'watching' : 'idle',
+        buffering: m['buffering'] === true,
       });
     }
     return out;
@@ -814,7 +969,15 @@ export class WatchPartyService {
 
     if (type === 'error') {
       const code = String(msg['code'] || '');
-      const text = String(msg['message'] || '同步操作失败');
+      const rawText = String(msg['message'] || '同步操作失败');
+      const text = code === 'AUTH_FAILED'
+        ? '同步口令不匹配：请重新粘贴最新的「STARBASE-SYNC://」口令（或核对服务器访问密钥）'
+        : code === 'ROOM_FULL'
+          ? '房间已满（最多 8 台设备同房）'
+          : code === 'INVALID_ROOM'
+            ? '房间号无效：请重新粘贴完整口令'
+            : rawText;
+      this.wpLog(`服务端错误 code=${code || 'UNKNOWN'} message=${rawText}`);
       this.error = text;
       if (code === 'AUTH_FAILED' || code === 'ROOM_FULL' || code === 'INVALID_ROOM') {
         this.wantConnected = false;
@@ -861,35 +1024,50 @@ export class WatchPartyService {
       this.emitState();
       finishJoin(ok(this.getState()));
 
-      /** 若刚进房时房间里对方已在看片，立即自动同步打开同一部片与进度！ */
-      if (this.media && this.members.length > 1) {
-        if (!isSameWatchPartyMedia(this.localMedia, this.media)) {
+      const otherWatching = this.members.filter((m) => m.id !== this.clientId && m.mode === 'watching');
+      const watchingPeer = otherWatching[0] ?? partner;
+      const local = this.localMedia;
+      this.wpLog(
+        `入房成功 room=${this.roomTag(this.roomCode)} 成员=${this.members.length}`
+        + ` 他人观影=${otherWatching.length} 房间片源=${snapMedia ? `《${snapMedia.title}》` : '无'}`
+        + ` 本机片源=${local ? `《${local.title}》` : '无'}`,
+      );
+      if (otherWatching.length > 0 && snapMedia) {
+        if (local && isSameWatchPartyMedia(local, snapMedia)) {
+          if (this.playback) {
+            this.updateLocalHintFromPlayback(this.playback);
+            this.applyInboundControl(this.playback.paused ? 'pause' : 'seek', this.playback, watchingPeer?.nick || '对方');
+          }
+          if (this.members.find((m) => m.id === this.clientId)?.mode !== 'watching') {
+            this.markSelfPresence('watching');
+          }
+        } else {
           this.suppressMediaUntil = Date.now() + 20_000;
+          if (this.playback) this.updateLocalHintFromPlayback(this.playback);
           this.emitEvent({
             kind: 'sync-media',
-            actorNick: partner?.nick || '对方',
-            message: `💕 正在同步对方正在看的《${this.media.title}》…`,
-            media: this.media,
+            actorNick: watchingPeer?.nick || '对方',
+            message: `💕 正在同步对方正在看的《${snapMedia.title}》…`,
+            media: snapMedia,
             ...(this.playback ? { playback: this.playback } : {}),
             action: 'media',
           });
-        } else if (this.playback) {
-          this.applyInboundControl(this.playback.paused ? 'pause' : 'seek', this.playback, partner?.nick || '对方');
         }
-      } else if (this.localMedia && !this.media) {
-        const sm = toStarbaseSyncMedia(this.localMedia);
-        this.sendJson({ type: 'presence', mode: 'watching' });
-        if (sm) {
-          this.media = this.localMedia;
-          this.sendJson({ type: 'media_change', media: sm, playing: true });
-          this.emitState();
+      } else if (local) {
+        /** 房间里没有其他观影设备：本机正在播的内容才是权威，覆盖可能残留的旧 media 并带上真实进度 */
+        this.pushLocalMediaToRoom('入房推送本机片源');
+      } else {
+        /** 纯待机入房：不要自动打开房间上一场残留的旧片 */
+        if (this.members.find((m) => m.id === this.clientId)?.mode === 'watching') {
+          this.markSelfPresence('idle');
         }
       }
       return;
     }
 
     if (type === 'peer_status') {
-      const prevIds = new Set(this.members.map((m) => m.id));
+      const prevMembers = this.members;
+      const prevIds = new Set(prevMembers.map((m) => m.id));
       const nextMembers = this.parseStarbaseSyncMembers(msg['members']);
       const nextIds = new Set(nextMembers.map((m) => m.id));
       this.members = nextMembers;
@@ -897,8 +1075,10 @@ export class WatchPartyService {
       const changed = (msg['changed'] ?? {}) as Record<string, unknown>;
       const changedId = String(changed['clientId'] || '');
       const changedNick = String(changed['nickname'] || '对方').trim() || '对方';
+      const changedMode = changed['mode'] === 'watching' ? 'watching' : 'idle';
       if (changedId && changedId !== this.clientId) {
         if (!prevIds.has(changedId) && nextIds.has(changedId)) {
+          this.wpLog(`成员上线 ${changedNick} mode=${changedMode} 在线=${nextMembers.length}`);
           this.enrichRoomLabelWithPartner(changedNick);
           this.emitEvent({
             kind: 'member-join',
@@ -906,11 +1086,17 @@ export class WatchPartyService {
             message: `💕 ${changedNick} 上线了，现在可以跨端一起看啦`,
           });
         } else if (prevIds.has(changedId) && !nextIds.has(changedId)) {
+          this.wpLog(`成员离开 ${changedNick} 在线=${nextMembers.length}`);
           this.emitEvent({
             kind: 'member-leave',
             actorNick: changedNick,
             message: `${changedNick} 暂时离开了房间`,
           });
+        } else if (prevIds.has(changedId) && nextIds.has(changedId)) {
+          const prevMode = prevMembers.find((m) => m.id === changedId)?.mode;
+          if (prevMode && prevMode !== changedMode) {
+            this.wpLog(`成员状态变化 ${changedNick} ${prevMode}→${changedMode} 在线=${nextMembers.length}`);
+          }
         }
       }
       this.emitState();
@@ -938,8 +1124,15 @@ export class WatchPartyService {
       const actorNick = String(from['nickname'] || '对方').trim() || '对方';
       const incoming = fromStarbaseSyncMedia(msg['media']);
       if (!incoming) return;
+      if (this.localMedia && !isSameWatchPartyMedia(this.localMedia, incoming)) {
+        /** 待机态广播不得反向劫持本机正在播放的内容，只重申自己的观影态 */
+        this.wpLog(`忽略 peer_watching《${incoming.title}》← ${actorNick}（本机正在播《${this.localMedia.title}》）`);
+        this.markSelfPresence('watching');
+        return;
+      }
       const changed = !isSameWatchPartyMedia(this.media, incoming);
       this.media = incoming;
+      this.wpLog(`收到 peer_watching《${incoming.title}》← ${actorNick}`);
       if (!isSameWatchPartyMedia(this.localMedia, incoming) && (changed || Date.now() >= this.suppressMediaUntil)) {
         this.suppressMediaUntil = Date.now() + 20_000;
         this.emitState();
@@ -978,14 +1171,23 @@ export class WatchPartyService {
       if (incoming) this.media = incoming;
       const pb = this.buildStarbaseSyncPlayback(msg, actorNick);
       this.playback = pb;
+      if (op !== 'heartbeat') {
+        this.wpLog(
+          `收到 ${op} ← ${actorNick}`
+          + (incoming ? ` 片源=《${incoming.title}》` : '')
+          + ` pos=${fmtClockShort(pb.positionSec)} ${pb.paused ? '暂停' : '播放'} speed=${pb.speed}`,
+        );
+      }
 
-      if (
-        incoming && (
-          op === 'media_change'
-          || (!isSameWatchPartyMedia(this.localMedia, incoming) && !isSameWatchPartyMedia(prevMedia, incoming))
-        )
-      ) {
+      const sameLocal = isSameWatchPartyMedia(this.localMedia, incoming);
+      const mediaSwitch = !!incoming && !sameLocal && (
+        op === 'media_change'
+        || !isSameWatchPartyMedia(prevMedia, incoming)
+        || (!this.localMedia && op === 'play')
+      );
+      if (mediaSwitch && incoming) {
         this.suppressMediaUntil = Date.now() + 20_000;
+        this.updateLocalHintFromPlayback(pb);
         this.emitState();
         this.emitEvent({
           kind: 'sync-media',
@@ -995,6 +1197,13 @@ export class WatchPartyService {
           playback: pb,
           action: 'media',
         });
+        return;
+      }
+
+      if (op === 'media_change') {
+        /** 同一集重复 media_change：只对齐播放态，不重新加载片源避免闪回流 */
+        this.emitState();
+        if (incoming) this.applyInboundControl(pb.paused ? 'pause' : 'seek', pb, actorNick);
         return;
       }
 
@@ -1164,6 +1373,12 @@ export class WatchPartyService {
   ): void {
     const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
     this.suppressControlUntil = Date.now() + (action === 'heartbeat' ? 420 : 850);
+    this.localHint = {
+      positionSec: Math.max(0, targetSec),
+      paused: action === 'pause' ? true : action === 'play' ? false : !!pb.paused,
+      speed: this.clampSpeed(pb.speed),
+      at: Date.now(),
+    };
     try {
       this.onRemoteControl?.({ action, playback: pb, targetPositionSec: targetSec, actorNick });
     } catch { /* */ }
@@ -1185,34 +1400,59 @@ export class WatchPartyService {
 
   /** 告知同步服务当前本机打开的新内容（夸克分享/直播/本地） */
   notifyLocalMedia(media: WatchPartyMedia, init: { positionSec?: number; paused?: boolean; speed?: number } = {}): void {
+    const sameLocal = isSameWatchPartyMedia(this.localMedia, media);
+    const prevPredicted = sameLocal ? this.localPositionNowSec() : 0;
+    const initPos = typeof init.positionSec === 'number' && Number.isFinite(init.positionSec)
+      ? Math.max(0, init.positionSec)
+      : prevPredicted;
+    const suppressedRemote = Date.now() < this.suppressMediaUntil && isSameWatchPartyMedia(media, this.media);
     this.localMedia = media;
-    if (!this.isConnected()) return;
+    if (!suppressedRemote || !this.localHint) {
+      this.localHint = {
+        positionSec: initPos,
+        paused: !!init.paused,
+        speed: this.clampSpeed(init.speed ?? (sameLocal ? this.localHint?.speed : 1)),
+        at: Date.now(),
+      };
+    }
+    if (!this.isConnected()) {
+      this.wpLog(`本机开播《${media.title}》（未入房，已记录进度 ${fmtClockShort(initPos)}）`);
+      return;
+    }
     if (this.activeProtocol === 'starbase-sync') {
-      if (Date.now() < this.suppressMediaUntil && isSameWatchPartyMedia(media, this.media)) {
-        this.sendJson({ type: 'presence', mode: 'watching' });
+      if (suppressedRemote) {
+        /** 远端 sync-media 触发的本机起播：只补 watching 态，绝不反弹 media_change 形成回声 */
+        this.markSelfPresence('watching');
+        this.wpLog(`同步打开远端片源《${media.title}》，补发 watching 态`);
         return;
       }
       this.media = media;
       const sm = toStarbaseSyncMedia(media);
-      this.sendJson({ type: 'presence', mode: 'watching' });
       if (sm) {
-        const paused = !!init.paused;
-        const posMs = Math.max(0, Math.round((Number(init.positionSec) || 0) * 1000));
-        const speed = Math.max(0.25, Math.min(4, Number(init.speed) || 1));
+        const pb = this.localPlaybackSnapshot();
+        const posMs = Math.max(0, Math.round(pb.positionSec * 1000));
         this.playback = {
-          paused,
+          paused: pb.paused,
           positionSec: posMs / 1000,
-          speed,
+          speed: pb.speed,
           serverTime: Math.round(Date.now() + this.clockOffsetMs),
           updatedBy: this.config.nick,
         };
-        this.sendJson({ type: 'media_change', media: sm, playing: !paused });
-        if (!paused) {
-          this.sendJson({ type: 'play', positionMs: posMs, speed });
-        } else if (posMs > 0) {
+        this.sendJson({
+          type: 'media_change',
+          media: sm,
+          playing: !pb.paused,
+          positionMs: posMs,
+          speed: pb.speed,
+        });
+        if (!pb.paused) {
+          this.sendJson({ type: 'play', positionMs: posMs, speed: pb.speed });
+        } else {
           this.sendJson({ type: 'pause', positionMs: posMs });
         }
+        this.wpLog(`发送 media_change → 《${media.title}》@${fmtClockShort(pb.positionSec)}${pb.paused ? ' 暂停' : ''}`);
       }
+      this.markSelfPresence('watching');
       this.emitState();
       return;
     }
@@ -1233,8 +1473,10 @@ export class WatchPartyService {
   /** 本机退出播放时通知对方恢复空闲态（`starbase-sync` 发送 `presence: idle`） */
   notifyPlaybackStopped(): void {
     this.localMedia = null;
+    this.localHint = null;
     if (this.isConnected() && this.activeProtocol === 'starbase-sync') {
-      this.sendJson({ type: 'presence', mode: 'idle' });
+      this.markSelfPresence('idle');
+      this.wpLog('本机停止播放 → presence idle');
     }
   }
 
@@ -1243,6 +1485,12 @@ export class WatchPartyService {
     if (!this.isConnected() || !this.playback) return;
     const pb = this.playback;
     const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    this.localHint = {
+      positionSec: Math.max(0, targetSec),
+      paused: !!pb.paused,
+      speed: this.clampSpeed(pb.speed),
+      at: Date.now(),
+    };
     this.suppressControlUntil = Date.now() + 1200;
     try {
       this.onRemoteControl?.({
@@ -1254,18 +1502,22 @@ export class WatchPartyService {
     } catch { /* */ }
   }
 
-  /** 本地播放动作（暂停/继续/拖进度/改倍速/周期心跳）广播给对方 */
+  /** 本地播放动作（暂停/继续/拖进度/改倍速/周期心跳）广播给对方；显式用户动作 force=true 不被防回声窗吞掉 */
   notifyLocalControl(
     action: 'play' | 'pause' | 'seek' | 'speed' | 'heartbeat',
     state: { readonly positionSec: number; readonly paused: boolean; readonly speed?: number },
+    opts: { readonly force?: boolean } = {},
   ): void {
+    const force = opts.force === true;
+    const speedNow = this.clampSpeed(state.speed ?? this.localHint?.speed ?? 1);
+    this.noteLocalPlayback({ positionSec: state.positionSec, paused: state.paused, speed: speedNow });
     if (!this.isConnected()) return;
     if (this.activeProtocol === 'starbase-sync') {
       if (action === 'heartbeat') return;
-      if (Date.now() < this.suppressControlUntil) return;
+      if (!force && Date.now() < this.suppressControlUntil) return;
       const now = Date.now();
       this.lastOutboundAt = now;
-      const speed = Math.max(0.25, Math.min(4, Number(state.speed) || 1));
+      const speed = speedNow;
       const basePosSec = Math.max(0, Number(state.positionSec) || 0);
       const halfRttMs = !state.paused && this.rttMs > 0 ? Math.min(800, this.rttMs * 0.5) * speed : 0;
       const posMs = Math.max(0, Math.round(basePosSec * 1000 + halfRttMs));
@@ -1286,11 +1538,12 @@ export class WatchPartyService {
       } else if (action === 'speed') {
         this.sendJson({ type: 'speed', speed });
       }
+      this.wpLog(`发送 ${action} pos=${fmtClockShort(basePosSec)}${state.paused ? ' 暂停' : ''}${force ? '（显式）' : ''}`);
       return;
     }
     if (this.hostOnly && this.clientId !== this.hostId) return;
     if (action === 'heartbeat' && !this.isHost()) return;
-    if (Date.now() < this.suppressControlUntil) return;
+    if (!force && Date.now() < this.suppressControlUntil) return;
     const now = Date.now();
     if (action === 'heartbeat' && now - this.lastOutboundAt < 1900) return;
     this.lastOutboundAt = now;

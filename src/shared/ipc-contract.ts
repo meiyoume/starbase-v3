@@ -465,6 +465,7 @@ export interface IpcMap {
   'party:setHostOnly': { args: [boolean]; ret: Result<void> };
   'party:sendChat': { args: [string]; ret: Result<void> };
   'party:syncAfterMediaReady': { args: []; ret: void };
+  'party:pushCurrentMedia': { args: []; ret: Result<void> };
 }
 
 /** 内嵌视图诊断信息（验收 + 真机排障共用） */export interface LiveEmbedDiag {
@@ -1180,6 +1181,8 @@ export interface SharePlayRequest {
   readonly episodeIndex?: number;
   /** 一起看同步精确匹配同一文件 fid（优先于 episodeIndex） */
   readonly episodeFid?: string;
+  /** 跨端兜底：按规范化文件名匹配同一集（sourceShareFid 未命中时使用） */
+  readonly episodeName?: string;
 }
 
 /** 分享目录里的一个子文件夹（按需懒加载浏览，类似安卓版选集弹窗） */

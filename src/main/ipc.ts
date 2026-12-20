@@ -535,6 +535,7 @@ export function registerIpc(ctx: IpcContext): void {
       fast: req.fast === true,
       ...(typeof req.episodeIndex === 'number' ? { episodeIndex: req.episodeIndex } : {}),
       ...(req.episodeFid ? { episodeFid: req.episodeFid } : {}),
+      ...(req.episodeName ? { episodeName: req.episodeName } : {}),
     }), req.titleHint);
   });
 
@@ -712,6 +713,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:setHostOnly', (on) => (watchParty ? watchParty.setHostOnly(on) : noWp()));
   handle('party:sendChat', (text) => (watchParty ? watchParty.sendChat(text) : noWp()));
   handle('party:syncAfterMediaReady', () => { playback.syncWatchPartyWhenReady(); });
+  handle('party:pushCurrentMedia', () => (watchParty ? watchParty.pushLocalMedia() : noWp()));
 }
 
 /* ============================================================

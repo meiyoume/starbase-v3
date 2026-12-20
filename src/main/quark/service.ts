@@ -39,6 +39,7 @@ import {
   buildEpisodes, buildShareLink, cleanDirectoryEntries, guessTitle, normalizeShareKey, parseShareText,
 } from './share-parser';
 import { splitShareKeyEpisode } from '../../shared/share-link';
+import { normalizeEpisodeFileName } from '../../shared/watch-party';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
 import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
@@ -558,7 +559,7 @@ export class QuarkService {
    * 而重复展开超大分享（600 条上限）还会白烧几十次请求 —— 风控最敏感的地方。
    * 所以只要 `shareId` 和上次一样，直接复用上次的解析结果。
    */
-  async playShare(rawText: string, opts: { fast?: boolean; episodeIndex?: number; episodeFid?: string } = {}): Promise<Result<SharePlayResult>> {
+  async playShare(rawText: string, opts: { fast?: boolean; episodeIndex?: number; episodeFid?: string; episodeName?: string } = {}): Promise<Result<SharePlayResult>> {
     await this.ensureStarted();
     /**
      * **历史记录里的裸 `shareId` 也要能播**（v3.3.1），多集历史带 `#ep=N` 也要直达对应集。
@@ -568,6 +569,7 @@ export class QuarkService {
       ? Math.floor(opts.episodeIndex)
       : (keyEp ?? 0);
     const wantFid = String(opts.episodeFid || '').trim();
+    const wantName = normalizeEpisodeFileName(String(opts.episodeName || ''));
     const normalized = normalizeShareKey(cleanKey);
     if (normalized !== cleanKey.trim()) {
       this.log(`[quark] shareKey 是裸 id，已补全为完整链接（${normalized.length} 字符）`);
@@ -581,16 +583,31 @@ export class QuarkService {
           this.log('[quark] 同一条分享，按 fid 复用上次解析结果');
           return this.playResolved(lr.res, hit);
         }
-      } else if (wantIdx < lr.res.episodes.length) {
+      }
+      if (wantName) {
+        const hit = lr.res.episodes.findIndex((e) => normalizeEpisodeFileName(e.name) === wantName);
+        if (hit >= 0) {
+          this.log('[quark] 同一条分享，按规范化文件名复用上次解析结果');
+          return this.playResolved(lr.res, hit);
+        }
+      }
+      if (!wantFid && !wantName && wantIdx < lr.res.episodes.length) {
         this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
         return this.playResolved(lr.res, wantIdx);
       }
     }
-    /** 需要直达非首集或精确匹配 fid 时，必须做完整解析（不能 stopAtFirstVideo） */
-    const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 && !wantFid });
+    /** 需要直达非首集或精确匹配 fid/文件名时，必须做完整解析（不能 stopAtFirstVideo） */
+    const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 && !wantFid && !wantName });
     if (!res.ok) return res;
     const fidIdx = wantFid ? res.data.episodes.findIndex((e) => e.fid === wantFid) : -1;
-    const safeIdx = fidIdx >= 0 ? fidIdx : Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
+    const nameIdx = fidIdx < 0 && wantName
+      ? res.data.episodes.findIndex((e) => normalizeEpisodeFileName(e.name) === wantName)
+      : -1;
+    const safeIdx = fidIdx >= 0
+      ? fidIdx
+      : nameIdx >= 0
+        ? nameIdx
+        : Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
     return this.playResolved(res.data, safeIdx);
   }
 

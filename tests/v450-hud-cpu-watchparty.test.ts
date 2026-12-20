@@ -410,7 +410,7 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     const pc = readSrc('src/main/playback/playback-controller.ts');
     expect(pc).toContain('notifyWatchPartyPause(paused: boolean)');
     expect(pc).toContain('notifyWatchPartySpeed(rate: number)');
-    expect(pc).toContain('if (!paused && this.watchParty.isHost())');
+    expect(pc).toContain("if (!paused && (this.watchParty.isHost() || this.watchParty.getState().protocol === 'starbase-sync'))");
     expect(pc).toContain('{ exact: true }');
     expect(pc).toContain('this.wpRateNudging = true');
     expect(pc).toContain('drift >= 1.15');

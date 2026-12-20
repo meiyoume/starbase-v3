@@ -152,6 +152,19 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
     }
   };
 
+  const handlePushCurrent = async (): Promise<void> => {
+    try {
+      const r = await bridge().invoke('party:pushCurrentMedia');
+      if (!r.ok) {
+        uiActions.pushToast(r.error.message, 'error');
+        return;
+      }
+      uiActions.pushToast('已把当前正在播放的内容推送给房间');
+    } catch (e) {
+      uiActions.pushToast(formatErrorMessage(e), 'error');
+    }
+  };
+
   const handleLeave = async (): Promise<void> => {
     try {
       const next = await bridge().invoke('party:leave');
@@ -271,7 +284,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
             </span>
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[15px] font-bold">
-                <span>一起看 · 异地双人影院</span>
+                <span>一起看 · 跨端同步影院</span>
                 {connected ? (
                   <>
                     <span
@@ -299,7 +312,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                 ) : null}
               </div>
               <div className="text-[11.5px]" style={{ color: 'var(--ink-mute)' }}>
-                暂停、开始、进度、选集与电视台实时同步 · 自动记住你们的专属房间
+                支持手机+电脑最多 8 台设备同房 · 暂停、开始、进度、选集与电视台实时同步 · 自动记住专属房间
               </div>
             </div>
           </div>
@@ -475,7 +488,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                   style={{ background: 'var(--accent)' }}
                   onClick={() => void handleCreate()}
                 >
-                  <span>创建专属双人房</span>
+                  <span>创建专属房间（支持手机+电脑最多 8 台设备同房）</span>
                 </button>
 
                 <div className="flex items-center gap-2">
@@ -634,17 +647,19 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
               {/* 在线成员 */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[12.5px] font-semibold">
-                  <span>房间成员（{state.members.length} 人在线）</span>
+                  <span>房间成员（{state.members.length} 台设备在线）</span>
                   <span className="text-[11px] font-normal" style={{ color: 'var(--ink-mute)' }}>
                     {state.members.length >= 2
-                      ? '🎉 已连线，点播/直播操作实时同步'
-                      : '等待对方输入上方分享码加入…'}
+                      ? '🎉 多设备已连线，点播/直播操作实时同步'
+                      : '等待其他设备输入上方口令加入…'}
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {state.members.map((m) => (
                     <span
                       key={m.id}
+                      data-role="watch-party-member"
+                      data-mode={m.mode || 'idle'}
                       className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium"
                       style={{
                         background: m.id === state.clientId ? 'var(--accent-soft)' : 'var(--surface-2)',
@@ -652,14 +667,31 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                         color: m.id === state.clientId ? 'var(--accent)' : 'var(--ink)',
                       }}
                     >
-                      <span className="inline-block h-2 w-2 rounded-full" style={{ background: '#10b981' }} />
+                      <span
+                        className="inline-block h-2 w-2 rounded-full"
+                        style={{ background: m.mode === 'watching' ? '#10b981' : '#9ca3af' }}
+                      />
                       <span>{m.nick}</span>
+                      <span className="text-[10.5px] opacity-80">
+                        {m.mode === 'watching' ? '正在观影' : '在线待机'}
+                      </span>
                       {m.isHost ? <span className="text-[10.5px] opacity-80">房主</span> : null}
                       {m.id === state.clientId ? <span className="text-[10.5px] opacity-80">(我)</span> : null}
                     </span>
                   ))}
                 </div>
               </div>
+
+              {/* 推送当前片源给房间（与安卓端对齐） */}
+              <button
+                type="button"
+                data-role="watch-party-push-current-btn"
+                className="w-full rounded-xl py-2 text-[12.5px] font-semibold text-white transition-opacity"
+                style={{ background: '#e11d48' }}
+                onClick={() => void handlePushCurrent()}
+              >
+                推送当前正在播放的内容给房间
+              </button>
 
               {/* 当前正在同步的影片/频道 */}
               <div

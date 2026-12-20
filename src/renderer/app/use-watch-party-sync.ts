@@ -11,6 +11,7 @@
 import { useEffect, useRef } from 'react';
 import type { ShareBrowsePage } from '../../shared/ipc-contract';
 import {
+  normalizeEpisodeFileName,
   normalizeLiveChannelKey,
   type WatchPartyMedia,
   type WatchPartyRemoteEvent,
@@ -103,16 +104,24 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
         }
 
-        const fidMatched = Boolean(
-          page && page.videos.length > 0 && media.episodeFid
-          && page.videos.some((v) => v.fid === media.episodeFid),
-        );
+        const normName = normalizeEpisodeFileName(media.episodeName || '');
+        const nameIndex = normName && page
+          ? page.videos.findIndex((v) => normalizeEpisodeFileName(v.name) === normName)
+          : -1;
+        const fidIdx = page && media.episodeFid
+          ? page.videos.findIndex((v) => v.fid === media.episodeFid)
+          : -1;
+        const matchedIdx = fidIdx >= 0 ? fidIdx : nameIndex;
         const canPlayPage = Boolean(
-          page && page.videos.length > 0 && (fidMatched || !media.episodeFid || page.folders.length === 0),
+          page && page.videos.length > 0 && (
+            matchedIdx >= 0
+            || (!media.episodeFid && !normName)
+            || page.folders.length === 0
+          ),
         );
 
         if (page && canPlayPage) {
-          let idx = media.episodeFid ? page.videos.findIndex((v) => v.fid === media.episodeFid) : -1;
+          let idx = matchedIdx;
           if (idx < 0) idx = Math.max(0, Math.min(page.videos.length - 1, Number(media.episodeIndex) || 0));
           await playBrowsedRef.current({
             page,
@@ -140,6 +149,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           titleHint: media.title,
           episodeIndex: Math.max(0, Number(media.episodeIndex) || 0),
           ...(media.episodeFid ? { episodeFid: media.episodeFid } : {}),
+          ...(media.episodeName ? { episodeName: media.episodeName } : {}),
         });
         if (!alive || mySeq !== syncSeqRef.current || playSeq !== playbackActions.currentPlaySession()) return;
         if (!r.ok) {

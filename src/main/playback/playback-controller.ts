@@ -651,9 +651,9 @@ export class PlaybackController {
     this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: 1 });
   }
 
-  /** 0ms 立即上报本地暂停/恢复（不等 250ms 状态泵），减少双端响应延迟 */
+  /** 0ms 立即上报本地暂停/恢复（不等 250ms 状态泵），用户显式动作不受防回声窗误吞 */
   notifyWatchPartyPause(paused: boolean): void {
-    if (!this.watchParty?.isConnected() || this.watchParty.isApplyingRemoteControl()) return;
+    if (!this.watchParty?.isConnected()) return;
     this.clearWpRateNudge(true);
     const st = this.mpv.getState();
     const pos = Math.max(0, Number(st.positionSec) || 0);
@@ -664,7 +664,7 @@ export class PlaybackController {
       positionSec: pos,
       paused: !!paused,
       speed: this.wpNominalSpeed,
-    });
+    }, { force: true });
   }
 
   /** 0ms 立即上报本地倍速变更 */
@@ -673,37 +673,42 @@ export class PlaybackController {
     this.wpNominalSpeed = r;
     this.lastWpSpeed = r;
     this.clearWpRateNudge(false);
-    if (!this.watchParty?.isConnected() || this.watchParty.isApplyingRemoteControl()) return;
+    if (!this.watchParty?.isConnected()) return;
     const st = this.mpv.getState();
     const pos = Math.max(0, Number(st.positionSec) || 0);
     this.lastWpPos = pos;
     this.lastWpAt = Date.now();
-    this.watchParty.notifyLocalControl('speed', { positionSec: pos, paused: !!st.paused, speed: r });
+    this.watchParty.notifyLocalControl('speed', { positionSec: pos, paused: !!st.paused, speed: r }, { force: true });
   }
 
   /** 显式 seek 上报（进度条拖动、方向键快进/快退立即同步给对方） */
   notifyWatchPartySeek(targetSec?: number): void {
-    if (!this.watchParty?.isConnected() || this.watchParty.isApplyingRemoteControl()) return;
+    if (!this.watchParty?.isConnected()) return;
     this.clearWpRateNudge(true);
     const st = this.mpv.getState();
     const pos = typeof targetSec === 'number' && Number.isFinite(targetSec) ? Math.max(0, targetSec) : (st.positionSec ?? 0);
     this.lastWpPos = pos;
     this.lastWpAt = Date.now();
-    this.watchParty.notifyLocalControl('seek', { positionSec: pos, paused: !!st.paused, speed: this.wpNominalSpeed });
+    this.watchParty.notifyLocalControl('seek', { positionSec: pos, paused: !!st.paused, speed: this.wpNominalSpeed }, { force: true });
   }
 
   /** 4Hz 状态泵回调：自动感知画面单击暂停、空格暂停、倍速变更与单房主 2s 时钟心跳 */
   onMpvStateTick(s: import('../../shared/types').PlaybackState): void {
-    if (!this.watchParty?.isConnected() || !s.ready) return;
+    if (!this.watchParty || !s.ready) return;
+    const now = Date.now();
+    const pos = Number(s.positionSec) || 0;
+    const speed = Number(s.speed) || 1;
+    const paused = !!s.paused;
+    if (!this.watchParty.isConnected()) {
+      /** 未入房也持续刷新本机进度，供“先播片再入房 / 手动推送”带出真实秒数 */
+      this.watchParty.noteLocalPlaybackFromTick({ positionSec: pos, paused, speed });
+      return;
+    }
     if (this.pendingWpAlign) {
       this.pendingWpAlign = false;
       this.watchParty.syncAfterRemoteMediaReady();
       return;
     }
-    const now = Date.now();
-    const pos = Number(s.positionSec) || 0;
-    const speed = Number(s.speed) || 1;
-    const paused = !!s.paused;
 
     if (this.watchParty.isApplyingRemoteControl()) {
       this.lastWpPaused = paused;
@@ -754,8 +759,8 @@ export class PlaybackController {
 
     this.lastWpPos = pos;
     this.lastWpAt = now;
-    /** 仅房主作为单一时钟源广播 2s 心跳，避免双端互发心跳拉锯；任意一方仍可随时显式操控 */
-    if (!paused && this.watchParty.isHost()) {
+    /** starbase-sync 下所有本机观影端都刷新位置缓存（heartbeat 本身不会上行），旧协议仍只由房主广播心跳 */
+    if (!paused && (this.watchParty.isHost() || this.watchParty.getState().protocol === 'starbase-sync')) {
       this.watchParty.notifyLocalControl('heartbeat', { positionSec: pos, paused, speed: this.wpNominalSpeed });
     }
   }

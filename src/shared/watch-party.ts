@@ -1,5 +1,5 @@
 /**
- * **星幕一起看（Watch Party）跨端共享协议与纯函数**（v4.6.0）。
+ * **星幕一起看（Watch Party）跨端共享协议与纯函数**（v4.6.1）。
  *
  * 原生双协议互通：
  *  1. **`starbase-sync`（安卓手机版 ↔ 电脑桌面版互通协议）**：
@@ -48,6 +48,8 @@ export interface WatchPartyMember {
   readonly id: string;
   readonly nick: string;
   readonly isHost: boolean;
+  readonly mode?: 'watching' | 'idle';
+  readonly buffering?: boolean;
 }
 
 export interface WatchPartySavedRoom {
@@ -284,7 +286,7 @@ export function parseWatchPartyInvite(raw: string): ParsedWatchPartyInvite | nul
     return {
       code: sb.roomId,
       serverUrl: sb.serverUrl,
-      ...(sb.secret ? { serverToken: sb.secret } : {}),
+      serverToken: sb.secret,
       protocol: 'starbase-sync',
       ...(sb.inviterName ? { inviterName: sb.inviterName } : {}),
     };
@@ -439,6 +441,15 @@ export function predictPlaybackPosition(
   return base + elapsedSec * speed;
 }
 
+/** 规范化剧集文件名：去扩展名/方括号标签/空白和标点后小写，用于跨端同一集兜底匹配 */
+export function normalizeEpisodeFileName(raw: string): string {
+  const base = String(raw || '').trim().replace(/\.[A-Za-z0-9]{1,5}$/, '').toLowerCase();
+  if (!base) return '';
+  const stripped = base.replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】/g, ' ');
+  const cleaned = stripped.replace(/[\s._\-·]+/g, '');
+  return cleaned || base;
+}
+
 /** 比较两份媒体描述是否指向同一集/同一频道（避免重复重新加载） */
 export function isSameWatchPartyMedia(a: WatchPartyMedia | null, b: WatchPartyMedia | null): boolean {
   if (!a || !b || a.kind !== b.kind) return false;
@@ -448,10 +459,12 @@ export function isSameWatchPartyMedia(a: WatchPartyMedia | null, b: WatchPartyMe
   }
   if (a.kind === 'local' && b.kind === 'local') return a.title === b.title;
   if (a.kind === 'quark-share' && b.kind === 'quark-share') {
-    return a.shareId === b.shareId
-      && (a.episodeFid && b.episodeFid
-        ? a.episodeFid === b.episodeFid
-        : (a.pdirFid || '0') === (b.pdirFid || '0') && a.episodeIndex === b.episodeIndex);
+    if (a.shareId !== b.shareId) return false;
+    if (a.episodeFid && b.episodeFid) return a.episodeFid === b.episodeFid;
+    const nameA = normalizeEpisodeFileName(a.episodeName || '');
+    const nameB = normalizeEpisodeFileName(b.episodeName || '');
+    if (nameA && nameB) return nameA === nameB;
+    return (a.pdirFid || '0') === (b.pdirFid || '0') && a.episodeIndex === b.episodeIndex;
   }
   return false;
 }
