@@ -105,6 +105,7 @@ export interface WatchPartyState {
   readonly savedRooms: readonly WatchPartySavedRoom[];
   readonly barrier: WatchPartyBarrier | null;
   readonly lateJoining: boolean;
+  readonly awaitingBarrierMedia?: boolean;
 }
 
 export interface WatchPartyRemoteEvent {

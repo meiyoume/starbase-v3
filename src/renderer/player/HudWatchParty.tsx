@@ -11,6 +11,7 @@ import type { WatchPartyRemoteEvent, WatchPartyState } from '../../shared/watch-
 interface HudPartyApi {
   partyState?: () => Promise<WatchPartyState>;
   leaveParty?: () => Promise<WatchPartyState>;
+  skipBarrier?: () => Promise<boolean>;
   onWatchParty?: (cb: (s: WatchPartyState) => void) => () => void;
   onWatchPartyEvent?: (cb: (ev: WatchPartyRemoteEvent) => void) => () => void;
 }
@@ -78,22 +79,32 @@ export function HudWatchPartyBadge(): JSX.Element | null {
 /** 视频正中央状态浮层：只绘制在透明置顶 HudWindow 中，全屏/窗口态都不会被 mpv 盖住 */
 export function HudCenterStatus(props: { readonly state: PlaybackState | null }): JSX.Element | null {
   const party = usePartyState();
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const connected = party?.status === 'connected';
+  const barrierActive = connected && !!party?.barrier;
+  useEffect(() => {
+    if (!barrierActive) return;
+    setNowTick(Date.now());
+    const t = window.setInterval(() => setNowTick(Date.now()), 500);
+    return () => window.clearInterval(t);
+  }, [barrierActive]);
   const st = props.state;
   if (!st || !st.ready) return null;
 
-  const connected = party?.status === 'connected';
   const waiting = connected && !!(party?.lateJoining || party?.barrier);
   let mode: 'buffer' | 'wait' | 'pause' | null = null;
   let label = '';
+  let remainSec = 0;
   if (connected && party?.lateJoining) {
     mode = 'buffer';
     label = '正在缓冲并同步至房间进度…';
   } else if (connected && party?.barrier) {
     const b = party.barrier;
     mode = 'wait';
+    remainSec = Math.max(0, Math.ceil((b.timeoutAt - nowTick) / 1000));
     if (b.ready >= b.total) label = '对方已就绪，即将同步开播…';
-    else if (b.selfReady) label = `等待对方就绪（${b.ready}/${b.total}）…`;
-    else label = '正在缓冲并等待其他设备…';
+    else if (b.selfReady) label = `等待对方就绪（${b.ready}/${b.total}）· 剩余 ${remainSec}s…`;
+    else label = `正在缓冲并等待其他设备（${b.ready}/${b.total}）· 剩余 ${remainSec}s…`;
   } else if (st.pausedForCache || st.fileLoaded === false) {
     mode = 'buffer';
     label = '正在缓冲…';
@@ -152,16 +163,35 @@ export function HudCenterStatus(props: { readonly state: PlaybackState | null })
       ) : (
         <div
           data-role={mode === 'wait' ? 'hud-center-wait' : 'hud-center-buffering'}
-          className="hud-center-pill"
-          style={{
-            display: 'flex', alignItems: 'center', gap: 10,
-            padding: '10px 18px', borderRadius: 999,
-            background: 'rgba(12,14,18,.78)', border: '1px solid rgba(255,255,255,.14)',
-            boxShadow: '0 10px 34px rgba(0,0,0,.45)', color: '#f8fafc', fontSize: 13,
-          }}
+          style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, pointerEvents: 'none' }}
         >
-          <span className="hud-center-spinner" aria-hidden="true" />
-          <span>{label}</span>
+          <div
+            className="hud-center-pill"
+            style={{
+              display: 'flex', alignItems: 'center', gap: 10,
+              padding: '10px 18px', borderRadius: 999,
+              background: 'rgba(12,14,18,.78)', border: '1px solid rgba(255,255,255,.14)',
+              boxShadow: '0 10px 34px rgba(0,0,0,.45)', color: '#f8fafc', fontSize: 13,
+            }}
+          >
+            <span className="hud-center-spinner" aria-hidden="true" />
+            <span>{label}</span>
+          </div>
+          {mode === 'wait' && party?.barrier && party.barrier.ready < party.barrier.total ? (
+            <button
+              type="button"
+              data-role="hud-center-skip"
+              onClick={(e) => { e.stopPropagation(); void (hudApi().skipBarrier?.() ?? Promise.resolve(false)).catch(() => false); }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              style={{
+                pointerEvents: 'auto', cursor: 'pointer', border: '1px solid rgba(244,63,94,.55)',
+                background: 'rgba(244,63,94,.22)', color: '#ffe4e6', borderRadius: 999,
+                padding: '6px 16px', fontSize: 12.5, fontWeight: 500,
+              }}
+            >
+              跳过等待，立即开播
+            </button>
+          ) : null}
         </div>
       )}
     </div>

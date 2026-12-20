@@ -59,6 +59,13 @@ export interface WatchPartyServiceOptions {
 }
 
 const MAX_SAVED_ROOMS = 8;
+const CLOCK_ANCHOR_PERF = performance.now();
+const CLOCK_ANCHOR_EPOCH = Date.now();
+
+/** 基于 performance.now() 的单调本地时钟（毫秒），避免系统时钟自动校准时偏移跳变 */
+function localNowMs(): number {
+  return CLOCK_ANCHOR_EPOCH + (performance.now() - CLOCK_ANCHOR_PERF);
+}
 
 function isLoopbackUrl(raw: string): boolean {
   try {
@@ -134,6 +141,7 @@ export class WatchPartyService {
   private localHint: { positionSec: number; paused: boolean; speed: number; at: number } | null = null;
   private lastOutboundAt = 0;
   private barrier: { id: string; participants: Set<string>; ready: Set<string>; timeoutAt: number } | null = null;
+  private awaitingBarrierMedia = false;
   private lateJoining = false;
   private barrierReleaseTimer: NodeJS.Timeout | null = null;
   private pendingMediaPlayAck = false;
@@ -307,7 +315,19 @@ export class WatchPartyService {
         timeoutAt: this.barrier.timeoutAt,
       } : null,
       lateJoining: this.lateJoining,
+      awaitingBarrierMedia: this.awaitingBarrierMedia,
     };
+  }
+
+  isAwaitingBarrierMedia(): boolean {
+    return this.awaitingBarrierMedia;
+  }
+
+  getDriftTargetSec(): number | null {
+    if (this.awaitingBarrierMedia || this.barrier || this.lateJoining) return null;
+    if (!this.playback || this.playback.paused) return null;
+    if (!this.localMedia || !this.media || !isSameWatchPartyMedia(this.localMedia, this.media)) return null;
+    return predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
   }
 
   isConnected(): boolean {
@@ -385,12 +405,13 @@ export class WatchPartyService {
   }
 
   private updateLocalHintFromPlayback(pb: WatchPartyPlayback): void {
-    const target = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    const now = localNowMs();
+    const target = predictPlaybackPosition(pb, now, this.clockOffsetMs);
     this.localHint = {
       positionSec: Math.max(0, target),
       paused: !!pb.paused,
       speed: this.clampSpeed(pb.speed),
-      at: Date.now(),
+      at: now,
     };
   }
 
@@ -419,12 +440,14 @@ export class WatchPartyService {
     this.pendingMediaPlayAck = false;
   }
 
-  private activateBarrier(id: string, readyIds: string[] | null, memberIds: string[] | null): void {
+  private activateBarrier(id: string, readyIds: string[] | null, memberIds: string[] | null, timeoutMs = 0): void {
     if (!id) return;
+    const ttl = Number(timeoutMs) > 0 ? Number(timeoutMs) : 25_000;
     const members = memberIds && memberIds.length ? memberIds : this.members.map((m) => m.id);
     if (this.barrier && this.barrier.id === id) {
       if (memberIds && memberIds.length) this.barrier.participants = new Set(memberIds);
       if (readyIds) this.barrier.ready = new Set(readyIds.filter((x) => this.barrier!.participants.has(x)));
+      this.barrier.timeoutAt = Date.now() + ttl;
       this.emitState();
       return;
     }
@@ -433,7 +456,7 @@ export class WatchPartyService {
       id,
       participants: new Set(members),
       ready: new Set((readyIds ?? []).filter((x) => members.includes(x))),
-      timeoutAt: Date.now() + 12_000,
+      timeoutAt: Date.now() + ttl,
     };
     this.wpLog(`起播屏障等待 barrier=${id} 成员=${members.length}`);
     this.pauseLocalForBarrier();
@@ -442,7 +465,7 @@ export class WatchPartyService {
 
   private pauseLocalForBarrier(): void {
     if (!this.playback) return;
-    this.suppressControlUntil = Date.now() + 12_000;
+    this.suppressControlUntil = Date.now() + 25_000;
     try {
       this.onRemoteControl?.({
         action: 'pause',
@@ -459,16 +482,17 @@ export class WatchPartyService {
     const pb = this.playback;
     if (!pb) { this.emitState(); return; }
     const speed = this.clampSpeed(pb.speed);
-    const baseTarget = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    const now = localNowMs();
+    const baseTarget = predictPlaybackPosition(pb, now, this.clockOffsetMs);
     const target = Math.max(0, baseTarget + (pb.paused ? 0 : 0.2 * speed));
     const playPb: WatchPartyPlayback = {
       ...pb,
       paused: false,
       positionSec: target,
       speed,
-      serverTime: Math.round(Date.now() + this.clockOffsetMs),
+      serverTime: Math.round(now + this.clockOffsetMs),
     };
-    this.localHint = { positionSec: target, paused: false, speed, at: Date.now() };
+    this.localHint = { positionSec: target, paused: false, speed, at: now };
     this.suppressControlUntil = Date.now() + 1200;
     try {
       this.onRemoteControl?.({ action: 'play', playback: playPb, targetPositionSec: target, actorNick: pb.updatedBy || '对方' });
@@ -485,7 +509,13 @@ export class WatchPartyService {
       this.completeLateJoin();
       return;
     }
+    if (this.awaitingBarrierMedia) {
+      if (!isSameWatchPartyMedia(this.localMedia, this.media)) return;
+      this.awaitingBarrierMedia = false;
+      this.markSelfPresence('watching');
+    }
     if (this.barrier) {
+      if (!isSameWatchPartyMedia(this.localMedia, this.media)) return;
       if (this.barrier.ready.has(this.clientId)) return;
       this.barrier.ready.add(this.clientId);
       this.sendJson({ type: 'ready', barrierId: this.barrier.id });
@@ -522,7 +552,7 @@ export class WatchPartyService {
       paused: pb.paused,
       positionSec: posMs / 1000,
       speed: pb.speed,
-      serverTime: Math.round(Date.now() + this.clockOffsetMs),
+      serverTime: Math.round(localNowMs() + this.clockOffsetMs),
       updatedBy: this.config.nick,
     };
     this.pendingMediaPlayAck = !pb.paused;
@@ -767,6 +797,7 @@ export class WatchPartyService {
     this.suppressMediaUntil = 0;
     this.suppressControlUntil = 0;
     this.clearBarrierState();
+    this.awaitingBarrierMedia = false;
     this.lateJoining = false;
     this.pendingMediaPlayAck = false;
     this.emitState();
@@ -802,6 +833,7 @@ export class WatchPartyService {
     this.connSeq++;
     this.clearTimers();
     this.clearBarrierState();
+    this.awaitingBarrierMedia = false;
     this.lateJoining = false;
     if (this.joinResolver) {
       const fn = this.joinResolver;
@@ -891,12 +923,12 @@ export class WatchPartyService {
             caps: ['ready-barrier'],
           });
           this.wpLog(`已连接中继 host=${this.hostOf(srvUrl)}，请求入房 room=${this.roomTag(wantCode)}`);
-          /** 建连瞬间做 3 次快速 NTP 采样（取最低 RTT 滤波），消除冷启动偏差 */
-          this.sendJson({ type: 'ping', clientTime: Date.now() });
-          for (const delay of [500, 1100]) {
+          /** 建连瞬间做 5 次快速 NTP 采样（0/250/500/800/1100ms，取最低 RTT 滤波），消除冷启动偏差 */
+          this.sendJson({ type: 'ping', clientTime: localNowMs() });
+          for (const delay of [250, 500, 800, 1100]) {
             const bt = setTimeout(() => {
               if (seq === this.connSeq && this.ws && this.ws.readyState === 1) {
-                this.sendJson({ type: 'ping', clientTime: Date.now() });
+                this.sendJson({ type: 'ping', clientTime: localNowMs() });
               }
             }, delay);
             bt.unref?.();
@@ -911,12 +943,12 @@ export class WatchPartyService {
           ...(wantCode ? { code: wantCode } : {}),
           createIfMissing: true,
         });
-        /** 建连瞬间做 3 次快速 NTP 采样（取最低 RTT 滤波），消除冷启动抖动偏差 */
-        this.sendJson({ type: 'ping', t0: Date.now() });
-        for (const delay of [500, 1100]) {
+        /** 建连瞬间做 5 次快速 NTP 采样（0/250/500/800/1100ms，取最低 RTT 滤波），消除冷启动抖动偏差 */
+        this.sendJson({ type: 'ping', t0: localNowMs() });
+        for (const delay of [250, 500, 800, 1100]) {
           const bt = setTimeout(() => {
             if (seq === this.connSeq && this.ws && this.ws.readyState === 1) {
-              this.sendJson({ type: 'ping', t0: Date.now() });
+              this.sendJson({ type: 'ping', t0: localNowMs() });
             }
           }, delay);
           bt.unref?.();
@@ -974,24 +1006,26 @@ export class WatchPartyService {
     this.pingTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.ws || this.ws.readyState !== 1) return;
       if (proto === 'starbase-sync') {
-        this.sendJson({ type: 'ping', clientTime: Date.now() });
+        this.sendJson({ type: 'ping', clientTime: localNowMs() });
       } else {
-        this.sendJson({ type: 'ping', t0: Date.now() });
+        this.sendJson({ type: 'ping', t0: localNowMs() });
       }
     }, 15_000);
     this.pingTimer.unref?.();
   }
 
-  /** `starbase-sync` 协议采用服务器权威时间轴：每 2s 本地比对并交给微变速追帧引擎锁死 <0.2s */
+  /** `starbase-sync` 协议采用服务器权威时间轴：每 1s 本地比对并交给分级追帧引擎锁死 <0.1s */
   private startSyncDriftLoop(seq: number): void {
     if (this.syncDriftTimer) clearInterval(this.syncDriftTimer);
     this.syncDriftTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
       if (!this.playback || this.playback.paused || this.members.length < 2) return;
       if (!this.localMedia || !this.media || !isSameWatchPartyMedia(this.localMedia, this.media)) return;
-      if (Date.now() < this.suppressControlUntil) return;
-      const targetSec = predictPlaybackPosition(this.playback, Date.now(), this.clockOffsetMs);
-      this.suppressControlUntil = Date.now() + 350;
+      if (this.awaitingBarrierMedia || this.barrier || this.lateJoining) return;
+      const nowWall = Date.now();
+      if (nowWall < this.suppressControlUntil) return;
+      const targetSec = predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
+      this.suppressControlUntil = nowWall + 350;
       try {
         this.onRemoteControl?.({
           action: 'heartbeat',
@@ -1000,7 +1034,7 @@ export class WatchPartyService {
           actorNick: this.playback.updatedBy || '对方',
         });
       } catch { /* */ }
-    }, 2_000);
+    }, 1_000);
     this.syncDriftTimer.unref?.();
   }
 
@@ -1050,7 +1084,7 @@ export class WatchPartyService {
 
   private recordClockSample(t0: number, serverNow: number): void {
     if (t0 <= 0 || serverNow <= 0) return;
-    const t1 = Date.now();
+    const t1 = localNowMs();
     const rtt = Math.max(0, t1 - t0);
     const offset = serverNow - (t0 + t1) / 2;
     this.rttMs = rtt;
@@ -1141,7 +1175,7 @@ export class WatchPartyService {
       const bar = msg['barrier'] as Record<string, unknown> | undefined;
       if (bid && bar && typeof bar === 'object') {
         this.pendingMediaPlayAck = false;
-        this.activateBarrier(bid, this.parseIdList(bar['ready']), this.parseIdList(bar['members']));
+        this.activateBarrier(bid, this.parseIdList(bar['ready']), this.parseIdList(bar['members']), Number(bar['timeoutMs'] || 0));
         return;
       }
       if (String(msg['op'] || '') === 'media_change' && this.pendingMediaPlayAck) {
@@ -1154,7 +1188,7 @@ export class WatchPartyService {
               paused: false,
               positionSec: posMs / 1000,
               speed: pb.speed,
-              serverTime: Math.round(Date.now() + this.clockOffsetMs),
+              serverTime: Math.round(localNowMs() + this.clockOffsetMs),
               updatedBy: this.config.nick,
             };
             this.sendJson({ type: 'play', positionMs: posMs, speed: pb.speed });
@@ -1176,7 +1210,7 @@ export class WatchPartyService {
         return;
       }
       if (this.barrier && this.barrier.id === bid) {
-        this.activateBarrier(bid, this.parseIdList(msg['ready']), this.parseIdList(msg['members']));
+        this.activateBarrier(bid, this.parseIdList(msg['ready']), this.parseIdList(msg['members']), Number(msg['timeoutMs'] || 0));
       }
       return;
     }
@@ -1191,7 +1225,7 @@ export class WatchPartyService {
       this.hostId = this.members[0]?.id ?? '';
       const partner = this.members.find((m) => m.id !== this.clientId);
       const snapServerTime = Number(msg['serverTime'] || 0);
-      if (snapServerTime > 0 && this.clockSamples === 0) this.clockOffsetMs = snapServerTime - Date.now();
+      if (snapServerTime > 0 && this.clockSamples === 0) this.clockOffsetMs = snapServerTime - localNowMs();
       const snapMedia = fromStarbaseSyncMedia(msg['media']);
       this.media = snapMedia;
       this.playback = snapMedia ? this.buildStarbaseSyncPlayback(msg, partner?.nick || '对方') : null;
@@ -1222,7 +1256,8 @@ export class WatchPartyService {
           const bid = String(snapBarrier['barrierId'] || '');
           const bMembers = this.parseIdList(snapBarrier['members']);
           if (bid && bMembers?.includes(this.clientId)) {
-            this.activateBarrier(bid, this.parseIdList(snapBarrier['ready']), bMembers);
+            if (local && !isSameWatchPartyMedia(local, snapMedia)) this.awaitingBarrierMedia = true;
+            this.activateBarrier(bid, this.parseIdList(snapBarrier['ready']), bMembers, Number(snapBarrier['timeoutMs'] || 0));
           }
         }
         if (local && isSameWatchPartyMedia(local, snapMedia) && this.playback?.paused) {
@@ -1360,12 +1395,16 @@ export class WatchPartyService {
       if (fromId && fromId === this.clientId) {
         if (incomingBarrier && typeof incomingBarrier === 'object' && incomingBarrierId) {
           const inc = fromStarbaseSyncMedia(msg['media']);
-          if (inc) this.media = inc;
+          if (inc) {
+            if (!isSameWatchPartyMedia(this.localMedia, inc)) this.awaitingBarrierMedia = true;
+            this.media = inc;
+          }
           this.playback = this.buildStarbaseSyncPlayback(msg, actorNick);
           this.activateBarrier(
             incomingBarrierId,
             this.parseIdList(incomingBarrier['ready']),
             this.parseIdList(incomingBarrier['members']),
+            Number(incomingBarrier['timeoutMs'] || 0),
           );
           if (rev > this.lastAppliedRev) this.lastAppliedRev = rev;
           this.emitState();
@@ -1387,11 +1426,15 @@ export class WatchPartyService {
       if (incoming) this.media = incoming;
       const pb = this.buildStarbaseSyncPlayback(msg, actorNick);
       this.playback = pb;
+      if (incoming && !isSameWatchPartyMedia(this.localMedia, incoming) && !isSameWatchPartyMedia(prevMedia, incoming)) {
+        this.awaitingBarrierMedia = true;
+      }
       if (incomingBarrier && typeof incomingBarrier === 'object' && incomingBarrierId) {
         this.activateBarrier(
           incomingBarrierId,
           this.parseIdList(incomingBarrier['ready']),
           this.parseIdList(incomingBarrier['members']),
+          Number(incomingBarrier['timeoutMs'] || 0),
         );
       }
       if (op !== 'heartbeat') {
@@ -1597,9 +1640,10 @@ export class WatchPartyService {
     pb: WatchPartyPlayback,
     actorNick: string,
   ): void {
-    const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    const nowLocal = localNowMs();
+    const targetSec = predictPlaybackPosition(pb, nowLocal, this.clockOffsetMs);
     const releaseDelay = action === 'play' && pb.startAtServerTime
-      ? Math.max(0, pb.startAtServerTime - (Date.now() + this.clockOffsetMs))
+      ? Math.max(0, pb.startAtServerTime - (nowLocal + this.clockOffsetMs))
       : 0;
     if (releaseDelay > 25) {
       const pid = this.barrier?.id;
@@ -1620,7 +1664,7 @@ export class WatchPartyService {
           paused: false,
           positionSec: startPos,
           speed,
-          serverTime: Math.round(Date.now() + this.clockOffsetMs),
+          serverTime: Math.round(localNowMs() + this.clockOffsetMs),
           updatedBy: actor,
         };
         this.suppressControlUntil = Date.now() + 850;
@@ -1690,6 +1734,10 @@ export class WatchPartyService {
         this.wpLog(`后入预缓冲加载《${media.title}》，暂不上报 media_change / pause / play / buffering`);
         return;
       }
+      if (this.awaitingBarrierMedia) {
+        this.wpLog(`等待新片就绪，暂不上报《${media.title}》的状态`);
+        return;
+      }
       if (suppressedRemote) {
         /** 远端 sync-media 触发的本机起播：只补 watching 态，绝不反弹 media_change 形成回声 */
         this.markSelfPresence('watching');
@@ -1705,7 +1753,7 @@ export class WatchPartyService {
           paused: pb.paused,
           positionSec: posMs / 1000,
           speed: pb.speed,
-          serverTime: Math.round(Date.now() + this.clockOffsetMs),
+          serverTime: Math.round(localNowMs() + this.clockOffsetMs),
           updatedBy: this.config.nick,
         };
         this.pendingMediaPlayAck = !pb.paused;
@@ -1734,7 +1782,7 @@ export class WatchPartyService {
       positionSec: Math.max(0, Number(init.positionSec) || 0),
       paused: !!init.paused,
       speed: Number(init.speed) || 1,
-      sampledAt: Math.round(Date.now() + this.clockOffsetMs),
+      sampledAt: Math.round(localNowMs() + this.clockOffsetMs),
     });
     this.emitState();
   }
@@ -1743,6 +1791,7 @@ export class WatchPartyService {
   notifyPlaybackStopped(): void {
     this.localMedia = null;
     this.localHint = null;
+    this.awaitingBarrierMedia = false;
     if (this.barrier || this.lateJoining) {
       this.clearBarrierState();
       this.lateJoining = false;
@@ -1762,12 +1811,13 @@ export class WatchPartyService {
       return;
     }
     const pb = this.playback;
-    const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
+    const now = localNowMs();
+    const targetSec = predictPlaybackPosition(pb, now, this.clockOffsetMs);
     this.localHint = {
       positionSec: Math.max(0, targetSec),
       paused: !!pb.paused,
       speed: this.clampSpeed(pb.speed),
-      at: Date.now(),
+      at: now,
     };
     this.suppressControlUntil = Date.now() + 1200;
     try {
@@ -1793,6 +1843,10 @@ export class WatchPartyService {
     if (this.activeProtocol === 'starbase-sync') {
       if (action === 'heartbeat') return;
       if (this.lateJoining) return;
+      if (this.awaitingBarrierMedia) {
+        if (force) this.wpLog(`新片仍在加载，暂不上报 ${action}`);
+        return;
+      }
       if (this.barrier) {
         if (!force) return;
         if (action === 'play') {
@@ -1807,6 +1861,7 @@ export class WatchPartyService {
       }
       if (!force && Date.now() < this.suppressControlUntil) return;
       const now = Date.now();
+      const localNow = localNowMs();
       this.lastOutboundAt = now;
       const speed = speedNow;
       const basePosSec = Math.max(0, Number(state.positionSec) || 0);
@@ -1817,7 +1872,7 @@ export class WatchPartyService {
         paused: !!state.paused,
         positionSec: (action === 'pause' ? exactPosMs : posMs) / 1000,
         speed,
-        serverTime: Math.round(now + this.clockOffsetMs),
+        serverTime: Math.round(localNow + this.clockOffsetMs),
         updatedBy: this.config.nick,
       };
       if (action === 'play') {
@@ -1844,7 +1899,7 @@ export class WatchPartyService {
       positionSec: Math.max(0, Number(state.positionSec) || 0),
       paused: !!state.paused,
       speed: Number(state.speed) || 1,
-      sampledAt: Math.round(now + this.clockOffsetMs),
+      sampledAt: Math.round(localNowMs() + this.clockOffsetMs),
     });
   }
 

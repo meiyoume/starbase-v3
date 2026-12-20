@@ -27,7 +27,9 @@ const SYNC_SECRET = process.env.SYNC_SECRET || ''
 const MAX_ROOM_SIZE = Math.max(1, Number(process.env.MAX_ROOM_SIZE || 2))
 const ROOM_IDLE_TTL_MS = Math.max(0, Number(process.env.ROOM_IDLE_TTL_MS ?? 300_000))
 const PING_INTERVAL_MS = Math.max(50, Number(process.env.PING_INTERVAL_MS || 25_000))
-const BARRIER_TIMEOUT_MS = Math.max(100, Number(process.env.BARRIER_TIMEOUT_MS || 12_000))
+const BARRIER_TIMEOUT_MS = Math.max(100, Number(process.env.BARRIER_TIMEOUT_MS || 25_000))
+const BARRIER_RENEW_MIN_MS = Math.min(15_000, BARRIER_TIMEOUT_MS)
+const BARRIER_MAX_MS = Math.min(30_000, BARRIER_TIMEOUT_MS + 5_000)
 
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{8,32}$/
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/
@@ -72,7 +74,7 @@ function barrierPublic(room) {
     ready: Array.from(b.ready),
     members: Array.from(b.participants),
     total: b.participants.size,
-    timeoutMs: BARRIER_TIMEOUT_MS,
+    timeoutMs: Math.max(0, b.deadlineAt - now()),
   }
 }
 
@@ -223,6 +225,7 @@ function handleEnter(ws, msg) {
   ws._roomId = roomId
   ws._clientId = clientId
 
+  if (room.barrier && member.mode === 'watching') renewBarrierForLoad(room, clientId)
   safeSend(ws, snapshotOf(room))
   broadcast(room, clientId, {
     type: 'peer_status',
@@ -317,11 +320,33 @@ function finishBarrier(room, reason, actor) {
   })
 }
 
+function armBarrierTimer(room, b) {
+  if (b.timer) clearTimeout(b.timer)
+  const delay = Math.max(0, b.deadlineAt - now())
+  b.timer = setTimeout(() => {
+    if (room.barrier && room.barrier.id === b.id) finishBarrier(room, 'timeout', room.members.get(b.actorId))
+  }, delay)
+  if (b.timer.unref) b.timer.unref()
+}
+
+function renewBarrierForLoad(room, clientId) {
+  const b = room.barrier
+  if (!b || !b.participants.has(clientId)) return
+  const t = now()
+  if (b.deadlineAt - t >= BARRIER_RENEW_MIN_MS) return
+  const nextDeadline = Math.min(b.startedAt + BARRIER_MAX_MS, t + BARRIER_RENEW_MIN_MS)
+  if (nextDeadline <= b.deadlineAt) return
+  b.deadlineAt = nextDeadline
+  armBarrierTimer(room, b)
+  broadcastBarrierStatus(room)
+}
+
 function startBarrier(room, media, basePosMs, speed, actorId) {
   clearBarrier(room)
   const online = Array.from(room.members.values())
   if (online.length < 2 || !online.every((m) => m.barrierCap)) return null
   const id = `b_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
+  const startedAt = now()
   const b = {
     id,
     media,
@@ -330,14 +355,12 @@ function startBarrier(room, media, basePosMs, speed, actorId) {
     actorId,
     participants: new Set(online.map((m) => m.clientId)),
     ready: new Set(),
-    startedAt: now(),
+    startedAt,
+    deadlineAt: startedAt + BARRIER_TIMEOUT_MS,
     timer: null,
   }
   room.barrier = b
-  b.timer = setTimeout(() => {
-    if (room.barrier && room.barrier.id === id) finishBarrier(room, 'timeout', room.members.get(actorId))
-  }, BARRIER_TIMEOUT_MS)
-  if (b.timer.unref) b.timer.unref()
+  armBarrierTimer(room, b)
   return b
 }
 
@@ -464,6 +487,7 @@ function handleStateOp(ws, room, member, msg) {
     return
   }
   if (type === 'presence') {
+    const wasWatching = member.mode === 'watching'
     member.mode = msg.mode === 'watching' ? 'watching' : 'idle'
     const seq = bumpSeq(room)
     ack(ws, 'presence', room)
@@ -474,6 +498,7 @@ function handleStateOp(ws, room, member, msg) {
       changed: publicMember(member),
       seq,
     })
+    if (member.mode === 'watching' && !wasWatching) renewBarrierForLoad(room, member.clientId)
     if (member.mode === 'watching') notifyPeerWatching(room, member)
     return
   }

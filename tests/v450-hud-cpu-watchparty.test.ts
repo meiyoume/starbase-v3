@@ -415,13 +415,20 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     expect(pc).toContain("if (!paused && (this.watchParty.isHost() || this.watchParty.getState().protocol === 'starbase-sync'))");
     expect(pc).toContain('{ exact: true }');
     expect(pc).toContain('this.wpRateNudging = true');
-    expect(pc).toContain('drift >= 1.15');
-    expect(pc).toContain('drift >= 0.18');
+    expect(pc).toContain('driftMs > 650');
+    expect(pc).toContain('driftMs >= 300');
+    expect(pc).toContain('driftMs >= 100');
+    expect(pc).toContain('this.wpSpeedSuppressUntil');
+    expect(pc).toContain('scheduleWpRecheck(350)');
+    expect(pc).toContain('this.lastWpSpeed = this.wpNominalSpeed');
 
     const svc = readSrc('src/main/watch-party/service.ts');
     expect(svc).toContain("if (action === 'heartbeat' && !this.isHost()) return;");
     expect(svc).toContain('now - this.lastOutboundAt < 1900');
     expect(svc).toContain('sampledAt: Math.round(');
+    expect(svc).toContain('localNowMs()');
+    expect(svc).toContain('awaitingBarrierMedia');
+    expect(svc).toContain('}, 1_000);');
 
     const srv = readSrc('server/watch-party/server.py');
     expect(srv).toContain('raw_sampled = msg.get("sampledAt")');

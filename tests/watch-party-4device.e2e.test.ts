@@ -4,7 +4,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -39,11 +39,11 @@ interface Relay {
   stop: () => void;
 }
 
-async function startRelay(): Promise<Relay> {
+async function startRelay(extraEnv: Record<string, string> = {}): Promise<Relay> {
   const serverPath = join(ROOT, 'server', 'watch-together', 'server.mjs');
   const child = spawn(process.execPath, [serverPath], {
     cwd: ROOT,
-    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', SYNC_SECRET: SECRET, MAX_ROOM_SIZE: '8' },
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', SYNC_SECRET: SECRET, MAX_ROOM_SIZE: '8', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const port = await new Promise<number>((res, rej) => {
@@ -616,7 +616,7 @@ interface PcHarness {
   dispose: () => void;
 }
 
-function makePc(root: string, nick: string, opts: { autoFollow?: boolean; autoReady?: boolean; readyDelayMs?: number; seedConfig?: Record<string, unknown> } = {}): PcHarness {
+function makePc(root: string, nick: string, opts: { autoFollow?: boolean; autoReady?: boolean; readyDelayMs?: number; followDelayMs?: number; seedConfig?: Record<string, unknown> } = {}): PcHarness {
   const autoFollow = opts.autoFollow !== false;
   const autoReady = opts.autoReady ?? autoFollow;
   const dir = mkdtempSync(join(root, 'pc-'));
@@ -675,6 +675,14 @@ function makePc(root: string, nick: string, opts: { autoFollow?: boolean; autoRe
         readyTimer = null;
         const cur = svcRef?.getState();
         if (cur?.status === 'connected' && cur.barrier?.id === bid && !cur.barrier.selfReady) {
+          /* v4.6.3：Ready 只在新片已加载且首帧就绪后上报；自动跟随关闭的待机替身先装载新片 */
+          if (!autoFollow && cur.awaitingBarrierMedia && cur.media) {
+            svcRef?.notifyLocalMedia(cur.media, {
+              paused: true,
+              positionSec: Number(cur.playback?.positionSec) || 0,
+              speed: cur.playback?.speed ?? 1,
+            });
+          }
           svcRef?.notifyLocalPlayerReady();
         }
       }, opts.readyDelayMs ?? 30);
@@ -686,7 +694,7 @@ function makePc(root: string, nick: string, opts: { autoFollow?: boolean; autoRe
         const media = ev.media;
         setTimeout(() => {
           void followRoomMedia(media);
-        }, 0);
+        }, opts.followDelayMs ?? 0);
       }
     },
     onRemoteControl: (c) => {
@@ -734,7 +742,7 @@ const tempRoot = mkdtempSync(join(tmpdir(), 'sb-wp-e2e-'));
 const harnesses: PcHarness[] = [];
 let relay: Relay;
 
-function newPc(nick: string, opts: { autoFollow?: boolean; autoReady?: boolean; readyDelayMs?: number; seedConfig?: Record<string, unknown> } = {}): PcHarness {
+function newPc(nick: string, opts: { autoFollow?: boolean; autoReady?: boolean; readyDelayMs?: number; followDelayMs?: number; seedConfig?: Record<string, unknown> } = {}): PcHarness {
   const h = makePc(tempRoot, nick, opts);
   harnesses.push(h);
   return h;
@@ -1111,7 +1119,140 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     phoneB.disconnect();
   }, TEST_TIMEOUT);
 
-  it('Ready Barrier：成员卡住 12 秒超时自动统一开播', async () => {
+  it('切集旧片未加载完成绝不误报 ready/误把归零当 seek；新片首帧就绪后统一开播误差 <0.5s（v4.6.3）', async () => {
+    const roomId = 'RoomOldEpReady01';
+    const phone = newPhone('换集手机');
+    const pc = newPc('旧片电脑', {
+      autoFollow: true,
+      autoReady: true,
+      readyDelayMs: 15,
+      followDelayMs: 900,
+    });
+    await connectPc(pc, relay, roomId, '旧片电脑');
+    await phone.join(relay.url, roomId);
+    try {
+      /* 先在 EP1 上一起看跑起来 */
+      phone.localStartMedia(EP1, 90_000);
+      await waitFor(
+        () => phone.localPlaying && pc.svc.getState().playback?.paused === false,
+        3500,
+        'both playing EP1',
+      );
+      await waitFor(() => pc.player.media && sameMedia(pc.player.media, EP1), 2500, 'pc loaded EP1');
+      await sleep(250);
+
+      /* 手机切到 EP2：PC 旧片仍在播/仍 ready，新片需 900ms 才加载完成 */
+      const tSwitch = Date.now();
+      const sentMark = pc.sent.length;
+      phone.localSwitchMedia(EP2, 0);
+      await waitFor(
+        () => pc.svc.getState().barrier && pc.svc.getState().awaitingBarrierMedia === true,
+        1500,
+        'pc awaiting new ep',
+      );
+      const bid = pc.svc.getState().barrier!.id;
+
+      /* 旧片状态试图上报：ready / seek(0) / play 全部必须被拦住 */
+      pc.svc.notifyLocalPlayerReady();
+      pc.svc.notifyLocalControl('seek', { positionSec: 0, paused: false, speed: 1 }, { force: true });
+      pc.svc.notifyLocalControl('play', { positionSec: 0, paused: false, speed: 1 }, { force: true });
+      await sleep(300);
+      const mid = pc.svc.getState();
+      expect(mid.awaitingBarrierMedia).toBe(true);
+      expect(mid.barrier?.id).toBe(bid);
+      expect(mid.barrier?.selfReady).toBe(false);
+      const midSent = pc.sent.slice(sentMark);
+      expect(midSent.filter((m) => m['type'] === 'ready')).toHaveLength(0);
+      expect(midSent.filter((m) => m['type'] === 'seek')).toHaveLength(0);
+      expect(midSent.filter((m) => m['type'] === 'play')).toHaveLength(0);
+
+      /* 新片真正加载完成 + 首帧就绪后才 ready，并由服务端统一开播 */
+      await waitFor(() => phone.localPlaying, 4000, 'barrier released after pc loads new ep');
+      expect(Date.now() - tSwitch).toBeGreaterThanOrEqual(1050);
+      await waitFor(
+        () => pc.svc.getState().barrier === null && pc.svc.getState().playback?.paused === false,
+        2000,
+        'pc released',
+      );
+      await waitFor(() => pc.player.media && sameMedia(pc.player.media, EP2), 1500, 'pc loaded EP2');
+      await sleep(350);
+      const pb = pc.svc.getState().playback!;
+      const pcPosMs = (pb.positionSec + ((Date.now() + pc.svc.getState().clockOffsetMs - pb.serverTime) / 1000) * pb.speed) * 1000;
+      expect(Math.abs(phone.currentPositionMs() - pcPosMs)).toBeLessThan(500);
+      const readyMsgs = pc.sent.slice(sentMark).filter(
+        (m) => m['type'] === 'ready' && m['barrierId'] === bid,
+      );
+      expect(readyMsgs).toHaveLength(1);
+      expect(Number(readyMsgs[0]!['__at']) - tSwitch).toBeGreaterThanOrEqual(700);
+      expect(pc.sent.slice(sentMark).filter((m) => m['type'] === 'seek' && Number(m['positionMs']) === 0)).toHaveLength(0);
+    } finally {
+      pc.svc.leave();
+      phone.disconnect();
+    }
+  }, TEST_TIMEOUT);
+
+  it('Ready Barrier：默认 25 秒且 idle→watching 开始加载时不足 15 秒自动续期（v4.6.3）', async () => {
+    const srv = readFileSync(join(ROOT, 'server', 'watch-together', 'server.mjs'), 'utf8');
+    expect(srv).toContain('process.env.BARRIER_TIMEOUT_MS || 25_000');
+    expect(srv).toContain('Math.min(15_000, BARRIER_TIMEOUT_MS)');
+    expect(srv).toContain('Math.min(30_000, BARRIER_TIMEOUT_MS + 5_000)');
+    expect(srv).toContain('renewBarrierForLoad');
+
+    const shortRelay = await startRelay({ BARRIER_TIMEOUT_MS: '2500' });
+    const roomId = 'RoomBarrierRenew1';
+    const openRaw = async (clientId: string, nickname: string): Promise<{
+      ws: WebSocket;
+      msgs: Array<Record<string, unknown>>;
+      send: (o: Record<string, unknown>) => void;
+    }> => {
+      const ws = new WebSocket(shortRelay.url);
+      const msgs: Array<Record<string, unknown>> = [];
+      await new Promise<void>((res, rej) => {
+        ws.once('open', () => res());
+        ws.once('error', rej);
+      });
+      ws.on('message', (raw) => {
+        try { msgs.push(JSON.parse(String(raw)) as Record<string, unknown>); } catch { /* */ }
+      });
+      ws.send(JSON.stringify({
+        type: 'enter', v: 1, roomId, clientId, secret: SECRET, nickname,
+        mode: 'idle', caps: ['ready-barrier'],
+      }));
+      await waitFor(() => msgs.some((m) => m['type'] === 'state_snapshot'), 1500, `${clientId} snapshot`);
+      return { ws, msgs, send: (o) => { ws.send(JSON.stringify(o)); } };
+    };
+    const a = await openRaw('raw-client-a', '电脑');
+    const b = await openRaw('raw-client-b', '手机');
+    try {
+      await sleep(60);
+      const t0 = Date.now();
+      a.send({ type: 'media_change', media: toAndroidWire(EP1), playing: true, positionMs: 10_000, speed: 1 });
+      const bState = await waitFor(
+        () => a.msgs.find((m) => m['type'] === 'state' && m['op'] === 'media_change' && m['barrierId']),
+        1500,
+        'barrier created',
+      );
+      const bid = String(bState['barrierId']);
+      a.send({ type: 'ready', barrierId: bid });
+      await sleep(1500);
+      /* 原本 2500ms 超时还剩 ~1000ms：B 从 idle 变 watching 开始加载 → 续期到 15s 规则（此缩时配置为再 2500ms） */
+      b.send({ type: 'presence', mode: 'watching' });
+      await waitFor(
+        () => a.msgs.some((m) => m['type'] === 'state' && m['op'] === 'play' && m['barrierId'] === bid),
+        4000,
+        'renewed timeout release',
+      );
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeGreaterThanOrEqual(3400);
+      expect(elapsed).toBeLessThan(5200);
+    } finally {
+      try { a.ws.close(); } catch { /* */ }
+      try { b.ws.close(); } catch { /* */ }
+      shortRelay.stop();
+    }
+  }, TEST_TIMEOUT);
+
+  it('Ready Barrier：成员卡住 25 秒超时自动统一开播（v4.6.3）', async () => {
     const roomId = 'RoomBarrierTmo01';
     const pcA = newPc('电脑A', { autoReady: true, readyDelayMs: 20 });
     const phoneB = newPhone('卡住手机');
@@ -1122,13 +1263,14 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     pcA.svc.notifyLocalMedia(EP1, { positionSec: 12, paused: false, speed: 1 });
     await waitFor(() => phoneB.barrier?.id, 1200, 'barrier created');
     await waitFor(() => pcA.svc.getState().barrier?.selfReady === true, 1200, 'A ready');
-    await sleep(10_500);
+    await sleep(13_000);
     expect(phoneB.localPlaying).toBe(false);
     expect(pcA.svc.getState().playback?.paused).toBe(true);
-    await waitFor(() => phoneB.localPlaying, 3000, 'timeout auto release');
+    expect(pcA.svc.getState().barrier).not.toBeNull();
+    await waitFor(() => phoneB.localPlaying, 16_000, 'timeout auto release');
     const elapsed = Date.now() - t0;
-    expect(elapsed).toBeGreaterThanOrEqual(12_000);
-    expect(elapsed).toBeLessThan(15_000);
+    expect(elapsed).toBeGreaterThanOrEqual(24_900);
+    expect(elapsed).toBeLessThan(28_000);
     await waitFor(() => pcA.svc.getState().barrier === null && pcA.svc.getState().playback?.paused === false, 2000, 'A timeout release');
     await sleep(350);
     const pb = pcA.svc.getState().playback!;
@@ -1136,7 +1278,7 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     expect(Math.abs(phoneB.currentPositionMs() - pcPosMs)).toBeLessThan(500);
     pcA.svc.leave();
     phoneB.disconnect();
-  }, 25_000);
+  }, 38_000);
 
   it('Ready Barrier：手动开播可提前解除等待并按手动位置统一开播', async () => {
     const roomId = 'RoomBarrierManual1';

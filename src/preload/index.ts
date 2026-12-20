@@ -176,6 +176,7 @@ const CHANNELS: readonly string[] = [
   'party:sendChat',
   'party:syncAfterMediaReady',
   'party:pushCurrentMedia',
+  'party:skipBarrier',
 ];
 
 /** 与 IPC_EVENTS 逐项一致（单测校验） */

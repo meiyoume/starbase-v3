@@ -467,6 +467,7 @@ export interface IpcMap {
   'party:sendChat': { args: [string]; ret: Result<void> };
   'party:syncAfterMediaReady': { args: []; ret: void };
   'party:pushCurrentMedia': { args: []; ret: Result<void> };
+  'party:skipBarrier': { args: []; ret: boolean };
 }
 
 /** 内嵌视图诊断信息（验收 + 真机排障共用） */export interface LiveEmbedDiag {
@@ -707,6 +708,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'party:sendChat',
   'party:syncAfterMediaReady',
   'party:pushCurrentMedia',
+  'party:skipBarrier',
 ] as const;
 
 /* ============================================================

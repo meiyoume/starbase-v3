@@ -719,6 +719,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:sendChat', (text) => (watchParty ? watchParty.sendChat(text) : noWp()));
   handle('party:syncAfterMediaReady', () => { playback.syncWatchPartyWhenReady(); });
   handle('party:pushCurrentMedia', () => (watchParty ? watchParty.pushLocalMedia() : noWp()));
+  handle('party:skipBarrier', () => playback.skipWatchPartyBarrier());
 }
 
 /* ============================================================

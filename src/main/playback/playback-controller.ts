@@ -90,6 +90,8 @@ export class PlaybackController {
   private wpNominalSpeed = 1;
   private wpRateNudging = false;
   private wpRateResetTimer: NodeJS.Timeout | null = null;
+  private wpSpeedSuppressUntil = 0;
+  private wpRecheckTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -111,6 +113,10 @@ export class PlaybackController {
     /** file-loaded 到达后主动补推一次完整 HUD 快照，确保内封音轨/字幕轨与真实片名立刻送达全屏 HUD */
     if (typeof this.mpv.onEvent === 'function') {
       this.mpv.onEvent((ev) => {
+        if (ev.kind === 'playback-restart') {
+          this.scheduleWpRecheck(350);
+          return;
+        }
         if (ev.kind !== 'file-loaded') return;
         const t = setTimeout(() => { this.pushHudSnapshot(); }, 180);
         t.unref?.();
@@ -120,9 +126,13 @@ export class PlaybackController {
     }
   }
 
+  private isAwaitingBarrierMedia(): boolean {
+    try { return this.watchParty?.getState().awaitingBarrierMedia === true; } catch { return false; }
+  }
+
   private isWatchPartyWaiting(): boolean {
     const p = this.watchParty?.getState();
-    return !!p && p.status === 'connected' && !!(p.barrier || p.lateJoining);
+    return !!p && p.status === 'connected' && !!(p.barrier || p.lateJoining || p.awaitingBarrierMedia);
   }
 
   /** 居中缓冲/暂停浮层是否显示（由 Stage 在窗口态与全屏都把 HUD 抬到 mpv 之上） */
@@ -130,7 +140,7 @@ export class PlaybackController {
     let st: import('../../shared/types').PlaybackState;
     try { st = s ?? this.mpv.getState(); } catch { return; }
     const party = this.watchParty?.getState();
-    const waiting = !!party && party.status === 'connected' && !!(party.barrier || party.lateJoining);
+    const waiting = !!party && party.status === 'connected' && !!(party.barrier || party.lateJoining || party.awaitingBarrierMedia);
     const buffering = !!st.ready && (st.fileLoaded === false || st.pausedForCache === true);
     const paused = !!st.ready && !buffering && !!st.paused && !waiting;
     const active = !!st.ready && (waiting || buffering || paused);
@@ -450,6 +460,7 @@ export class PlaybackController {
     }
 
     this.log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
+    this.resetWatchPartyTrack();
     const r = await this.stage.play({ url: prep.streamUrl, title: prep.title, ...(startSec > 0 ? { startSec } : {}) });
     const c2 = this.abortIfCancelled(sessionSeq);
     if (c2) return c2;
@@ -458,15 +469,18 @@ export class PlaybackController {
     try {
       this.progress?.begin({ title: prep.title, sourceType, fid: prep.fid, shareKey: shareKeyForHistory ?? '' });
     } catch { /* */ }
-    if (this.isWatchPartyWaiting()) {
-      try { await this.mpv.setPaused(true); } catch { /* */ }
-      try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ }
-    }
     this.resetWatchPartyTrack();
+    this.emitWatchPartyShareMedia(prep, startSec);
     if (this.watchParty?.isApplyingRemoteMedia()) {
       this.pendingWpAlign = true;
     }
-    this.emitWatchPartyShareMedia(prep, startSec);
+    if (this.isWatchPartyWaiting()) {
+      try { await this.mpv.setPaused(true); } catch { /* */ }
+      const stAfter = this.mpv.getState();
+      if (stAfter.fileLoaded === true && !stAfter.pausedForCache) {
+        try { this.watchParty?.notifyLocalPlayerReady(); } catch { /* */ }
+      }
+    }
 
     await this.stage.relayoutActive();
     if (!this.isSessionCurrent(sessionSeq)) {
@@ -547,7 +561,9 @@ export class PlaybackController {
           rlog('live', `起播成功：${r.data.channelName}（${Date.now() - t0}ms，共 ${r.data.total} 台）`);
           await this.afterLiveStarted();
           this.pushHudSnapshot();
+          this.resetWatchPartyTrack();
           this.watchParty?.notifyLocalMedia({ kind: 'live', title: r.data.channelName, channelId: r.data.channelId }, { paused: false, positionSec: 0 });
+          this.notifyWpLiveReady();
         } else {
           rlog('live', `起播失败：${r.error.message}（${Date.now() - t0}ms）`);
           try { this.mainWindow.webContents.send('evt:error', `频道打不开：${r.error.message}`); } catch { /* */ }
@@ -578,7 +594,9 @@ export class PlaybackController {
       if (r.ok) {
         await this.afterLiveStarted();
         this.pushHudSnapshot();
+        this.resetWatchPartyTrack();
         this.watchParty?.notifyLocalMedia({ kind: 'live', title: r.data.channelName, channelId: r.data.channelId }, { paused: false, positionSec: 0 });
+        this.notifyWpLiveReady();
       }
       return r;
     });
@@ -614,12 +632,23 @@ export class PlaybackController {
      一起看（Watch Party）双向播放同步桥接
      ============================================================ */
 
+  private notifyWpLiveReady(): void {
+    const party = this.watchParty?.getState();
+    if (party && party.status === 'connected' && (party.barrier || party.lateJoining || party.awaitingBarrierMedia)) {
+      try { this.watchParty?.notifyLocalPlayerReady(); } catch { /* */ }
+    }
+  }
+
   private clearWpRateNudge(restoreSpeed = false): void {
     if (this.wpRateResetTimer) { clearTimeout(this.wpRateResetTimer); this.wpRateResetTimer = null; }
     const wasNudging = this.wpRateNudging;
     this.wpRateNudging = false;
-    if (restoreSpeed && wasNudging && this.mpv.getState().ready) {
-      void this.mpv.setSpeed(this.wpNominalSpeed).catch(() => { /* */ });
+    if (restoreSpeed) {
+      this.lastWpSpeed = this.wpNominalSpeed;
+      this.wpSpeedSuppressUntil = Date.now() + 700;
+      if (wasNudging && this.mpv.getState().ready) {
+        void this.mpv.setSpeed(this.wpNominalSpeed).catch(() => { /* */ });
+      }
     }
   }
 
@@ -630,6 +659,30 @@ export class PlaybackController {
     this.wpNominalSpeed = 1;
     this.lastWpPos = 0;
     this.lastWpAt = 0;
+  }
+
+  private scheduleWpRecheck(delayMs = 350): void {
+    if (this.wpRecheckTimer) { clearTimeout(this.wpRecheckTimer); this.wpRecheckTimer = null; }
+    if (!this.watchParty?.isConnected()) return;
+    this.wpRecheckTimer = setTimeout(() => {
+      this.wpRecheckTimer = null;
+      this.runWpRecheck();
+    }, Math.max(0, delayMs));
+    this.wpRecheckTimer.unref?.();
+  }
+
+  private runWpRecheck(): void {
+    if (!this.watchParty?.isConnected()) return;
+    const party = this.watchParty.getState();
+    if (!party.playback || party.playback.paused || party.barrier || party.lateJoining || party.awaitingBarrierMedia) return;
+    const target = this.watchParty.getDriftTargetSec();
+    if (target === null) return;
+    let st: import('../../shared/types').PlaybackState;
+    try { st = this.mpv.getState(); } catch { return; }
+    if (!st.ready) { this.scheduleWpRecheck(250); return; }
+    if (st.fileLoaded === false || st.pausedForCache) { this.scheduleWpRecheck(250); return; }
+    if (st.paused) return;
+    this.applyWatchPartyControl({ action: 'heartbeat', playback: party.playback, targetPositionSec: target });
   }
 
   /** 收到远端媒体后对齐进度：若 mpv 已出帧立即对齐，未出帧则挂起等待首帧就绪瞬间自动对齐 */
@@ -735,7 +788,7 @@ export class PlaybackController {
       return;
     }
     const partyNow = this.watchParty.getState();
-    if (partyNow.barrier || partyNow.lateJoining) {
+    if (partyNow.barrier || partyNow.lateJoining || partyNow.awaitingBarrierMedia) {
       if (!s.paused) {
         this.clearWpRateNudge(false);
         void this.mpv.setPaused(true).catch(() => { /* */ });
@@ -745,7 +798,9 @@ export class PlaybackController {
       }
       this.lastWpPaused = true;
       this.lastWpSpeed = this.wpNominalSpeed;
-      this.lastWpPos = pos;
+      this.lastWpPos = partyNow.awaitingBarrierMedia
+        ? (Number(partyNow.playback?.positionSec) || 0)
+        : pos;
       this.lastWpAt = now;
       return;
     }
@@ -781,7 +836,7 @@ export class PlaybackController {
       return;
     }
 
-    if (!this.wpRateNudging && Math.abs(speed - this.lastWpSpeed) > 0.01) {
+    if (!this.wpRateNudging && now >= this.wpSpeedSuppressUntil && Math.abs(speed - this.lastWpSpeed) > 0.01) {
       this.lastWpSpeed = speed;
       this.wpNominalSpeed = speed;
       this.lastWpPos = pos;
@@ -811,16 +866,20 @@ export class PlaybackController {
   }
 
   /**
-   * 执行来自对方的远端控制指令（v4.5.2 亚秒级两段锁帧引擎）：
+   * 执行来自对方的远端控制指令（v4.6.3 亚秒级分级锁帧引擎）：
    *  - 显式 pause/play/seek → 帧级精准定位（absolute+exact，阈值 0.20~0.30s + 播放态 0.18s 解码前置补偿）；
-   *  - 2s 心跳微漂移（0.18s~1.15s）→ 保音调平滑微变速追赶（±4%~12%，零卡顿收敛到 <0.12s）；
-   *  - 2s 心跳大漂移（≥1.15s）→ 立即帧级精准跳转。
+   *  - 1s 心跳：|drift|<100ms 不动；100~300ms ±4%；300~650ms ±10%；>650ms 帧级精准跳转。
    */
   applyWatchPartyControl(opts: {
     readonly action: 'play' | 'pause' | 'seek' | 'speed' | 'heartbeat';
     readonly playback: WatchPartyPlayback;
     readonly targetPositionSec: number;
   }): void {
+    if (this.isAwaitingBarrierMedia()) {
+      try { if (!this.mpv.getState().paused) void this.mpv.setPaused(true).catch(() => { /* */ }); } catch { /* */ }
+      this.resetWatchPartyTrack();
+      return;
+    }
     const kind = this.stage.activeKind();
     if (kind === 'embed') {
       if (opts.action === 'pause' || opts.action === 'play') {
@@ -828,12 +887,13 @@ export class PlaybackController {
       }
       return;
     }
+    if (opts.action !== 'heartbeat') this.pendingWpAlign = false;
     const st = this.mpv.getState();
     if (!st.ready) return;
     const curPos = Number(st.positionSec) || 0;
     const baseSpeed = Math.max(0.25, Math.min(4, Number(opts.playback.speed) || 1));
     const signedErr = opts.targetPositionSec - curPos;
-    const drift = Math.abs(signedErr);
+    const driftMs = Math.abs(signedErr) * 1000;
     this.wpNominalSpeed = baseSpeed;
     this.lastWpPaused = opts.playback.paused;
     this.lastWpSpeed = baseSpeed;
@@ -846,18 +906,20 @@ export class PlaybackController {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           await this.mpv.setPaused(true);
-          if (drift > 0.20) await this.mpv.seek(opts.targetPositionSec, { exact: true });
+          if (driftMs > 200) await this.mpv.seek(opts.targetPositionSec, { exact: true });
         } else if (opts.action === 'play') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-          if (drift > 0.30) await this.mpv.seek(opts.targetPositionSec + 0.18 * baseSpeed, { exact: true });
+          if (driftMs > 300) await this.mpv.seek(opts.targetPositionSec + 0.18 * baseSpeed, { exact: true });
           await this.mpv.setPaused(false);
+          this.scheduleWpRecheck(350);
         } else if (opts.action === 'seek') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           const lead = opts.playback.paused ? 0 : 0.18 * baseSpeed;
-          if (drift > 0.25) await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
+          if (driftMs > 250) await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
           if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
+          if (!opts.playback.paused) this.scheduleWpRecheck(350);
         } else if (opts.action === 'speed') {
           this.clearWpRateNudge(false);
           await this.mpv.setSpeed(baseSpeed);
@@ -870,12 +932,13 @@ export class PlaybackController {
             this.clearWpRateNudge(true);
             return;
           }
-          if (drift >= 1.15) {
+          if (driftMs > 650) {
             this.clearWpRateNudge(false);
             if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
             await this.mpv.seek(opts.targetPositionSec + 0.20 * baseSpeed, { exact: true });
-          } else if (drift >= 0.18) {
-            const mag = Math.max(0.04, Math.min(0.12, drift * 0.18));
+            this.scheduleWpRecheck(350);
+          } else if (driftMs >= 100) {
+            const mag = driftMs >= 300 ? 0.10 : 0.04;
             const factor = signedErr > 0 ? (1 + mag) : (1 - mag);
             const nudged = Number(Math.max(0.5, Math.min(2.5, baseSpeed * factor)).toFixed(3));
             this.wpRateNudging = true;
@@ -883,7 +946,7 @@ export class PlaybackController {
             this.wpRateResetTimer = setTimeout(() => { this.clearWpRateNudge(true); }, 3600);
             this.wpRateResetTimer.unref?.();
             await this.mpv.setSpeed(nudged);
-          } else if (drift <= 0.12 && this.wpRateNudging) {
+          } else if (this.wpRateNudging) {
             this.clearWpRateNudge(true);
           } else if (!this.wpRateNudging && Math.abs((st.speed || 1) - baseSpeed) > 0.01) {
             await this.mpv.setSpeed(baseSpeed);
@@ -891,6 +954,15 @@ export class PlaybackController {
         }
       } catch { /* mpv 尚未就绪或已退播 */ }
     })();
+  }
+
+  skipWatchPartyBarrier(): boolean {
+    if (!this.watchParty?.isConnected()) return false;
+    const party = this.watchParty.getState();
+    if (!party.barrier) return false;
+    const pos = Math.max(0, Number(party.playback?.positionSec) || 0);
+    this.watchParty.notifyLocalControl('play', { positionSec: pos, paused: false, speed: this.wpNominalSpeed }, { force: true });
+    return true;
   }
 
   /* ============================================================
