@@ -367,6 +367,10 @@ async def handle_message(client: Client, msg: dict[str, Any]) -> None:
             await ws_send_json(client, {"type": "error", "message": "房主已开启「仅房主可操控」"})
             return
         ts = now_ms()
+        raw_sampled = msg.get("sampledAt")
+        sample_ts = ts
+        if isinstance(raw_sampled, (int, float)) and abs(ts - int(raw_sampled)) <= 2000:
+            sample_ts = int(raw_sampled)
         if mtype == "media":
             media = msg.get("media")
             if not isinstance(media, dict):
@@ -377,7 +381,7 @@ async def handle_message(client: Client, msg: dict[str, Any]) -> None:
                 "paused": bool(msg.get("paused", False)),
                 "positionSec": max(0.0, float(msg.get("positionSec", 0.0) or 0.0)),
                 "speed": max(0.25, min(4.0, float(msg.get("speed", 1.0) or 1.0))),
-                "serverTime": ts,
+                "serverTime": sample_ts,
                 "updatedBy": client.nick,
             }
             await ws_send_json(client, {"type": "ack", "rev": room.rev, "serverNow": ts})
@@ -400,6 +404,9 @@ async def handle_message(client: Client, msg: dict[str, Any]) -> None:
         action = str(msg.get("action") or "heartbeat")
         if action not in ("play", "pause", "seek", "speed", "heartbeat"):
             return
+        # 后台心跳仅由房主单一时钟源驱动，彻底杜绝双端互发心跳拉锯（显式控制仍双向共控）
+        if action == "heartbeat" and client.client_id != room.host_id:
+            return
         pos = max(0.0, float(msg.get("positionSec", room.playback["positionSec"]) or 0.0))
         paused = bool(msg.get("paused", room.playback["paused"]))
         speed = max(0.25, min(4.0, float(msg.get("speed", room.playback["speed"]) or 1.0)))
@@ -409,7 +416,7 @@ async def handle_message(client: Client, msg: dict[str, Any]) -> None:
             "paused": paused,
             "positionSec": pos,
             "speed": speed,
-            "serverTime": ts,
+            "serverTime": sample_ts,
             "updatedBy": client.nick,
         }
         if action != "heartbeat":

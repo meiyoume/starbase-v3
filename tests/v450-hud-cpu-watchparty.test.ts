@@ -397,4 +397,27 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     const qs = readSrc('src/main/quark/service.ts');
     expect(qs).toContain('episodeFid?: string');
   });
+
+  it('v4.5.2 · 亚秒级同步（帧级 exact seek + 单房主 2s 心跳 + 无感微变速追赶 + 全链路 sampledAt 补偿）', () => {
+    const mpv = readSrc('src/main/stage/mpv-engine.ts');
+    expect(mpv).toContain("const mode = opts?.exact ? 'absolute+exact' : 'absolute+keyframes';");
+
+    const pc = readSrc('src/main/playback/playback-controller.ts');
+    expect(pc).toContain('notifyWatchPartyPause(paused: boolean)');
+    expect(pc).toContain('notifyWatchPartySpeed(rate: number)');
+    expect(pc).toContain('if (!paused && this.watchParty.isHost())');
+    expect(pc).toContain('{ exact: true }');
+    expect(pc).toContain('this.wpRateNudging = true');
+    expect(pc).toContain('drift >= 1.15');
+    expect(pc).toContain('drift >= 0.18');
+
+    const svc = readSrc('src/main/watch-party/service.ts');
+    expect(svc).toContain("if (action === 'heartbeat' && !this.isHost()) return;");
+    expect(svc).toContain('now - this.lastOutboundAt < 1900');
+    expect(svc).toContain('sampledAt: Math.round(');
+
+    const srv = readSrc('server/watch-party/server.py');
+    expect(srv).toContain('raw_sampled = msg.get("sampledAt")');
+    expect(srv).toContain('if action == "heartbeat" and client.client_id != room.host_id:');
+  });
 });

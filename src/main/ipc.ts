@@ -284,11 +284,11 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('mpv:load', (opts) => playback.loadMpv(opts));
   handle('mpv:stop', () => playback.stopMpv());
-  handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); });
-  handle('mpv:togglePause', () => mpv.togglePause());
+  handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); playback.notifyWatchPartyPause(!!p); });
+  handle('mpv:togglePause', async () => { const n = await mpv.togglePause(); playback.notifyWatchPartyPause(n); return n; });
   handle('mpv:seek', async (s: number) => {
     rlog('seek', `mpv:seek → ${Number(s).toFixed(2)}s`);
-    await mpv.seek(s);
+    await mpv.seek(s, watchParty?.isConnected() ? { exact: true } : undefined);
     playback.notifyWatchPartySeek(s);
   });
   handle('mpv:seekBy', async (d: number) => {
@@ -297,7 +297,7 @@ export function registerIpc(ctx: IpcContext): void {
   });
   handle('mpv:setVolume', (v: Volume) => mpv.setVolume(mkVolume(Number(v))));
   handle('mpv:setMuted', (m: boolean) => mpv.setMuted(!!m));
-  handle('mpv:setSpeed', (r: number) => mpv.setSpeed(Number(r)));
+  handle('mpv:setSpeed', async (r: number) => { const n = await mpv.setSpeed(Number(r)); playback.notifyWatchPartySpeed(n); return n; });
   handle('mpv:state', () => mpv.getState());
   handle('mpv:tracks', () => mpv.getTracks());
   handle('mpv:setTrack', async (type: TrackType, id: number) => {
@@ -721,11 +721,17 @@ export function registerIpc(ctx: IpcContext): void {
 export function startStatePump(ctx: IpcContext): () => void {
   const PUMP_THROTTLE_MS = 250;
   let lastKey = '';
+  let lastPaused: boolean | null = null;
   let dirty = false;
-  const unsub = ctx.mpv.onEvent(() => { dirty = true; });
+  const unsub = ctx.mpv.onEvent(() => {
+    dirty = true;
+    const p = !!ctx.mpv.getState().paused;
+    if (lastPaused !== null && p !== lastPaused) { lastPaused = p; lastKey = currentKey(ctx); dirty = false; pushState(ctx); }
+  });
   const timer = setInterval(() => {
     if (!dirty) return;
     const k = currentKey(ctx);
+    lastPaused = !!ctx.mpv.getState().paused;
     if (k === lastKey) { dirty = false; return; }
     lastKey = k;
     pushState(ctx);

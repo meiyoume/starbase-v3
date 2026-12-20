@@ -98,6 +98,7 @@ export class WatchPartyService {
   private media: WatchPartyMedia | null = null;
   private playback: WatchPartyPlayback | null = null;
   private rttMs = 0;
+  private bestRttMs = Number.POSITIVE_INFINITY;
   private clockOffsetMs = 0;
   private clockSamples = 0;
 
@@ -107,6 +108,7 @@ export class WatchPartyService {
   private reconnectAttempt = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
+  private burstTimers: NodeJS.Timeout[] = [];
   private joinResolver: ((r: Result<WatchPartyState>) => void) | null = null;
 
   /** 防回声抑制窗口与版本去重 */
@@ -247,6 +249,10 @@ export class WatchPartyService {
 
   isConnected(): boolean {
     return this.status === 'connected' && !!this.roomCode && !!this.ws && this.ws.readyState === 1;
+  }
+
+  isHost(): boolean {
+    return !!this.clientId && this.clientId === this.hostId;
   }
 
   isApplyingRemoteControl(): boolean {
@@ -414,6 +420,8 @@ export class WatchPartyService {
   private clearTimers(): void {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    for (const t of this.burstTimers) clearTimeout(t);
+    this.burstTimers = [];
   }
 
   private disconnectInternal(resetRoom: boolean): void {
@@ -489,13 +497,25 @@ export class WatchPartyService {
       ws.addEventListener('open', () => {
         if (seq !== this.connSeq) { try { ws.close(); } catch { /* */ } return; }
         this.reconnectAttempt = 0;
+        this.bestRttMs = Number.POSITIVE_INFINITY;
+        this.clockSamples = 0;
         this.sendJson({
           type: mode,
           nick,
           ...(wantCode ? { code: wantCode } : {}),
           createIfMissing: true,
         });
+        /** 建连瞬间做 3 次快速 NTP 采样（取最低 RTT 滤波），消除冷启动抖动偏差 */
         this.sendJson({ type: 'ping', t0: Date.now() });
+        for (const delay of [500, 1100]) {
+          const bt = setTimeout(() => {
+            if (seq === this.connSeq && this.ws && this.ws.readyState === 1) {
+              this.sendJson({ type: 'ping', t0: Date.now() });
+            }
+          }, delay);
+          bt.unref?.();
+          this.burstTimers.push(bt);
+        }
         this.startPingLoop(seq);
       });
 
@@ -543,7 +563,7 @@ export class WatchPartyService {
     this.pingTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.ws || this.ws.readyState !== 1) return;
       this.sendJson({ type: 'ping', t0: Date.now() });
-    }, 25_000);
+    }, 15_000);
     this.pingTimer.unref?.();
   }
 
@@ -605,7 +625,12 @@ export class WatchPartyService {
         const rtt = Math.max(0, t1 - t0);
         const offset = serverNow - (t0 + t1) / 2;
         this.rttMs = rtt;
-        this.clockOffsetMs = this.clockSamples === 0 ? offset : (this.clockOffsetMs * 0.7 + offset * 0.3);
+        if (this.clockSamples === 0 || rtt <= this.bestRttMs + 25) {
+          this.bestRttMs = Math.min(this.bestRttMs, rtt);
+          this.clockOffsetMs = this.clockSamples === 0 ? offset : (this.clockOffsetMs * 0.4 + offset * 0.6);
+        } else if (rtt <= this.bestRttMs + 80) {
+          this.clockOffsetMs = this.clockOffsetMs * 0.8 + offset * 0.2;
+        }
         this.clockSamples++;
         this.emitState();
       }
@@ -758,7 +783,7 @@ export class WatchPartyService {
     actorNick: string,
   ): void {
     const targetSec = predictPlaybackPosition(pb, Date.now(), this.clockOffsetMs);
-    this.suppressControlUntil = Date.now() + 950;
+    this.suppressControlUntil = Date.now() + (action === 'heartbeat' ? 420 : 850);
     try {
       this.onRemoteControl?.({ action, playback: pb, targetPositionSec: targetSec, actorNick });
     } catch { /* */ }
@@ -791,6 +816,7 @@ export class WatchPartyService {
       positionSec: Math.max(0, Number(init.positionSec) || 0),
       paused: !!init.paused,
       speed: Number(init.speed) || 1,
+      sampledAt: Math.round(Date.now() + this.clockOffsetMs),
     });
     this.emitState();
   }
@@ -818,9 +844,10 @@ export class WatchPartyService {
   ): void {
     if (!this.isConnected()) return;
     if (this.hostOnly && this.clientId !== this.hostId) return;
+    if (action === 'heartbeat' && !this.isHost()) return;
     if (Date.now() < this.suppressControlUntil) return;
     const now = Date.now();
-    if (action === 'heartbeat' && now - this.lastOutboundAt < 4500) return;
+    if (action === 'heartbeat' && now - this.lastOutboundAt < 1900) return;
     this.lastOutboundAt = now;
     this.sendJson({
       type: 'control',
@@ -828,6 +855,7 @@ export class WatchPartyService {
       positionSec: Math.max(0, Number(state.positionSec) || 0),
       paused: !!state.paused,
       speed: Number(state.speed) || 1,
+      sampledAt: Math.round(now + this.clockOffsetMs),
     });
   }
 

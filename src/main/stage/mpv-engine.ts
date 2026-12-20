@@ -1306,8 +1306,8 @@ export class MpvEngine {
   async seek(sec: number, opts?: { exact?: boolean }): Promise<void> {
     const n = Number(sec);
     if (!Number.isFinite(n)) return;
-    /** 交互拖动/点击默认走关键帧落点（absolute+keyframes），避免 4K HEVC 解码 200+ 废帧造成 10s+ 冻结与音画脱轨 */
-    const mode = opts?.exact ? 'absolute' : 'absolute+keyframes';
+    /** 交互拖动/点击默认走关键帧落点（absolute+keyframes），避免 4K HEVC 解码 200+ 废帧造成 10s+ 冻结与音画脱轨；一起看同步传 exact:true 走帧级精准定位 */
+    const mode = opts?.exact ? 'absolute+exact' : 'absolute+keyframes';
     await this.command(['seek', n, mode]);
     this.state = { ...this.state, positionSec: Math.max(0, n) };
   }
