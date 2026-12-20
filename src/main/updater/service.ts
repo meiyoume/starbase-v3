@@ -33,6 +33,20 @@ export const REPO_NAME = 'starbase-v3';
 export const RELEASES_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 /** 手动下载兜底页（网络受限用户） */
 export const RELEASES_PAGE = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`;
+
+/**
+ * **CNB 镜像（国内直连优先，v4.6.5）**。
+ *
+ * CNB 与 GitHub 同 tag 同附件、无需 token：发布页 HTML 可匿名解析出最新 tag
+ * 与附件清单，附件直链是确定性的 `/-/releases/download/<tag>/<name>?share=true`。
+ * 检查更新与下载都先走这里，失败或解析不到再回退 GitHub。
+ */
+export const CNB_REPO_URL = `https://cnb.cool/${REPO_OWNER}/${REPO_NAME}`;
+export const CNB_RELEASES_PAGE = `${CNB_REPO_URL}/-/releases`;
+export function cnbAssetUrl(tag: string, name: string): string {
+  return `${CNB_REPO_URL}/-/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}?share=true`;
+}
+
 /** 请求超时（用户要求 10s） */
 const HTTP_TIMEOUT_MS = 10000;
 /** 安装包命名：`Starbase-v3.5.0-Win-x64-Setup.exe` */
@@ -226,6 +240,10 @@ export interface ReleaseInfo {
   readonly setupSize: number;
   /** SHA256SUMS.txt 直链（找不到为空） */
   readonly sumsUrl: string;
+  /** 本次 release 的来源（决定下载优先级与失败回退） */
+  readonly source?: 'cnb' | 'github';
+  /** CNB 上该 tag 的分支名（用于拼直链；非 CNB 来源为空） */
+  readonly cnbTag?: string;
   /**
    * **API 资产端点**（私有仓必需）。
    * `browser_download_url` 对私有仓需要登录态，匿名 fetch 会 404；
@@ -234,6 +252,50 @@ export interface ReleaseInfo {
    */
   readonly setupApiUrl: string;
   readonly sumsApiUrl: string;
+}
+
+/**
+ * **从 CNB 发布页 HTML 解析最新版本**（国内直连首选，v4.6.5）。
+ *
+ * CNB 没有可匿名调用的 releases API，但发布页 SSR 出了全部 tag 与附件名：
+ *   `<a href="/meiyoume/starbase-v3/-/releases/tag/v4.6.4">星幕影院 v4.6.4</a>`
+ *   `releases/download/v4.6.4/Starbase-v4.6.4-Win-x64-Setup.exe`
+ * 取语义化版本号最大的 tag，附件直链用 `cnbAssetUrl()` 确定性拼（无需 token）。
+ */
+export function parseCnbReleasesPage(html: string): ReleaseInfo | null {
+  const text = String(html || '');
+  if (!text) return null;
+  const tags = new Set<string>();
+  const tagRe = /\/releases\/tag\/([A-Za-z0-9._-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(text)) !== null) tags.add(decodeURIComponent(m[1]!));
+  let bestTag = '';
+  let bestVer = '';
+  for (const tag of tags) {
+    const v = /(\d+\.\d+\.\d+)/.exec(tag);
+    if (!v) continue;
+    if (!bestVer || compareSemver(v[1]!, bestVer) > 0) { bestVer = v[1]!; bestTag = tag; }
+  }
+  if (!bestTag || !bestVer) return null;
+  const setupName = `Starbase-v${bestVer}-Win-x64-Setup.exe`;
+  if (!text.includes(setupName)) return null;
+  /** 从页面里抠该 tag 的更新说明（`<h3>验证</h3>` 之前那段可读文本比较脆，这里只取标题） */
+  const titleRe = new RegExp(`releases/tag/${bestTag.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}"[^>]*>([^<]{1,80})<`);
+  const title = (titleRe.exec(text)?.[1] || '').trim();
+  return {
+    version: bestVer,
+    title,
+    notes: '',
+    pageUrl: `${CNB_RELEASES_PAGE}/tag/${bestTag}`,
+    publishedAt: '',
+    setupUrl: cnbAssetUrl(bestTag, setupName),
+    setupSize: 0,
+    sumsUrl: cnbAssetUrl(bestTag, SUMS_NAME),
+    setupApiUrl: '',
+    sumsApiUrl: '',
+    source: 'cnb',
+    cnbTag: bestTag,
+  };
 }
 
 /**
@@ -289,6 +351,7 @@ export function parseRelease(json: unknown): ReleaseInfo | null {
     /** 私有仓优先用 API 端点下载 */
     setupApiUrl,
     sumsApiUrl,
+    source: 'github',
   };
 }
 
@@ -374,6 +437,15 @@ export class UpdateService {
     this.set({ phase: 'checking', message: '' });
     try {
       const fetchImpl = this.opts.fetchImpl ?? ((...a) => globalThis.fetch(...a));
+      /**
+       * **国内直连优先**（v4.6.5）：CNB 与 GitHub 同 tag 同附件且下载免 token，
+       * 先去 CNB 发布页解析最新版本；解析不到/网络失败再回退 GitHub API。
+       */
+      const cnbInfo = await this.fetchCnbRelease(fetchImpl);
+      if (cnbInfo) {
+        this.release = cnbInfo;
+        return this.applyRelease(cnbInfo, opts);
+      }
       const token = this.opts.token !== undefined ? this.opts.token : readGithubToken();
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), HTTP_TIMEOUT_MS);
@@ -407,43 +479,73 @@ export class UpdateService {
       const info = parseRelease(json);
       if (!info) return this.failCheck('最新版本里没有找到安装包。', opts.silent);
       this.release = info;
-      const cmp = compareSemver(info.version, this.opts.currentVersion);
-      if (cmp <= 0) {
-        this.set({
-          phase: 'uptodate',
-          latestVersion: info.version,
-          releaseTitle: info.title,
-          releaseNotes: '',
-          releaseUrl: info.pageUrl || RELEASES_PAGE,
-          publishedAt: info.publishedAt,
-          assetSize: info.setupSize,
-          message: '',
-          lastCheckedAt: this.now(),
-        });
-        this.log(`[updater] 已是最新（本地 ${this.opts.currentVersion} ≥ 远端 ${info.version}）`);
-        return ok(this.state);
-      }
-      this.set({
-        phase: 'available',
-        latestVersion: info.version,
-        releaseTitle: info.title,
-        releaseNotes: info.notes,
-        releaseUrl: info.pageUrl || RELEASES_PAGE,
-        publishedAt: info.publishedAt,
-        assetSize: info.setupSize,
-        totalBytes: info.setupSize,
-        downloadedBytes: 0,
-        percent: 0,
-        bytesPerSec: 0,
-        message: '',
-        lastCheckedAt: this.now(),
-      });
-      this.log(`[updater] 发现新版本 ${info.version}（本地 ${this.opts.currentVersion}）`);
-      return ok(this.state);
+      return this.applyRelease(info, opts);
     } catch (e) {
       const aborted = e instanceof Error && /abort/i.test(e.name + e.message);
       return this.failCheck(aborted ? '检查超时，请检查网络。' : '网络异常，暂时查不到更新。', opts.silent);
     }
+  }
+
+  /** CNB 发布页解析（失败一律返回 null，不抛错） */
+  private async fetchCnbRelease(fetchImpl: typeof fetch): Promise<ReleaseInfo | null> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), HTTP_TIMEOUT_MS);
+    try {
+      const res = await fetchImpl(CNB_RELEASES_PAGE, {
+        headers: { 'User-Agent': 'Starbase-Updater/1.0', Accept: 'text/html' },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        this.log(`[updater] CNB 发布页不可用（HTTP ${res.status}），回退 GitHub`);
+        return null;
+      }
+      const info = parseCnbReleasesPage(await res.text());
+      if (info) this.log(`[updater] CNB 最新版本 ${info.version}（国内直连）`);
+      else this.log('[updater] CNB 发布页解析不到版本，回退 GitHub');
+      return info;
+    } catch {
+      this.log('[updater] CNB 发布页请求失败，回退 GitHub');
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 把解析结果落到状态机（版本比较 + 推送 available/uptodate） */
+  private applyRelease(info: ReleaseInfo, opts: { silent?: boolean }): Result<UpdateState> {
+    const cmp = compareSemver(info.version, this.opts.currentVersion);
+    if (cmp <= 0) {
+      this.set({
+        phase: 'uptodate',
+        latestVersion: info.version,
+        releaseTitle: info.title,
+        releaseNotes: '',
+        releaseUrl: info.pageUrl || RELEASES_PAGE,
+        publishedAt: info.publishedAt,
+        assetSize: info.setupSize,
+        message: '',
+        lastCheckedAt: this.now(),
+      });
+      this.log(`[updater] 已是最新（本地 ${this.opts.currentVersion} ≥ 远端 ${info.version}）`);
+      return ok(this.state);
+    }
+    this.set({
+      phase: 'available',
+      latestVersion: info.version,
+      releaseTitle: info.title,
+      releaseNotes: info.notes,
+      releaseUrl: info.pageUrl || RELEASES_PAGE,
+      publishedAt: info.publishedAt,
+      assetSize: info.setupSize,
+      totalBytes: info.setupSize,
+      downloadedBytes: 0,
+      percent: 0,
+      bytesPerSec: 0,
+      message: '',
+      lastCheckedAt: this.now(),
+    });
+    this.log(`[updater] 发现新版本 ${info.version}（本地 ${this.opts.currentVersion}，来源 ${info.source ?? 'github'}）`);
+    return ok(this.state);
   }
 
   /**
@@ -529,22 +631,44 @@ export class UpdateService {
     try {
       const token = this.opts.token !== undefined ? this.opts.token : readGithubToken();
       /**
-       * **优先走 API 资产端点**：私有仓的 `browser_download_url` 匿名 404，
-       * 公开仓下 API 端点同样可用（GitHub 会 302 到对象存储）。
-       * 没有 API URL（老式响应）才退回直链。
+       * **CNB 直连优先**（v4.6.5）：国内下载快且免 token。
+       * CNB 来源直接用确定性直链；GitHub 来源若带有 CNB 同 tag 也可并行兜底，
+       * 主链路失败（HTTP 非 2xx / 网络异常）时自动换下一个源，不打断进度。
        */
-      const dlUrl = info.setupApiUrl || info.setupUrl;
-      const res = await fetchImpl(dlUrl, {
-        headers: {
-          'User-Agent': 'Starbase-Updater/1.0',
-          /** 资产端点必须明确要二进制，否则 GitHub 返回 JSON 元数据 */
-          Accept: 'application/octet-stream',
-          ...authHeaders(token),
-        },
-        signal: ctrl.signal,
-        redirect: 'follow',
-      });
-      if (!res.ok) throw new Error(`下载失败：HTTP ${res.status}`);
+      const cnbUrl = info.source === 'cnb'
+        ? info.setupUrl
+        : (info.cnbTag ? cnbAssetUrl(info.cnbTag, `Starbase-v${info.version}-Win-x64-Setup.exe`) : '');
+      const ghUrl = info.setupApiUrl || info.setupUrl;
+      const sources: Array<{ readonly name: string; readonly url: string; readonly auth: boolean }> = [];
+      if (cnbUrl) sources.push({ name: 'CNB', url: cnbUrl, auth: false });
+      if (ghUrl && ghUrl !== cnbUrl) sources.push({ name: 'GitHub', url: ghUrl, auth: true });
+      if (!sources.length) throw new Error('下载失败：发布信息里没有可用地址。');
+
+      let res: Response | null = null;
+      let lastErr = '';
+      for (const src of sources) {
+        try {
+          const r = await fetchImpl(src.url, {
+            headers: {
+              'User-Agent': 'Starbase-Updater/1.0',
+              /** 资产端点必须明确要二进制，否则 GitHub 返回 JSON 元数据 */
+              Accept: 'application/octet-stream',
+              ...(src.auth ? authHeaders(token) : {}),
+            },
+            signal: ctrl.signal,
+            redirect: 'follow',
+          });
+          if (!r.ok) { lastErr = `${src.name} HTTP ${r.status}`; this.log(`[updater] ${lastErr}，尝试下一个下载源`); continue; }
+          res = r;
+          this.log(`[updater] 下载源：${src.name}`);
+          break;
+        } catch (e) {
+          if (this.cancelled) throw e;
+          lastErr = `${src.name} ${e instanceof Error ? e.message : String(e)}`;
+          this.log(`[updater] ${lastErr}，尝试下一个下载源`);
+        }
+      }
+      if (!res) throw new Error(`下载失败：${lastErr || '所有下载源都不可用'}`);
       const len = Number(res.headers.get('content-length'));
       if (Number.isFinite(len) && len > 0) total = len;
       this.set({ totalBytes: total });
@@ -592,22 +716,26 @@ export class UpdateService {
       /** ---- SHA256 校验 ---- */
       const localHash = hash.digest('hex').toLowerCase();
       let wantHash = '';
-      if (info.sumsUrl) {
+      /** 校验清单也优先 CNB 直链（无 token），失败再走 GitHub 端点 */
+      const sumsCandidates: Array<{ url: string; auth: boolean }> = [];
+      if (cnbUrl) sumsCandidates.push({ url: info.sumsUrl || cnbAssetUrl(info.cnbTag || '', SUMS_NAME), auth: false });
+      if (info.sumsUrl && info.sumsUrl !== cnbUrl) sumsCandidates.push({ url: info.sumsApiUrl || info.sumsUrl, auth: true });
+      for (const cand of sumsCandidates) {
+        if (!cand.url) continue;
         try {
-          const sumsDl = info.sumsApiUrl || info.sumsUrl;
-          const sr = await fetchImpl(sumsDl, {
+          const sr = await fetchImpl(cand.url, {
             headers: {
               'User-Agent': 'Starbase-Updater/1.0',
               Accept: 'application/octet-stream',
-              ...authHeaders(token),
+              ...(cand.auth ? authHeaders(token) : {}),
             },
             redirect: 'follow',
           });
-          if (sr.ok) {
-            const txt = await sr.text();
-            wantHash = parseSums(txt, `Starbase-v${info.version}-Win-x64-Setup.exe`) ?? '';
-          }
-        } catch { /* 拿不到 sha 就只做本地完整性检查 */ }
+          if (!sr.ok) continue;
+          const txt = await sr.text();
+          wantHash = parseSums(txt, `Starbase-v${info.version}-Win-x64-Setup.exe`) ?? '';
+          if (wantHash) break;
+        } catch { /* 换下一个源 */ }
       }
       if (!wantHash) {
         /**

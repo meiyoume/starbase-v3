@@ -121,9 +121,10 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
     }
   }, []);
 
-  /** 手动下载兜底：用系统浏览器打开 release 页 */
+  /** 手动下载兜底：优先 CNB（国内直连更快），没解析到 CNB 链接再开 GitHub release 页 */
   const openManual = useCallback(async () => {
-    const url = upd.releaseUrl || 'https://github.com/meiyoume/starbase-v3/releases';
+    const url = upd.releaseUrl
+      || 'https://cnb.cool/meiyoume/starbase-v3/-/releases';
     try { await bridge().invoke('app:openExternal', url); }
     catch { props.onToast('打开浏览器失败，地址：' + url, 'error'); }
   }, [props, upd.releaseUrl]);
