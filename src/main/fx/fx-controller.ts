@@ -441,6 +441,17 @@ export class FxController {
     const r = await this.mpv.applyProps(ordered);
     const nextBaseline: Record<string, unknown> = { ...(this.lastAppliedProps ?? {}) };
     const failedNames = new Set(r.failed.map((f) => f.name));
+    if (failedNames.has('vf') && ordered['vf']) {
+      try {
+        await this.mpv.applyProps({ vf: '' });
+        rlog('fx', '手动开启补帧滤镜挂载失败，已回退为原生直出');
+      } catch (e) {
+        rlog('fx', `手动补帧回退原生直出失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+      this.lastEngine = { smooth: false, targetFps: 0, downgraded: true, reason: '补帧滤镜挂载失败' };
+      nextBaseline['vf'] = '';
+      this.pushFxToUi();
+    }
     for (const [k, v] of Object.entries(ordered)) {
       if (!failedNames.has(k)) nextBaseline[k] = v;
     }

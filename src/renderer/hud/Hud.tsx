@@ -302,7 +302,7 @@ export function Hud(): JSX.Element {
 
   useEffect(() => {
     void window.hud.menuChanged(menu !== null);
-    if (menu !== 'subtitle') { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }
+    if (menu !== 'subtitle' && menu !== 'episodes') { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }
   }, [menu]);
 
   useEffect(() => () => { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }, []);

@@ -26,6 +26,7 @@ export function ResumeCard(props: ResumeCardProps): JSX.Element {
     ? Math.min(100, Math.max(0, props.entry.percent))
     : (dur > 0 ? Math.min(100, (atSec / dur) * 100) : 0);
   const when = props.entry ? formatWatchedAt(props.entry.updatedAt) : '';
+  const epLabel = props.entry?.episodeLabel?.trim() || '';
   const src = props.entry
     ? (props.entry.sourceType === 'local' ? '本地视频'
       : props.entry.sourceType === 'quark-share' ? '夸克分享'
@@ -75,6 +76,12 @@ export function ResumeCard(props: ResumeCardProps): JSX.Element {
         {src ? (
           <div className="cw-s">
             <span>{src}</span>
+            {epLabel ? (
+              <>
+                <span className="dot-sep" />
+                <span data-role="resume-ep" style={{ color: 'var(--accent)', fontWeight: 600 }}>{epLabel}</span>
+              </>
+            ) : null}
             <span className="dot-sep" />
             <span>{dur > 0 ? `看到 ${clock(atSec)} / ${clock(dur)}` : '点击继续'}</span>
           </div>

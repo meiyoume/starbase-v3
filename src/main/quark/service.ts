@@ -41,6 +41,7 @@ import {
 import { splitShareKeyEpisode } from '../../shared/share-link';
 import { isWeakTitle, pickRealTitle } from '../../shared/episode-titles';
 import { normalizeEpisodeFileName } from '../../shared/watch-party';
+import { bareEpisodeNumber, isBareEpisodeLabel } from '../../shared/share-sync-match';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
 import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
@@ -618,40 +619,50 @@ export class QuarkService {
     if (normalized !== cleanKey.trim()) {
       this.log(`[quark] shareKey 是裸 id，已补全为完整链接（${normalized.length} 字符）`);
     }
+    const matchEpisodeIdx = (episodes: readonly { readonly fid: string; readonly name: string }[]): number => {
+      if (wantFid) {
+        const i = episodes.findIndex((e) => e.fid === wantFid);
+        if (i >= 0) return i;
+      }
+      if (wantName) {
+        const i = episodes.findIndex((e) => normalizeEpisodeFileName(e.name) === wantName);
+        if (i >= 0) return i;
+      }
+      const rawEpName = String(opts.episodeName || '').trim();
+      if (rawEpName && isBareEpisodeLabel(rawEpName)) {
+        const n = bareEpisodeNumber(rawEpName);
+        if (n > 0) {
+          const i = episodes.findIndex((e) => bareEpisodeNumber(e.name) === n);
+          if (i >= 0) return i;
+        }
+      }
+      return -1;
+    };
+
     const parsed = parseShareText(normalized);
     const lr = this.lastResolution;
     if (parsed && lr && parsed.shareId === lr.pwdId) {
-      if (wantFid) {
-        const hit = lr.res.episodes.findIndex((e) => e.fid === wantFid);
-        if (hit >= 0) {
-          this.log('[quark] 同一条分享，按 fid 复用上次解析结果');
-          return this.playResolved(lr.res, hit);
-        }
-      }
-      if (wantName) {
-        const hit = lr.res.episodes.findIndex((e) => normalizeEpisodeFileName(e.name) === wantName);
-        if (hit >= 0) {
-          this.log('[quark] 同一条分享，按规范化文件名复用上次解析结果');
-          return this.playResolved(lr.res, hit);
-        }
+      const hit = matchEpisodeIdx(lr.res.episodes);
+      if (hit >= 0) {
+        this.log('[quark] 同一条分享，精确命中并复用上次解析结果');
+        if (this.currentBrowseContext?.shareId !== parsed.shareId) this.currentBrowseContext = null;
+        return this.playResolved(lr.res, hit);
       }
       if (!wantFid && !wantName && wantIdx < lr.res.episodes.length) {
         this.log('[quark] 同一条分享，复用上次解析结果（省 2 次请求 / 3 秒）');
+        if (this.currentBrowseContext?.shareId !== parsed.shareId) this.currentBrowseContext = null;
         return this.playResolved(lr.res, wantIdx);
       }
     }
     /** 需要直达非首集或精确匹配 fid/文件名时，必须做完整解析（不能 stopAtFirstVideo） */
     const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 && !wantFid && !wantName });
     if (!res.ok) return res;
-    const fidIdx = wantFid ? res.data.episodes.findIndex((e) => e.fid === wantFid) : -1;
-    const nameIdx = fidIdx < 0 && wantName
-      ? res.data.episodes.findIndex((e) => normalizeEpisodeFileName(e.name) === wantName)
-      : -1;
-    const safeIdx = fidIdx >= 0
-      ? fidIdx
-      : nameIdx >= 0
-        ? nameIdx
-        : Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
+    /* 完整解析是跨子目录扁平列表：清掉残留的旧子目录上下文，防止广播错 pdirFid */
+    this.currentBrowseContext = null;
+    const exactIdx = matchEpisodeIdx(res.data.episodes);
+    const safeIdx = exactIdx >= 0
+      ? exactIdx
+      : Math.min(wantIdx, Math.max(0, res.data.episodes.length - 1));
     return this.playResolved(res.data, safeIdx);
   }
 
@@ -1672,7 +1683,7 @@ export class QuarkService {
   activeBrowsePage(): ShareBrowsePage | null {
     const ctx = this.currentBrowseContext;
     const page = this.lastBrowsePage;
-    if (!ctx || !page || page.pdirFid !== ctx.pdirFid) return null;
+    if (!ctx || !page || page.shareId !== ctx.shareId) return null;
     return page;
   }
 

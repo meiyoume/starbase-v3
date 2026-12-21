@@ -187,13 +187,14 @@ describe('⑤ 拉起状态机：失败后必须复位（源码断言）', () => 
     return require('node:fs').readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
   };
 
-  it('quark:playShare 的 fid/文件名匹配优先于序号，且序号只在完整解析后使用', () => {
+  it('quark:playShare 的 fid/文件名/裸集号匹配优先于序号，且序号只在完整解析后使用', () => {
     const s = src('src/main/quark/service.ts');
     const at = s.indexOf('async playShare(');
     expect(at).toBeGreaterThan(-1);
-    const body = s.slice(at, at + 3200);
+    const body = s.slice(at, at + 3800);
     expect(body).toContain("const wantFid = String(opts.episodeFid || '').trim();");
-    expect(body).toContain('res.data.episodes.findIndex((e) => e.fid === wantFid)');
-    expect(body).toMatch(/fidIdx >= 0\s*\?\s*fidIdx\s*:\s*nameIdx >= 0\s*\?\s*nameIdx/);
+    expect(body).toContain('episodes.findIndex((e) => e.fid === wantFid)');
+    expect(body).toContain('matchEpisodeIdx(res.data.episodes)');
+    expect(body).toContain('this.currentBrowseContext = null');
   });
 });

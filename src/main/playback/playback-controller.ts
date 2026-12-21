@@ -14,7 +14,7 @@ import { appError, fail, ok } from '../../shared/types';
 import type { SubtitleMountResult } from '../../shared/subtitle';
 import { decideResume, formatClock } from '../../shared/library';
 import { decodeHtmlEntities } from '../../shared/html-entities';
-import { formatEpisodeLabel, pickRealTitle } from '../../shared/episode-titles';
+import { formatEpisodeLabel, isWeakTitle, pickRealTitle } from '../../shared/episode-titles';
 import type { MpvEngine } from '../stage/mpv-engine';
 import type { StageCoordinator } from '../stage/stage-coordinator';
 import type { QuarkService } from '../quark/service';
@@ -481,9 +481,10 @@ export class PlaybackController {
     const ctx = prep.browseContext;
     const pwdId = ctx?.shareId
       || (prep.shareKey ? (parseShareText(prep.shareKey)?.shareId ?? '') : '');
-    /** 真实剧名：分享标题 → 面包屑首个非弱目录 → 文件名去噪 → 兜底 */
+    /** 真实剧名：外部干净片名（titleHint/prep.title）优先于分享包原名 → 面包屑 → 文件名去噪 → 兜底 */
+    const preferredTitle = !isWeakTitle(prep.title) ? prep.title : (ctx?.shareTitle || prep.title);
     const realTitle = pickRealTitle({
-      shareTitle: ctx?.shareTitle || prep.title,
+      shareTitle: preferredTitle,
       crumbs: (ctx?.crumbs ?? []).map((c) => c.name),
       fileName: ep?.name,
       fallback: sourceType === 'quark' ? '夸克网盘' : '夸克分享',
@@ -509,17 +510,26 @@ export class PlaybackController {
     if (this.library && !this.watchParty?.isApplyingRemoteMedia()) {
       const h = this.library.getHistory(hId);
       if (h) {
-        const d = decideResume(h.currentTime, h.duration);
-        resumeHint = {
-          resume: d.action === 'resume', atSec: d.action === 'resume' ? d.atSec : 0,
-          percent: h.percent, currentTime: h.currentTime, duration: h.duration,
-          reason: d.action === 'resume' ? '' : d.reason,
-        };
-        if (d.action === 'resume') {
-          startSec = d.atSec;
-          this.log(`[play] 断点续播：${prep.title} 从 ${formatClock(d.atSec)} 继续（${h.percent}%）`);
+        const sameEpisode = sourceType !== 'quark-share'
+          || (!!ep?.fid && !!h.episodeFid && h.episodeFid === ep.fid)
+          || (!h.episodeFid && typeof h.episodeIndex === 'number' && h.episodeIndex === prep.index
+            && (!h.pdirFid || !ctx?.pdirFid || h.pdirFid === ctx.pdirFid))
+          || (!h.episodeFid && typeof h.episodeIndex !== 'number' && prep.episodes.length <= 1);
+        if (sameEpisode) {
+          const d = decideResume(h.currentTime, h.duration);
+          resumeHint = {
+            resume: d.action === 'resume', atSec: d.action === 'resume' ? d.atSec : 0,
+            percent: h.percent, currentTime: h.currentTime, duration: h.duration,
+            reason: d.action === 'resume' ? '' : d.reason,
+          };
+          if (d.action === 'resume') {
+            startSec = d.atSec;
+            this.log(`[play] 断点续播：${prep.title} 从 ${formatClock(d.atSec)} 继续（${h.percent}%）`);
+          } else {
+            this.log(`[play] 从头播放：${prep.title}（${d.reason}，上次 ${h.currentTime.toFixed(0)}s/${h.duration.toFixed(0)}s）`);
+          }
         } else {
-          this.log(`[play] 从头播放：${prep.title}（${d.reason}，上次 ${h.currentTime.toFixed(0)}s/${h.duration.toFixed(0)}s）`);
+          this.log(`[play] 从头播放：${prep.title}（切换到新集，不复用上一集进度）`);
         }
       }
     }

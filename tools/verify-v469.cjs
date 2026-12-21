@@ -94,13 +94,17 @@ const short = (v, n = 200) => { try { return JSON.stringify(v).slice(0, n); } ca
     }
   }, 1200);
 
-  section('① 静默启动');
+  section('① 静默启动（隔离 userData，不污染真实配置）');
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const isolatedUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'starbase-verify-v469-'));
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.STARBASE_OFFLINE;
   env.STARBASE_HIDE_WINDOWS = '1';
   env.STARBASE_LOG = '1';
-  const proc = spawn(electronExe(), [ROOT, `--remote-debugging-port=${DEBUG_PORT}`], {
+  const proc = spawn(electronExe(), [ROOT, `--user-data-dir=${isolatedUserData}`, `--remote-debugging-port=${DEBUG_PORT}`], {
     env, stdio: ['ignore', 'pipe', 'pipe'], cwd: ROOT,
   });
   const appLog = [];

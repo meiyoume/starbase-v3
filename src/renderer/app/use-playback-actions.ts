@@ -329,12 +329,12 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         index,
         titleHint: epTitle,
       });
-      if (seq !== playbackActions.currentPlaySession()) return;
+      if (seq !== playbackActions.currentPlaySession()) return false;
       if (!r.ok) {
         playbackActions.clearPlaybackUi();
         uiActions.setNav(origin === 'discover' ? 'discover' : origin === 'library' ? 'library' : 'quark');
         uiActions.pushToast(r.error.message || '起播失败，请重试', 'error');
-        return;
+        return false;
       }
       playbackActions.setActiveVod({
         title: epTitle || r.data.title,
@@ -352,11 +352,13 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         uiActions.pushToast(r.data.total > 1 ? `正在播放第 ${r.data.index + 1}/${r.data.total} 集` : '已开始播放');
       }
       libraryActions.bumpLibrary();
+      return true;
     } catch (e) {
-      if (seq !== playbackActions.currentPlaySession()) return;
+      if (seq !== playbackActions.currentPlaySession()) return false;
       playbackActions.clearPlaybackUi();
       uiActions.setNav(origin === 'discover' ? 'discover' : origin === 'library' ? 'library' : 'quark');
       uiActions.pushError(e);
+      return false;
     }
   }, [scheduleRectSync]);
 
@@ -658,6 +660,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         episodes: r.data.episodes,
         index: r.data.index,
         total: r.data.total,
+        browseContext: r.data.browseContext ?? null,
         ...(r.data.resumeHint ? { resumeHint: r.data.resumeHint } : {}),
       });
       playbackActions.setPlayOrigin(from);

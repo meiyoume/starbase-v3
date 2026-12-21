@@ -30,7 +30,7 @@ export interface WatchPartySyncDeps {
     readonly index: number;
     readonly mediaTitle?: string;
     readonly origin?: PlayOrigin;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   readonly onQuarkPlayed: (r: QuarkPlayedPayload) => void;
 }
 
@@ -83,14 +83,14 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         if (!alive || mySeq !== syncSeqRef.current) return null;
         if (!br.ok) {
           if (br.error.code === 'AUTH') {
+            void b.invoke('party:abortPendingSync', 'browse 需登录夸克').catch(() => { /* */ });
             uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
               label: '立即扫码登录',
               kind: 'quark-login',
             });
             return 'auth';
           }
-          /* v4.6.6：拉片失败立即解掉主进程等待态，避免永久卡在「正在切换剧集」 */
-          void b.invoke('party:abortPendingSync', `browse 失败 ${br.error.code}`).catch(() => { /* */ });
+          /* 不在这里过早 abortPendingSync —— 下面还有根目录 browse 和 quark:playShare 兜底 */
           return null;
         }
         return br.data;
@@ -105,23 +105,19 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
         }
 
-        /*
-          v4.6.8：快路只认**精确命中**（fid / 归一化文件名 / 集号）。
-          旧写法在「当前目录没有子文件夹」时直接判可播，再拿 `episodeIndex` 兜底 ——
-          只要目标集其实躺在别的目录里，就会按序号播成完全不相干的另一集。
-          现在只有在精确命中、或当前目录已是叶子（不存在别的目录）时才用这一页开播，
-          否则交给下面的完整解析去全目录定位。
-          对端推来裸集标签（v4.1.9 存量记录的 `第 19 集`）时也能按集号命中。
-        */
         const match = page ? decideSharePageMatch(page, media) : null;
         if (page && match?.canPlay) {
-          await playBrowsedRef.current({
+          const started = await playBrowsedRef.current({
             page,
             index: match.index,
             mediaTitle: media.title,
             origin: 'discover',
           });
           if (!alive || mySeq !== syncSeqRef.current) return;
+          if (!started) {
+            void b.invoke('party:abortPendingSync', 'playShareFile 失败').catch(() => { /* */ });
+            return;
+          }
           armPostStartAlign(mySeq);
           return;
         }
@@ -243,7 +239,12 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       if (!st.media) return;
       const localPlaying = playbackStore.getState().playing;
       const curNav = uiStore.getState().nav;
-      const alreadyLive = st.media.kind === 'live' && curNav === 'live' && playbackStore.getState().liveMeta?.channelId === st.media.channelId;
+      const curLiveMeta = playbackStore.getState().liveMeta;
+      const alreadyLive = st.media.kind === 'live' && curNav === 'live' && !!curLiveMeta && (
+        curLiveMeta.channelId === st.media.channelId
+        || (normalizeLiveChannelKey(curLiveMeta.channelName || curLiveMeta.channelId) !== ''
+          && normalizeLiveChannelKey(curLiveMeta.channelName || curLiveMeta.channelId) === normalizeLiveChannelKey(st.media.title || st.media.channelId))
+      );
       const ps = playbackStore.getState();
       const nowEp = ps.episodes[ps.epIndex];
       /*

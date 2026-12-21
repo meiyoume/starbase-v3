@@ -326,12 +326,12 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const [fxDot, setFxDot] = useState(false);
   useEffect(() => {
     let alive = true;
-    const apply = (s: { smoothMotion?: string; sharpen?: string } | null): void => {
+    const apply = (s: { smoothMotion?: string } | null): void => {
       if (!alive || !s) return;
-      setFxDot(!!(s.smoothMotion !== 'off' || s.sharpen !== 'off'));
+      setFxDot(Boolean(s.smoothMotion && s.smoothMotion !== 'off'));
     };
     void bridge().invoke('fx:get').then(apply).catch(() => { /* 没就绪 */ });
-    const off = bridge().on('evt:fx', (s) => apply(s as { smoothMotion?: string; sharpen?: string } | null));
+    const off = bridge().on('evt:fx', (s) => apply(s as { smoothMotion?: string } | null));
     return () => { alive = false; try { off(); } catch { /* */ } };
   }, []);
   /**

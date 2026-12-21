@@ -337,7 +337,7 @@ describe('主进程续播接线', () => {
   it('playPrepared 里做续播判定并带 startSec 给 mpv', () => {
     const at = ipc.indexOf('async playPrepared(');
     expect(at).toBeGreaterThan(-1);
-    const body = ipc.slice(at, at + 2600);
+    const body = ipc.slice(at, at + 4600);
     expect(body).toContain('decideResume');
     expect(body).toContain('startSec');
     expect(body).toContain('historyId');
@@ -346,7 +346,7 @@ describe('主进程续播接线', () => {
   it('起播成功后开始追踪进度', () => {
     /* v4.6.7：playPrepared 已拆到 playback-controller.ts */
     const ctrl = read('src/main/playback/playback-controller.ts');    const at = ctrl.indexOf('async playPrepared(');
-    const body = ctrl.slice(at, at + 3600);
+    const body = ctrl.slice(at, at + 4800);
     expect(body).toContain('progress?.begin');
   });
 

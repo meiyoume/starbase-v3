@@ -98,7 +98,10 @@ export interface StageCoordinatorOptions {
    *
    * 注意：**全屏态不会走这里**（Esc 在全屏时只退全屏，见 `actEscape`）。
    */
+  /** 窗口态 Esc → 请求关闭播放 */
   readonly onRequestClose?: () => void;
+  /** 央视内嵌直播按空格暂停/继续时走上层收口（同步广播给一起看） */
+  readonly onEmbedTogglePause?: () => void;
 }
 
 /**
@@ -151,6 +154,7 @@ export class StageCoordinator {
    */
   private readonly onMenuClosedByClick?: () => void;
   private readonly onRequestClose?: () => void;
+  private readonly onEmbedTogglePause?: () => void;
 
   /** 当前活跃的媒体引擎（互斥） */
   private active: MediaEngine | null = null;
@@ -347,6 +351,7 @@ export class StageCoordinator {
     this.onTogglePauseVisual = opts.onTogglePauseVisual;
     this.onMenuClosedByClick = opts.onMenuClosedByClick;
     this.onRequestClose = opts.onRequestClose;
+    this.onEmbedTogglePause = opts.onEmbedTogglePause;
 
     this.mainHwnd = readHwndFromBuffer(this.main);
     if (this.mainHwnd) this.log('[stage] main hwnd=' + String(this.mainHwnd));
@@ -2110,8 +2115,9 @@ export class StageCoordinator {
 
   actTogglePause(): void {
     if (this.active?.kind === 'mpv') this.queuePause(() => this.mpv.togglePause());
-    else if (this.active?.kind === 'embed' && this.embed?.togglePause) {
-      void this.embed.togglePause().catch(() => null);
+    else if (this.active?.kind === 'embed') {
+      if (this.onEmbedTogglePause) this.onEmbedTogglePause();
+      else if (this.embed?.togglePause) void this.embed.togglePause().catch(() => null);
     } else if (this.fullscreen) this.showHud();
   }
 

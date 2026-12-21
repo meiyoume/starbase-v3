@@ -373,7 +373,7 @@ describe('v4.2.1 ⑦：字幕交互链路', () => {
   });
 
   it('关菜单/卸载都会把 HUD 可聚焦态收回去（不留抢焦点残留）', () => {
-    expect(hud).toMatch(/if \(menu !== 'subtitle'\) \{[\s\S]{0,220}?hudTypingFocus\(false\)/);
+    expect(hud).toMatch(/if \(menu !== 'subtitle'(?: && menu !== 'episodes')?\) \{[\s\S]{0,220}?hudTypingFocus\(false\)/);
     expect(hud).toMatch(/useEffect\(\(\) => \(\) => \{ void window\.hud\.hudTypingFocus\(false\)/);
   });
 });

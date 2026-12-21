@@ -638,6 +638,15 @@ app.whenReady().then(async () => {
       if (!mainWindow) return;
       try { mainWindow.webContents.send('evt:closePlayback'); } catch { /* */ }
     },
+    onEmbedTogglePause: () => {
+      const emb = stage?.embedEngine() as EmbedEngine | undefined;
+      if (!emb?.togglePause) return;
+      void emb.togglePause().then((paused) => {
+        if (typeof paused === 'boolean') {
+          watchParty?.notifyLocalControl(paused ? 'pause' : 'play', { positionSec: 0, paused, speed: 1 });
+        }
+      }).catch(() => null);
+    },
   });
 
   /**
@@ -983,6 +992,7 @@ app.whenReady().then(async () => {
         if (!g) return;
         const rawTitle = (meta?.title || mpv.getTitle() || '').trim();
         const title = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTitle) ? '' : rawTitle;
+        const eps = quark ? quark.hudEpisodes() : null;
         hud.send('evt:snapshot', {
           state: mpv.getState(),
           tracks: snap,
@@ -993,6 +1003,8 @@ app.whenReady().then(async () => {
           engine: stage?.activeKind() ?? (mpv.getState().ready ? 'mpv' : null),
           ...(meta ? { quark: meta } : {}),
           ...(liveMeta ? { live: liveMeta } : {}),
+          ...(eps && eps.episodes.length > 0 ? { episodes: eps.episodes, epIndex: eps.epIndex } : {}),
+          ...(eps?.browseContext ? { shareBrowse: eps.browseContext } : {}),
         });
       } catch { /* */ }
     })();

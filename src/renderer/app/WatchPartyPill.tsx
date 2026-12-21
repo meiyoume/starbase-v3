@@ -17,7 +17,7 @@ export interface WatchPartyPillProps {
 }
 
 function rememberedRoomCode(s: WatchPartyState): string {
-  return s.lastRoomCode || s.savedRooms[0]?.code || '';
+  return s.savedRooms.find((r) => r.pinned)?.code || s.lastRoomCode || s.savedRooms[0]?.code || '';
 }
 
 async function invokeJoinRemembered(): Promise<void> {

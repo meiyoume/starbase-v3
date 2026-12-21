@@ -95,6 +95,8 @@ export function HudEpisodesPanel(props: HudEpisodesMenuProps): JSX.Element {
         data-role="hud-episodes-filter"
         placeholder="搜索集数…"
         value={filter}
+        onFocus={() => { void window.hud.hudTypingFocus(true).catch(() => { /* */ }); }}
+        onBlur={() => { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }}
         onChange={(e) => setFilter(e.target.value)}
       />
 
@@ -117,7 +119,14 @@ export function HudEpisodesPanel(props: HudEpisodesMenuProps): JSX.Element {
               data-role="hud-episode-row"
               data-current={isCurrent ? '1' : '0'}
               data-on={isCurrent}
-              onClick={() => { void hud().selectEpisode(r.i); props.onClose(); }}
+              onClick={() => {
+                if (props.dirVideos !== null) {
+                  void (window as unknown as { hud: { playBrowsedEpisode(index: number): Promise<unknown> } }).hud.playBrowsedEpisode(r.i);
+                } else {
+                  void hud().selectEpisode(r.i);
+                }
+                props.onClose();
+              }}
               title={r.name}
               style={{ textAlign: 'left', justifyContent: 'flex-start', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
             >{isCurrent ? '▶ ' : ''}{r.i + 1}. {r.name}</button>

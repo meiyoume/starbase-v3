@@ -146,16 +146,23 @@ export class LibraryStore {
         : decodeHtmlEntities(String(h.title || '')).trim() || h.title;
       /* 弱名全不可得时 pickRealTitle 会回落到 fallback，不该把记录改成 "夸克分享" */
       const title = cleanTitle && !isWeakTitle(cleanTitle) ? cleanTitle : h.title;
-      const episodeLabel = h.episodeLabel
-        || formatEpisodeLabel(h.episodeName || rawShare, typeof h.episodeIndex === 'number' ? h.episodeIndex : 0);
+      const fabricatedFromUrl = !h.episodeName && typeof h.episodeIndex !== 'number' && !!rawShare
+        && !!h.episodeLabel && h.episodeLabel === formatEpisodeLabel(rawShare, 0);
+      const episodeLabel = fabricatedFromUrl
+        ? undefined
+        : (h.episodeLabel
+          || (h.episodeName
+            ? formatEpisodeLabel(h.episodeName, typeof h.episodeIndex === 'number' ? h.episodeIndex : 0)
+            : (typeof h.episodeIndex === 'number' ? formatEpisodeLabel('', h.episodeIndex) : undefined)));
       const id = pwdId ? `${h.sourceType}|${pwdId}` : h.id;
 
       if (title !== h.title || episodeLabel !== h.episodeLabel || id !== h.id || (pwdId && h.pwdId !== pwdId)) {
+        const { episodeLabel: _dropEp, ...rest } = h;
         this.history[i] = {
-          ...h,
+          ...rest,
           id,
           title,
-          episodeLabel,
+          ...(episodeLabel ? { episodeLabel } : {}),
           ...(pwdId ? { pwdId } : {}),
         };
         dirty = true;

@@ -113,9 +113,14 @@ export async function resolveShare(
     if (walked.has(key)) return ok(undefined);
     walked.add(key);
 
-    const page = await api.shareDir(parsed.shareId, stoken, pdirFid);
-    if (!page.ok) return page;
-    const entries = page.data;
+    const entries: QuarkEntry[] = [];
+    for (let pageNo = 1; pageNo <= 3; pageNo++) {
+      const page = await api.shareDir(parsed.shareId, stoken, pdirFid, pageNo, 200);
+      if (!page.ok) return page;
+      entries.push(...page.data);
+      if (page.data.length < 200) break;
+      if (acc.entriesSeen + entries.length >= maxEntries) break;
+    }
     acc.entriesSeen += entries.length;
 
     const subdirs: QuarkEntry[] = [];

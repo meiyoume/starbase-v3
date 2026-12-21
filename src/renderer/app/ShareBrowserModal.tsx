@@ -54,9 +54,10 @@ export const ShareBrowserModal = memo(function ShareBrowserModal(props: ShareBro
     setFilter('');
   }, [page?.pdirFid, page?.shareId, open]);
 
-  /** Esc 立即取消加载并关闭弹窗 */
+  /** 声明模态锁（避免 Airspace 盖住弹窗、避免 Esc 误关播放） */
   useEffect(() => {
     if (!open) return;
+    void bridge().invoke('stage:setModalOpen', true).catch(() => { /* */ });
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -65,7 +66,10 @@ export const ShareBrowserModal = memo(function ShareBrowserModal(props: ShareBro
       }
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      void bridge().invoke('stage:setModalOpen', false).catch(() => { /* */ });
+    };
   }, [open]);
 
   const browseDir = useCallback(async (opts: {

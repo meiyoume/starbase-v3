@@ -719,11 +719,11 @@ export class WatchPartyService {
     return formatWatchPartyInvite(c, this.config.serverUrl, this.config.serverToken, proto, this.config.nick);
   }
 
-  /** 手动重回最近/置顶的专属房间（冷启动不自动连接，由主页面按钮或弹窗触发） */
+  /** 手动重回置顶/最近专属房间（冷启动不自动连接，由主页面按钮或弹窗触发） */
   async joinRemembered(): Promise<Result<WatchPartyState>> {
     const rooms = this.config.savedRooms;
-    const saved = rooms.find((r) => r.code === this.config.lastRoomCode)
-      ?? rooms.find((r) => r.pinned)
+    const saved = rooms.find((r) => r.pinned)
+      ?? rooms.find((r) => r.code === this.config.lastRoomCode)
       ?? rooms[0];
     const code = saved?.code || this.config.lastRoomCode;
     if (!code) {
@@ -741,17 +741,21 @@ export class WatchPartyService {
     });
   }
 
-  /** 启动后按用户显式配置自动重回上次房间（离线模式严格禁止） */
+  /** 启动后按用户显式配置自动重回上次/置顶房间（离线模式严格禁止） */
   maybeAutoReconnect(): void {
     if (process.env[OFFLINE_ENV_KEY] === '1') return;
-    if (!this.config.autoReconnect || !this.config.lastRoomCode) return;
-    const saved = this.config.savedRooms.find((r) => r.code === this.config.lastRoomCode);
+    const rooms = this.config.savedRooms;
+    const saved = rooms.find((r) => r.pinned)
+      ?? rooms.find((r) => r.code === this.config.lastRoomCode)
+      ?? rooms[0];
+    const targetCode = saved?.code || this.config.lastRoomCode;
+    if (!this.config.autoReconnect || !targetCode) return;
     const targetSrv = saved?.serverUrl || this.config.serverUrl;
     if (!targetSrv) return;
     const targetProto = saved?.protocol ?? this.config.protocol;
-    this.log(`自动重连上次记忆房间：${this.config.lastRoomCode}（${targetProto}）`);
+    this.log(`自动重连记忆房间：${targetCode}（${targetProto}）`);
     void this.connect({
-      code: this.config.lastRoomCode,
+      code: targetCode,
       create: false,
       serverUrl: targetSrv,
       ...(saved?.serverToken ? { serverToken: saved.serverToken } : {}),
@@ -1471,34 +1475,26 @@ export class WatchPartyService {
           this.emitState();
           return;
         }
-        if (local && this.playback?.paused) {
-          this.updateLocalHintFromPlayback(this.playback);
-          this.applyInboundControl('pause', this.playback, watchingPeer?.nick || '对方');
-          if (this.members.find((m) => m.id === this.clientId)?.mode !== 'watching') {
-            this.markSelfPresence('watching');
-          }
-        } else {
-          const roomPlaying = !!this.playback && !this.playback.paused;
-          if (roomPlaying) this.beginLateJoin();
-          this.pendingSyncMedia = snapMedia;
-          this.suppressMediaUntil = Date.now() + 20_000;
-          if (this.playback) this.updateLocalHintFromPlayback(this.playback);
-          if (roomPlaying) this.wpLog(`后入预缓冲启动《${snapMedia.title}》，不暂停房内设备`);
-          this.emitState();
-          this.emitEvent({
-            kind: 'sync-media',
-            actorNick: watchingPeer?.nick || '对方',
-            message: roomPlaying
-              ? `正在缓冲并同步至房间进度…`
-              : `💕 正在同步对方正在看的《${snapMedia.title}》…`,
-            media: snapMedia,
-            ...(this.playback ? { playback: this.playback } : {}),
-            action: 'media',
-            ...(roomPlaying ? { lateJoining: true } : {}),
-          });
-          /* 入房即向权威观影者要一次实时位置，回包 liveAnchor 覆盖过期时间外推 */
-          this.requestLiveAnchor();
-        }
+        const roomPlaying = !!this.playback && !this.playback.paused;
+        if (roomPlaying) this.beginLateJoin();
+        this.pendingSyncMedia = snapMedia;
+        this.suppressMediaUntil = Date.now() + 20_000;
+        if (this.playback) this.updateLocalHintFromPlayback(this.playback);
+        if (roomPlaying) this.wpLog(`后入预缓冲启动《${snapMedia.title}》，不暂停房内设备`);
+        this.emitState();
+        this.emitEvent({
+          kind: 'sync-media',
+          actorNick: watchingPeer?.nick || '对方',
+          message: roomPlaying
+            ? `正在缓冲并同步至房间进度…`
+            : `💕 正在同步对方正在看的《${snapMedia.title}》…`,
+          media: snapMedia,
+          ...(this.playback ? { playback: this.playback } : {}),
+          action: 'media',
+          ...(roomPlaying ? { lateJoining: true } : {}),
+        });
+        /* 入房即向权威观影者要一次实时位置，回包 liveAnchor 覆盖过期时间外推 */
+        this.requestLiveAnchor();
       } else if (local) {
         /** 房间里没有其他观影设备：本机正在播的内容才是权威，覆盖可能残留的旧 media 并带上真实进度 */
         this.pushLocalMediaToRoom('入房推送本机片源');
@@ -1653,9 +1649,8 @@ export class WatchPartyService {
       this.playback = pb;
       const sameLocal = isSameWatchPartyMedia(this.localMedia, incoming);
       const pendingSame = !sameLocal && isSameWatchPartyMedia(this.pendingSyncMedia, incoming);
-      /* v4.6.6：local 片源绝不置 awaitingBarrierMedia（本机私人视频无需等片源）；正在拉起同一片也不再等 */
-      if (incoming && incoming.kind !== 'local' && !sameLocal && !pendingSame
-        && !isSameWatchPartyMedia(prevMedia, incoming)) {
+      /* v4.6.10：只要本机没在播也没在拉起该片（哪怕 prevMedia 曾残留同片），就必须挂 awaitingBarrierMedia */
+      if (incoming && incoming.kind !== 'local' && !sameLocal && !pendingSame) {
         this.awaitingBarrierMedia = true;
       }
       if (incomingBarrier && typeof incomingBarrier === 'object' && incomingBarrierId) {

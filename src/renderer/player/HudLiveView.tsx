@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type JSX, type RefObject } from 'react';
 import type { HudMenuKind, LivePlayMeta, LiveQuality } from '../../shared/ipc-contract';
 import { HUD_HIT_LAYER_BG } from '../../shared/constants';
+import { HudWatchPartyBadge, HudWatchPartyToast } from './HudWatchParty';
 
 export interface HudLiveViewProps {
   readonly live: LivePlayMeta;
@@ -65,6 +66,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
         props.onCloseMenu();
       }}
     >
+      <HudWatchPartyToast />
       <div
         className="hud-top"
         data-menu-keep="1"
@@ -79,6 +81,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
         ) : null}
         {liveQuality ? <span className="hud-tag">{liveQuality.label}</span> : null}
         {live.muted ? <span className="hud-tag" style={{ color: '#ffb4a2' }}>已静音</span> : null}
+        <HudWatchPartyBadge />
         <div style={{ flex: 1 }} />
         <button className="hud-btn" onClick={() => void window.hud.exitFullscreen()} title="退出全屏 (Esc)">
           退出全屏
