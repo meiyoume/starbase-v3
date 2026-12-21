@@ -76,8 +76,8 @@ describe('② 服务端时间轴与锚点', () => {
     expect(svc).toContain('this.markDriftCorrection(driftMs >= 1_500 ? 700 : 400)');
   });
 
-  it('anchor 位置按 halfRtt 外推（不把 RTT 误差算进偏差）', () => {
-    expect(svc).toContain('const halfRttSec = (this.rttMs > 0 ? this.rttMs : 0) / 1000 / 2;');
+  it('anchor 位置按滤波 halfRtt（上限 600ms）外推（不把 RTT 误差与尖峰算进偏差）', () => {
+    expect(svc).toContain('const halfRttSec = Math.min(600, this.effectiveRttMs()) / 1000 / 2;');
     expect(svc).toContain('const pushAhead = pos.paused ? 0 : halfRttSec * this.clampSpeed(pos.speed);');
   });
 
@@ -92,10 +92,10 @@ describe('② 服务端时间轴与锚点', () => {
     expect(burst.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('时钟采样按 RTT 滤波（只信低 RTT 的样本）', () => {
-    expect(svc).toContain('rtt <= this.bestRttMs + 25');
-    expect(svc).toContain('this.clockOffsetMs * 0.4 + offset * 0.6');
-    expect(svc).toContain('this.clockOffsetMs * 0.8 + offset * 0.2');
+  it('时钟采样采用滑动窗口最低 RTT Top-3 中位数滤波', () => {
+    expect(svc).toContain('this.clockWindow.push({ rtt, offset });');
+    expect(svc).toContain('this.clockWindow.length > 8');
+    expect(svc).toContain('this.bestRttMs = lowest[0]!.rtt;');
   });
 });
 

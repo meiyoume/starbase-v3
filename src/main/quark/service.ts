@@ -149,8 +149,14 @@ export class QuarkService {
   private readonly bundledSubByOrigin = new Map<string, { fid: string; name: string }>();
   /** `status()` 内存 TTL 缓存（避免侧栏定时拉取每 30s 触发夸克双接口 + 双写 DPAPI 落盘） */
   private statusCache: { at: number; value: QuarkAccountStatus } | null = null;
-  /** 最近一次解析结果（切集时复用，避免重复解析） */
-  private lastResolution: { pwdId: string; stoken: string; res: ShareResolution; fidTokens: Map<string, string> } | null = null;
+  /** 最近一次解析结果（切集时复用，避免重复解析；超过 15 分钟自动刷新 stoken/share_fid_token） */
+  private lastResolution: {
+    pwdId: string;
+    stoken: string;
+    res: ShareResolution;
+    fidTokens: Map<string, string>;
+    resolvedAt: number;
+  } | null = null;
   /**
    * 上一次解析用的原文 + 是否快速模式。
    *
@@ -588,6 +594,7 @@ export class QuarkService {
       stoken: r.data.stoken,
       res: r.data.resolution,
       fidTokens: new Map(r.data.fidTokens),
+      resolvedAt: Date.now(),
     };
     return ok(r.data.resolution);
   }
@@ -707,7 +714,7 @@ export class QuarkService {
       this.shareTokenCache.set(shareId, { at: Date.now(), stoken, title: shareTitle, author, passcode });
     }
 
-    const fetchDir = async (fid: string): Promise<Result<QuarkEntry[]>> => {
+    const fetchDir = async (fid: string, allowTokenRetry = true): Promise<Result<QuarkEntry[]>> => {
       const key = `${shareId}:${fid || '0'}`;
       if (!req.force) {
         const hit = this.shareDirCache.get(key);
@@ -717,9 +724,17 @@ export class QuarkService {
       for (let page = 1; page <= 3; page++) {
         const r = await this.api.shareDir(shareId, stoken, fid || '0', page, 200);
         if (!r.ok) {
-          /** stoken 过期时清缓存并重试一次 */
-          if (page === 1 && req.stoken && /token|expire|401|404/i.test(`${r.error.message} ${r.error.detail ?? ''}`)) {
+          /** v4.6.13：stoken 过期时真正失效缓存、重换新 stoken 并重试 1 次（旧版只删了缓存没重试） */
+          if (page === 1 && allowTokenRetry && r.error.code !== 'AUTH' && r.error.code !== 'RATE_LIMIT') {
             this.shareTokenCache.delete(shareId);
+            const tok2 = await this.api.shareTokenInfo(shareId, passcode);
+            if (tok2.ok && tok2.data.stoken) {
+              stoken = tok2.data.stoken;
+              if (!shareTitle && tok2.data.title) shareTitle = tok2.data.title;
+              author = tok2.data.author || author;
+              this.shareTokenCache.set(shareId, { at: Date.now(), stoken, title: shareTitle, author, passcode });
+              return fetchDir(fid, false);
+            }
           }
           return r;
         }
@@ -843,6 +858,7 @@ export class QuarkService {
       stoken: req.stoken,
       res,
       fidTokens,
+      resolvedAt: Date.now(),
     };
     const ctx: ShareBrowseContext = {
       shareId: req.shareId,
@@ -1018,6 +1034,55 @@ export class QuarkService {
     return ok({ link: pl.data, viaPlayApi: true });
   }
 
+  /** v4.6.13：清空指定分享的 stoken 与目录缓存，防止继续携带超过 15 分钟的陈旧令牌 */
+  private invalidateShareCaches(pwdId: string): void {
+    this.shareTokenCache.delete(pwdId);
+    const prefix = `${pwdId}:`;
+    for (const k of [...this.shareDirCache.keys()]) {
+      if (k.startsWith(prefix)) this.shareDirCache.delete(k);
+    }
+  }
+
+  /**
+   * v4.6.13：刷新当前分享的 `stoken` 与 `share_fid_token` 映射。
+   * 优先走当前所在子目录（`currentBrowseContext`）2 次请求快速刷新；无浏览上下文时退回完整 `resolve`。
+   */
+  private async refreshResolutionTokens(pwdId: string): Promise<boolean> {
+    this.invalidateShareCaches(pwdId);
+    const ctx = this.currentBrowseContext;
+    if (ctx && ctx.shareId === pwdId) {
+      const br = await this.browseShare({
+        shareId: ctx.shareId,
+        passcode: ctx.passcode,
+        pdirFid: ctx.pdirFid,
+        crumbs: ctx.crumbs,
+        force: true,
+        noAutoUnwrap: true,
+      });
+      if (br.ok && this.lastResolution && this.lastResolution.pwdId === pwdId) {
+        const freshMap = new Map(this.lastResolution.fidTokens);
+        for (const v of br.data.videos) {
+          if (v.shareFidToken) freshMap.set(v.fid, v.shareFidToken);
+          if (v.subtitleFid && v.subtitleFidToken) freshMap.set(v.subtitleFid, v.subtitleFidToken);
+        }
+        this.lastResolution = {
+          ...this.lastResolution,
+          stoken: br.data.stoken,
+          fidTokens: freshMap,
+          resolvedAt: Date.now(),
+        };
+        this.currentBrowseContext = { ...ctx, stoken: br.data.stoken };
+        this.log(`[quark] 已刷新分享目录令牌（stoken + ${br.data.videos.length} 集 share_fid_token）`);
+        return true;
+      }
+    }
+    if (this.lastRawShare.raw) {
+      const full = await this.resolve(this.lastRawShare.raw);
+      return full.ok;
+    }
+    return false;
+  }
+
   /** 核心：给定已解析结果 + 集下标，走完"转存/复用 → 直链 → 流代理" */
   private async playResolved(
     res: ShareResolution,
@@ -1136,14 +1201,29 @@ export class QuarkService {
         this.log(`[quark] 同目录字幕一并转存：${ep.subtitleName || wantSubFid.slice(0, 8)}`);
       }
 
-      const fidTokens = pick.fids.map((f) => ({ fid: f, share_fid_token: lr.fidTokens.get(f) ?? '' }));
-      const saveOnce = async (toDir: string) => this.api.saveShare({
-        pwdId: lr.pwdId,
-        stoken: lr.stoken,
-        fids: pick.fids,
-        toPdirFid: toDir,
-        fidTokenList: fidTokens,
-      });
+      /**
+       * v4.6.13：夸克 `stoken` / `share_fid_token` 约 25~30 分钟过期；
+       * 超过 15 分钟主动刷新一次，避免连续追剧第 3 集换集转存 100% 失败。
+       */
+      if (Date.now() - lr.resolvedAt >= 15 * 60 * 1000) {
+        this.log('[quark] 分享令牌缓存已满 15 分钟，主动刷新 stoken 与 share_fid_token');
+        const refreshed = await this.refreshResolutionTokens(lr.pwdId);
+        if (stale()) return STALE();
+        if (refreshed && this.lastResolution && this.lastResolution.pwdId === lr.pwdId) {
+          lr = this.lastResolution;
+        }
+      }
+
+      const saveOnce = async (toDir: string) => {
+        const fidTokens = pick.fids.map((f) => ({ fid: f, share_fid_token: lr.fidTokens.get(f) ?? '' }));
+        return this.api.saveShare({
+          pwdId: lr.pwdId,
+          stoken: lr.stoken,
+          fids: pick.fids,
+          toPdirFid: toDir,
+          fidTokenList: fidTokens,
+        });
+      };
 
       let dir = await this.ensureCacheDirCached();
       if (!dir.ok) return dir;
@@ -1159,6 +1239,22 @@ export class QuarkService {
         if (!dir2.ok) return dir2;
         dir = dir2;
         saved = await saveOnce(dir2.data);
+      }
+      /**
+       * v4.6.13：非鉴权/非频控/非空间不足的转存失败，大概率是 stoken 或 share_fid_token 提前过期 →
+       * 刷新令牌后再试一次。
+       */
+      if (!saved.ok
+        && saved.error.code !== 'AUTH'
+        && saved.error.code !== 'RATE_LIMIT'
+        && !/容量|空间|space/i.test(saved.error.message)) {
+        this.log(`[quark] 转存首试失败（${saved.error.message}），刷新 stoken 与 share_fid_token 后重试`);
+        const refreshed = await this.refreshResolutionTokens(lr.pwdId);
+        if (stale()) return STALE();
+        if (refreshed && this.lastResolution && this.lastResolution.pwdId === lr.pwdId) {
+          lr = this.lastResolution;
+          saved = await saveOnce(dir.data);
+        }
       }
       if (!saved.ok) return saved;
       const isSubExt = (n: string): boolean => /\.(srt|ass|ssa|vtt|sub)$/i.test(n);

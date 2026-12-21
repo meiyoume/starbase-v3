@@ -13,6 +13,7 @@ import type { ShareBrowsePage } from '../../shared/ipc-contract';
 import { decideSharePageMatch } from '../../shared/share-sync-match';
 import {
   isSameWatchPartyMedia,
+  normalizeEpisodeFileName,
   normalizeLiveChannelKey,
   type WatchPartyMedia,
   type WatchPartyRemoteEvent,
@@ -97,6 +98,47 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       };
 
       const runOnce = async (): Promise<'ok' | 'auth' | 'cancelled' | 'retryable'> => {
+        /** 0) v4.6.13 同目录 0ms 零网络快切：当前已在播同一分享的同一目录且列表命中目标集时，直接 selectEpisode */
+        const curPb = playbackStore.getState();
+        const curBrowse = curPb.shareBrowse;
+        const sameShareDir = Boolean(
+          curPb.playing
+          && curBrowse
+          && curBrowse.shareId === media.shareId
+          && curPb.episodes.length > 0
+          && (!explicitSubdir || curBrowse.pdirFid === media.pdirFid),
+        );
+        if (sameShareDir) {
+          const wantFid = String(media.episodeFid || '').trim();
+          const wantNorm = normalizeEpisodeFileName(String(media.episodeName || ''));
+          let localIdx = -1;
+          if (wantFid) localIdx = curPb.episodes.findIndex((e) => e.fid === wantFid);
+          if (localIdx < 0 && wantNorm) {
+            localIdx = curPb.episodes.findIndex((e) => normalizeEpisodeFileName(e.name) === wantNorm);
+          }
+          if (localIdx >= 0) {
+            const epSeq = playbackActions.bumpEpSwitchSeq();
+            playbackActions.setEpisodeState({ epPending: localIdx });
+            const sr = await b.invoke('quark:selectEpisode', localIdx);
+            if (!alive || mySeq !== syncSeqRef.current || epSeq !== playbackActions.currentEpSwitchSeq()) {
+              return 'cancelled';
+            }
+            playbackActions.setEpisodeState({ epPending: null });
+            if (sr.ok) {
+              onQuarkPlayedRef.current({
+                title: media.title || sr.data.title,
+                episodes: sr.data.episodes,
+                index: sr.data.index,
+                total: sr.data.total,
+                browseContext: sr.data.browseContext ?? curBrowse,
+              });
+              armPostStartAlign(mySeq);
+              return 'ok';
+            }
+            /* 若直切失败（如令牌已换新或目录变更），自动落回下方 browse + playShare 完整链路 */
+          }
+        }
+
         /** 1) 先走精确子目录或自动穿透外壳目录的快路（~300ms） */
         let page = await tryBrowse(explicitSubdir);
         if (page === 'auth') return 'auth';

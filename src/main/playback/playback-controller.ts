@@ -114,6 +114,10 @@ export class PlaybackController {
   /** v4.6.12：记录本机最近一次显式 seek，防止服务端回传同位置屏障时二次重 seek 打断缓冲 */
   private wpLocalSeekTargetSec = -1;
   private wpLocalSeekAt = 0;
+  /** v4.6.13：mpv 起播 2.5s 稳定保护窗，防止起播瞬间 time-pos=0.0 触发误报 seek pos=00:00 */
+  private mpvStartupGuardUntil = 0;
+  /** v4.6.13：开播/拖动后 4.5s 快速收敛窗（>=850ms 误差一步跳齐，不等缓慢变速追 8 秒） */
+  private wpFastSyncUntil = 0;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -816,6 +820,7 @@ export class PlaybackController {
     this.lastWpAt = 0;
     this.wpLocalSeekTargetSec = -1;
     this.wpLocalSeekAt = 0;
+    this.mpvStartupGuardUntil = Date.now() + 2_500;
   }
 
   private scheduleWpRecheck(delayMs = 350): void {
@@ -912,13 +917,17 @@ export class PlaybackController {
   }
 
   /** 0ms 立即上报本地暂停/恢复（不等 250ms 状态泵），用户显式动作不受防回声窗误吞 */
-  notifyWatchPartyPause(paused: boolean): void {    if (!this.watchParty?.isConnected()) return;
+  notifyWatchPartyPause(paused: boolean): void {
+    if (!this.watchParty?.isConnected()) return;
+    const now = Date.now();
+    /* v4.6.13：mpv 属性变更回调可能早于 ipc 返回触发 onMpvStateTick，350ms 内同态不重复上报 */
+    if (this.lastWpPaused === !!paused && now - this.lastWpAt < 350) return;
     this.clearWpRateNudge(true);
     const st = this.mpv.getState();
     const pos = Math.max(0, Number(st.positionSec) || 0);
     this.lastWpPaused = !!paused;
     this.lastWpPos = pos;
-    this.lastWpAt = Date.now();
+    this.lastWpAt = now;
     this.watchParty.notifyLocalControl(paused ? 'pause' : 'play', {
       positionSec: pos,
       paused: !!paused,
@@ -1054,7 +1063,15 @@ export class PlaybackController {
     if (this.lastWpAt > 0) {
       const dt = (now - this.lastWpAt) / 1000;
       const expected = paused ? this.lastWpPos : this.lastWpPos + dt * speed;
-      if (Math.abs(pos - expected) > 1.8) {
+      /*
+        v4.6.13：起播瞬间（fileLoaded=false / seeking / 起播保护窗内 pos<1.5s）mpv 会先吐一次 0.0s，
+        绝不能把它当成用户手动拖回 00:00 广播到房间！
+      */
+      const startupZeroGlitch = s.fileLoaded === false
+        || s.seeking === true
+        || s.pausedForCache === true
+        || (now < this.mpvStartupGuardUntil && pos < 1.5);
+      if (!startupZeroGlitch && Math.abs(pos - expected) > 1.8) {
         this.clearWpRateNudge(true);
         this.lastWpPos = pos;
         this.lastWpAt = now;
@@ -1127,17 +1144,20 @@ export class PlaybackController {
         } else if (opts.action === 'play') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-          if (driftMs > 300) await this.mpv.seek(opts.targetPositionSec + 0.18 * baseSpeed, { exact: true });
+          /* v4.6.13：阈值从 300ms 放宽至 500ms，避免屏障预缓冲就绪瞬间被微差触发二次重 seek */
+          if (driftMs > 500) await this.mpv.seek(opts.targetPositionSec + this.mpvSeekLeadSec(baseSpeed), { exact: true });
           await this.mpv.setPaused(false);
+          this.wpFastSyncUntil = Date.now() + 4_500;
           this.scheduleWpRecheck(350);
           this.scheduleWpRecheck2(1_200);
         } else if (opts.action === 'seek') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-          const lead = opts.playback.paused ? 0 : 0.18 * baseSpeed;
+          const lead = opts.playback.paused ? 0 : this.mpvSeekLeadSec(baseSpeed);
           if (driftMs > 250) await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
           if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
           if (!opts.playback.paused) {
+            this.wpFastSyncUntil = Date.now() + 4_500;
             this.scheduleWpRecheck(350);
             this.scheduleWpRecheck2(1_200);
           }
@@ -1172,13 +1192,22 @@ export class PlaybackController {
             if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
             const lead = this.mpvSeekLeadSec(baseSpeed);
             await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
-            /* 硬跳后 4.5s 冷却：这段时间既不硬跳也不改速率，让 mpv 稳定下来 */
+            /* 硬跳后冷却：这段时间既不硬跳也不改速率，让 mpv 稳定下来 */
             this.wpHardSeekCooldownUntil = Date.now() + PlaybackController.HARD_SEEK_COOLDOWN_MS;
             this.scheduleWpRecheck(350);
             this.scheduleWpRecheck2(1_200);
           } else if (Date.now() < this.wpHardSeekCooldownUntil) {
             /* 冷却期内只做死区判断，不调速率 */
             if (driftMs < PlaybackController.DEADZONE_MS && this.wpRateNudging) this.clearWpRateNudge(true);
+          } else if (Date.now() < this.wpFastSyncUntil && driftMs >= 850) {
+            /* v4.6.13：开播/拖动后 4.5s 快速收敛窗，850~1500ms 误差直接一步跳齐 */
+            this.clearWpRateNudge(false);
+            if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
+            const lead = this.mpvSeekLeadSec(baseSpeed);
+            await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
+            this.wpHardSeekCooldownUntil = Date.now() + PlaybackController.HARD_SEEK_COOLDOWN_MS;
+            this.scheduleWpRecheck(350);
+            this.scheduleWpRecheck2(1_200);
           } else if (driftMs >= PlaybackController.GENTLE_DRIFT_MS) {
             /* 350–1500ms：±12% ~ ±20% 线性插值，偏差越大追得越快 */
             const t = Math.min(1, (driftMs - PlaybackController.GENTLE_DRIFT_MS) / (PlaybackController.HARD_SEEK_DRIFT_MS - PlaybackController.GENTLE_DRIFT_MS));

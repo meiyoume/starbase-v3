@@ -166,6 +166,12 @@ export class WatchPartyService {
   private localBufferingReported = false;
   private localBufferDebounceTimer: NodeJS.Timeout | null = null;
   private barrierTargetPosSec = -1;
+  /** v4.6.13：滑动窗口 NTP 样本（最近 8 次，取最低 RTT Top-3 中位数抗单次尖峰） */
+  private clockWindow: Array<{ rtt: number; offset: number }> = [];
+  /** v4.6.13：连续同毫秒重复 play/pause 去重（消除 mpv tick + ipc 双发） */
+  private lastSentCtrl: { action: string; paused: boolean; posSec: number; at: number } | null = null;
+  /** v4.6.13：屏障放行后 1.4s 补发一次真实出画锚点，确保对端立刻锁进 <0.3s */
+  private postReleaseAnchorTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: WatchPartyServiceOptions) {
     this.cfgPath = join(opts.userDataDir, 'watch-party.json');
@@ -518,6 +524,7 @@ export class WatchPartyService {
 
   private clearBarrierState(): void {
     if (this.barrierReleaseTimer) { clearTimeout(this.barrierReleaseTimer); this.barrierReleaseTimer = null; }
+    if (this.postReleaseAnchorTimer) { clearTimeout(this.postReleaseAnchorTimer); this.postReleaseAnchorTimer = null; }
     this.barrier = null;
     this.barrierTargetPosSec = -1;
     this.pendingMediaPlayAck = false;
@@ -954,6 +961,7 @@ export class WatchPartyService {
     if (this.syncDriftTimer) { clearInterval(this.syncDriftTimer); this.syncDriftTimer = null; }
     if (this.anchorTimer) { clearInterval(this.anchorTimer); this.anchorTimer = null; }
     if (this.lateJoinTimer) { clearTimeout(this.lateJoinTimer); this.lateJoinTimer = null; }
+    if (this.postReleaseAnchorTimer) { clearTimeout(this.postReleaseAnchorTimer); this.postReleaseAnchorTimer = null; }
     for (const t of this.burstTimers) clearTimeout(t);
     this.burstTimers = [];
   }
@@ -1039,8 +1047,10 @@ export class WatchPartyService {
         if (seq !== this.connSeq) { try { ws.close(); } catch { /* */ } return; }
         this.reconnectAttempt = 0;
         this.bestRttMs = Number.POSITIVE_INFINITY;
+        this.clockWindow = [];
         this.clockSamples = 0;
         if (proto === 'starbase-sync') {
+          const initRtt = this.effectiveRttMs();
           this.sendJson({
             type: 'enter',
             v: 1,
@@ -1051,6 +1061,7 @@ export class WatchPartyService {
             /** 先以 idle 入房：收到 state_snapshot 后再决定推送本机片源或跟随房间观影，避免向待机设备误播旧 media */
             mode: 'idle',
             caps: ['ready-barrier'],
+            ...(initRtt > 0 ? { rttMs: Math.round(initRtt) } : {}),
           });
           this.wpLog(`已连接中继 host=${this.hostOf(srvUrl)}，请求入房 room=${this.roomTag(wantCode)}`);
           /** 建连瞬间做 5 次快速 NTP 采样（0/250/500/800/1100ms，取最低 RTT 滤波），消除冷启动偏差 */
@@ -1058,7 +1069,12 @@ export class WatchPartyService {
           for (const delay of [250, 500, 800, 1100]) {
             const bt = setTimeout(() => {
               if (seq === this.connSeq && this.ws && this.ws.readyState === 1) {
-                this.sendJson({ type: 'ping', clientTime: localNowMs() });
+                const curRtt = this.effectiveRttMs();
+                this.sendJson({
+                  type: 'ping',
+                  clientTime: localNowMs(),
+                  ...(curRtt > 0 ? { rttMs: Math.round(curRtt) } : {}),
+                });
               }
             }, delay);
             bt.unref?.();
@@ -1131,16 +1147,27 @@ export class WatchPartyService {
     });
   }
 
+  /** 滤波后的稳定 RTT（取滑动窗口最低 RTT，屏蔽单次网络抖动尖峰） */
+  private effectiveRttMs(): number {
+    if (Number.isFinite(this.bestRttMs) && this.bestRttMs > 0) return this.bestRttMs;
+    return this.rttMs > 0 ? this.rttMs : 0;
+  }
+
   private startPingLoop(seq: number, proto: WatchPartyProtocol): void {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.ws || this.ws.readyState !== 1) return;
       if (proto === 'starbase-sync') {
-        this.sendJson({ type: 'ping', clientTime: localNowMs() });
+        const curRtt = this.effectiveRttMs();
+        this.sendJson({
+          type: 'ping',
+          clientTime: localNowMs(),
+          ...(curRtt > 0 ? { rttMs: Math.round(curRtt) } : {}),
+        });
       } else {
         this.sendJson({ type: 'ping', t0: localNowMs() });
       }
-    }, 15_000);
+    }, 8_000);
     this.pingTimer.unref?.();
   }
 
@@ -1214,7 +1241,7 @@ export class WatchPartyService {
       不补偿的话房主越远，跟随方就越"落后半个 RTT"（跨省实测 40–80ms，
       正好吃掉 0.5s 目标里的 8–16%）。播放中才需要外推；暂停时位置是静止的。
     */
-    const halfRttSec = (this.rttMs > 0 ? this.rttMs : 0) / 1000 / 2;
+    const halfRttSec = Math.min(600, this.effectiveRttMs()) / 1000 / 2;
     const pushAhead = pos.paused ? 0 : halfRttSec * this.clampSpeed(pos.speed);
     this.sendJson({
       type: 'anchor',
@@ -1306,12 +1333,17 @@ export class WatchPartyService {
     const rtt = Math.max(0, t1 - t0);
     const offset = serverNow - (t0 + t1) / 2;
     this.rttMs = rtt;
-    if (this.clockSamples === 0 || rtt <= this.bestRttMs + 25) {
-      this.bestRttMs = Math.min(this.bestRttMs, rtt);
-      this.clockOffsetMs = this.clockSamples === 0 ? offset : (this.clockOffsetMs * 0.4 + offset * 0.6);
-    } else if (rtt <= this.bestRttMs + 80) {
-      this.clockOffsetMs = this.clockOffsetMs * 0.8 + offset * 0.2;
-    }
+    /*
+      v4.6.13：滑动窗口（最近 8 次采样）+ 最低 RTT Top-3 中位数滤波：
+      单次上下行不对称抖动（如 1.2s 尖峰）不会拉偏 clockOffsetMs，且长连接自然跟踪时钟漂移。
+    */
+    this.clockWindow.push({ rtt, offset });
+    if (this.clockWindow.length > 8) this.clockWindow.shift();
+    const lowest = [...this.clockWindow].sort((a, b) => a.rtt - b.rtt).slice(0, Math.min(3, this.clockWindow.length));
+    const sortedOffsets = lowest.map((x) => x.offset).sort((a, b) => a - b);
+    const medianOffset = sortedOffsets[Math.floor(sortedOffsets.length / 2)]!;
+    this.bestRttMs = lowest[0]!.rtt;
+    this.clockOffsetMs = medianOffset;
     this.clockSamples++;
     this.emitState();
   }
@@ -1460,7 +1492,7 @@ export class WatchPartyService {
       if (Date.now() < this.driftSuspendUntil || Date.now() < this.suppressControlUntil) return;
       const targetSec = predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
       const drift = this.watchPartyDriftSec(targetSec);
-      if (drift !== null && Math.abs(drift) * 1000 >= 350) {
+      if (drift !== null && Math.abs(drift) * 1000 >= 220) {
         this.markDriftCorrection(Math.abs(drift) * 1000 >= 1_500 ? 700 : 400);
         try {
           this.onRemoteControl?.({
@@ -2049,6 +2081,13 @@ export class WatchPartyService {
         } catch { /* */ }
         this.localHint = { positionSec: startPos, paused: false, speed, at: Date.now() };
         this.emitEvent({ kind: 'sync-control', actorNick: actor, action: 'play', playback: firePb, message: `💕 ${actor} 开始了播放 (${fmtClockShort(startPos)})` });
+        if (this.postReleaseAnchorTimer) clearTimeout(this.postReleaseAnchorTimer);
+        this.postReleaseAnchorTimer = setTimeout(() => {
+          this.postReleaseAnchorTimer = null;
+          if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
+          this.sendAnchor(null);
+        }, 1_400);
+        this.postReleaseAnchorTimer.unref?.();
       }, releaseDelay);
       this.barrierReleaseTimer.unref?.();
       this.wpLog(`屏障就绪，${Math.round(releaseDelay)}ms 后同步开播 pos=${fmtClockShort(startPos)}`);
@@ -2264,11 +2303,24 @@ export class WatchPartyService {
       }
       if (!force && Date.now() < this.suppressControlUntil) return;
       const now = Date.now();
+      const basePosSec = Math.max(0, Number(state.positionSec) || 0);
+      /* v4.6.13：去重 350ms 内同动作同暂停态的重复上报（防止 mpv 状态泵与 IPC 双发 play/pause） */
+      if (
+        (action === 'play' || action === 'pause')
+        && this.lastSentCtrl
+        && this.lastSentCtrl.action === action
+        && this.lastSentCtrl.paused === !!state.paused
+        && now - this.lastSentCtrl.at < 350
+        && Math.abs(basePosSec - this.lastSentCtrl.posSec) < 0.8
+      ) {
+        return;
+      }
+      this.lastSentCtrl = { action, paused: !!state.paused, posSec: basePosSec, at: now };
       const localNow = localNowMs();
       this.lastOutboundAt = now;
       const speed = speedNow;
-      const basePosSec = Math.max(0, Number(state.positionSec) || 0);
-      const halfRttMs = !state.paused && this.rttMs > 0 ? Math.min(800, this.rttMs * 0.5) * speed : 0;
+      const effRtt = this.effectiveRttMs();
+      const halfRttMs = !state.paused && effRtt > 0 ? Math.min(600, effRtt) * 0.5 * speed : 0;
       const posMs = Math.max(0, Math.round(basePosSec * 1000 + halfRttMs));
       const exactPosMs = Math.max(0, Math.round(basePosSec * 1000));
       this.playback = {

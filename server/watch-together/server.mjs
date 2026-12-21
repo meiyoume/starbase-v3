@@ -30,6 +30,7 @@ const PING_INTERVAL_MS = Math.max(50, Number(process.env.PING_INTERVAL_MS || 25_
 const BARRIER_TIMEOUT_MS = Math.max(100, Number(process.env.BARRIER_TIMEOUT_MS || 25_000))
 const BARRIER_RENEW_MIN_MS = Math.min(15_000, BARRIER_TIMEOUT_MS)
 const BARRIER_MAX_MS = Math.min(30_000, BARRIER_TIMEOUT_MS + 5_000)
+const BARRIER_START_LEAD_MS = Number(process.env.BARRIER_START_LEAD_MS || 0)
 
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{8,32}$/
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/
@@ -262,6 +263,7 @@ function handleEnter(ws, msg) {
     buffering: false,
     watchingSince: msg.mode === 'watching' ? now() : 0,
     barrierCap: Array.isArray(msg.caps) && msg.caps.includes('ready-barrier'),
+    rttMs: finiteNumber(msg.rttMs) && msg.rttMs > 0 ? Math.min(2000, Math.max(1, Math.round(msg.rttMs))) : 0,
     ws,
   }
   room.members.set(clientId, member)
@@ -359,18 +361,33 @@ function broadcastBarrierStatus(room) {
   broadcast(room, null, { type: 'barrier_status', ...barrierPublic(room), serverTime: now() })
 }
 
+function barrierStartLeadMs(room, participants) {
+  if (finiteNumber(BARRIER_START_LEAD_MS) && BARRIER_START_LEAD_MS > 0) {
+    return Math.min(2_000, Math.max(100, Math.floor(BARRIER_START_LEAD_MS)))
+  }
+  let maxRtt = 0
+  for (const cid of participants) {
+    const m = room.members.get(cid)
+    if (m && finiteNumber(m.rttMs) && m.rttMs > maxRtt) maxRtt = m.rttMs
+  }
+  if (maxRtt <= 0) return 300
+  /* v4.6.13：按最慢成员 RTT 动态预留提前量（局域网保持 300ms，高延迟 4G 预留 500~1200ms），避免开播指令送达时 startAt 已过期 */
+  return Math.min(1_200, Math.max(300, Math.round(maxRtt * 1.15 + 160)))
+}
+
 function finishBarrier(room, reason, actor) {
   const b = room.barrier
   if (!b) return
   clearBarrier(room)
-  const at = now() + 300
+  const leadMs = barrierStartLeadMs(room, b.participants)
+  const at = now() + leadMs
   room.state.playing = true
   room.state.basePosMs = b.basePosMs
   room.state.speed = b.speed
   room.state.media = b.media
   const barrierActor = room.members.get(b.actorId)
   if (barrierActor && barrierActor.mode === 'watching') room.authorityId = barrierActor.clientId
-  room.anchorFrozenUntil = at + 2_000
+  room.anchorFrozenUntil = at + 1_200
   /* 基准以 at 为准：先落 serverTime 再 bumpSeq，避免外推把 b.basePosMs 再叠一段 */
   room.state.serverTime = at
   const seq = bumpSeq(room, at)
@@ -388,6 +405,7 @@ function finishBarrier(room, reason, actor) {
     from,
     barrierId: b.id,
     startAtServerTime: at,
+    startLeadMs: leadMs,
     barrierReason: reason,
   })
 }
@@ -477,6 +495,7 @@ function handleStateOp(ws, room, member, msg) {
         type: 'sync_tick',
         roomId: room.roomId,
         serverTime: room.state.serverTime,
+        serverNow: now(),
         basePosMs: room.state.basePosMs,
         playing: true,
         speed: room.state.speed,
@@ -738,6 +757,12 @@ function onMessage(ws, raw) {
     return
   }
   if (msg.type === 'ping') {
+    const room = ws._roomId ? rooms.get(ws._roomId) : null
+    const member = room && ws._clientId ? room.members.get(ws._clientId) : null
+    if (member && finiteNumber(msg.rttMs) && msg.rttMs > 0) {
+      const clamped = Math.min(2_000, Math.max(1, Math.round(msg.rttMs)))
+      member.rttMs = member.rttMs > 0 ? Math.round(member.rttMs * 0.5 + clamped * 0.5) : clamped
+    }
     safeSend(ws, {
       type: 'pong',
       clientTime: finiteNumber(msg.clientTime) ? msg.clientTime : 0,
