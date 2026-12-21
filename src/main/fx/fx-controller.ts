@@ -537,6 +537,16 @@ export class FxController {
       if (pr.failed.length) {
         for (const f of pr.failed) syncFailed.add(f.name);
         rlog('fx', `重算补帧链失败：${pr.failed.map((f) => `${f.name}=${f.error}`).join(' / ')}`);
+        /** 滤镜链挂不上就立刻清空，保底正常出画，绝不拖死播放 */
+        if (syncFailed.has('vf') && want['vf']) {
+          try {
+            await this.mpv.applyProps({ vf: '' });
+            rlog('fx', '补帧滤镜挂载失败，已回退为原生直出');
+          } catch (e) {
+            rlog('fx', `回退原生直出也失败：${e instanceof Error ? e.message : String(e)}`);
+          }
+          this.lastEngine = { smooth: false, targetFps: 0, downgraded: true, reason: '补帧滤镜挂载失败' };
+        }
       } else {
         rlog('fx', `已按当前片源重算补帧链（${effW}x${effH} · ${sFps.toFixed(1)}fps）：${pr.applied.join(', ')}`);
       }

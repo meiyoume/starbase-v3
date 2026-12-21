@@ -152,29 +152,23 @@ export function fxToProps(
   const out: Record<string, unknown> = {};
 
   const realInterp = decision.smooth && decision.targetFps > 0 && !isHighFrameSource(sourceFps);
-  if (realInterp) {
-    const vf = vfFor(true, decision.targetFps, runtime);
-    if (vf) {
-      /**
-       * **真补帧**：`video-sync` 必须留在 `audio` 让 mpv 按音频节流。
-       * ⚠ 实测：`--fps=` 覆盖或 `display-resample` 与插帧同时存在会让
-       * mpv 起不来 / 大量丢帧，所以这里两条都不设。
-       */
-      out['vf'] = vf;
-      out['video-sync'] = 'audio';
-      out['interpolation'] = false;
-      out['tscale'] = 'linear';
-      return out;
-    }
+  const vf = realInterp ? vfFor(true, decision.targetFps, runtime) : null;
+  if (vf) {
+    /**
+     * **真补帧**：`video-sync` 必须留在 `audio` 让 mpv 按音频节流。
+     * ⚠ 实测：`--fps=` 覆盖或 `display-resample` 与插帧同时存在会让
+     * mpv 起不来 / 大量丢帧，所以这里两条都不设。
+     */
+    out['vf'] = vf;
+  } else {
+    /**
+     * 关闭或运行时不可用：清空 `vf`，原生直出。
+     *
+     * ⚠ 必须显式写 `vf: ''` —— `set_property` 会跳过没写的项，
+     * 不写就会沿用上一条片子的滤镜串。
+     */
+    out['vf'] = '';
   }
-
-  /**
-   * 关闭或运行时不可用：清空 `vf`，原生直出。
-   *
-   * ⚠ 必须显式写 `vf: ''` —— `set_property` 会跳过没写的项，
-   * 不写就会沿用上一条片子的滤镜串。
-   */
-  out['vf'] = '';
   out['video-sync'] = 'audio';
   out['interpolation'] = false;
   out['tscale'] = 'linear';

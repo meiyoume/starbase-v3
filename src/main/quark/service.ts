@@ -30,7 +30,7 @@ import {
   QUARK_CACHE_DIR_NAME,
 } from '../../shared/constants';
 import { QuarkApi, friendlyRateLimit, QUARK_PC_CLIENT_UA,
-  type QuarkEndpoint, type QuarkDirectLink } from './api';
+  type QuarkEndpoint, type QuarkDirectLink, type QuarkTranscode } from './api';
 import { QuarkAuth, QUARK_PARTITION, buildCookieHeader } from './auth';
 import { CloudCleaner } from './cloud-cleaner';
 import { isFileNotFound } from './error-body';
@@ -44,7 +44,8 @@ import { normalizeEpisodeFileName } from '../../shared/watch-party';
 import { StreamProxy } from './stream-proxy';
 import { sweepOrphanSessions, sessionDirName } from './cache-manager';
 import { RateLimitedHttpClient, isLoopback } from '../net/http-client';
-import { QUARK_DIR_CACHE_MS, QUARK_DOWNLOAD_LIMIT_HINT_BYTES } from '../../shared/constants';
+import { QUARK_DIR_CACHE_MS } from '../../shared/constants';
+import { buildQuarkStreamHeaders, isHlsUrl } from './play-stream';
 
 /**
  * 面包屑：根目录 + 当前目录两段。
@@ -514,17 +515,43 @@ export class QuarkService {
   }
 
   /**
-   * **已知文件体积**（字节，0 = 未知）。
+   * **统一建流交付**（v4.6.9）：`playResolved` / `playOwnFile` 共用同一套判定。
    *
-   * 从最近一次解析结果里按 fid 找那一集。有这个值就能在起播前判断
-   * "要不要跳过 `file/download`"，不用先吃一次 23018 再降级。
+   * 真机根因（v4.6.7）：`v2/play` 的转码流被当成原 MKV 塞进 `StreamProxy`，文件名与
+   * 字节数全用原文件的 —— mpv 拿到分辨率却解不出首帧（`窗口认领守卫超时 15s`）。
+   *
+   *  · 原画直链（`file/download`）→ 进代理，原文件名 + 真实字节数；
+   *  · 转码 HLS → **不进代理**，直出地址并带夸克请求头（分片才不 403）；
+   *  · 转码 fMP4 → 进代理，后缀规整为 `.mp4`，总长交给上游 `Content-Range` 探测。
    */
-  private knownSizeBytes(fid: string): number {
-    const lr = this.lastResolution;
-    if (!lr) return 0;
-    const ep = lr.res.episodes.find((e) => e.fid === fid);
-    const n = Number(ep?.sizeBytes);
-    return Number.isFinite(n) && n > 0 ? n : 0;
+  private buildStreamDelivery(
+    fid: string,
+    link: QuarkDirectLink,
+    viaPlayApi: boolean,
+    fallbackName: string,
+  ): { streamUrl: string; streamToken: string; streamHeaders?: Record<string, string> } {
+    const url = link.url;
+    /** 地址来自 `file/v2/play` 的转码流（HLS 或 fMP4），不是原文件本身 */
+    if (viaPlayApi && isHlsUrl(url)) {
+      const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
+      this.log(`[quark] 官方转码流为 HLS → 直出 mpv（不经本地代理）：${url.slice(0, 72)}`);
+      return { streamUrl: url, streamToken: '', streamHeaders: headers };
+    }
+    const baseName = viaPlayApi ? `${fallbackName.replace(/\.[^.]+$/, '')}.mp4` : fallbackName;
+    const sess = this.proxy.createSession({
+      fid,
+      fileName: baseName,
+      totalBytes: viaPlayApi ? 0 : link.sizeBytes,
+      cacheDir: this.cacheRoot,
+      maxCacheBytes: this.maxCacheBytes,
+    });
+    this.log(`[stream] 会话就绪 ${baseName} (${viaPlayApi ? '转码流，总长由上游探测' : link.sizeBytes + ' B'}) → ${sess.url}`);
+    return { streamUrl: sess.url, streamToken: sess.token };
+  }
+
+  /** 当前登录态的 Cookie（转码流直出时随请求头带给 mpv；未登录为空串） */
+  private currentCookie(): string {
+    try { return this.api.currentCookie(); } catch { return ''; }
   }
 
   /* ============================================================
@@ -864,30 +891,29 @@ export class QuarkService {
     }
 
     this.directUrls.set(fid, dl.link.url);
+    /** `v2/play` 不回文件名（它回的是转码流），只能兜底 */
     const fileName = dl.link.fileName || 'video.mp4';
-    const { url, token } = this.proxy.createSession({
-      fid,
-      fileName,
-      totalBytes: dl.link.sizeBytes,
-      cacheDir: this.cacheRoot,
-      maxCacheBytes: this.maxCacheBytes,
-    });
+    const delivery = this.buildStreamDelivery(fid, dl.link, dl.viaPlayApi, fileName);
     const qualities = buildQualities(dl.link.transcode);
+    const selected = dl.viaPlayApi ? (dl.link.transcode[0]?.id ?? 'original') : 'original';
     this.current = {
       pwdId: '', index: 0, cloudFid: fid, title: fileName,
-      episodes: [], streamToken: token, directUrl: dl.link.url, originalDirectUrl: dl.link.url, originKey: 'own:' + fid,
-      qualities, selectedQuality: 'original',
+      episodes: [], streamToken: delivery.streamToken, directUrl: dl.link.url, originalDirectUrl: dl.viaPlayApi ? '' : dl.link.url, originKey: 'own:' + fid,
+      /** 走的是官方转码流时如实记录档位，续签才不会串回原画 MKV */
+      qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
     };
     return ok({
       ok: true, index: 0, total: 1, title: fileName,
       episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
-      streamUrl: url,
+      streamUrl: delivery.streamUrl,
+      ...(delivery.streamHeaders ? { streamHeaders: delivery.streamHeaders } : {}),
       /** 同上：续播去重键必须有 fid */
       fid,
       qualities,
     });
   }
+
 
   /**
    * **取可播放直链：`file/download` 优先，失败则无感降级到 `file/v2/play`。**
@@ -905,12 +931,16 @@ export class QuarkService {
   private async resolveStreamFor(
     fid: string,
     knownSize = 0,
-  ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {    /**
+  ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {
+    /**
      * **命中过 23018 就直接走播放接口，不再白等一次必败请求**。
      *
      * 真机账单：点 `02.mp4`（964MB）→ `06:02:13.764` 点击 → `06:02:14.625`
      * 会话就绪，**861ms** 全花在「`file/download` 撞 23018 → 降级 `v2/play`」上。
-     * 大文件（> 100MB）在这台账号上必然触发，一次就够记忆了。
+     *
+     * v4.6.9：**只在真实撞过一次之后才记忆**。v4.6.7 曾按「体积 > 100MB」提前预判并
+     * 把记忆钉死 —— 没试过 `file/download` 就把能走原画直链的账号也踢进了转码流
+     * （真机日志：`文件 1217MB > 100MB，直接走 v2/play（省一次必败）` → 15 秒无首帧）。
      */
     if (this.downloadSizeLimitHit) {
       this.log('[quark] 本会话已确认大文件走不了 file/download，直接请求 v2/play（省一次必败）');
@@ -920,22 +950,6 @@ export class QuarkService {
       }
       /** 记忆不等于必然成功：v2/play 也失败时回退完整链路再试一次 */
       this.log('[quark] 直连 v2/play 失败，回退完整链路：' + direct.error.message);
-    }
-    /**
-     * **v4.6.7：已知文件体积超过 100MB 时直接走 v2/play**，不再先喂一次必败的
-     * `file/download`。上面那条会话级记忆只在"已经撞过一次"后才生效，
-     * 而每个新会话的第一部大片都要白等 600–900ms —— 一键加入的感知延迟里
-     * 这一发就占了大头。
-     */
-    const sizeBytes = knownSize > 0 ? knownSize : this.knownSizeBytes(fid);
-    if (sizeBytes > QUARK_DOWNLOAD_LIMIT_HINT_BYTES) {
-      this.log(`[quark] 文件 ${Math.round(sizeBytes / 1048576)}MB > 100MB，直接走 v2/play（省一次必败）`);
-      const direct = await this.api.getPlayUrl(fid);
-      if (direct.ok) {
-        this.downloadSizeLimitHit = true;
-        return ok({ link: direct.data, viaPlayApi: true });
-      }
-      this.log('[quark] 大文件 v2/play 失败，回退完整链路：' + direct.error.message);
     }
     const dl = await this.api.getDownloadUrl(fid);
     if (dl.ok) {
@@ -1237,30 +1251,20 @@ export class QuarkService {
       void this.proxy.destroySession(prev.streamToken).catch(() => { /* 后台清理失败不影响起播 */ });
     }
     const fileName = ep.name || dl.data.link.fileName || 'video.mp4';
-    /**
-     * **两条直链都建流会话**（v3.3.0，与 `playOwnFile` 同一根因）。
-     *
-     * 旧实现 `viaPlayApi` 时把 CDN URL 直接给 mpv：没有滚动缓存、
-     * 没有并发预读，seek 全靠回源 —— `file/download` 必然撞 23018 的
-     * 账号因此永远拿不到 4 路预读与真实带宽。
-     */
+    /** v4.6.9：原画直链进代理；官方转码流按封装分流（HLS 直出、fMP4 规整后进代理） */
     this.directUrls.set(cloudFid, dl.data.link.url);
-    const sess = this.proxy.createSession({
-      fid: cloudFid,
-      fileName,
-      totalBytes: dl.data.link.sizeBytes,
-      cacheDir: this.cacheRoot,
-      maxCacheBytes: this.maxCacheBytes,
-    });
-    const streamUrl = sess.url;
-    const token = sess.token;
+    const delivery = this.buildStreamDelivery(cloudFid, dl.data.link, dl.data.viaPlayApi, fileName);
+    const streamUrl = delivery.streamUrl;
+    const token = delivery.streamToken;
 
     const qualities = buildQualities(dl.data.link.transcode);
+    const selected = dl.data.viaPlayApi ? (dl.data.link.transcode[0]?.id ?? 'original') : 'original';
     this.current = {
       pwdId: lr.pwdId, index: i, cloudFid,
       title: res.title, episodes: res.episodes,
-      streamToken: token, directUrl: dl.data.link.url, originalDirectUrl: dl.data.link.url, originKey,
-      qualities, selectedQuality: 'original',
+      streamToken: token, directUrl: dl.data.link.url, originalDirectUrl: dl.data.viaPlayApi ? '' : dl.data.link.url, originKey,
+      /** 走的是官方转码流时如实记录档位，续签才不会串回原画 MKV */
+      qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.data.link.transcode.map((t) => [t.id, t.url])),
       ...(extraCloudFids.length ? { extraCloudFids } : {}),
     };
@@ -1270,6 +1274,7 @@ export class QuarkService {
       ok: true, index: i, total: res.episodes.length, title: res.title,
       episodes: res.episodes,
       streamUrl,
+      ...(delivery.streamHeaders ? { streamHeaders: delivery.streamHeaders } : {}),
       qualities,
       /** 当前这一集的云端 fid（断点续播按它去重） */
       fid: cloudFid,
@@ -1730,7 +1735,7 @@ export class QuarkService {
    *
    * 返回新的本地流地址（上层拿去 `mpv:load`），不需要重启播放器进程。
    */
-  setQuality(id: string): Result<{ streamUrl: string; quality: string }> {
+  setQuality(id: string): Result<{ streamUrl: string; quality: string; streamHeaders?: Record<string, string> }> {
     const c = this.current;
     if (!c) return fail(appError('BAD_INPUT', '当前没有正在播放的夸克视频'));
     const next = String(id || 'original');
@@ -1765,8 +1770,9 @@ export class QuarkService {
       this.directUrls.set(c.cloudFid, url);
       this.current = { ...c, directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
       this.speedSample = null;
+      const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
       this.log(`[quark] 画质切到 ${next}（HLS 直出）`);
-      return ok({ streamUrl: url, quality: next });
+      return ok({ streamUrl: url, quality: next, streamHeaders: headers });
     }
     const baseName = next === 'original' ? c.title : `${c.title.replace(/\.[^.]+$/, '')}.mp4`;
     const s = this.proxy.createSession({
@@ -1849,10 +1855,10 @@ export class QuarkService {
     }
   }
 
-  /** 诊断：当前会话的目录名（验收里断言"目录已删"用） */
+  /** 诊断：当前会话的目录名（验收里断言"目录已删"用）；HLS 直出没有本地会话 */
   currentSessionDirName(): string | null {
     const c = this.current;
-    return c ? sessionDirName(c.streamToken) : null;
+    return c && c.streamToken ? sessionDirName(c.streamToken) : null;
   }
 
   /**
@@ -1864,7 +1870,9 @@ export class QuarkService {
    */
   currentStreamUrl(): string | null {
     const c = this.current;
-    return c ? this.streamUrlOf(c.streamToken, c.title) : null;
+    if (!c) return null;
+    /** HLS 转码流不进本地代理，mpv 拿到的就是上游地址本身 */
+    return c.streamToken ? this.streamUrlOf(c.streamToken, c.title) : c.directUrl;
   }
 
   cacheRootDir(): string { return this.cacheRoot; }

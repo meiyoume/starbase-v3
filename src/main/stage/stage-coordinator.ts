@@ -792,9 +792,14 @@ export class StageCoordinator {
       let found: bigint | null = null;
       try { found = findWindowByPid(pid); } catch { found = null; }
       if (!found) return false;                 // 窗口还没出生，等下一轮
+      /**
+       * v4.6.9：mpv 迟迟不出画面时，占位窗每轮都小于 60px，于是每轮都会重新
+       * 认领同一个窗口 —— 旧实现在这里每 110ms 刷一行日志，15 秒能刷近百行。
+       * 现在只在句柄真的换了窗口时才记。
+       */
+      if (found !== this.mpvHwnd) this.log('[stage] 守卫认领 mpv 窗口 ' + String(found));
       h = found;
       this.mpvHwnd = found;
-      this.log('[stage] 守卫认领 mpv 窗口 ' + String(found));
       try { size = getVisibleBounds(found); } catch { size = null; }
       if (!size || size.width < 60 || size.height < 60) return false;  // 占位窗，继续等
     }

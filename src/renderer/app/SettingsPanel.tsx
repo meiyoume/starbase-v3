@@ -467,9 +467,16 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
                 {updBusy === 'install' ? '正在启动…' : '立即重启并安装'}
               </button>
             ) : upd.phase === 'available' ? (
-              <button className="btn btn-primary" type="button" disabled={updBusy === 'download'} onClick={() => { void onDownload(); }}>
-                立即下载更新
-              </button>
+              /** 远端只发了便携包时没有可自动安装的安装包，直接引导到发布页 */
+              upd.manualOnly ? (
+                <button className="btn btn-primary" type="button" onClick={() => { void openManual(); }}>
+                  到发布页下载
+                </button>
+              ) : (
+                <button className="btn btn-primary" type="button" disabled={updBusy === 'download'} onClick={() => { void onDownload(); }}>
+                  立即下载更新
+                </button>
+              )
             ) : (
               <button
                 className="btn btn-ghost"

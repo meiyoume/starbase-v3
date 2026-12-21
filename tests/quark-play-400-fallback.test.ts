@@ -211,35 +211,34 @@ describe('400 自动降级：file/download → file/v2/play', () => {
     expect(body).not.toMatch(/return dl;\s*\n\s*\}/);
   });
 
-  it('降级路径**也建流会话**（v3.3.0：4 路并发预读对所有片源生效）', () => {
+  it('降级路径按封装分流建流（v4.6.9：HLS 直出、fMP4 规整后进代理）', () => {
     /**
-     * 旧行为是 `viaPlayApi` 时把 CDN URL 直接给 mpv，不建流会话 ——
-     * 用户这台账号 `file/download` 必然撞 23018，于是**永远**走那条分支：
-     * 没有滚动缓存、没有并发预读，界面上的「上游 1 路 · 3.5 MB/s」就是这么来的。
-     * 现在统一建会话，`directUrls` 里放真实上游 URL 供续签。
+     * v3.3.0 的出发点仍然成立：官方转码流也要尽量有滚动缓存与并发预读。
+     * 但 v4.6.7 把它做成了「不分封装、一律套原文件名与字节数建会话」——
+     * 真机上 1.2GB 的 MKV 名字包着一条转码流，mpv 15 秒解不出首帧。
+     * 现在统一走 `buildStreamDelivery`，`directUrls` 里仍放真实上游 URL 供续签。
      */
     const at = svc.indexOf('async playOwnFile');
     const body = svc.slice(at, at + 2000);
     expect(body).not.toMatch(/if \(dl\.viaPlayApi\)/);
-    expect(body).toContain('this.proxy.createSession(');
+    expect(body).toContain('this.buildStreamDelivery(');
     expect(body).toMatch(/this\.directUrls\.set\(fid, dl\.link\.url\)/);
-    // 返回给 mpv 的是代理地址（不是上游 CDN 直链）
-    expect(body).toMatch(/streamUrl: url/);
+    expect(body).not.toContain('this.proxy.createSession(');
   });
 
-  it('分享路径同样建会话（不再按 viaPlayApi 分流）', () => {
+  it('分享路径与单文件路径共用同一套建流判定', () => {
     /**
      * v4.1.0：这一段的段号从 ④ 变成 ⑥（前面插入了「切集先 abort 旧上游、
      * 异步删缓存不阻塞」的热路径优化），锚点跟着换。
      */
     const at = svc.indexOf('// ---- ⑥ 销毁旧流会话，建新的 ----');
     expect(at).toBeGreaterThan(-1);
-    /* v4.6.7：起播时把已知体积传给 resolveStreamFor（>100MB 直接走 v2/play） */
     expect(svc).toMatch(/const dl = await this\.resolveStreamFor\(cloudFid/);
     const body = svc.slice(at, at + 2600);
     expect(body).not.toMatch(/if \(dl\.data\.viaPlayApi\)/);
-    expect(body).toContain('this.proxy.createSession(');
+    expect(body).toContain('this.buildStreamDelivery(');
     expect(body).toMatch(/this\.directUrls\.set\(cloudFid, dl\.data\.link\.url\)/);
+    expect(body).not.toContain('this.proxy.createSession(');
   });
 
   it('直链续签也走降级（下载通道可能中途才开始拒绝）', () => {
@@ -249,7 +248,7 @@ describe('400 自动降级：file/download → file/v2/play', () => {
     expect(body).toMatch(/this\.resolveStreamFor\(fid\)/);
   });
 
-  it('多画质流按高度从高到低排序，最高档作为默认起播', () => {
+  it('多画质流按清晰度去重后从高到低排序，最高档作为默认起播', () => {
     const at = api.indexOf('async getPlayUrl');
     /**
      * 取到**方法体结束**再断言：`getPlayUrl` 里现在有诊断日志（`shapeOf`），
@@ -257,8 +256,9 @@ describe('400 自动降级：file/download → file/v2/play', () => {
      */
     const end = api.indexOf('\n  /* ============================================================\n     分享', at);
     const body = api.slice(at, end > at ? end : at + 8000);
-    expect(body).toMatch(/streams\.sort\(/);
-    expect(body).toMatch(/const best = streams\[0\]/);
+    expect(body).toMatch(/const uniq = dedupePlayStreams\(streams\)/);
+    expect(body).toMatch(/uniq\.sort\(/);
+    expect(body).toMatch(/const best = uniq\[0\]/);
   });
 
   it('画质键 → 中文标签（4k/2k/super/high/normal → 4K/2K/超清/高清/标清）', () => {

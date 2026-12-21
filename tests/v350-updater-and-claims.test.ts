@@ -203,8 +203,17 @@ describe('② GitHub Release 资产筛选', () => {
     expect(r.version).toBe('3.5.0');
   });
 
-  it('没有 Setup.exe 就不算有更新', () => {
-    expect(parseRelease({ ...rel, assets: [{ name: 'a.zip', browser_download_url: 'https://x/a.zip' }] })).toBeNull();
+  it('没有 Setup.exe 时仍报出版本，但不给安装包地址（v4.6.9：便携包发布也能检查更新）', () => {
+    /** 版本号从 tag 里取 */
+    const r = parseRelease({ ...rel, assets: [{ name: 'Starbase-v3.5.0-Win-x64-Portable.zip', browser_download_url: 'https://x/p.zip' }] })!;
+    expect(r).not.toBeNull();
+    expect(r.version).toBe('3.5.0');
+    expect(r.setupUrl).toBe('');
+    expect(r.sumsUrl).toBe('');
+  });
+
+  it('版本号既不在文件名也不在 tag 里 → null', () => {
+    expect(parseRelease({ ...rel, tag_name: 'nightly', assets: [{ name: 'a.zip', browser_download_url: 'https://x/a.zip' }] })).toBeNull();
   });
 
   it('畸形输入返回 null 而不是抛', () => {

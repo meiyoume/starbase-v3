@@ -388,6 +388,7 @@ export class PlaybackController {
 
     const loaded = await this.stage.play({
       url: r.data.streamUrl,
+      ...(r.data.streamHeaders ? { headers: r.data.streamHeaders } : {}),
       ...(pos > 0.5 ? { startSec: pos, awaitSeek: true } : {}),
     });
     if (!this.isSessionCurrent(sessionSeq)) {
@@ -525,7 +526,12 @@ export class PlaybackController {
 
     this.log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
     this.resetWatchPartyTrack();
-    const r = await this.stage.play({ url: prep.streamUrl, title: prep.title, ...(startSec > 0 ? { startSec } : {}) });
+    const r = await this.stage.play({
+      url: prep.streamUrl,
+      title: prep.title,
+      ...(prep.streamHeaders ? { headers: prep.streamHeaders } : {}),
+      ...(startSec > 0 ? { startSec } : {}),
+    });
     const c2 = this.abortIfCancelled(sessionSeq);
     if (c2) return c2;
     this.log(`[play] mpv 起播${r.ok ? '完成' : '失败：' + (r.error ?? '')}（${Date.now() - t0}ms）`);

@@ -1267,8 +1267,10 @@ export interface SharePlayResult {
   readonly episodes: readonly ShareEpisode[];
   /** 分享目录上下文（多文件夹分享时供播放页右侧选集抽屉跨文件夹切集） */
   readonly browseContext?: ShareBrowseContext;
-  /** 本地流代理地址（给 mpv 的 URL，含会话 token） */
+  /** 本地流代理地址（给 mpv 的 URL，含会话 token）；HLS 转码流直出时为上游地址 */
   readonly streamUrl?: string;
+  /** 流地址直出给 mpv 时必须带的请求头（v4.6.9：转码流不带身份会 403） */
+  readonly streamHeaders?: Readonly<Record<string, string>>;
   /** 原画尺寸/码率（已知则填） */
   readonly width?: number;
   readonly height?: number;

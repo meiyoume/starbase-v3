@@ -122,10 +122,14 @@ describe('③ ws-client 代理解析与回落', () => {
 describe('④ 夸克起播提速', () => {
   const svc = read('src/main/quark/service.ts');
 
-  it('已知 >100MB 直接走 v2/play（不再先撞 23018）', () => {
-    expect(svc).toContain('private knownSizeBytes(fid: string): number');
-    expect(svc).toContain('const sizeBytes = knownSize > 0 ? knownSize : this.knownSizeBytes(fid);');
-    expect(svc).toContain('QUARK_DOWNLOAD_LIMIT_HINT_BYTES');
+  it('大文件也先试 file/download；只有真实撞过 23018 才跳过（v4.6.9 修正体积预判）', () => {
+    expect(svc).toContain('private downloadSizeLimitHit = false');
+    expect(svc).not.toContain('QUARK_DOWNLOAD_LIMIT_HINT_BYTES');
+    expect(svc).not.toContain('knownSizeBytes');
+    const at = svc.indexOf('private async resolveStreamFor');
+    const body = svc.slice(at, at + 2600);
+    expect(body).toMatch(/if \(this\.downloadSizeLimitHit\) \{[\s\S]{0,300}getPlayUrl/);
+    expect(body).toMatch(/const dl = await this\.api\.getDownloadUrl\(fid\)/);
   });
 
   it('起播把真实体积传进 resolveStreamFor', () => {

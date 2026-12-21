@@ -68,6 +68,15 @@ export function isShareLink(key: string): boolean {
 }
 
 /**
+ * **从 shareKey 里取出提取码**（没有返回空串）。续播走单目录快路时要带上它。
+ */
+export function passcodeOf(key: string): string {
+  const { cleanKey } = splitShareKeyEpisode(key);
+  const m = cleanKey.match(/[?&]pwd=([0-9A-Za-z]{3,8})/i);
+  return m && m[1] ? m[1] : '';
+}
+
+/**
  * **从任意 shareKey 里取出裸 shareId**（取不到返回空串）。
  *
  * ⚠ 这是「续播去重键」的**规范化口径**。`historyId()` 用 `shareKey` 做业务键，

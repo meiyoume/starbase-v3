@@ -381,13 +381,13 @@ describe('③ 夸克网盘"点什么都顿一下"', () => {
   it('命中 23018 后记住，本会话后续直接走 v2/play（省掉必败白等）', () => {
     expect(service).toContain('private downloadSizeLimitHit = false');
     const at = service.indexOf('private async resolveStreamFor');
-    /** 切片放宽到 6000：v4.6.7 在前面加了「已知 >100MB 直接走 v2/play」的预判块 */
     const body = service.slice(at, at + 6000);
     /** 记忆命中 → 先直接要 play 流 */
     expect(body).toMatch(/if \(this\.downloadSizeLimitHit\) \{[\s\S]{0,300}getPlayUrl/);
-    /** v4.6.7：已知体积 >100MB 时也直接走 v2/play，不再先撞一次 */
-    expect(body).toMatch(/knownSizeBytes\(fid\)/);
-    expect(body).toMatch(/QUARK_DOWNLOAD_LIMIT_HINT_BYTES/);
+    /** v4.6.9：不再按已知体积预判跳过，没撞过之前一律先试 file/download */
+    expect(body).not.toMatch(/knownSizeBytes\(fid\)/);
+    expect(body).not.toContain('QUARK_DOWNLOAD_LIMIT_HINT_BYTES');
+    expect(body).toMatch(/const dl = await this\.api\.getDownloadUrl\(fid\)/);
     /** 撞墙时记住（只认 23018 / size limit 这类） */
     expect(body).toMatch(/23018\|file size limit/);
     /** 频控与登录问题不参与记忆（不能靠换接口绕过） */

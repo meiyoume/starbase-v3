@@ -277,8 +277,14 @@ export function parseCnbReleasesPage(html: string): ReleaseInfo | null {
     if (!bestVer || compareSemver(v[1]!, bestVer) > 0) { bestVer = v[1]!; bestTag = tag; }
   }
   if (!bestTag || !bestVer) return null;
+  /**
+   * v4.6.9：安装包不再是硬条件。自 v4.6.1 起发布的是便携包（`Portable.zip`），
+   * 没有 `Setup.exe` —— 旧实现在这里直接返回 null，于是日志写「解析不到版本」、
+   * 界面报「检查失败」，其实版本号已经解析到了。现在照常返回版本信息，
+   * 由 `applyRelease` 区分「已是最新」与「有新版本，请到发布页下载」。
+   */
   const setupName = `Starbase-v${bestVer}-Win-x64-Setup.exe`;
-  if (!text.includes(setupName)) return null;
+  const hasSetup = text.includes(setupName);
   /** 从页面里抠该 tag 的更新说明（`<h3>验证</h3>` 之前那段可读文本比较脆，这里只取标题） */
   const titleRe = new RegExp(`releases/tag/${bestTag.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}"[^>]*>([^<]{1,80})<`);
   const title = (titleRe.exec(text)?.[1] || '').trim();
@@ -288,9 +294,9 @@ export function parseCnbReleasesPage(html: string): ReleaseInfo | null {
     notes: '',
     pageUrl: `${CNB_RELEASES_PAGE}/tag/${bestTag}`,
     publishedAt: '',
-    setupUrl: cnbAssetUrl(bestTag, setupName),
+    setupUrl: hasSetup ? cnbAssetUrl(bestTag, setupName) : '',
     setupSize: 0,
-    sumsUrl: cnbAssetUrl(bestTag, SUMS_NAME),
+    sumsUrl: hasSetup ? cnbAssetUrl(bestTag, SUMS_NAME) : '',
     setupApiUrl: '',
     sumsApiUrl: '',
     source: 'cnb',
@@ -330,8 +336,6 @@ export function parseRelease(json: unknown): ReleaseInfo | null {
       setupSize = Number(a.size) || 0;
     }
   }
-  /** 没安装包就不算"有更新" —— 宁可让用户走浏览器兜底 */
-  if (!setupUrl) return null;
   /** 文件名里没版本号时退回 tag（去掉前缀 v） */
   if (!version) {
     const tag = typeof r.tag_name === 'string' ? r.tag_name : '';
@@ -477,7 +481,7 @@ export class UpdateService {
       }
       const json = await res.json() as unknown;
       const info = parseRelease(json);
-      if (!info) return this.failCheck('最新版本里没有找到安装包。', opts.silent);
+      if (!info) return this.failCheck('没查到已发布的版本。', opts.silent);
       this.release = info;
       return this.applyRelease(info, opts);
     } catch (e) {
@@ -543,8 +547,10 @@ export class UpdateService {
       bytesPerSec: 0,
       message: '',
       lastCheckedAt: this.now(),
+      manualOnly: !info.setupUrl,
     });
-    this.log(`[updater] 发现新版本 ${info.version}（本地 ${this.opts.currentVersion}，来源 ${info.source ?? 'github'}）`);
+    this.log(`[updater] 发现新版本 ${info.version}（本地 ${this.opts.currentVersion}，来源 ${info.source ?? 'github'}）`
+      + (info.setupUrl ? '' : ' · 没有安装包，需到发布页手动下载'));
     return ok(this.state);
   }
 

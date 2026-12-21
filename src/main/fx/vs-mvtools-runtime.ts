@@ -36,6 +36,22 @@ function hasVsCoreIn(d: string): boolean {
     || existsSync(join(d, pkg, 'VSScript.dll'));
 }
 
+/**
+ * **四件套齐全才算补帧可用**（v4.6.9）：`python312.dll` + `VSScript.dll` +
+ * `libmvtools.dll` + `starbase_mvtools.vpy`。缺任何一件都挂不上 `vapoursynth`，
+ * 宁可整段补帧关闭，也绝不拖死正常播放。
+ */
+function missingRuntimeFiles(d: string): string[] {
+  const missing: string[] = [];
+  if (!existsSync(join(d, 'python', 'python312.dll'))) missing.push('python312.dll');
+  if (!hasVsCoreIn(d)) missing.push('VSScript.dll');
+  if (!existsSync(join(d, 'plugins', 'libmvtools.dll')) && !existsSync(join(d, 'libmvtools.dll'))) {
+    missing.push('libmvtools.dll');
+  }
+  if (!existsSync(join(d, 'starbase_mvtools.vpy'))) missing.push('starbase_mvtools.vpy');
+  return missing;
+}
+
 /** 解析 VapourSynth 运行时目录（只认核心 DLL，不再看模型目录） */
 export function resolveVsDir(): string | null {
   return candidateVsDirs().find((d) => {
@@ -68,12 +84,19 @@ let mvtCache: boolean | undefined;
 export function mvtoolsRuntimeAvailable(): boolean {
   if (mvtCache !== undefined) return mvtCache;
   if (process.env['STARBASE_NO_MVTOOLS'] === '1') { mvtCache = false; return false; }
-  mvtCache = candidateVsDirs().some((d) => {
+  let firstMissing: string[] = [];
+  mvtCache = false;
+  for (const d of candidateVsDirs()) {
     try {
-      if (!hasVsCoreIn(d)) return false;
-      return existsSync(join(d, 'plugins', 'libmvtools.dll')) || existsSync(join(d, 'libmvtools.dll'));
-    } catch { return false; }
-  });
+      const missing = missingRuntimeFiles(d);
+      if (missing.length) { if (!firstMissing.length) firstMissing = missing; continue; }
+      mvtCache = true;
+      break;
+    } catch { /* 目录不可读，视作不可用 */ }
+  }
+  if (!mvtCache) {
+    rlog('fx', `CPU 补帧运行时不完整，补帧已停用（缺少：${firstMissing.join('、') || '未知'}）`);
+  }
   return mvtCache;
 }
 

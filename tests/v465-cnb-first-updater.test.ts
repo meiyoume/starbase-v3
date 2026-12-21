@@ -28,9 +28,73 @@ describe('v4.6.5 ① CNB 发布页解析', () => {
     expect(info.sumsUrl).toContain('SHA256SUMS.txt');
   });
 
-  it('页面里没有安装包 / 空页面 → null（交给 GitHub 兜底）', () => {
+  it('空页面 → null；只有 tag、没有安装包的页面仍报出版本（安装包地址留空）', () => {
     expect(parseCnbReleasesPage('')).toBeNull();
-    expect(parseCnbReleasesPage('<a href="/x/-/releases/tag/v9.9.9">x</a>')).toBeNull();
+    const only = parseCnbReleasesPage('<a href="/x/-/releases/tag/v9.9.9">x</a>')!;
+    expect(only).not.toBeNull();
+    expect(only.version).toBe('9.9.9');
+    expect(only.setupUrl).toBe('');
+  });
+
+  it('v4.6.9：只发便携包（没有 Setup.exe）的发布页也能检查到版本', () => {
+    /**
+     * 真机日志：`CNB 发布页解析不到版本，回退 GitHub` → `最新版本里没有找到安装包`。
+     * 旧实现把 Setup.exe 当硬条件，自 v4.6.1 改发便携包后每次检查都报失败。
+     */
+    const html = `
+<a href="/meiyoume/starbase-v3/-/releases/tag/v4.6.8">星幕影院 v4.6.8</a>
+<a href="/meiyoume/starbase-v3/-/releases/download/v4.6.8/Starbase-v4.6.8-Win-x64-Portable.zip">zip</a>
+<a href="/meiyoume/starbase-v3/-/releases/tag/v4.6.7">旧版</a>
+`;
+    const info = parseCnbReleasesPage(html)!;
+    expect(info).not.toBeNull();
+    expect(info.version).toBe('4.6.8');
+    expect(info.setupUrl).toBe('');
+    expect(info.pageUrl).toContain('/-/releases/tag/v4.6.8');
+  });
+
+  it('v4.6.9：远端版本与本地相同且无安装包 → 已是最新（不再报检查失败）', async () => {
+    const html = '<a href="/meiyoume/starbase-v3/-/releases/tag/v4.6.8">星幕影院 v4.6.8</a>'
+      + '<a href="/meiyoume/starbase-v3/-/releases/download/v4.6.8/Starbase-v4.6.8-Win-x64-Portable.zip">zip</a>';
+    const fetchImpl = (async (url: string) => {
+      if (String(url) === CNB_RELEASES_PAGE) return new Response(html, { status: 200 });
+      throw new Error('不该请求别的地方');
+    }) as unknown as typeof fetch;
+    const svc = new UpdateService({ currentVersion: '4.6.8', updatesDir: '.tmp-test-cnb', offline: false, fetchImpl });
+    const r = await svc.check();
+    expect(r.ok).toBe(true);
+    expect(svc.getState().phase).toBe('uptodate');
+    expect(svc.getState().latestVersion).toBe('4.6.8');
+    expect(svc.getState().releaseUrl).toContain('cnb.cool');
+    expect(svc.getState().manualOnly).toBeFalsy();
+  });
+
+  it('v4.6.9：远端有新版本但只发便携包 → 提示有新版本，不进入下载', async () => {
+    const html = '<a href="/meiyoume/starbase-v3/-/releases/tag/v4.6.9">星幕影院 v4.6.9</a>'
+      + '<a href="/meiyoume/starbase-v3/-/releases/download/v4.6.9/Starbase-v4.6.9-Win-x64-Portable.zip">zip</a>';
+    const fetchImpl = (async (url: string) => {
+      if (String(url) === CNB_RELEASES_PAGE) return new Response(html, { status: 200 });
+      throw new Error('不该请求别的地方');
+    }) as unknown as typeof fetch;
+    const svc = new UpdateService({ currentVersion: '4.6.8', updatesDir: '.tmp-test-cnb', offline: false, fetchImpl });
+    const r = await svc.check();
+    expect(r.ok).toBe(true);
+    expect(svc.getState().phase).toBe('available');
+    expect(svc.getState().latestVersion).toBe('4.6.9');
+    expect(svc.getState().manualOnly).toBe(true);
+    const d = await svc.download();
+    expect(d.ok).toBe(false);
+  });
+
+  it('有安装包的发布不标 manualOnly（自动下载与安装流程保持不变）', async () => {
+    const fetchImpl = (async (url: string) => {
+      if (String(url) === CNB_RELEASES_PAGE) return new Response(CNB_HTML, { status: 200 });
+      throw new Error('不该请求别的地方');
+    }) as unknown as typeof fetch;
+    const svc = new UpdateService({ currentVersion: '4.6.3', updatesDir: '.tmp-test-cnb', offline: false, fetchImpl });
+    await svc.check();
+    expect(svc.getState().phase).toBe('available');
+    expect(svc.getState().manualOnly).toBe(false);
   });
 });
 

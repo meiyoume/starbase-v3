@@ -321,6 +321,8 @@ export interface UpdateState {
   readonly message: string;
   /** 上次成功检查的时间戳（ms，0 = 从未） */
   readonly lastCheckedAt: number;
+  /** 远端只发了便携包、没有可自动安装的安装包：界面改为引导到发布页手动下载 */
+  readonly manualOnly?: boolean;
 }
 
 export function ok<T>(data: T): Ok<T> {

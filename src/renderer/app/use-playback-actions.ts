@@ -9,11 +9,13 @@
  *  - 退出播放 / 切页仍坚持 0ms 同步隐藏 HUD + 切换 UI，停播/清缓存/退全屏走带令牌后台异步。
  */
 import { useCallback } from 'react';
-import type { ShareBrowseContext, ShareBrowsePage, ShareEpisode } from '../../shared/ipc-contract';
+import type { Result } from '../../shared/types';
 import { volume as mkVolume } from '../../shared/types';
+import type { ShareBrowseContext, ShareBrowsePage, ShareEpisode, SharePlayResult, StarBridge } from '../../shared/ipc-contract';
 import { isRealDeadShare, type PanResource } from '../../shared/discover';
 import { decideResume, explainResumeFailure, formatClock, type FavoriteEntry, type HistoryEntry } from '../../shared/library';
-import { normalizeShareKey, splitShareKeyEpisode } from '../../shared/share-link';
+import { normalizeShareKey, passcodeOf, shareIdOf, splitShareKeyEpisode } from '../../shared/share-link';
+import { decideSharePageMatch } from '../../shared/share-sync-match';
 import { formatErrorMessage } from '../../shared/format-error';
 import { parseWatchPartyInvite } from '../../shared/watch-party';
 import { watchPartyActions } from '../store/watch-party-store';
@@ -44,6 +46,46 @@ export interface QuarkPlayedPayload {
 export interface PlaybackActionsDeps {
   readonly reportVideoRect: () => Promise<void>;
   readonly clearDiscoverSnap: () => void;
+}
+
+/**
+ * **历史续播的单目录快路**（v4.6.9）：记录里带着 `pdirFid` 时，只取这一个目录并精确
+ * 命中上次那一集，不再为每一集递归遍历整棵分享树（大合集会卡死或撞频控）。
+ * 没命中、没 `pdirFid`、或任何一步出错都返回 `null`，由调用方回退完整解析。
+ */
+export async function resumeViaBrowseDir(
+  h: HistoryEntry,
+  invoke: StarBridge['invoke'],
+): Promise<Result<SharePlayResult> | null> {
+  const pdirFid = String(h.pdirFid ?? '').trim();
+  if (h.sourceType !== 'quark-share' || !pdirFid || pdirFid === '0') return null;
+  const shareId = shareIdOf(h.shareKey);
+  if (!shareId) return null;
+  try {
+    const page = await invoke('quark:browseShare', { shareId, passcode: passcodeOf(h.shareKey), pdirFid, noAutoUnwrap: true });
+    if (!page.ok) return null;
+    const match = decideSharePageMatch(page.data, {
+      episodeFid: h.episodeFid,
+      episodeName: h.episodeName,
+      episodeIndex: typeof h.episodeIndex === 'number' ? h.episodeIndex : 0,
+    });
+    if (!match.exact) return null;
+    return await invoke('quark:playShareFile', {
+      shareId: page.data.shareId,
+      passcode: page.data.passcode,
+      stoken: page.data.stoken,
+      shareTitle: page.data.shareTitle,
+      author: page.data.author,
+      pdirFid: page.data.pdirFid,
+      crumbs: page.data.crumbs,
+      folders: page.data.folders,
+      videos: page.data.videos,
+      index: match.index,
+      ...(h.title ? { titleHint: h.title } : {}),
+    });
+  } catch {
+    return null;
+  }
 }
 
 /** 命令条识别「STARBASE-SYNC://」手机/电脑通用口令与「星幕一起看 #XXXXXX / 房间码 / 分享码 / 口令」（不误伤《2012》《1917》等纯数字电影名） */
@@ -582,15 +624,19 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         ...(h.episodeFid ? { episodeFid: h.episodeFid } : {}),
         ...(h.episodeName ? { episodeName: h.episodeName } : {}),
       };
-      let r = useShare
-        ? await bridge().invoke('quark:playShare', {
-          rawText: shareKey,
-          /** 已知具体集就必须完整解析，快速模式只会返回第一个视频 */
-          fast: Object.keys(epMatch).length === 0,
-          ...(h.title ? { titleHint: h.title } : {}),
-          ...epMatch,
-        })
-        : await bridge().invoke('quark:playFile', h.fid);
+      let r = await resumeViaBrowseDir(h, (c, ...a) => bridge().invoke(c, ...a));
+      if (seq !== playbackActions.currentPlaySession()) return;
+      if (!r) {
+        r = useShare
+          ? await bridge().invoke('quark:playShare', {
+            rawText: shareKey,
+            /** 已知具体集就必须完整解析，快速模式只会返回第一个视频 */
+            fast: Object.keys(epMatch).length === 0,
+            ...(h.title ? { titleHint: h.title } : {}),
+            ...epMatch,
+          })
+          : await bridge().invoke('quark:playFile', h.fid);
+      }
       if (seq !== playbackActions.currentPlaySession()) return;
       if (!r.ok && useShare && h.fid && !/41012|41031|41008|41010|41011/.test(`${r.error?.detail ?? ''} ${r.error?.message ?? ''}`)) {
         const viaOwn = await bridge().invoke('quark:playFile', h.fid).catch(() => null);

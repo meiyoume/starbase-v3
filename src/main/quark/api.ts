@@ -22,6 +22,7 @@ import type { Result } from '../../shared/types';
 import { appError, fail, ok } from '../../shared/types';
 import { isSubtitleName, isVideoName } from './share-parser';
 import { mergeSetCookies } from './auth';
+import { dedupePlayStreams, isHlsUrl } from './play-stream';
 
 /** 夸克 API 基地址（可被测试替换成本地 mock） */
 export interface QuarkEndpoint {
@@ -175,6 +176,8 @@ export class QuarkApi {
 
   setSession(s: QuarkSession | null): void { this.session = s; }
   hasSession(): boolean { return !!this.session; }
+  /** 当前登录态 Cookie（转码流直出给 mpv 时随请求头带过去）；未登录为空串 */
+  currentCookie(): string { return this.session?.cookie ?? ''; }
 
   /**
    * **吸收响应里的 `Set-Cookie`**（`__puus` 刷新）。
@@ -760,21 +763,29 @@ export class QuarkApi {
     }
 
     /**
-     * **按清晰度从高到低排序**，最高档作为默认起播流。
-     * 排序键用 height（没有就按 label 里的数字），保证 4K 永远排在前面。
+     * **按清晰度去重后从高到低排序**，最高档作为默认起播流。
+     * v4.6.9：同一清晰度的 fMP4 与 m3u8 不再互相覆盖（见 pickPlayStream）。
      */
-    streams.sort((a, b) => (b.height || labelRank(b.label)) - (a.height || labelRank(a.label)));
-    const best = streams[0]!;
-    this.log(`[quark-api] v2/play 就绪：${streams.length} 档清晰度，默认 ${best.label}`
-      + `（${streams.map((s) => s.label).join(' / ')}）`);
+    const uniq = dedupePlayStreams(streams);
+    uniq.sort((a, b) => (b.height || labelRank(b.label)) - (a.height || labelRank(a.label)));
+    const best = uniq[0];
+    if (!best) {
+      return fail(appError('NETWORK', '夸克播放接口没有返回可用的视频流'));
+    }
+    this.log(`[quark-api] v2/play 就绪：${uniq.length} 档清晰度，默认 ${best.label}`
+      + `（${uniq.map((s) => s.label).join(' / ')}）· ${isHlsUrl(best.url) ? 'HLS' : 'fMP4'}`);
 
     return ok({
       url: best.url,
-      sizeBytes: toBytes(d['size'] ?? d['file_size']),
-      fileName: String(d['file_name'] ?? d['fileName'] ?? ''),
+      /**
+       * v4.6.9：`data.size` / `data.file_name` 是**原文件**的，对转码流不成立。
+       * 旧实现把它们原样带回，起播方便拿 1.2GB 的 MKV 名字与字节数去包一条转码流。
+       */
+      sizeBytes: 0,
+      fileName: '',
       ...(d['md5'] ? { md5: String(d['md5']) } : {}),
       /** 除默认档以外，其余档也进转码列表（供 HUD 切档） */
-      transcode: streams,
+      transcode: uniq,
     });
   }
 
