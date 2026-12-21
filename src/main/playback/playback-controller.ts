@@ -108,6 +108,9 @@ export class PlaybackController {
   /** 最近一次心跳间隔（ms），用于估算硬跳补偿量 */
   private wpHeartbeatGapMs = 1_000;
   private wpLastHeartbeatAt = 0;
+  /** v4.6.11：屏障稳定窗口（避免快进/换集还没进缓冲就抢跑上报 ready） */
+  private wpBarrierKey = '';
+  private wpBarrierSettleUntil = 0;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -132,6 +135,8 @@ export class PlaybackController {
         if (ev.kind === 'playback-restart') {
           this.scheduleWpRecheck(350);
           this.scheduleWpRecheck2(1_200);
+          const tReady = setTimeout(() => { try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ } }, 120);
+          tReady.unref?.();
           return;
         }
         if (ev.kind !== 'file-loaded') return;
@@ -960,7 +965,24 @@ export class PlaybackController {
         this.clearWpRateNudge(false);
         void this.mpv.setPaused(true).catch(() => { /* */ });
       }
-      if (s.fileLoaded === true && !s.pausedForCache) {
+      if (partyNow.barrier) {
+        const targetSec = Math.max(0, Number(partyNow.playback?.positionSec) || 0);
+        const bKey = `${partyNow.barrier.id}:${Math.round(targetSec * 10)}`;
+        if (bKey !== this.wpBarrierKey) {
+          this.wpBarrierKey = bKey;
+          /* 给 mpv 450ms 稳定窗：若 seek/换集需要网络拉片，mpv 会在此窗口内切进 pausedForCache=true */
+          this.wpBarrierSettleUntil = now + 450;
+          if (!partyNow.awaitingBarrierMedia && Math.abs(pos - targetSec) > 0.6) {
+            void this.mpv.seek(targetSec, { exact: true }).catch(() => { /* */ });
+          }
+        }
+        const landed = Math.abs(pos - targetSec) <= 2.0 || now >= this.wpBarrierSettleUntil + 3_000;
+        if (!partyNow.awaitingBarrierMedia && s.fileLoaded === true && !s.pausedForCache
+          && now >= this.wpBarrierSettleUntil && landed) {
+          this.watchParty.notifyLocalPlayerReady();
+        }
+      } else if (s.fileLoaded === true && !s.pausedForCache) {
+        this.wpBarrierKey = '';
         this.watchParty.notifyLocalPlayerReady();
       }
       this.lastWpPaused = true;
@@ -970,6 +992,13 @@ export class PlaybackController {
         : pos;
       this.lastWpAt = now;
       return;
+    }
+    this.wpBarrierKey = '';
+    this.wpBarrierSettleUntil = 0;
+    if (!paused) {
+      this.watchParty.notifyLocalBuffering(s.pausedForCache === true);
+    } else {
+      this.watchParty.notifyLocalBuffering(false);
     }
     if (this.pendingWpAlign) {
       this.pendingWpAlign = false;

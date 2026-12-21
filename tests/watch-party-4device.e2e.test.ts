@@ -960,15 +960,25 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     await waitFor(() => pc.controls.some((c) => c.action === 'play' && c.at >= tPlay), 1000, 'pc play <1s');
     expect(pc.player.playing).toBe(true);
 
-    /* 手机拖进度到 120s → PC 1 秒内 seek */
+    /* 手机拖进度到 120s → 走快进 Ready Barrier，1.5 秒内双端就绪并齐步落点 120s */
     const tSeek = Date.now();
     phone.localSeek(120_000);
-    await waitFor(() => pc.controls.some((c) => c.action === 'seek' && c.at >= tSeek && Math.abs(c.targetSec - 120) < 1.5), 1000, 'pc seek <1s');
+    await waitFor(
+      () => pc.controls.some((c) => (c.action === 'seek' || c.action === 'play') && c.at >= tSeek && Math.abs(c.targetSec - 120) < 1.5),
+      2000,
+      'pc seek <2s',
+    );
+    await waitFor(() => pc.player.playing && phone.localPlaying, 2000, 'both playing after phone seek barrier');
 
-    /* PC 拖进度到 200s（用户显式动作 force=true）→ 手机 1 秒内应用 seek */
+    /* PC 拖进度到 200s（用户显式动作 force=true）→ 手机 1.5 秒内应用并齐步落点 200s */
     const tPcSeek = Date.now();
     pc.svc.notifyLocalControl('seek', { positionSec: 200, paused: false, speed: 1 }, { force: true });
-    await waitFor(() => phone.applied.some((a) => a.op === 'seek' && a.at >= tPcSeek && Math.abs(a.basePosMs - 200_000) < 1500), 1000, 'phone seek <1s');
+    await waitFor(
+      () => phone.applied.some((a) => (a.op === 'seek' || a.op === 'play') && a.at >= tPcSeek && Math.abs(a.basePosMs - 200_000) < 1500),
+      2000,
+      'phone seek <2s',
+    );
+    await waitFor(() => pc.player.playing && phone.localPlaying, 2000, 'both playing after pc seek barrier');
 
     /* PC 暂停 → 手机 1 秒内应用 pause，且手机不回发 pause/play 形成回声 */
     const sentBefore = phone.sent.length;
@@ -1060,13 +1070,13 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     expect(selfMember?.['mode']).toBe('watching');
     await waitFor(() => pcWatch.player.media && sameMedia(pcWatch.player.media, EP1), 1500, 'pcWatch follows media');
 
-    /* 重连后拉进度仍同步：手机拖到 300s → 电脑 1 秒内响应 */
+    /* 重连后拉进度仍同步：手机拖到 300s → 走快进 Ready Barrier 2 秒内双端齐步落点 300s */
     const tSeek = Date.now();
     phoneWatch.localSeek(300_000);
     await waitFor(
-      () => pcWatch.controls.some((c) => c.action === 'seek' && c.at >= tSeek && Math.abs(c.targetSec - 300) < 2),
-      1000,
-      'post-reconnect seek <1s',
+      () => pcWatch.controls.some((c) => (c.action === 'seek' || c.action === 'play') && c.at >= tSeek && Math.abs(c.targetSec - 300) < 2),
+      2000,
+      'post-reconnect seek <2s',
     );
 
     pcWatch.svc.leave();
@@ -1526,6 +1536,7 @@ describe('一起看 4 设备端到端联调（真实 server.mjs / MAX_ROOM_SIZE=
     pc.player.posSec = aPos0 + 8;
     pc.player.at = Date.now();
     pc.svc.notifyLocalControl('seek', { positionSec: aPos0 + 8, paused: false, speed: 1 }, { force: true });
+    await waitFor(() => pc.player.playing && phone.localPlaying && !pc.svc.getState().barrier, 2500, 'seek barrier settled');
     await sleep(200);
 
     /* 手机退出房间（期间 PC 继续播） */

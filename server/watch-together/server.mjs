@@ -413,22 +413,22 @@ function renewBarrierForLoad(room, clientId) {
   broadcastBarrierStatus(room)
 }
 
-function startBarrier(room, media, basePosMs, speed, actorId) {
+function startBarrier(room, media, basePosMs, speed, actorId, opts = {}) {
   clearBarrier(room)
   const online = Array.from(room.members.values())
   /**
    * v4.6.6：只纳入 watching 在线成员 + 发起者本人；IDLE 待机设备绝不入屏障
    * （否则首屏待机的设备会白等 25s，还会残留过期 barrierId 死锁）。
-   * 只有发起者一人在观影时，才把在线且有屏障能力的待机设备拉进来——
-   * 否则屏障根本凑不齐两台，切集就退化成「各播各的」。
+   * 只有非 watchingOnly（如换集）且发起者一人在观影时，才把在线且有屏障能力的待机设备拉进来。
    */
   let participants = online.filter((m) => m.mode === 'watching' || m.clientId === actorId)
-  if (participants.length < 2) {
+  if (!opts.watchingOnly && participants.length < 2) {
     participants = online.filter((m) => m.mode === 'watching' || m.clientId === actorId || m.barrierCap)
   }
   if (participants.length < 2 || !participants.every((m) => m.barrierCap)) return null
   const id = `b_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`
   const startedAt = now()
+  const ttl = finiteNumber(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : BARRIER_TIMEOUT_MS
   const b = {
     id,
     media,
@@ -438,7 +438,7 @@ function startBarrier(room, media, basePosMs, speed, actorId) {
     participants: new Set(participants.map((m) => m.clientId)),
     ready: new Set(),
     startedAt,
-    deadlineAt: startedAt + BARRIER_TIMEOUT_MS,
+    deadlineAt: startedAt + ttl,
     timer: null,
   }
   room.barrier = b
@@ -455,7 +455,8 @@ function handleStateOp(ws, room, member, msg) {
      */
     const auth = refreshAuthority(room)
     const respondTo = String(msg.respondTo ?? '')
-    if (auth && auth.clientId === member.clientId && !room.barrier && now() >= room.anchorFrozenUntil) {
+    const allowAnchor = now() >= room.anchorFrozenUntil || (Boolean(respondTo) && msg.playing === true)
+    if (auth && auth.clientId === member.clientId && !room.barrier && allowAnchor) {
       /* 屏障期间 room.state 由屏障统一管理（playing=false），锚点不得把暂停态覆盖成播放 */
       if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) {
         room.state.basePosMs = Math.floor(msg.positionMs)
@@ -523,15 +524,60 @@ function handleStateOp(ws, room, member, msg) {
       safeSend(ws, { type: 'error', code: 'BAD_MESSAGE', message: 'seek 需要非负 positionMs' })
       return
     }
-    /* v4.6.6：屏障期 seek 只更新屏障基准并广播状态，不再 cancel 屏障把对端晾在永久暂停态 */
+    const targetPosMs = Math.floor(msg.positionMs)
+    /* v4.6.11：屏障期再次快进/拖动：刷新屏障基准、清空已就绪集合，让各方按新进度重新对齐 */
     if (room.barrier) {
-      room.barrier.basePosMs = Math.floor(msg.positionMs)
-      ack(ws, 'seek', room)
-      broadcastBarrierStatus(room)
+      room.barrier.basePosMs = targetPosMs
+      room.barrier.ready.clear()
+      room.state.basePosMs = targetPosMs
+      const seq = bumpSeq(room)
+      broadcast(room, null, {
+        type: 'state',
+        op: 'seek',
+        seq,
+        serverTime: room.state.serverTime,
+        playing: false,
+        basePosMs: targetPosMs,
+        speed: room.barrier.speed,
+        media: room.barrier.media,
+        members: membersOf(room),
+        from: publicMember(member),
+        barrierId: room.barrier.id,
+        barrier: barrierPublic(room),
+      })
+      ack(ws, 'seek', room, { barrierId: room.barrier.id, barrier: barrierPublic(room) })
       return
     }
     if (member.mode === 'watching') markAuthority(room, member)
-    const out = emitState(room, member, 'seek', { basePosMs: Math.floor(msg.positionMs) })
+    /* v4.6.11：播放中快进/拖进度启动 Ready Barrier（仅纳入正在观影成员，12s 上限），等双端缓冲完同一毫秒开播 */
+    if (room.state.playing && room.state.media) {
+      const b = startBarrier(room, room.state.media, targetPosMs, room.state.speed, member.clientId, {
+        watchingOnly: true,
+        timeoutMs: Math.min(12_000, BARRIER_TIMEOUT_MS),
+      })
+      if (b) {
+        room.state.playing = false
+        room.state.basePosMs = targetPosMs
+        const seq = bumpSeq(room)
+        broadcast(room, null, {
+          type: 'state',
+          op: 'seek',
+          seq,
+          serverTime: room.state.serverTime,
+          playing: false,
+          basePosMs: targetPosMs,
+          speed: room.state.speed,
+          media: room.state.media,
+          members: membersOf(room),
+          from: publicMember(member),
+          barrierId: b.id,
+          barrier: barrierPublic(room),
+        })
+        ack(ws, 'seek', room, { barrierId: b.id, barrier: barrierPublic(room) })
+        return
+      }
+    }
+    const out = emitState(room, member, 'seek', { basePosMs: targetPosMs })
     ack(ws, 'seek', room)
     broadcast(room, member.clientId, out)
     return
