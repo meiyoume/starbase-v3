@@ -393,7 +393,8 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
 
   it('v4.5.2 · 亚秒级同步（帧级 exact seek + 单房主 2s 心跳 + 无感微变速追赶 + 全链路 sampledAt 补偿）', () => {
     const mpv = readSrc('src/main/stage/mpv-engine.ts');
-    expect(mpv).toContain("const mode = opts?.exact ? 'absolute+exact' : 'absolute+keyframes';");
+    expect(mpv).toContain("const mode = opts?.exact ? 'absolute' : 'absolute+keyframes';");
+    expect(mpv).toContain("'--hr-seek=yes'");
 
     const pc = readSrc('src/main/playback/playback-controller.ts');
     expect(pc).toContain('notifyWatchPartyPause(paused: boolean)');

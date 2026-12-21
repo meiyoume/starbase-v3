@@ -186,6 +186,8 @@ export interface PlaybackState {
   readonly fileLoaded?: boolean;
   /** mpv 正在因缓存不足自动暂停缓冲（paused-for-cache） */
   readonly pausedForCache?: boolean;
+  /** mpv 正在执行跳转定位（seeking） */
+  readonly seeking?: boolean;
 }
 
 export interface LoadOptions {

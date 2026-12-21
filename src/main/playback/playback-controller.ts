@@ -94,15 +94,15 @@ export class PlaybackController {
   private wpSpeedSuppressUntil = 0;
   private wpRecheckTimer: NodeJS.Timeout | null = null;
   private wpRecheckTimer2: NodeJS.Timeout | null = null;
-  /* v4.6.7 纠偏阶梯参数（毫秒） */
+  /* v4.6.12 纠偏阶梯参数（毫秒）：配合 3s sync_tick 权威保鲜，稳态锁死 <0.3s */
   /** 死区：小于这个偏差一律不动（再调只会让画面持续微抖） */
   private static readonly DEADZONE_MS = 120;
-  /** 温和追平区间下界（±4%） */
+  /** 温和追平区间下界（±5%） */
   private static readonly GENTLE_DRIFT_MS = 350;
   /** 硬跳阈值（≥ 这个值直接 seek） */
-  private static readonly HARD_SEEK_DRIFT_MS = 1_800;
+  private static readonly HARD_SEEK_DRIFT_MS = 1_500;
   /** 硬跳后的冷却窗口：期间不硬跳也不改速率，等 mpv 稳定 */
-  private static readonly HARD_SEEK_COOLDOWN_MS = 4_500;
+  private static readonly HARD_SEEK_COOLDOWN_MS = 2_500;
   /** 硬跳冷却截止时刻 */
   private wpHardSeekCooldownUntil = 0;
   /** 最近一次心跳间隔（ms），用于估算硬跳补偿量 */
@@ -111,6 +111,9 @@ export class PlaybackController {
   /** v4.6.11：屏障稳定窗口（避免快进/换集还没进缓冲就抢跑上报 ready） */
   private wpBarrierKey = '';
   private wpBarrierSettleUntil = 0;
+  /** v4.6.12：记录本机最近一次显式 seek，防止服务端回传同位置屏障时二次重 seek 打断缓冲 */
+  private wpLocalSeekTargetSec = -1;
+  private wpLocalSeekAt = 0;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -135,7 +138,7 @@ export class PlaybackController {
         if (ev.kind === 'playback-restart') {
           this.scheduleWpRecheck(350);
           this.scheduleWpRecheck2(1_200);
-          const tReady = setTimeout(() => { try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ } }, 120);
+          const tReady = setTimeout(() => { try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ } }, 30);
           tReady.unref?.();
           return;
         }
@@ -811,6 +814,8 @@ export class PlaybackController {
     this.wpNominalSpeed = 1;
     this.lastWpPos = 0;
     this.lastWpAt = 0;
+    this.wpLocalSeekTargetSec = -1;
+    this.wpLocalSeekAt = 0;
   }
 
   private scheduleWpRecheck(delayMs = 350): void {
@@ -943,6 +948,8 @@ export class PlaybackController {
     const pos = typeof targetSec === 'number' && Number.isFinite(targetSec) ? Math.max(0, targetSec) : (st.positionSec ?? 0);
     this.lastWpPos = pos;
     this.lastWpAt = Date.now();
+    this.wpLocalSeekTargetSec = pos;
+    this.wpLocalSeekAt = this.lastWpAt;
     this.watchParty.notifyLocalControl('seek', { positionSec: pos, paused: !!st.paused, speed: this.wpNominalSpeed }, { force: true });
   }
 
@@ -970,18 +977,21 @@ export class PlaybackController {
         const bKey = `${partyNow.barrier.id}:${Math.round(targetSec * 10)}`;
         if (bKey !== this.wpBarrierKey) {
           this.wpBarrierKey = bKey;
-          /* 给 mpv 450ms 稳定窗：若 seek/换集需要网络拉片，mpv 会在此窗口内切进 pausedForCache=true */
-          this.wpBarrierSettleUntil = now + 450;
-          if (!partyNow.awaitingBarrierMedia && Math.abs(pos - targetSec) > 0.6) {
+          /* 给 mpv 350ms 稳定窗：若 seek/换集需要网络拉片，mpv 会在此窗口内切进 seeking/pausedForCache=true */
+          this.wpBarrierSettleUntil = now + 350;
+          const justSeekedSame = this.wpLocalSeekTargetSec >= 0
+            && now - this.wpLocalSeekAt < 3_000
+            && Math.abs(this.wpLocalSeekTargetSec - targetSec) <= 1.2;
+          if (!partyNow.awaitingBarrierMedia && !justSeekedSame && Math.abs(pos - targetSec) > 0.6) {
             void this.mpv.seek(targetSec, { exact: true }).catch(() => { /* */ });
           }
         }
         const landed = Math.abs(pos - targetSec) <= 2.0 || now >= this.wpBarrierSettleUntil + 3_000;
-        if (!partyNow.awaitingBarrierMedia && s.fileLoaded === true && !s.pausedForCache
+        if (!partyNow.awaitingBarrierMedia && s.fileLoaded === true && !s.seeking && !s.pausedForCache
           && now >= this.wpBarrierSettleUntil && landed) {
           this.watchParty.notifyLocalPlayerReady();
         }
-      } else if (s.fileLoaded === true && !s.pausedForCache) {
+      } else if (s.fileLoaded === true && !s.seeking && !s.pausedForCache) {
         this.wpBarrierKey = '';
         this.watchParty.notifyLocalPlayerReady();
       }
@@ -1170,13 +1180,13 @@ export class PlaybackController {
             /* 冷却期内只做死区判断，不调速率 */
             if (driftMs < PlaybackController.DEADZONE_MS && this.wpRateNudging) this.clearWpRateNudge(true);
           } else if (driftMs >= PlaybackController.GENTLE_DRIFT_MS) {
-            /* 350–1800ms：±12% ~ ±15% 线性插值，偏差越大追得越狠 */
+            /* 350–1500ms：±12% ~ ±20% 线性插值，偏差越大追得越快 */
             const t = Math.min(1, (driftMs - PlaybackController.GENTLE_DRIFT_MS) / (PlaybackController.HARD_SEEK_DRIFT_MS - PlaybackController.GENTLE_DRIFT_MS));
-            const mag = 0.12 + 0.03 * t;
+            const mag = 0.12 + 0.08 * t;
             this.nudgeWpRate(baseSpeed, signedErr > 0 ? 1 + mag : 1 - mag);
           } else if (driftMs >= PlaybackController.DEADZONE_MS) {
-            /* 120–350ms：±4% 温和追平 */
-            this.nudgeWpRate(baseSpeed, signedErr > 0 ? 1.04 : 0.96);
+            /* 120–350ms：±5% 温和追平 */
+            this.nudgeWpRate(baseSpeed, signedErr > 0 ? 1.05 : 0.95);
           } else if (this.wpRateNudging) {
             this.clearWpRateNudge(true);
           } else if (!this.wpRateNudging && Math.abs((st.speed || 1) - baseSpeed) > 0.01) {

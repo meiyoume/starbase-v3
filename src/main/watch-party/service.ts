@@ -1166,7 +1166,7 @@ export class WatchPartyService {
       const driftMs = Math.abs(drift) * 1000;
       if (driftMs < 120) return;
       /* 只有硬跳才占长抑制窗；变速追平只占 400ms（一次微调的量级） */
-      this.markDriftCorrection(driftMs >= 1_800 ? 700 : 400);
+      this.markDriftCorrection(driftMs >= 1_500 ? 700 : 400);
       try {
         this.onRemoteControl?.({
           action: 'heartbeat',
@@ -1187,15 +1187,15 @@ export class WatchPartyService {
     return Number(pos.positionSec) - targetSec;
   }
 
-  /** v4.6.4 权威实时进度保鲜：watching 且正常播放时每 5s 上报真实位置锚点 */
+  /** v4.6.12 权威实时进度保鲜：watching 且正常播放时每 3s 上报真实位置锚点（服务端广播 sync_tick 给对端） */
   private startAnchorLoop(seq: number): void {
     if (this.anchorTimer) clearInterval(this.anchorTimer);
     this.anchorTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
       if (this.lateJoining || this.barrier || this.awaitingBarrierMedia) return;
-      if (this.lastReportPosAt > 0 && localNowMs() - this.lastReportPosAt < 4_500) return;
+      if (this.lastReportPosAt > 0 && localNowMs() - this.lastReportPosAt < 2_500) return;
       this.sendAnchor(null);
-    }, 5_000);
+    }, 3_000);
     this.anchorTimer.unref?.();
   }
 
@@ -1439,6 +1439,38 @@ export class WatchPartyService {
       const t0 = localNowMs();
       const ok = this.sendAnchor(requester || null);
       this.wpLog(`report_pos → anchor ${ok ? '已回传' : '跳过'}（${Math.round(localNowMs() - t0)}ms）`);
+      return;
+    }
+
+    if (type === 'sync_tick') {
+      /**
+       * v4.6.12 权威实时时间轴静默保鲜：不改 seq、不弹提示、不切集；
+       * 只在播同一部片且无屏障/无后入等待时刷新本地房间时间轴基准，
+       * 彻底解决「权威端中途微卡顿 1~2 秒后两端末端永久分叉 2~3 秒」的顽疾。
+       */
+      if (this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
+      const incoming = fromStarbaseSyncMedia(msg['media']);
+      if (!incoming || !this.localMedia || !isSameWatchPartyMedia(this.localMedia, incoming)) return;
+      if (msg['playing'] !== true) return;
+      const from = (msg['from'] ?? {}) as Record<string, unknown>;
+      const fromId = String(from['clientId'] || '');
+      if (fromId && fromId === this.clientId) return;
+      const actorNick = String(from['nickname'] || '对方').trim() || '对方';
+      this.playback = this.buildStarbaseSyncPlayback(msg, actorNick);
+      if (Date.now() < this.driftSuspendUntil || Date.now() < this.suppressControlUntil) return;
+      const targetSec = predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
+      const drift = this.watchPartyDriftSec(targetSec);
+      if (drift !== null && Math.abs(drift) * 1000 >= 350) {
+        this.markDriftCorrection(Math.abs(drift) * 1000 >= 1_500 ? 700 : 400);
+        try {
+          this.onRemoteControl?.({
+            action: 'heartbeat',
+            playback: this.playback,
+            targetPositionSec: targetSec,
+            actorNick,
+          });
+        } catch { /* */ }
+      }
       return;
     }
 

@@ -16,8 +16,8 @@ describe('① 播放器侧四级纠偏阶梯', () => {
   it('四条阈值都在', () => {
     expect(pc).toContain('DEADZONE_MS = 120');
     expect(pc).toContain('GENTLE_DRIFT_MS = 350');
-    expect(pc).toContain('HARD_SEEK_DRIFT_MS = 1_800');
-    expect(pc).toContain('HARD_SEEK_COOLDOWN_MS = 4_500');
+    expect(pc).toContain('HARD_SEEK_DRIFT_MS = 1_500');
+    expect(pc).toContain('HARD_SEEK_COOLDOWN_MS = 2_500');
   });
 
   it('死区内不动速率（避免持续微抖）', () => {
@@ -29,12 +29,12 @@ describe('① 播放器侧四级纠偏阶梯', () => {
     expect(body).toMatch(/else if \(this\.wpRateNudging\) \{\s*this\.clearWpRateNudge\(true\)/);
   });
 
-  it('120–350ms ±4%，350–1800ms ±12–15% 线性', () => {
+  it('120–350ms ±5%，350–1500ms ±12–20% 线性', () => {
     const at = pc.indexOf("opts.action === 'heartbeat'");
     const body = pc.slice(at, at + 3200);
-    expect(body).toContain('1.04 : 0.96');
-    /* 线性插值：0.12 + 0.03 * t */
-    expect(body).toContain('0.12 + 0.03 * t');
+    expect(body).toContain('1.05 : 0.95');
+    /* 线性插值：0.12 + 0.08 * t */
+    expect(body).toContain('0.12 + 0.08 * t');
   });
 
   it('≥1800ms 硬跳 + 动态补偿 + 4.5s 冷却（不再固定 0.20×speed）', () => {
@@ -73,7 +73,7 @@ describe('② 服务端时间轴与锚点', () => {
   });
 
   it('只有硬跳才占长抑制窗', () => {
-    expect(svc).toContain('this.markDriftCorrection(driftMs >= 1_800 ? 700 : 400)');
+    expect(svc).toContain('this.markDriftCorrection(driftMs >= 1_500 ? 700 : 400)');
   });
 
   it('anchor 位置按 halfRtt 外推（不把 RTT 误差算进偏差）', () => {

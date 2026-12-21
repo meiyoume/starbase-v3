@@ -155,19 +155,20 @@ export function fxToProps(
   const vf = realInterp ? vfFor(true, decision.targetFps, runtime) : null;
   if (vf) {
     /**
-     * **真补帧**：`video-sync` 必须留在 `audio` 让 mpv 按音频节流。
-     * ⚠ 实测：`--fps=` 覆盖或 `display-resample` 与插帧同时存在会让
-     * mpv 起不来 / 大量丢帧，所以这里两条都不设。
+     * **真补帧**：`video-sync` 必须留在 `audio` 让 mpv 按音频节流；
+     * 仅在 VapourSynth 滤镜链挂载时关闭 `hr-seek-framedrop`，防 seek 丢帧打坏 VS out_pts 锚点。
      */
     out['vf'] = vf;
+    out['hr-seek-framedrop'] = false;
   } else {
     /**
-     * 关闭或运行时不可用：清空 `vf`，原生直出。
+     * 关闭或运行时不可用：清空 `vf`，原生直出，并打开 `hr-seek-framedrop` 让 4K 精确 seek 从 10s 降到 <0.5s。
      *
      * ⚠ 必须显式写 `vf: ''` —— `set_property` 会跳过没写的项，
      * 不写就会沿用上一条片子的滤镜串。
      */
     out['vf'] = '';
+    out['hr-seek-framedrop'] = true;
   }
   out['video-sync'] = 'audio';
   out['interpolation'] = false;

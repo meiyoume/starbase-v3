@@ -318,6 +318,7 @@ export class FxController {
       interpolation: false,
       'video-sync': 'audio',
       'display-fps-override': 0,
+      'hr-seek-framedrop': true,
     };
     const entries = Object.entries(props);
     const results = await Promise.all(entries.map(async ([name, value]) => {

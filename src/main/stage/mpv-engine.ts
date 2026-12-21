@@ -128,6 +128,7 @@ const OBSERVED_PROPS = [
   'idle-active',
   'path',
   'paused-for-cache',
+  'seeking',
 ] as const;
 
 type ObservedProp = typeof OBSERVED_PROPS[number];
@@ -303,6 +304,7 @@ export class MpvEngine {
     ready: false,
     fileLoaded: false,
     pausedForCache: false,
+    seeking: false,
   };
 
   private tracksCache: MediaTrack[] = [];
@@ -549,8 +551,9 @@ export class MpvEngine {
       '--hdr-compute-peak=no',
       '--video-sync=audio',
       '--interpolation=no',
-      /** VapourSynth 滤镜链下必须关闭 hr-seek-framedrop，否则 Seek 丢帧会打坏 VS out_pts 锚点导致立即音画不同步 */
-      '--hr-seek-framedrop=no',
+      /** 开启高精度 seek（hr-seek=yes），原生直出默认允许丢过渡帧（hr-seek-framedrop=yes）避免 4K seek 冻结 10 秒；开 VapourSynth 补帧时由 fxToProps 自动切 no */
+      '--hr-seek=yes',
+      '--hr-seek-framedrop=yes',
       '--video-sync-max-video-change=1',
       '--video-sync-max-audio-change=0.1',
       /**
@@ -735,7 +738,7 @@ export class MpvEngine {
         return;
       }
       case 'playback-restart':
-        this.state = { ...this.state, playing: true };
+        this.state = { ...this.state, playing: true, seeking: false };
         this.emit({ kind: 'playback-restart' });
         return;
       case 'file-loaded':
@@ -791,8 +794,9 @@ export class MpvEngine {
       case 'speed': this.state = { ...this.state, speed: num(value) || 1 }; break;
       case 'width': this.state = { ...this.state, width: num(value) }; break;
       case 'height': this.state = { ...this.state, height: num(value) }; break;
-      case 'idle-active': this.state = { ...this.state, ready: value !== true, ...(value === true ? { fileLoaded: false, pausedForCache: false } : {}) }; break;
+      case 'idle-active': this.state = { ...this.state, ready: value !== true, ...(value === true ? { fileLoaded: false, pausedForCache: false, seeking: false } : {}) }; break;
       case 'paused-for-cache': this.state = { ...this.state, pausedForCache: value === true }; break;
+      case 'seeking': this.state = { ...this.state, seeking: value === true }; break;
       /**
        * ⚠ **`path` 不能直接当片名**（v4.2.1 真机根治）。
        *
@@ -1127,7 +1131,7 @@ export class MpvEngine {
        */
       try { await this.setProp('pause', false); } catch { /* 老 mpv 不支持就靠状态兜底 */ }
 
-      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false };
+      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
       /**
        * **片名优先用调用方显式传的**（v4.2.1）。
        *
@@ -1281,7 +1285,7 @@ export class MpvEngine {
   }
 
   async stop(): Promise<void> {
-    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false };
+    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
     try { await this.command(['stop']); } catch { /* 已停 */ }
   }
 
@@ -1311,8 +1315,13 @@ export class MpvEngine {
   async seek(sec: number, opts?: { exact?: boolean }): Promise<void> {
     const n = Number(sec);
     if (!Number.isFinite(n)) return;
-    /** 交互拖动/点击默认走关键帧落点（absolute+keyframes），避免 4K HEVC 解码 200+ 废帧造成 10s+ 冻结与音画脱轨；一起看同步传 exact:true 走帧级精准定位 */
-    const mode = opts?.exact ? 'absolute+exact' : 'absolute+keyframes';
+    /**
+     * 交互拖动默认关键帧落点（absolute+keyframes）；
+     * 一起看同步（exact:true）走 `absolute`（在 `--hr-seek=yes` + `--hr-seek-framedrop=yes` 下
+     * 兼顾帧级精度与 <0.5s 响应速度，彻底消灭 `absolute+exact` 在 4K MKV 上冻结 10~12 秒导致屏障超时的问题）。
+     */
+    const mode = opts?.exact ? 'absolute' : 'absolute+keyframes';
+    this.state = { ...this.state, seeking: true };
     await this.command(['seek', n, mode]);
     this.state = { ...this.state, positionSec: Math.max(0, n) };
   }

@@ -89,10 +89,13 @@ function buildRawZip(nameBytes: Uint8Array, payload: Uint8Array, utf8Flag = fals
 }
 
 describe('v4.3.1 ①：音画同步、60fps 解锁与补帧管线', () => {
-  it('mpv 与 FxController：hr-seek-framedrop=no、video-sync-max-video-change=1、avsync 监控与杜比视界旁路', () => {
+  it('mpv 与 FxController：VS 补帧关 hr-seek-framedrop、原生直出开 framedrop 防 4K seek 冻结、video-sync-max-video-change=1、avsync 监控与杜比视界旁路', () => {
     const mpv = read('src/main/stage/mpv-engine.ts');
     const fx = read('src/main/fx/fx-controller.ts');
-    expect(mpv).toContain('--hr-seek-framedrop=no');
+    const fxSettings = read('src/shared/fx-settings.ts');
+    expect(mpv).toContain('--hr-seek=yes');
+    expect(mpv).toContain('--hr-seek-framedrop=yes');
+    expect(fxSettings).toContain("out['hr-seek-framedrop'] = false");
     expect(mpv).toContain('--video-sync-max-video-change=1');
     expect(mpv).toContain('absolute+keyframes');
     expect(fx).toContain('vapoursynth=(?:file=)?');

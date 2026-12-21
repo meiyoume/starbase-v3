@@ -450,12 +450,15 @@ function handleStateOp(ws, room, member, msg) {
   const type = msg.type
   if (type === 'anchor') {
     /**
-     * **权威实时进度保鲜**（v4.6.4）：只有当前权威观影者能刷新锚点；
-     * 静默更新 state（不递增 seq、不广播），可选 respondTo 时向请求者单播 liveAnchor 快照。
+     * **权威实时进度保鲜**（v4.6.12）：只有当前权威观影者能刷新锚点；
+     *  - 带 respondTo 时向请求者单播 liveAnchor 快照；
+     *  - 周期保鲜且 playing=true 时，向房间其他 watching 成员静默广播轻量 `sync_tick`
+     *    （不递 seq、不弹提示），彻底消灭「权威端微卡顿后两端末端永久差 2~3 秒」问题。
      */
     const auth = refreshAuthority(room)
     const respondTo = String(msg.respondTo ?? '')
     const allowAnchor = now() >= room.anchorFrozenUntil || (Boolean(respondTo) && msg.playing === true)
+    let updatedPlayingAnchor = false
     if (auth && auth.clientId === member.clientId && !room.barrier && allowAnchor) {
       /* 屏障期间 room.state 由屏障统一管理（playing=false），锚点不得把暂停态覆盖成播放 */
       if (finiteNumber(msg.positionMs) && msg.positionMs >= 0) {
@@ -463,11 +466,27 @@ function handleStateOp(ws, room, member, msg) {
         room.state.playing = msg.playing === true
         if (finiteNumber(msg.speed) && msg.speed > 0) room.state.speed = msg.speed
         room.state.serverTime = now()
+        updatedPlayingAnchor = room.state.playing && !!room.state.media
       }
     }
     if (respondTo) {
       const target = room.members.get(respondTo)
       if (target) safeSend(target.ws, snapshotOf(room, true))
+    } else if (updatedPlayingAnchor && room.members.size >= 2) {
+      const tickPayload = {
+        type: 'sync_tick',
+        roomId: room.roomId,
+        serverTime: room.state.serverTime,
+        basePosMs: room.state.basePosMs,
+        playing: true,
+        speed: room.state.speed,
+        media: room.state.media,
+        from: publicMember(member),
+      }
+      for (const m of room.members.values()) {
+        if (m.clientId === member.clientId || m.mode !== 'watching') continue
+        safeSend(m.ws, tickPayload)
+      }
     }
     return
   }
@@ -525,10 +544,17 @@ function handleStateOp(ws, room, member, msg) {
       return
     }
     const targetPosMs = Math.floor(msg.positionMs)
-    /* v4.6.11：屏障期再次快进/拖动：刷新屏障基准、清空已就绪集合，让各方按新进度重新对齐 */
+    /* v4.6.12：屏障期再次快进/拖动：刷新屏障基准、清空已就绪集合，并顺延超时防止刚拖完就强行超时放行 */
     if (room.barrier) {
-      room.barrier.basePosMs = targetPosMs
-      room.barrier.ready.clear()
+      const b = room.barrier
+      b.basePosMs = targetPosMs
+      b.ready.clear()
+      const tNow = now()
+      const extended = Math.min(b.startedAt + BARRIER_MAX_MS, tNow + Math.min(12_000, BARRIER_TIMEOUT_MS))
+      if (extended > b.deadlineAt) {
+        b.deadlineAt = extended
+        armBarrierTimer(room, b)
+      }
       room.state.basePosMs = targetPosMs
       const seq = bumpSeq(room)
       broadcast(room, null, {
@@ -538,14 +564,14 @@ function handleStateOp(ws, room, member, msg) {
         serverTime: room.state.serverTime,
         playing: false,
         basePosMs: targetPosMs,
-        speed: room.barrier.speed,
-        media: room.barrier.media,
+        speed: b.speed,
+        media: b.media,
         members: membersOf(room),
         from: publicMember(member),
-        barrierId: room.barrier.id,
+        barrierId: b.id,
         barrier: barrierPublic(room),
       })
-      ack(ws, 'seek', room, { barrierId: room.barrier.id, barrier: barrierPublic(room) })
+      ack(ws, 'seek', room, { barrierId: b.id, barrier: barrierPublic(room) })
       return
     }
     if (member.mode === 'watching') markAuthority(room, member)
@@ -626,6 +652,7 @@ function handleStateOp(ws, room, member, msg) {
         return
       }
     }
+    cancelBarrier(room)
     const patch = { media, basePosMs, playing }
     if (finiteNumber(msg.speed) && msg.speed > 0) patch.speed = msg.speed
     if (member.mode === 'watching') markAuthority(room, member)
@@ -659,6 +686,19 @@ function handleStateOp(ws, room, member, msg) {
     member.mode = msg.mode === 'watching' ? 'watching' : 'idle'
     if (member.mode === 'watching' && !wasWatching) member.watchingSince = now()
     if (member.mode !== 'watching' && room.authorityId === member.clientId) room.authorityId = ''
+    /* v4.6.12：成员退回 idle（离开播放页）必须移出当前屏障，避免把留在播放页的对端干拖 25 秒超时 */
+    if (member.mode === 'idle' && room.barrier && room.barrier.participants.has(member.clientId)) {
+      const b = room.barrier
+      b.participants.delete(member.clientId)
+      b.ready.delete(member.clientId)
+      if (b.participants.size === 0) {
+        clearBarrier(room)
+      } else if (Array.from(b.participants).every((cid) => b.ready.has(cid))) {
+        finishBarrier(room, 'member-idle', room.members.get(b.actorId))
+      } else {
+        broadcastBarrierStatus(room)
+      }
+    }
     const seq = bumpSeq(room)
     ack(ws, 'presence', room)
     broadcast(room, member.clientId, {

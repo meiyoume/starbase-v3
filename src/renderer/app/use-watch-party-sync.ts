@@ -96,13 +96,15 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         return br.data;
       };
 
-      try {
+      const runOnce = async (): Promise<'ok' | 'auth' | 'cancelled' | 'retryable'> => {
         /** 1) 先走精确子目录或自动穿透外壳目录的快路（~300ms） */
         let page = await tryBrowse(explicitSubdir);
-        if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
+        if (page === 'auth') return 'auth';
+        if (!alive || mySeq !== syncSeqRef.current) return 'cancelled';
         if (explicitSubdir && (!page || page.videos.length === 0)) {
           page = await tryBrowse(false);
-          if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
+          if (page === 'auth') return 'auth';
+          if (!alive || mySeq !== syncSeqRef.current) return 'cancelled';
         }
 
         const match = page ? decideSharePageMatch(page, media) : null;
@@ -113,13 +115,10 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
             mediaTitle: media.title,
             origin: 'discover',
           });
-          if (!alive || mySeq !== syncSeqRef.current) return;
-          if (!started) {
-            void b.invoke('party:abortPendingSync', 'playShareFile 失败').catch(() => { /* */ });
-            return;
-          }
+          if (!alive || mySeq !== syncSeqRef.current) return 'cancelled';
+          if (!started) return 'retryable';
           armPostStartAlign(mySeq);
-          return;
+          return 'ok';
         }
 
         /**
@@ -139,19 +138,23 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           ...(media.episodeFid ? { episodeFid: media.episodeFid } : {}),
           ...(media.episodeName ? { episodeName: media.episodeName } : {}),
         });
-        if (!alive || mySeq !== syncSeqRef.current || playSeq !== playbackActions.currentPlaySession()) return;
+        if (!alive || mySeq !== syncSeqRef.current || playSeq !== playbackActions.currentPlaySession()) return 'cancelled';
         if (!r.ok) {
           playbackActions.clearPlaybackUi();
-          void b.invoke('party:abortPendingSync', `playShare 失败 ${r.error.code}`).catch(() => { /* */ });
           if (r.error.code === 'AUTH') {
+            void b.invoke('party:abortPendingSync', `playShare 失败 ${r.error.code}`).catch(() => { /* */ });
             uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
               label: '立即扫码登录',
               kind: 'quark-login',
             });
-          } else {
-            uiActions.pushToast(`同步打开《${media.title}》失败：${r.error.message}`, 'error');
+            return 'auth';
           }
-          return;
+          if (r.error.code === 'RATE_LIMIT') {
+            void b.invoke('party:abortPendingSync', 'playShare 限流').catch(() => { /* */ });
+            uiActions.pushToast(`同步打开《${media.title}》失败：${r.error.message}`, 'error');
+            return 'auth';
+          }
+          return 'retryable';
         }
         playbackActions.settlePending();
         onQuarkPlayedRef.current({
@@ -162,6 +165,21 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           browseContext: r.data.browseContext ?? null,
         });
         armPostStartAlign(mySeq);
+        return 'ok';
+      };
+
+      try {
+        let outcome = await runOnce();
+        if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current) {
+          /* 瞬时转存/网络抖动自动重试 1 次（不打扰用户） */
+          await new Promise<void>((res) => setTimeout(res, 800));
+          if (!alive || mySeq !== syncSeqRef.current) return;
+          outcome = await runOnce();
+        }
+        if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current) {
+          void b.invoke('party:abortPendingSync', '同步拉片重试仍失败').catch(() => { /* */ });
+          uiActions.pushToast(`同步打开《${media.title}》失败，请稍后重试或手动选集`, 'error');
+        }
       } catch (e) {
         if (alive && mySeq === syncSeqRef.current) {
           void b.invoke('party:abortPendingSync', '同步拉片异常').catch(() => { /* */ });
