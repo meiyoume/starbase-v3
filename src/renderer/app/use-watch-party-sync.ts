@@ -10,8 +10,9 @@
  */
 import { useEffect, useRef } from 'react';
 import type { ShareBrowsePage } from '../../shared/ipc-contract';
+import { decideSharePageMatch } from '../../shared/share-sync-match';
 import {
-  normalizeEpisodeFileName,
+  isSameWatchPartyMedia,
   normalizeLiveChannelKey,
   type WatchPartyMedia,
   type WatchPartyRemoteEvent,
@@ -32,9 +33,6 @@ export interface WatchPartySyncDeps {
   }) => Promise<void>;
   readonly onQuarkPlayed: (r: QuarkPlayedPayload) => void;
 }
-
-/** v4.6.6：剧集名归一（复用共享实现，避免两处口径漂移） */
-const stdNorm = (raw?: string | null): string => normalizeEpisodeFileName(raw || '');
 
 export function useWatchPartySync(deps: WatchPartySyncDeps): void {
   const playBrowsedRef = useRef(deps.playBrowsedEpisode);
@@ -107,28 +105,19 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           if (page === 'auth' || !alive || mySeq !== syncSeqRef.current) return;
         }
 
-        const normName = normalizeEpisodeFileName(media.episodeName || '');
-        const nameIndex = normName && page
-          ? page.videos.findIndex((v) => normalizeEpisodeFileName(v.name) === normName)
-          : -1;
-        const fidIdx = page && media.episodeFid
-          ? page.videos.findIndex((v) => v.fid === media.episodeFid)
-          : -1;
-        const matchedIdx = fidIdx >= 0 ? fidIdx : nameIndex;
-        const canPlayPage = Boolean(
-          page && page.videos.length > 0 && (
-            matchedIdx >= 0
-            || (!media.episodeFid && !normName)
-            || page.folders.length === 0
-          ),
-        );
-
-        if (page && canPlayPage) {
-          let idx = matchedIdx;
-          if (idx < 0) idx = Math.max(0, Math.min(page.videos.length - 1, Number(media.episodeIndex) || 0));
+        /*
+          v4.6.8：快路只认**精确命中**（fid / 归一化文件名 / 集号）。
+          旧写法在「当前目录没有子文件夹」时直接判可播，再拿 `episodeIndex` 兜底 ——
+          只要目标集其实躺在别的目录里，就会按序号播成完全不相干的另一集。
+          现在只有在精确命中、或当前目录已是叶子（不存在别的目录）时才用这一页开播，
+          否则交给下面的完整解析去全目录定位。
+          对端推来裸集标签（v4.1.9 存量记录的 `第 19 集`）时也能按集号命中。
+        */
+        const match = page ? decideSharePageMatch(page, media) : null;
+        if (page && match?.canPlay) {
           await playBrowsedRef.current({
             page,
-            index: idx,
+            index: match.index,
             mediaTitle: media.title,
             origin: 'discover',
           });
@@ -257,12 +246,28 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       const alreadyLive = st.media.kind === 'live' && curNav === 'live' && playbackStore.getState().liveMeta?.channelId === st.media.channelId;
       const ps = playbackStore.getState();
       const nowEp = ps.episodes[ps.epIndex];
-      /* v4.6.6：同片校验必须是「同一集」，仅在同一部剧的不同集时也要正常切集 */
-      const sameEpisode = st.media.kind === 'quark-share' && localPlaying && curNav === 'quark' && (
-        (st.media.episodeFid && nowEp?.fid === st.media.episodeFid)
-        || (stdNorm(st.media.episodeName) !== '' && stdNorm(st.media.episodeName) === stdNorm(nowEp?.name))
-        || (!st.media.episodeFid && !stdNorm(st.media.episodeName) && ps.epIndex === st.media.episodeIndex)
-      );
+      /*
+        v4.6.8：「已在看同一集」改用共享的 [isSameWatchPartyMedia]。
+        旧写法只比 fid 与文件名，把不同目录里的同名集（每一季都有的 `第1集.mkv`）
+        也判成同一集，于是对端切到另一季的同一集名时被当成回声直接跳过，永远拉不起来。
+        本机当前的分享与目录取自 `shareBrowse`（选集栏的上下文）。
+      */
+      const sameEpisode = (() => {
+        if (st.media.kind !== 'quark-share' || !localPlaying || curNav !== 'quark' || !nowEp) return false;
+        const ctx = ps.shareBrowse;
+        if (ctx?.shareId && ctx.shareId !== st.media.shareId) return false;
+        const mine: WatchPartyMedia = {
+          kind: 'quark-share',
+          title: ps.title || '',
+          shareId: ctx?.shareId || st.media.shareId,
+          passcode: ctx?.passcode || '',
+          episodeIndex: ps.epIndex,
+          ...(nowEp.fid ? { episodeFid: nowEp.fid } : {}),
+          ...(nowEp.name ? { episodeName: nowEp.name } : {}),
+          ...(ctx?.pdirFid && ctx.pdirFid !== '0' ? { pdirFid: ctx.pdirFid } : {}),
+        };
+        return isSameWatchPartyMedia(st.media, mine);
+      })();
       const alreadyVod = st.media.kind !== 'live' && st.media.kind !== 'quark-share' && localPlaying && curNav === 'quark';
       if (alreadyLive || sameEpisode || alreadyVod) {
         watchPartyActions.close();

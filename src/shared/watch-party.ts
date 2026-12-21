@@ -475,11 +475,22 @@ export function isSameWatchPartyMedia(a: WatchPartyMedia | null, b: WatchPartyMe
   if (a.kind === 'local' && b.kind === 'local') return a.title === b.title;
   if (a.kind === 'quark-share' && b.kind === 'quark-share') {
     if (a.shareId !== b.shareId) return false;
+    /* fid 全局唯一，命中即可，不受目录字段缺失影响 */
     if (a.episodeFid && b.episodeFid) return a.episodeFid === b.episodeFid;
+    /*
+      v4.6.8：目录不同的两集**绝不是同一集**。
+      多目录合集里同名文件很常见（`第1集.mkv` 每一季都有一个），旧写法只比文件名，
+      把「Season 1 第 1 集」和「Season 2 第 1 集」判成同一集 ——
+      于是「已在看同一集」的检查提前命中，远端切集被当成回声直接跳过，对端永远拉不起来。
+      只有两边都带了目录才算得出「不同」；旧端不带目录时保持按文件名比。
+    */
+    const dirA = a.pdirFid && a.pdirFid !== '0' ? a.pdirFid : '';
+    const dirB = b.pdirFid && b.pdirFid !== '0' ? b.pdirFid : '';
+    if (dirA && dirB && dirA !== dirB) return false;
     const nameA = normalizeEpisodeFileName(a.episodeName || '');
     const nameB = normalizeEpisodeFileName(b.episodeName || '');
     if (nameA && nameB) return nameA === nameB;
-    return (a.pdirFid || '0') === (b.pdirFid || '0') && a.episodeIndex === b.episodeIndex;
+    return dirA === dirB && a.episodeIndex === b.episodeIndex;
   }
   return false;
 }
