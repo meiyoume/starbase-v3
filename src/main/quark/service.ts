@@ -12,9 +12,11 @@
  *
  * 所有对外方法都返回 `Result<T>`：主进程不抛异常穿过 IPC。
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import type {
+  OwnDrivePlayContext, OwnFilePlayRequest,
   QuarkAccountStatus, QuarkCacheConfig, QuarkCacheStats, QuarkEntry, QuarkListing,
   QuarkPlayMeta, ShareBrowseContext, ShareBrowseCrumb, ShareBrowseFile, ShareBrowseFolder,
   ShareBrowsePage, ShareBrowseRequest, SharePlayFileRequest, SharePlayResult, ShareResolution,
@@ -207,6 +209,23 @@ export class QuarkService {
   private currentBrowseContext: ShareBrowseContext | null = null;
   /** v4.6.6：最近一次 `browseShare` 的完整结果（全屏 HUD 切子目录用） */
   private lastBrowsePage: ShareBrowsePage | null = null;
+  /** v4.6.14：当前正在播放「我的网盘」的目录选集上下文（支持网盘内切集与一起看复用临时分享） */
+  private ownDriveContext: {
+    readonly pdirFid: string;
+    readonly dirName: string;
+    readonly entries: readonly QuarkEntry[];
+    readonly episodes: ShareResolution['episodes'];
+    readonly syncShareMeta?: { readonly shareId: string; readonly passcode: string; readonly ownerTag?: string };
+  } | null = null;
+  /** v4.6.14：我的网盘自动临时分享缓存（按文件 fid 索引，12 小时内复用同一条分享链接，避免重复建分享） */
+  private readonly driveShareCache = new Map<string, {
+    readonly shareId: string;
+    readonly passcode: string;
+    readonly shareUrl: string;
+    readonly createdAt: number;
+  }>();
+  /** v4.6.14：同一文件创建临时分享并发去重 */
+  private readonly driveShareInflight = new Map<string, Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string }>>>();
 
   /**
    * **`file/download` 的 23018 记忆**。
@@ -459,6 +478,9 @@ export class QuarkService {
     this.shareTokenCache.clear();
     this.shareDirCache.clear();
     this.currentBrowseContext = null;
+    this.ownDriveContext = null;
+    this.driveShareCache.clear();
+    this.driveShareInflight.clear();
     this.cacheDirFid = null;
     this.directUrls.clear();
     this.transcodeUrlsByFidMap.clear();
@@ -613,6 +635,7 @@ export class QuarkService {
    */
   async playShare(rawText: string, opts: { fast?: boolean; episodeIndex?: number; episodeFid?: string; episodeName?: string } = {}): Promise<Result<SharePlayResult>> {
     await this.ensureStarted();
+    this.ownDriveContext = null;
     /**
      * **历史记录里的裸 `shareId` 也要能播**（v3.3.1），多集历史带 `#ep=N` 也要直达对应集。
      */
@@ -871,6 +894,7 @@ export class QuarkService {
       folders: req.folders,
     };
     this.currentBrowseContext = ctx;
+    this.ownDriveContext = null;
 
     const safeIdx = Math.max(0, Math.min(Math.floor(req.index || 0), req.videos.length - 1));
     const played = await this.playResolved(res, safeIdx);
@@ -883,8 +907,22 @@ export class QuarkService {
     ++this.playSeq;
   }
 
-  /** 切集（用最近一次解析结果；没有就报错让界面重新粘贴） */
+  /** 切集（优先用分享解析结果；若正在播「我的网盘」剧集则切同目录对应集） */
   async selectEpisode(index: number): Promise<Result<SharePlayResult>> {
+    if (this.ownDriveContext && !this.lastResolution) {
+      const ctx = this.ownDriveContext;
+      const safe = Math.max(0, Math.min(Math.floor(index || 0), ctx.episodes.length - 1));
+      const target = ctx.episodes[safe];
+      if (!target) return fail(appError('BAD_INPUT', '选集下标越界'));
+      return this.playOwnFile({
+        fid: target.fid,
+        pdirFid: ctx.pdirFid,
+        dirName: ctx.dirName,
+        fileName: target.name,
+        siblings: ctx.entries,
+        ...(ctx.syncShareMeta ? { syncShareMeta: ctx.syncShareMeta } : {}),
+      });
+    }
     if (!this.lastResolution) {
       return fail(appError('BAD_INPUT', '还没有解析过分享链接，请先粘贴一条夸克分享'));
     }
@@ -897,10 +935,13 @@ export class QuarkService {
         : {}),
     });
   }
-  /** 播放自己网盘里的一个文件（不涉及分享/转存） */
-  async playOwnFile(fid: string): Promise<Result<SharePlayResult>> {
+  /** 播放自己网盘里的一个文件（不涉及分享/转存；v4.6.14 支持同目录选集与一起看同步上下文） */
+  async playOwnFile(fidOrReq: string | OwnFilePlayRequest): Promise<Result<SharePlayResult>> {
     await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const req: OwnFilePlayRequest = typeof fidOrReq === 'string' ? { fid: fidOrReq } : fidOrReq;
+    const fid = String(req?.fid ?? '').trim();
+    if (!fid) return fail(appError('BAD_INPUT', '缺少要播放的网盘文件 id'));
     const seq = ++this.playSeq;
     const stale = (): boolean => seq !== this.playSeq;
     const got = await this.resolveStreamFor(fid);
@@ -908,7 +949,6 @@ export class QuarkService {
     if (stale()) return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
     const dl = got.data;
 
-    // 清理上一集云端临时文件 + 销毁旧流会话（防泄漏 1.5GB 缓存与后台预读任务）
     await this.enqueuePrevious(fid);
     if (stale()) return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
     const prev = this.current;
@@ -918,26 +958,28 @@ export class QuarkService {
     }
 
     this.directUrls.set(fid, dl.link.url);
-    /** `v2/play` 不回文件名（它回的是转码流），只能兜底 */
-    const fileName = dl.link.fileName || 'video.mp4';
+    const fileName = req.fileName || dl.link.fileName || 'video.mp4';
     const delivery = this.buildStreamDelivery(fid, dl.link, dl.viaPlayApi, fileName);
     const qualities = buildQualities(dl.link.transcode);
     const selected = dl.viaPlayApi ? (dl.link.transcode[0]?.id ?? 'original') : 'original';
+    const built = await this.buildOwnDriveResult(fid, fileName, dl.link.sizeBytes, req);
+    if (stale()) return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
+    this.lastResolution = null;
+    this.currentBrowseContext = null;
     this.current = {
-      pwdId: '', index: 0, cloudFid: fid, title: fileName,
-      episodes: [], streamToken: delivery.streamToken, directUrl: dl.link.url, originalDirectUrl: dl.viaPlayApi ? '' : dl.link.url, originKey: 'own:' + fid,
-      /** 走的是官方转码流时如实记录档位，续签才不会串回原画 MKV */
+      pwdId: '', index: built.index, cloudFid: fid, title: built.title,
+      episodes: built.episodes, streamToken: delivery.streamToken, directUrl: dl.link.url, originalDirectUrl: dl.viaPlayApi ? '' : dl.link.url, originKey: 'own:' + fid,
       qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
     };
     return ok({
-      ok: true, index: 0, total: 1, title: fileName,
-      episodes: [{ fid, name: fileName, sizeBytes: dl.link.sizeBytes, episode: 0 }],
+      ok: true, index: built.index, total: built.episodes.length, title: built.title,
+      episodes: built.episodes,
       streamUrl: delivery.streamUrl,
       ...(delivery.streamHeaders ? { streamHeaders: delivery.streamHeaders } : {}),
-      /** 同上：续播去重键必须有 fid */
       fid,
       qualities,
+      driveContext: built.driveContext,
     });
   }
 
@@ -1751,6 +1793,198 @@ export class QuarkService {
     return ok({ deleted: r.deleted, failed: r.failed });
   }
 
+  /** v4.6.14：当前登录夸克账号的不可逆 12 位短哈希（PC/安卓字节级一致，用于判断同账号直连秒开） */
+  ownerTag(): string {
+    const nick = String(this.statusCache?.value?.loggedIn ? this.statusCache.value.nickname : '').trim();
+    if (!nick || nick === '夸克用户') return '';
+    return computeQuarkOwnerTag(nick);
+  }
+
+  /** 确保已拿到当前账号 ownerTag（若缓存为空且已登录则拉一次账号状态） */
+  async ensureOwnerTag(): Promise<string> {
+    const cached = this.ownerTag();
+    if (cached) return cached;
+    if (!this.auth.current()) return '';
+    try {
+      const st = await this.status(false);
+      if (st.loggedIn && st.nickname && st.nickname.trim() && st.nickname.trim() !== '夸克用户') {
+        return computeQuarkOwnerTag(st.nickname.trim());
+      }
+    } catch { /* 静默回退为空 */ }
+    return '';
+  }
+
+  /** 当前正在播放的网盘目录上下文（供一起看广播前生成多集临时分享复用） */
+  currentOwnDriveContext(): {
+    readonly pdirFid: string;
+    readonly dirName: string;
+    readonly siblingVideoFids: readonly string[];
+  } | null {
+    const c = this.ownDriveContext;
+    if (!c) return null;
+    return {
+      pdirFid: c.pdirFid,
+      dirName: c.dirName,
+      siblingVideoFids: c.episodes.map((e) => e.fid),
+    };
+  }
+
+  /** 查询某个网盘文件是否已有 12 小时内未过期的临时分享缓存 */
+  cachedDriveShare(fid: string): { readonly shareId: string; readonly passcode: string; readonly shareUrl: string } | null {
+    const hit = this.driveShareCache.get(fid);
+    if (!hit) return null;
+    if (Date.now() - hit.createdAt > DRIVE_SHARE_CACHE_MS) {
+      this.driveShareCache.delete(fid);
+      return null;
+    }
+    return { shareId: hit.shareId, passcode: hit.passcode, shareUrl: hit.shareUrl };
+  }
+
+  /**
+   * v4.6.14：为「我的网盘」视频按需创建短期免提取码临时分享，供一起看跨账号同步拉起。
+   * - 12 小时内复用缓存（同剧切集零重复创建）；
+   * - 子目录纯视频按 50 集分批分享（绝不含照片/文档，根目录只分享单文件）；
+   * - 若批量分享失败（非 AUTH/RATE_LIMIT），自动降级仅分享当前单集再试一次。
+   */
+  async ensureTempShareForOwnFile(input: {
+    readonly fid: string;
+    readonly pdirFid?: string;
+    readonly title: string;
+    readonly dirName?: string;
+    readonly siblingVideoFids?: readonly string[];
+  }): Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string }>> {
+    await this.ensureStarted();
+    if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
+    const fid = String(input.fid || '').trim();
+    if (!fid) return fail(appError('BAD_INPUT', '缺少文件 id'));
+    const cached = this.cachedDriveShare(fid);
+    if (cached) return ok(cached);
+
+    const inflight = this.driveShareInflight.get(fid);
+    if (inflight) return inflight;
+
+    const job = (async (): Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string }>> => {
+      const pdir = String(input.pdirFid || '').trim();
+      const dirName = String(input.dirName || '').trim();
+      const allowBatch = Boolean(
+        pdir && pdir !== '0'
+        && !EXCLUDED_SHARE_DIR_NAMES.has(dirName)
+        && input.siblingVideoFids && input.siblingVideoFids.length > 1,
+      );
+      let batchFids: string[] = [fid];
+      if (allowBatch && input.siblingVideoFids) {
+        const uniq = [...new Set(input.siblingVideoFids.map((x) => String(x || '').trim()).filter(Boolean))];
+        const pos = uniq.indexOf(fid);
+        if (pos >= 0 && uniq.length <= DRIVE_SHARE_MAX_BATCH) {
+          batchFids = uniq;
+        } else if (pos >= 0) {
+          const chunkStart = Math.floor(pos / DRIVE_SHARE_MAX_BATCH) * DRIVE_SHARE_MAX_BATCH;
+          batchFids = uniq.slice(chunkStart, chunkStart + DRIVE_SHARE_MAX_BATCH);
+        }
+      }
+      const shareTitle = String(input.title || dirName || '星幕一起看').trim().slice(0, 50) || '星幕一起看';
+      let res = await this.api.createShare({ fids: batchFids, title: shareTitle, urlType: 1, expiredType: 2 });
+      if (!res.ok && batchFids.length > 1 && res.error.code !== 'AUTH' && res.error.code !== 'RATE_LIMIT') {
+        this.log(`[quark] 批量创建网盘临时分享失败（${res.error.message}），降级为单集分享`);
+        batchFids = [fid];
+        res = await this.api.createShare({ fids: [fid], title: shareTitle, urlType: 1, expiredType: 2 });
+      }
+      if (!res.ok) return res;
+      const entry = {
+        shareId: res.data.pwdId,
+        passcode: res.data.passcode,
+        shareUrl: res.data.shareUrl,
+        createdAt: Date.now(),
+      };
+      for (const f of batchFids) this.driveShareCache.set(f, entry);
+      if (this.ownDriveContext && this.ownDriveContext.episodes.some((e) => e.fid === fid)) {
+        const tag = this.ownerTag();
+        this.ownDriveContext = {
+          ...this.ownDriveContext,
+          syncShareMeta: { shareId: entry.shareId, passcode: entry.passcode, ...(tag ? { ownerTag: tag } : {}) },
+        };
+      }
+      this.log(`[quark] 我的网盘临时分享已就绪（共 ${batchFids.length} 集，12 小时内复用）`);
+      return ok({ shareId: entry.shareId, passcode: entry.passcode, shareUrl: entry.shareUrl });
+    })();
+
+    this.driveShareInflight.set(fid, job);
+    try {
+      return await job;
+    } finally {
+      if (this.driveShareInflight.get(fid) === job) this.driveShareInflight.delete(fid);
+    }
+  }
+
+  /** 构建「我的网盘」播放选集与同步上下文（含同目录字幕自动挂载与同账号复用信息） */
+  private async buildOwnDriveResult(
+    fid: string,
+    fallbackName: string,
+    sizeBytes: number,
+    req: OwnFilePlayRequest,
+  ): Promise<{
+    readonly index: number;
+    readonly title: string;
+    readonly episodes: ShareResolution['episodes'];
+    readonly driveContext: OwnDrivePlayContext;
+  }> {
+    const pdirFid = String(req.pdirFid || '').trim();
+    const rawDirName = String(req.dirName || '').trim();
+    const cleanDirName = (rawDirName && !GENERIC_DRIVE_DIR_NAMES.has(rawDirName)) ? rawDirName : '';
+    let entries: readonly QuarkEntry[] = req.siblings && req.siblings.length > 0 ? req.siblings : [];
+    if (entries.length === 0 && pdirFid && pdirFid !== '0') {
+      const cached = this.dirCache.get(pdirFid);
+      if (cached && cached.entries.length > 0) {
+        entries = cached.entries;
+      } else {
+        const listed = await this.list(pdirFid).catch(() => null);
+        if (listed?.ok && listed.data.entries.length > 0) entries = listed.data.entries;
+      }
+    }
+    const cleanEntries = entries.length > 0 ? cleanDirectoryEntries(entries) : { videos: [], subtitles: [], filtered: [] };
+    let episodes = buildEpisodes(cleanEntries.videos, cleanEntries.subtitles);
+    let idx = episodes.findIndex((e) => e.fid === fid);
+    if (idx < 0) {
+      const matched = entries.find((e) => e.fid === fid);
+      const singleName = matched?.name || fallbackName;
+      const single = { fid, name: singleName, sizeBytes: matched?.sizeBytes ?? sizeBytes, episode: 0 };
+      episodes = episodes.length > 0 ? [single, ...episodes] : [single];
+      idx = 0;
+    }
+    const curEp = episodes[idx]!;
+    if (curEp.subtitleFid && curEp.subtitleName) {
+      this.pendingSubtitle = { fid: curEp.subtitleFid, name: curEp.subtitleName };
+    } else {
+      this.pendingSubtitle = null;
+    }
+    const title = cleanDirName || curEp.name || fallbackName;
+    const cachedShare = this.cachedDriveShare(fid);
+    const syncShareId = req.syncShareMeta?.shareId || cachedShare?.shareId || '';
+    const syncPasscode = req.syncShareMeta?.passcode ?? cachedShare?.passcode ?? '';
+    const ownerTag = this.ownerTag() || req.syncShareMeta?.ownerTag || '';
+    this.ownDriveContext = {
+      pdirFid: pdirFid || '0',
+      dirName: cleanDirName,
+      entries,
+      episodes,
+      ...(syncShareId ? { syncShareMeta: { shareId: syncShareId, passcode: syncPasscode, ...(ownerTag ? { ownerTag } : {}) } } : {}),
+    };
+    return {
+      index: idx,
+      title,
+      episodes,
+      driveContext: {
+        fid,
+        pdirFid: pdirFid || '0',
+        fileName: curEp.name || fallbackName,
+        ...(cleanDirName ? { dirName: cleanDirName } : {}),
+        siblingVideoFids: episodes.map((e) => e.fid),
+        ...(ownerTag ? { ownerTag } : {}),
+        ...(syncShareId ? { syncShareId, syncPasscode } : {}),
+      },
+    };
+  }
+
   /**
    * v4.6.6：全屏 HUD 选集面板数据（当前剧集列表 + 选中下标 + 分享目录上下文）。
    * `episodes` 只在夸克会话内有效；直播/本地返回空数组，HUD 据此隐藏「选集」按钮。
@@ -2103,4 +2337,16 @@ export function dirBytes(dir: string): number {
     }
   }
   return total;
+}
+
+const DRIVE_SHARE_CACHE_MS = 12 * 60 * 60 * 1000;
+const DRIVE_SHARE_MAX_BATCH = 50;
+const EXCLUDED_SHARE_DIR_NAMES = new Set(['星幕缓存', '星幕临时影院', '星幕收藏夹', '我的网盘', '根目录', '当前目录']);
+const GENERIC_DRIVE_DIR_NAMES = new Set(['我的网盘', '根目录', '当前目录', '星幕缓存', '星幕临时影院', '星幕收藏夹']);
+
+/** 与安卓端字节级一致的夸克账号短标签（不可逆 SHA-256 前 12 位 hex，绝不含隐私明文） */
+export function computeQuarkOwnerTag(nickname: string): string {
+  const clean = String(nickname || '').trim();
+  if (!clean) return '';
+  return createHash('sha256').update(`starbase-qk:${clean}`, 'utf8').digest('hex').slice(0, 12);
 }

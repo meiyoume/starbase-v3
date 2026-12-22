@@ -63,6 +63,104 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });
     };
 
+    const tryPlayOwnDriveDirect = async (opts: {
+      readonly driveFid: string;
+      readonly drivePdirFid?: string;
+      readonly title: string;
+      readonly episodeName?: string;
+      readonly syncShareMeta?: { readonly shareId: string; readonly passcode: string; readonly ownerTag?: string };
+      readonly mySeq: number;
+    }): Promise<'ok' | 'auth' | 'cancelled' | 'failed'> => {
+      /** v4.6.14：同网盘目录 0ms 原地热切集 —— 目标集已在当前选集列表中直接 selectEpisode */
+      const curPb = playbackStore.getState();
+      if (curPb.playing && !curPb.shareBrowse && curPb.episodes.length > 0) {
+        const localIdx = curPb.episodes.findIndex((e) => e.fid === opts.driveFid);
+        if (localIdx >= 0) {
+          const epSeq = playbackActions.bumpEpSwitchSeq();
+          playbackActions.setEpisodeState({ epPending: localIdx });
+          const sr = await b.invoke('quark:selectEpisode', localIdx);
+          if (!alive || opts.mySeq !== syncSeqRef.current || epSeq !== playbackActions.currentEpSwitchSeq()) {
+            return 'cancelled';
+          }
+          playbackActions.setEpisodeState({ epPending: null });
+          if (sr.ok) {
+            onQuarkPlayedRef.current({
+              title: opts.title || sr.data.title,
+              episodes: sr.data.episodes,
+              index: sr.data.index,
+              total: sr.data.total,
+              browseContext: null,
+            });
+            armPostStartAlign(opts.mySeq);
+            return 'ok';
+          }
+        }
+      }
+      uiActions.setNav('quark');
+      const playSeq = playbackActions.enterPending(opts.title || opts.episodeName || '夸克网盘视频', 'discover');
+      const r = await b.invoke('quark:playFile', {
+        fid: opts.driveFid,
+        ...(opts.drivePdirFid ? { pdirFid: opts.drivePdirFid } : {}),
+        ...(opts.title ? { dirName: opts.title } : {}),
+        ...(opts.episodeName ? { fileName: opts.episodeName } : {}),
+        ...(opts.syncShareMeta ? { syncShareMeta: opts.syncShareMeta } : {}),
+      });
+      if (!alive || opts.mySeq !== syncSeqRef.current || playSeq !== playbackActions.currentPlaySession()) {
+        return 'cancelled';
+      }
+      if (!r.ok) {
+        playbackActions.clearPlaybackUi();
+        if (r.error.code === 'AUTH') {
+          void b.invoke('party:abortPendingSync', 'playFile 需登录夸克').catch(() => { /* */ });
+          uiActions.pushToast('对方正在播夸克片源，请先扫码登录夸克网盘', 'error', {
+            label: '立即扫码登录',
+            kind: 'quark-login',
+          });
+          return 'auth';
+        }
+        return 'failed';
+      }
+      playbackActions.settlePending();
+      onQuarkPlayedRef.current({
+        title: opts.title || r.data.title,
+        episodes: r.data.episodes,
+        index: r.data.index,
+        total: r.data.total,
+        browseContext: null,
+      });
+      armPostStartAlign(opts.mySeq);
+      return 'ok';
+    };
+
+    const syncQuarkDrive = async (
+      media: Extract<WatchPartyMedia, { readonly kind: 'quark-drive' }>,
+      mySeq: number,
+      bannerMsg: string,
+    ): Promise<void> => {
+      watchPartyActions.close();
+      uiActions.pushToast(bannerMsg || `💕 正在同步打开网盘视频《${media.title}》…`);
+      try {
+        const res = await tryPlayOwnDriveDirect({
+          driveFid: media.driveFid,
+          ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
+          title: media.title,
+          ...(media.episodeName ? { episodeName: media.episodeName } : {}),
+          mySeq,
+        });
+        if (res === 'ok' || res === 'auth' || res === 'cancelled') return;
+        void b.invoke('party:abortPendingSync', '网盘视频无法跨账号直连').catch(() => { /* */ });
+        const reason = media.shareError
+          ? `（${media.shareError}）`
+          : '，该文件受夸克分享限制，请改用搜盘分享链接或登录同一夸克账号';
+        uiActions.pushToast(`无法拉起对方网盘视频《${media.title}》${reason}`, 'error');
+      } catch (e) {
+        if (alive && mySeq === syncSeqRef.current) {
+          void b.invoke('party:abortPendingSync', '同步网盘视频异常').catch(() => { /* */ });
+          uiActions.pushToast(`同步打开《${media.title}》失败：${formatErrorMessage(e)}`, 'error');
+        }
+      }
+    };
+
     const syncQuarkShare = async (
       media: Extract<WatchPartyMedia, { readonly kind: 'quark-share' }>,
       mySeq: number,
@@ -71,6 +169,24 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       /** 立刻关闭「一起看」弹窗，避免 Airspace 规则藏住即将出画的 mpv 窗口 */
       watchPartyActions.close();
       uiActions.pushToast(bannerMsg || `💕 正在同步打开《${media.title}》…`);
+
+      /** v4.6.14：若对方播的是「我的网盘」且双方为同一夸克账号，优先 0 转存直连原文件秒开 */
+      if (media.driveFid && media.ownerTag) {
+        const myTag = await b.invoke('quark:ownerTag').catch(() => '');
+        if (!alive || mySeq !== syncSeqRef.current) return;
+        if (myTag && myTag === media.ownerTag) {
+          const directRes = await tryPlayOwnDriveDirect({
+            driveFid: media.driveFid,
+            ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
+            title: media.title,
+            ...(media.episodeName ? { episodeName: media.episodeName } : {}),
+            syncShareMeta: { shareId: media.shareId, passcode: media.passcode, ownerTag: media.ownerTag },
+            mySeq,
+          });
+          if (directRes === 'ok' || directRes === 'auth' || directRes === 'cancelled') return;
+          /* 直连失败（如文件已删/误判同昵称），无缝落回下方标准分享转存链路 */
+        }
+      }
 
       const explicitSubdir = Boolean(media.pdirFid && media.pdirFid !== '0');
       const tryBrowse = async (useSubdir: boolean): Promise<ShareBrowsePage | 'auth' | null> => {
@@ -218,6 +334,18 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           if (!alive || mySeq !== syncSeqRef.current) return;
           outcome = await runOnce();
         }
+        if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current && media.driveFid) {
+          /* 兜底：若夸克拒绝转存自己刚生成的临时分享（同账号但 ownerTag 未命中），再尝试直连原文件 */
+          const directFallback = await tryPlayOwnDriveDirect({
+            driveFid: media.driveFid,
+            ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
+            title: media.title,
+            ...(media.episodeName ? { episodeName: media.episodeName } : {}),
+            syncShareMeta: { shareId: media.shareId, passcode: media.passcode, ...(media.ownerTag ? { ownerTag: media.ownerTag } : {}) },
+            mySeq,
+          });
+          if (directFallback === 'ok' || directFallback === 'auth' || directFallback === 'cancelled') return;
+        }
         if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current) {
           void b.invoke('party:abortPendingSync', '同步拉片重试仍失败').catch(() => { /* */ });
           uiActions.pushToast(`同步打开《${media.title}》失败，请稍后重试或手动选集`, 'error');
@@ -291,6 +419,11 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         return;
       }
 
+      if (media.kind === 'quark-drive') {
+        await syncQuarkDrive(media, mySeq, ev.message);
+        return;
+      }
+
       await syncQuarkShare(media, mySeq, ev.message);
     };
 
@@ -314,7 +447,11 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         本机当前的分享与目录取自 `shareBrowse`（选集栏的上下文）。
       */
       const sameEpisode = (() => {
-        if (st.media.kind !== 'quark-share' || !localPlaying || curNav !== 'quark' || !nowEp) return false;
+        if ((st.media.kind !== 'quark-share' && st.media.kind !== 'quark-drive') || !localPlaying || curNav !== 'quark' || !nowEp) return false;
+        if (st.media.kind === 'quark-drive') {
+          return nowEp.fid === st.media.driveFid;
+        }
+        if (st.media.driveFid && nowEp.fid === st.media.driveFid) return true;
         const ctx = ps.shareBrowse;
         if (ctx?.shareId && ctx.shareId !== st.media.shareId) return false;
         const mine: WatchPartyMedia = {
@@ -329,7 +466,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         };
         return isSameWatchPartyMedia(st.media, mine);
       })();
-      const alreadyVod = st.media.kind !== 'live' && st.media.kind !== 'quark-share' && localPlaying && curNav === 'quark';
+      const alreadyVod = st.media.kind !== 'live' && st.media.kind !== 'quark-share' && st.media.kind !== 'quark-drive' && localPlaying && curNav === 'quark';
       if (alreadyLive || sameEpisode || alreadyVod) {
         watchPartyActions.close();
         void b.invoke('party:syncAfterMediaReady').catch(() => { /* */ });

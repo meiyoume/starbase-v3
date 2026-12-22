@@ -345,10 +345,10 @@ describe('③ 夸克网盘"点什么都顿一下"', () => {
     const calls: number[] = [];
     let i = 0;
     while ((i = api.indexOf('this.writeGap()', i + 1)) > 0) calls.push(i);
-    expect(calls.length).toBe(3);
+    expect(calls.length).toBe(4);
     for (const at of calls) {
-      const before = api.slice(Math.max(0, at - 400), at);
-      expect(before).toMatch(/saveShare|mkdir|deleteFiles/);
+      const before = api.slice(Math.max(0, at - 600), at);
+      expect(before).toMatch(/saveShare|mkdir|deleteFiles|createShare/);
     }
     /** listDir / getDownloadUrl / getPlayUrl 里绝不能出现 writeGap */
     for (const fn of ['async listDir(', 'async getDownloadUrl(', 'async getPlayUrl(']) {

@@ -25,6 +25,7 @@ const QUICK_PHRASES = ['等我一下~', '哈哈哈哈', '这里好好看！', '�
 
 function fmtMediaKind(kind: string): string {
   if (kind === 'quark-share') return '夸克剧集';
+  if (kind === 'quark-drive') return '夸克网盘';
   if (kind === 'live') return '电视台直播';
   return '本地视频';
 }

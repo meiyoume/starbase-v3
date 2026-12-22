@@ -543,11 +543,14 @@ export function registerIpc(ctx: IpcContext): void {
     }), req.titleHint);
   });
 
-  handle('quark:playFile', async (fid: string) => {
+  handle('quark:playFile', async (req) => {
     if (!quark) return noQuark();
-    log(`[play] 点播网盘文件 → fid=${String(fid).slice(0, 10)}…`);
-    return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(fid));
+    const fid = typeof req === 'string' ? req : req?.fid;
+    log(`[play] 点播网盘文件 → fid=${String(fid || '').slice(0, 10)}…`);
+    return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(req));
   });
+
+  handle('quark:ownerTag', async () => (quark ? quark.ensureOwnerTag() : ''));
 
   handle('quark:selectEpisode', async (index: number) => {
     if (!quark) return noQuark();

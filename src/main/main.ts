@@ -812,6 +812,37 @@ app.whenReady().then(async () => {
       onRemoteControl: (opts) => {
         try { watchPartyControlHandler?.(opts); } catch { /* */ }
       },
+      resolveMediaForBroadcast: async (media) => {
+        if (media.kind !== 'quark-drive' || !quark) return media;
+        const ownCtx = quark.currentOwnDriveContext();
+        const ownerTag = media.ownerTag || await quark.ensureOwnerTag();
+        const shareRes = await quark.ensureTempShareForOwnFile({
+          fid: media.driveFid,
+          pdirFid: media.drivePdirFid || ownCtx?.pdirFid || '0',
+          title: media.title,
+          ...(ownCtx?.dirName ? { dirName: ownCtx.dirName } : {}),
+          ...(ownCtx?.siblingVideoFids ? { siblingVideoFids: ownCtx.siblingVideoFids } : {}),
+        });
+        if (shareRes.ok) {
+          return {
+            kind: 'quark-share',
+            title: media.title,
+            shareId: shareRes.data.shareId,
+            passcode: shareRes.data.passcode,
+            episodeIndex: media.episodeIndex,
+            episodeFid: media.driveFid,
+            ...(media.episodeName ? { episodeName: media.episodeName } : {}),
+            driveFid: media.driveFid,
+            ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
+            ...(ownerTag ? { ownerTag } : {}),
+          };
+        }
+        return {
+          ...media,
+          ...(ownerTag ? { ownerTag } : {}),
+          shareError: shareRes.error.message,
+        };
+      },
     });
     watchPartyForExit = watchParty;
   } catch (e) {

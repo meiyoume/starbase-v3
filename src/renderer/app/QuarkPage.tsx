@@ -260,7 +260,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
    */
   async function invokeWithTimeout(
     channel: 'quark:playFile',
-    fid: string,
+    req: string | import('../../shared/ipc-contract').OwnFilePlayRequest,
     ms = 25000,
   ): Promise<
     | { readonly ok: true; readonly data: SharePlayResult }
@@ -269,7 +269,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       return await Promise.race([
-        bridge().invoke(channel, fid) as unknown as Promise<
+        bridge().invoke(channel, req) as unknown as Promise<
           { ok: true; data: SharePlayResult } | { ok: false; error: { message: string; code: string } }
         >,
         new Promise<never>((_, reject) => {
@@ -289,7 +289,16 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
     props.onOpening?.(e.name);
     setBusy('正在解析夸克原画流…');
     try {
-      const r = await invokeWithTimeout('quark:playFile', e.fid);
+      const curDir = listing?.fid || crumbStack[crumbStack.length - 1]?.fid || '0';
+      const curDirName = crumbStack[crumbStack.length - 1]?.name || '';
+      const useListingSiblings = !searchHits && Boolean(listing && listing.entries.some((it) => it.fid === e.fid));
+      const r = await invokeWithTimeout('quark:playFile', {
+        fid: e.fid,
+        pdirFid: useListingSiblings ? curDir : '0',
+        ...(useListingSiblings && curDirName ? { dirName: curDirName } : {}),
+        fileName: e.name,
+        ...(useListingSiblings && listing ? { siblings: listing.entries } : {}),
+      });
       if (!r.ok) {
         setBusy('');
         props.onOpenFailed?.();

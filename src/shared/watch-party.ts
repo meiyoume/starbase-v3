@@ -25,6 +25,23 @@ export type WatchPartyMedia =
       readonly episodeIndex: number;
       readonly episodeFid?: string;
       readonly episodeName?: string;
+      /** v4.6.14：由「我的网盘」自动建临时分享时附带的原文件 fid，同账号收端可直接零转存秒开 */
+      readonly driveFid?: string;
+      /** v4.6.14：原文件所在网盘目录 fid（同账号拉同目录选集用） */
+      readonly drivePdirFid?: string;
+      /** v4.6.14：发端夸克账号不可逆 12 位短哈希，用于判定是否同账号（不含任何隐私明文） */
+      readonly ownerTag?: string;
+    }
+  | {
+      /** v4.6.14：发端播放「我的网盘」且无法创建分享（如版权受限）时的同账号降级通道 */
+      readonly kind: 'quark-drive';
+      readonly title: string;
+      readonly driveFid: string;
+      readonly drivePdirFid?: string;
+      readonly episodeIndex: number;
+      readonly episodeName?: string;
+      readonly ownerTag?: string;
+      readonly shareError?: string;
     }
   | {
       readonly kind: 'live';
@@ -385,6 +402,22 @@ export function toStarbaseSyncMedia(media: WatchPartyMedia): Record<string, unkn
       sourceShareFid: media.episodeFid || '',
       episodeIndex: Math.max(0, Number(media.episodeIndex) || 0),
       ...(media.pdirFid ? { pdirFid: media.pdirFid } : {}),
+      ...(media.driveFid ? { driveFid: media.driveFid } : {}),
+      ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
+      ...(media.ownerTag ? { ownerTag: media.ownerTag } : {}),
+    };
+  }
+  if (media.kind === 'quark-drive') {
+    if (!media.driveFid) return null;
+    return {
+      kind: 'quark_drive',
+      driveFid: media.driveFid,
+      ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
+      title: media.title,
+      episodeName: media.episodeName || '',
+      episodeIndex: Math.max(0, Number(media.episodeIndex) || 0),
+      ...(media.ownerTag ? { ownerTag: media.ownerTag } : {}),
+      ...(media.shareError ? { shareError: media.shareError } : {}),
     };
   }
   if (media.kind === 'live') {
@@ -410,6 +443,9 @@ export function fromStarbaseSyncMedia(raw: unknown): WatchPartyMedia | null {
     const epFid = String(o['sourceShareFid'] || o['episodeFid'] || '').trim();
     const epName = String(o['episodeName'] || '').trim();
     const pdirFid = String(o['pdirFid'] || '').trim();
+    const driveFid = String(o['driveFid'] || '').trim();
+    const drivePdirFid = String(o['drivePdirFid'] || '').trim();
+    const ownerTag = String(o['ownerTag'] || '').trim();
     return {
       kind: 'quark-share',
       title: String(o['title'] || epName || '夸克剧集').trim(),
@@ -419,6 +455,27 @@ export function fromStarbaseSyncMedia(raw: unknown): WatchPartyMedia | null {
       ...(pdirFid ? { pdirFid } : {}),
       ...(epFid ? { episodeFid: epFid } : {}),
       ...(epName ? { episodeName: epName } : {}),
+      ...(driveFid ? { driveFid } : {}),
+      ...(drivePdirFid ? { drivePdirFid } : {}),
+      ...(ownerTag ? { ownerTag } : {}),
+    };
+  }
+  if (kind === 'quark_drive') {
+    const driveFid = String(o['driveFid'] || '').trim();
+    if (!driveFid) return null;
+    const drivePdirFid = String(o['drivePdirFid'] || '').trim();
+    const epName = String(o['episodeName'] || '').trim();
+    const ownerTag = String(o['ownerTag'] || '').trim();
+    const shareError = String(o['shareError'] || '').trim();
+    return {
+      kind: 'quark-drive',
+      title: String(o['title'] || epName || '夸克网盘视频').trim(),
+      driveFid,
+      ...(drivePdirFid ? { drivePdirFid } : {}),
+      episodeIndex: Math.max(0, Number(o['episodeIndex']) || 0),
+      ...(epName ? { episodeName: epName } : {}),
+      ...(ownerTag ? { ownerTag } : {}),
+      ...(shareError ? { shareError } : {}),
     };
   }
   if (kind === 'live_channel') {
@@ -467,12 +524,20 @@ export function normalizeEpisodeFileName(raw: string): string {
 
 /** 比较两份媒体描述是否指向同一集/同一频道（避免重复重新加载） */
 export function isSameWatchPartyMedia(a: WatchPartyMedia | null, b: WatchPartyMedia | null): boolean {
-  if (!a || !b || a.kind !== b.kind) return false;
+  if (!a || !b) return false;
+  /* v4.6.14：我的网盘原文件与它的自动临时分享共享 driveFid，同账号秒开与分享升级之间视为同一集 */
+  const driveA = a.kind === 'quark-drive' ? a.driveFid : (a.kind === 'quark-share' ? (a.driveFid || '') : '');
+  const driveB = b.kind === 'quark-drive' ? b.driveFid : (b.kind === 'quark-share' ? (b.driveFid || '') : '');
+  if (driveA && driveB) return driveA === driveB;
+  if (a.kind !== b.kind) return false;
   if (a.kind === 'live' && b.kind === 'live') {
     return a.channelId === b.channelId
       || (Boolean(a.title && b.title) && normalizeLiveChannelKey(a.title) === normalizeLiveChannelKey(b.title));
   }
   if (a.kind === 'local' && b.kind === 'local') return a.title === b.title;
+  if (a.kind === 'quark-drive' && b.kind === 'quark-drive') {
+    return a.driveFid === b.driveFid;
+  }
   if (a.kind === 'quark-share' && b.kind === 'quark-share') {
     if (a.shareId !== b.shareId) return false;
     /* fid 全局唯一，命中即可，不受目录字段缺失影响 */

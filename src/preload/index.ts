@@ -89,6 +89,7 @@ const CHANNELS: readonly string[] = [
   'quark:playShare',
   'quark:playShareFile',
   'quark:playFile',
+  'quark:ownerTag',
   'quark:selectEpisode',
   'quark:cacheStats',
   'quark:playMeta',

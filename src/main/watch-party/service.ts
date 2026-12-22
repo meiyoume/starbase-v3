@@ -56,6 +56,8 @@ export interface WatchPartyServiceOptions {
   }) => void;
   /** 本机真实播放进度采样（5s anchor 保鲜与 report_pos 回包） */
   readonly onReportPosition?: () => { readonly positionSec: number; readonly paused: boolean; readonly speed: number } | null;
+  /** v4.6.14：广播本机「我的网盘」片源前按需升级为夸克临时分享（不阻塞本地起播） */
+  readonly resolveMediaForBroadcast?: (media: WatchPartyMedia) => Promise<WatchPartyMedia | null>;
   /** 测试可注入 WebSocket 构造器 */
   readonly wsImpl?: WsCtor;
 }
@@ -108,7 +110,10 @@ export class WatchPartyService {
   private readonly onRemoteEvent?: (ev: WatchPartyRemoteEvent) => void;
   private readonly onRemoteControl?: WatchPartyServiceOptions['onRemoteControl'];
   private onReportPosition?: WatchPartyServiceOptions['onReportPosition'];
+  private resolveMediaForBroadcast?: WatchPartyServiceOptions['resolveMediaForBroadcast'];
   private readonly wsImpl: WsCtor;
+  /** v4.6.14：网盘视频异步建临时分享的代次号（切集/停播/离房后作废旧回调） */
+  private broadcastResolveSeq = 0;
 
   private config: WatchPartyConfig;
   private activeProtocol: WatchPartyProtocol = 'legacy';
@@ -180,6 +185,7 @@ export class WatchPartyService {
     this.onRemoteEvent = opts.onRemoteEvent;
     this.onRemoteControl = opts.onRemoteControl;
     this.onReportPosition = opts.onReportPosition;
+    this.resolveMediaForBroadcast = opts.resolveMediaForBroadcast;
     this.wsImpl = opts.wsImpl ?? NodeWebSocket;
     this.config = this.loadConfig();
     this.activeProtocol = this.config.protocol;
@@ -354,6 +360,11 @@ export class WatchPartyService {
   /** 注入"本机真实播放进度"采样器（PlaybackController 在 ipc.ts 里晚于服务构造） */
   setReportPositionProvider(fn: WatchPartyServiceOptions['onReportPosition']): void {
     this.onReportPosition = fn;
+  }
+
+  /** v4.6.14：挂载网盘视频广播前升级器（把 quark-drive 升级为跨账号可用的 quark-share） */
+  setMediaBroadcastResolver(fn: WatchPartyServiceOptions['resolveMediaForBroadcast']): void {
+    this.resolveMediaForBroadcast = fn;
   }
 
   getDriftTargetSec(): number | null {
@@ -671,11 +682,22 @@ export class WatchPartyService {
       this.wpLog(`后入预缓冲中，暂不上报片源《${media.title}》`);
       return true;
     }
+    if (media.kind === 'quark-drive' && this.resolveMediaForBroadcast) {
+      this.triggerAsyncDriveBroadcast(media, reason);
+      return true;
+    }
+    return this.sendMediaChangeNow(media, reason);
+  }
+
+  /** v4.6.14：实际向 starbase-sync 房间下发 media_change */
+  private sendMediaChangeNow(media: WatchPartyMedia, reason: string): boolean {
+    if (!this.isConnected() || this.activeProtocol !== 'starbase-sync') return false;
     const sm = toStarbaseSyncMedia(media);
     if (!sm) return false;
     if (!this.clientId) this.clientId = this.config.stableClientId;
     const pb = this.localPlaybackSnapshot();
     const posMs = Math.max(0, Math.round(pb.positionSec * 1000));
+    this.localMedia = media;
     this.media = media;
     this.playback = {
       paused: pb.paused,
@@ -697,7 +719,38 @@ export class WatchPartyService {
     }
     this.markSelfPresence('watching');
     this.wpLog(`推送本机片源 → 《${media.title}》@${fmtClockShort(pb.positionSec)}${pb.paused ? ' 暂停' : ''}（${reason}）`);
+    this.emitState();
     return true;
+  }
+
+  /** v4.6.14：异步把本机「我的网盘」视频升级成临时分享再广播（不阻塞本地起播，支持切集/离房取消） */
+  private triggerAsyncDriveBroadcast(
+    media: Extract<WatchPartyMedia, { readonly kind: 'quark-drive' }>,
+    reason: string,
+  ): void {
+    const resolver = this.resolveMediaForBroadcast;
+    if (!resolver) {
+      this.sendMediaChangeNow(media, reason);
+      return;
+    }
+    const seq = ++this.broadcastResolveSeq;
+    const fid = media.driveFid;
+    this.wpLog(`正在为我的网盘视频《${media.title}》生成临时同步分享…（${reason}）`);
+    void resolver(media)
+      .then((resolved) => {
+        if (seq !== this.broadcastResolveSeq) return;
+        if (!this.isConnected() || this.activeProtocol !== 'starbase-sync' || this.lateJoining) return;
+        if (!this.localMedia || !isSameWatchPartyMedia(this.localMedia, media)) return;
+        const target = resolved ?? media;
+        if (target.kind === 'quark-drive' && target.driveFid !== fid) return;
+        this.sendMediaChangeNow(target, `${reason}·网盘同步`);
+      })
+      .catch(() => {
+        if (seq !== this.broadcastResolveSeq) return;
+        if (!this.isConnected() || this.activeProtocol !== 'starbase-sync' || this.lateJoining) return;
+        if (!this.localMedia || !isSameWatchPartyMedia(this.localMedia, media)) return;
+        this.sendMediaChangeNow(media, `${reason}·网盘直连降级`);
+      });
   }
 
   /** 手动推送当前正在播放的内容（UI 按钮）；清掉抑制窗保证同片也重新广播 */
@@ -706,7 +759,7 @@ export class WatchPartyService {
     if (this.activeProtocol !== 'starbase-sync') return fail(appError('BAD_INPUT', '当前房间不支持跨端推送'));
     if (!this.localMedia) return fail(appError('BAD_INPUT', '当前没有正在播放的内容可推送'));
     if (!toStarbaseSyncMedia(this.localMedia)) {
-      return fail(appError('BAD_INPUT', '当前内容不支持跨端同步（仅支持夸克分享与电视台直播）'));
+      return fail(appError('BAD_INPUT', '当前内容不支持跨端同步（仅支持夸克分享、我的网盘与电视台直播）'));
     }
     this.suppressMediaUntil = 0;
     this.pushLocalMediaToRoom('手动推送');
@@ -2158,6 +2211,12 @@ export class WatchPartyService {
         this.wpLog(`同步打开远端片源《${media.title}》，补发 watching 态`);
         return;
       }
+      if (media.kind === 'quark-drive' && this.resolveMediaForBroadcast) {
+        this.triggerAsyncDriveBroadcast(media, '本机开播');
+        this.markSelfPresence('watching');
+        this.emitState();
+        return;
+      }
       this.media = media;
       const sm = toStarbaseSyncMedia(media);
       if (sm) {
@@ -2226,6 +2285,7 @@ export class WatchPartyService {
 
   /** 本机退出播放时通知对方恢复空闲态（`starbase-sync` 发送 `presence: idle`） */
   notifyPlaybackStopped(): void {
+    ++this.broadcastResolveSeq;
     this.localMedia = null;
     this.localHint = null;
     this.pendingSyncMedia = null;

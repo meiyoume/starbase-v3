@@ -902,6 +902,38 @@ export class PlaybackController {
         return;
       }
     }
+    if (prep.driveContext?.fid || prep.fid) {
+      const dc = prep.driveContext;
+      const driveFid = dc?.fid || prep.fid || '';
+      const drivePdirFid = dc?.pdirFid && dc.pdirFid !== '0' ? dc.pdirFid : '';
+      const ownerTag = dc?.ownerTag || this.quark?.ownerTag() || '';
+      const epName = dc?.fileName || ep?.name || prep.title;
+      if (dc?.syncShareId) {
+        this.watchParty.notifyLocalMedia({
+          kind: 'quark-share',
+          title: prep.title,
+          shareId: dc.syncShareId,
+          passcode: dc.syncPasscode || '',
+          episodeIndex: prep.index,
+          episodeFid: driveFid,
+          episodeName: epName,
+          driveFid,
+          ...(drivePdirFid ? { drivePdirFid } : {}),
+          ...(ownerTag ? { ownerTag } : {}),
+        }, { positionSec: startSec, paused: false, speed: 1 });
+        return;
+      }
+      this.watchParty.notifyLocalMedia({
+        kind: 'quark-drive',
+        title: prep.title,
+        driveFid,
+        ...(drivePdirFid ? { drivePdirFid } : {}),
+        episodeIndex: prep.index,
+        episodeName: epName,
+        ...(ownerTag ? { ownerTag } : {}),
+      }, { positionSec: startSec, paused: false, speed: 1 });
+      return;
+    }
     this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: 1 });
   }
 

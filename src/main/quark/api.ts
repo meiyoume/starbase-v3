@@ -147,6 +147,14 @@ export interface QuarkShareTokenInfo {
   readonly author: string;
 }
 
+/** 创建夸克临时分享后的结果 */
+export interface QuarkCreatedShare {
+  readonly shareId: string;
+  readonly pwdId: string;
+  readonly shareUrl: string;
+  readonly passcode: string;
+}
+
 export class QuarkApi {
   private readonly client: RateLimitedHttpClient;
   private readonly endpoint: Required<QuarkEndpoint>;
@@ -1032,6 +1040,124 @@ export class QuarkApi {
     if (!r.ok) return r;
     return ok(list.length);
   }
+
+  /**
+   * 为自己网盘里的视频文件创建临时分享链接（v4.6.14 一起看跨账号同步用）。
+   *
+   * 3 步官方链路：
+   *   ① `POST /1/clouddrive/share`（受 2s 云盘写间隔约束，`url_type=1` 免提取码、`expired_type=2` 短期自动过期）
+   *   ② 若返回 `task_id`，轮询 `GET /1/clouddrive/task` 直到 `status=2` 拿到 `share_id`
+   *   ③ `POST /1/clouddrive/share/password` 拿到最终 `share_url` / `pwd_id` / `passcode`
+   */
+  async createShare(input: {
+    readonly fids: readonly string[];
+    readonly title: string;
+    readonly urlType?: number;
+    readonly expiredType?: number;
+  }): Promise<Result<QuarkCreatedShare>> {
+    const fidList = input.fids.map((x) => String(x || '').trim()).filter(Boolean);
+    if (!fidList.length) return fail(appError('BAD_INPUT', '没有可分享的网盘文件'));
+    await this.writeGap();
+    const cleanTitle = String(input.title || '').trim().slice(0, 60) || '星幕一起看';
+    const body = {
+      fid_list: fidList,
+      title: cleanTitle,
+      url_type: input.urlType ?? 1,
+      expired_type: input.expiredType ?? 2,
+    };
+    const r = await this.postJson(
+      `${this.endpoint.apiBase}${QUARK_API_PREFIX}/share?pr=ucpro&fr=pc&uc_param_str=`,
+      body,
+    );
+    if (!r.ok) return r;
+    const d = asObj((r.data as Record<string, unknown>)['data']);
+    let shareId = extractShareId(d);
+    const directPwd = extractPwdId(d);
+    const directUrl = String(d?.['share_url'] ?? '').trim();
+    if (!shareId && directPwd) {
+      return ok({
+        shareId: directPwd,
+        pwdId: directPwd,
+        shareUrl: directUrl || `https://pan.quark.cn/s/${directPwd}`,
+        passcode: String(d?.['passcode'] ?? '').trim(),
+      });
+    }
+    const taskId = String(d?.['task_id'] ?? '').trim();
+    if (!shareId && taskId) {
+      const polled = await this.waitShareTask(taskId);
+      if (!polled.ok) return polled;
+      shareId = polled.data;
+    }
+    if (!shareId) {
+      this.log('[quark-api] 创建分享未拿到 share_id，data keys=[' + Object.keys(d ?? {}).slice(0, 12).join(',') + ']');
+      return fail(appError('NETWORK', '夸克创建临时分享未返回 share_id'));
+    }
+    const pwRes = await this.postJson(
+      `${this.endpoint.apiBase}${QUARK_API_PREFIX}/share/password?pr=ucpro&fr=pc&uc_param_str=`,
+      { share_id: shareId },
+      { gapMs: QUARK_READ_GAP_MS },
+    );
+    if (!pwRes.ok) return pwRes;
+    const pd = asObj((pwRes.data as Record<string, unknown>)['data']);
+    const shareUrl = String(pd?.['share_url'] ?? '').trim();
+    const pwdId = extractPwdId(pd);
+    const passcode = String(pd?.['passcode'] ?? '').trim();
+    if (!pwdId) {
+      this.log('[quark-api] share/password 未拿到 pwd_id，data keys=[' + Object.keys(pd ?? {}).slice(0, 12).join(',') + ']');
+      return fail(appError('NETWORK', '夸克未返回有效的分享链接'));
+    }
+    return ok({
+      shareId,
+      pwdId,
+      shareUrl: shareUrl || `https://pan.quark.cn/s/${pwdId}`,
+      passcode,
+    });
+  }
+
+  private async waitShareTask(taskId: string, maxMs = 18_000): Promise<Result<string>> {
+    const deadline = Date.now() + maxMs;
+    await this.sleep(500);
+    let idx = 0;
+    while (Date.now() < deadline) {
+      const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/task?pr=ucpro&fr=pc&uc_param_str=&task_id=${encodeURIComponent(taskId)}&retry_index=${idx++}`;
+      const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
+      if (!r.ok) return r;
+      const d = asObj((r.data as Record<string, unknown>)['data']);
+      const status = Number(d?.['status'] ?? -1);
+      if (status === 2) {
+        const sid = extractShareId(d);
+        if (sid) return ok(sid);
+        this.log('[quark-api] 分享任务完成但缺 share_id，data keys=[' + Object.keys(d ?? {}).slice(0, 14).join(',') + ']');
+        return fail(appError('NETWORK', '夸克分享任务完成但未返回 share_id'));
+      }
+      if (status === 3) {
+        const msg = String(d?.['message'] ?? '').trim();
+        return fail(appError('NETWORK', `该网盘文件无法创建分享：${msg || '可能受版权或内容限制'}`));
+      }
+      await this.sleep(800);
+    }
+    return fail(appError('TIMEOUT', '创建临时分享超时'));
+  }
+}
+
+function extractShareId(d: Record<string, unknown> | null): string {
+  if (!d) return '';
+  const direct = String(d['share_id'] ?? '').trim();
+  if (direct) return direct;
+  const shareObj = asObj(d['share']);
+  const nested = String(shareObj?.['share_id'] ?? '').trim();
+  if (nested) return nested;
+  const saveAs = asObj(d['save_as']);
+  return String(saveAs?.['share_id'] ?? '').trim();
+}
+
+function extractPwdId(d: Record<string, unknown> | null): string {
+  if (!d) return '';
+  const direct = String(d['pwd_id'] ?? '').trim();
+  if (direct) return direct;
+  const url = String(d['share_url'] ?? '').trim();
+  const m = /pan\.quark\.cn\/s\/([A-Za-z0-9]+)/i.exec(url);
+  return m?.[1] || '';
 }
 
 /* ============================================================

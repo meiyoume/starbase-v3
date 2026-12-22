@@ -301,7 +301,8 @@ export interface IpcMap {
   'quark:browseShare': { args: [ShareBrowseRequest]; ret: Result<ShareBrowsePage> };
   'quark:playShare': { args: [SharePlayRequest]; ret: Result<SharePlayResult> };
   'quark:playShareFile': { args: [SharePlayFileRequest]; ret: Result<SharePlayResult> };
-  'quark:playFile': { args: [string]; ret: Result<SharePlayResult> };
+  'quark:playFile': { args: [string | OwnFilePlayRequest]; ret: Result<SharePlayResult> };
+  'quark:ownerTag': { args: []; ret: string };
   'quark:selectEpisode': { args: [number]; ret: Result<SharePlayResult> };
 
   /* ---- 夸克网盘：缓存 / 清理 ---- */
@@ -641,6 +642,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'quark:playShare',
   'quark:playShareFile',
   'quark:playFile',
+  'quark:ownerTag',
   'quark:selectEpisode',
   'quark:cacheStats',
   'quark:playMeta',
@@ -1258,6 +1260,32 @@ export interface SharePlayFileRequest {
   readonly index: number;
 }
 
+/** 从「我的网盘」起播文件（支持携带同目录上下文构建选集与一起看同步） */
+export interface OwnFilePlayRequest {
+  readonly fid: string;
+  readonly pdirFid?: string;
+  readonly dirName?: string;
+  readonly fileName?: string;
+  readonly siblings?: readonly QuarkEntry[];
+  readonly syncShareMeta?: {
+    readonly shareId: string;
+    readonly passcode: string;
+    readonly ownerTag?: string;
+  };
+}
+
+/** 播放自己网盘文件时的上下文（供一起看自动临时分享与同账号零转存直连） */
+export interface OwnDrivePlayContext {
+  readonly fid: string;
+  readonly pdirFid: string;
+  readonly fileName: string;
+  readonly dirName?: string;
+  readonly siblingVideoFids?: readonly string[];
+  readonly ownerTag?: string;
+  readonly syncShareId?: string;
+  readonly syncPasscode?: string;
+}
+
 export interface SharePlayResult {
   readonly ok: boolean;
   /** 实际起播的那一集在列表里的下标 */
@@ -1267,6 +1295,8 @@ export interface SharePlayResult {
   readonly episodes: readonly ShareEpisode[];
   /** 分享目录上下文（多文件夹分享时供播放页右侧选集抽屉跨文件夹切集） */
   readonly browseContext?: ShareBrowseContext;
+  /** 我的网盘播放上下文（v4.6.14：一起看自动临时分享 + 同账号秒开） */
+  readonly driveContext?: OwnDrivePlayContext;
   /** 本地流代理地址（给 mpv 的 URL，含会话 token）；HLS 转码流直出时为上游地址 */
   readonly streamUrl?: string;
   /** 流地址直出给 mpv 时必须带的请求头（v4.6.9：转码流不带身份会 403） */
