@@ -165,6 +165,7 @@ export function App(): JSX.Element {
   useEffect(() => {
     const b = bridge();
     const offState = b.on('evt:state', (s) => { playbackActions.applyMpvEvent(s); });
+    const offSnap = b.on('evt:snapshot', (snap) => { playbackActions.syncFromHudSnapshot(snap); });
     const offFs = b.on('evt:fullscreen', (f) => {
       playbackActions.setFullscreen(f.fullscreen);
       document.body.dataset.fullscreen = f.fullscreen ? '1' : '0';
@@ -183,7 +184,7 @@ export function App(): JSX.Element {
     void b.invoke('updater:state')
       .then((s) => uiActions.setUpdateReady(s.phase === 'available' || s.phase === 'downloaded'))
       .catch(() => { /* 更新服务未就绪 */ });
-    return () => { offState(); offFs(); offErr(); offClose(); offUpd(); };
+    return () => { offState(); offSnap(); offFs(); offErr(); offClose(); offUpd(); };
   }, []);
 
   /* ---------------- 舞台几何上报 ---------------- */

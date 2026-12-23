@@ -123,6 +123,8 @@ export class FxController {
   private lastKnownSize: { w: number; h: number } | null = null;
   private lastEngine: ReturnType<typeof decideEngine> | null = null;
   private lastAppliedProps: Record<string, unknown> | null = null;
+  private lastMediaSyncSig = '';
+  private lastMediaSyncAt = 0;
 
   /** 统一串行链：set / reset / syncFxForCurrentMedia / tripFxBreaker 全部有序执行 */
   private serialChain: Promise<unknown> = Promise.resolve();
@@ -173,6 +175,8 @@ export class FxController {
     this.lastKnownSize = null;
     this.lastAppliedProps = null;
     this.lastEngine = null;
+    this.lastMediaSyncSig = '';
+    this.lastMediaSyncAt = 0;
   }
 
   /** 停播/回收时同步停掉所有定时采样，杜绝热待命期间 mpv IPC 空转 */
@@ -509,6 +513,10 @@ export class FxController {
     }
     const effW = sizeKnown ? vw : 3840;
     const effH = sizeKnown ? vh : 2160;
+    const syncSig = `${effW}x${effH}:${sFps.toFixed(2)}:${colorMatrix}:${cur0.smoothMotion}`;
+    if (syncSig === this.lastMediaSyncSig && Date.now() - this.lastMediaSyncAt < 2_500 && this.lastAppliedProps) {
+      return;
+    }
     const hasVs = mvtoolsRuntimeAvailable();
     let dec = decideEngine({
       mode: cur0.smoothMotion, sourceFps: sFps,
@@ -565,6 +573,8 @@ export class FxController {
     }
     this.lastAppliedProps = { ...want };
     for (const k of syncFailed) delete this.lastAppliedProps[k];
+    this.lastMediaSyncSig = syncSig;
+    this.lastMediaSyncAt = Date.now();
 
     await this.applySmoothMotionTarget();
     this.armFxDropWatch(cur0.smoothMotion !== 'off' && !isHighFrameSource(sFps));

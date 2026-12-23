@@ -163,11 +163,14 @@ export class WatchPartyService {
   private pendingSyncMedia: WatchPartyMedia | null = null;
   /** v4.6.6：后入预缓冲安全超时，避免加载失败后永久卡在 lateJoining */
   private lateJoinTimer: NodeJS.Timeout | null = null;
-  /** v4.6.11：缓冲互等（对方缓冲 >1s 自动本地暂停，就绪后自动续播） */
+  /** v4.6.11/v4.6.15：缓冲互等（防抖 1.8s 暂停、600ms 稳定恢复、6s 冷却、原地续播不前跳） */
   private readonly peerBufferingIds = new Set<string>();
   private pausedForPeerBuffering = false;
+  private peerBufferingHoldSec = -1;
   private peerBufferGraceTimer: NodeJS.Timeout | null = null;
+  private peerBufferResumeTimer: NodeJS.Timeout | null = null;
   private peerBufferSafetyTimer: NodeJS.Timeout | null = null;
+  private peerBufferCooldownUntil = 0;
   private localBufferingReported = false;
   private localBufferDebounceTimer: NodeJS.Timeout | null = null;
   private barrierTargetPosSec = -1;
@@ -501,13 +504,15 @@ export class WatchPartyService {
   private clearPeerBufferingState(): void {
     this.peerBufferingIds.clear();
     this.pausedForPeerBuffering = false;
+    this.peerBufferingHoldSec = -1;
     if (this.peerBufferGraceTimer) { clearTimeout(this.peerBufferGraceTimer); this.peerBufferGraceTimer = null; }
+    if (this.peerBufferResumeTimer) { clearTimeout(this.peerBufferResumeTimer); this.peerBufferResumeTimer = null; }
     if (this.peerBufferSafetyTimer) { clearTimeout(this.peerBufferSafetyTimer); this.peerBufferSafetyTimer = null; }
     if (this.localBufferDebounceTimer) { clearTimeout(this.localBufferDebounceTimer); this.localBufferDebounceTimer = null; }
     this.localBufferingReported = false;
   }
 
-  /** v4.6.11：上报本机 mpv 缓冲状态（400ms 防抖报 true，恢复立即报 false），让安卓端也能缓冲互等 */
+  /** v4.6.11/v4.6.15：上报本机 mpv 缓冲状态（650ms 防抖报 true，恢复立即报 false），减少瞬时抖动误暂停 */
   notifyLocalBuffering(buffering: boolean): void {
     if (!this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
     if (this.barrier || this.lateJoining || this.awaitingBarrierMedia) {
@@ -522,7 +527,7 @@ export class WatchPartyService {
         if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
         this.localBufferingReported = true;
         this.sendJson({ type: 'buffering', buffering: true });
-      }, 400);
+      }, 650);
       this.localBufferDebounceTimer.unref?.();
     } else {
       if (this.localBufferDebounceTimer) { clearTimeout(this.localBufferDebounceTimer); this.localBufferDebounceTimer = null; }
@@ -1267,15 +1272,15 @@ export class WatchPartyService {
     return Number(pos.positionSec) - targetSec;
   }
 
-  /** v4.6.12 权威实时进度保鲜：watching 且正常播放时每 3s 上报真实位置锚点（服务端广播 sync_tick 给对端） */
+  /** v4.6.12/v4.6.15 权威实时进度保鲜：watching 且正常播放时每 2s 上报真实位置锚点（服务端广播 sync_tick 给对端） */
   private startAnchorLoop(seq: number): void {
     if (this.anchorTimer) clearInterval(this.anchorTimer);
     this.anchorTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
-      if (this.lateJoining || this.barrier || this.awaitingBarrierMedia) return;
-      if (this.lastReportPosAt > 0 && localNowMs() - this.lastReportPosAt < 2_500) return;
+      if (this.lateJoining || this.barrier || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
+      if (this.lastReportPosAt > 0 && localNowMs() - this.lastReportPosAt < 1_700) return;
       this.sendAnchor(null);
-    }, 3_000);
+    }, 2_000);
     this.anchorTimer.unref?.();
   }
 
@@ -1533,7 +1538,7 @@ export class WatchPartyService {
        * 只在播同一部片且无屏障/无后入等待时刷新本地房间时间轴基准，
        * 彻底解决「权威端中途微卡顿 1~2 秒后两端末端永久分叉 2~3 秒」的顽疾。
        */
-      if (this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
+      if (this.barrier || this.lateJoining || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
       const incoming = fromStarbaseSyncMedia(msg['media']);
       if (!incoming || !this.localMedia || !isSameWatchPartyMedia(this.localMedia, incoming)) return;
       if (msg['playing'] !== true) return;
@@ -1545,7 +1550,7 @@ export class WatchPartyService {
       if (Date.now() < this.driftSuspendUntil || Date.now() < this.suppressControlUntil) return;
       const targetSec = predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
       const drift = this.watchPartyDriftSec(targetSec);
-      if (drift !== null && Math.abs(drift) * 1000 >= 220) {
+      if (drift !== null && Math.abs(drift) * 1000 >= 120) {
         this.markDriftCorrection(Math.abs(drift) * 1000 >= 1_500 ? 700 : 400);
         try {
           this.onRemoteControl?.({
@@ -1725,18 +1730,27 @@ export class WatchPartyService {
       const buffering = msg['buffering'] === true;
       if (buffering) {
         if (fromId) this.peerBufferingIds.add(fromId);
-        if (!this.barrier && !this.lateJoining && !this.awaitingBarrierMedia && this.localMedia
+        /* v4.6.15：对方在恢复防抖窗内再次进入缓冲 → 直接取消待恢复定时器，杜绝暂停/播放连环闪烁 */
+        if (this.peerBufferResumeTimer) {
+          clearTimeout(this.peerBufferResumeTimer);
+          this.peerBufferResumeTimer = null;
+        }
+        const coolingDown = Date.now() < this.peerBufferCooldownUntil;
+        if (!coolingDown && !this.barrier && !this.lateJoining && !this.awaitingBarrierMedia && this.localMedia
           && !this.pausedForPeerBuffering && !this.peerBufferGraceTimer) {
           this.peerBufferGraceTimer = setTimeout(() => {
             this.peerBufferGraceTimer = null;
             if (!this.isConnected() || this.peerBufferingIds.size === 0) return;
             if (this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
+            if (Date.now() < this.peerBufferCooldownUntil) return;
             const cur = this.sampleLocalPosition();
             if (!cur || cur.paused) return;
             this.pausedForPeerBuffering = true;
             const holdSec = Math.max(0, Number(cur.positionSec) || 0);
+            this.peerBufferingHoldSec = holdSec;
             const speed = this.clampSpeed(cur.speed);
-            this.suppressControlUntil = Date.now() + 1_200;
+            this.suppressControlUntil = Date.now() + 2_000;
+            this.localHint = { positionSec: holdSec, paused: true, speed, at: Date.now() };
             try {
               this.onRemoteControl?.({
                 action: 'pause',
@@ -1762,9 +1776,9 @@ export class WatchPartyService {
               if (this.pausedForPeerBuffering) this.resumeAfterPeerBuffering('等待缓冲超时，继续播放');
             }, 15_000);
             this.peerBufferSafetyTimer.unref?.();
-          }, 1_000);
+          }, 1_800);
           this.peerBufferGraceTimer.unref?.();
-        } else {
+        } else if (!this.pausedForPeerBuffering) {
           this.emitEvent({ kind: 'info', actorNick, message: `${actorNick} 正在缓冲…` });
         }
       } else {
@@ -1772,7 +1786,16 @@ export class WatchPartyService {
         if (this.peerBufferingIds.size === 0) {
           if (this.peerBufferGraceTimer) { clearTimeout(this.peerBufferGraceTimer); this.peerBufferGraceTimer = null; }
           if (this.pausedForPeerBuffering) {
-            this.resumeAfterPeerBuffering(`${actorNick} 已就绪，继续同步播放`);
+            /* v4.6.15：900ms 稳定防抖后再恢复（> 对端 400~650ms 缓冲防抖 + 网络往返），杜绝断续缓冲引发频繁暂停-开始 */
+            if (!this.peerBufferResumeTimer) {
+              this.peerBufferResumeTimer = setTimeout(() => {
+                this.peerBufferResumeTimer = null;
+                if (this.peerBufferingIds.size === 0 && this.pausedForPeerBuffering) {
+                  this.resumeAfterPeerBuffering(`${actorNick} 已就绪，继续同步播放`);
+                }
+              }, 900);
+              this.peerBufferResumeTimer.unref?.();
+            }
           } else {
             this.emitEvent({ kind: 'info', actorNick, message: `${actorNick} 已就绪` });
           }
@@ -2198,18 +2221,26 @@ export class WatchPartyService {
       return;
     }
     if (this.activeProtocol === 'starbase-sync') {
-      /* v4.6.6：用户主动换片/播片一律解掉等待态与后入态，并清除 pending 片源标记 */
+      /* v4.6.15：先判断是否为远端 sync-media 触发的本机起播！
+         旧顺序在检查 suppressedRemote 之前就清掉了 lateJoining，导致后入者刚起播就提前退出预缓冲、
+         并把 mpv 起播瞬间的 pause pos=00:00 广播出去把正在观影的对端拽回开头。 */
+      if (suppressedRemote) {
+        this.pendingSyncMedia = null;
+        this.awaitingBarrierMedia = false;
+        if (!this.lateJoining) {
+          this.markSelfPresence('watching');
+          this.wpLog(`同步打开远端片源《${media.title}》，补发 watching 态`);
+        } else {
+          this.wpLog(`同步打开远端片源《${media.title}》，保持后入预缓冲等待首帧对齐`);
+        }
+        return;
+      }
+      /* 用户主动换片/播片一律解掉等待态与后入态，并清除 pending 片源标记 */
       this.pendingSyncMedia = null;
       this.awaitingBarrierMedia = false;
       if (this.lateJoining) {
         this.clearLateJoin();
         this.wpLog(`用户主动播放《${media.title}》，退出后入预缓冲`);
-      }
-      if (suppressedRemote) {
-        /** 远端 sync-media 触发的本机起播：只补 watching 态，绝不反弹 media_change 形成回声 */
-        this.markSelfPresence('watching');
-        this.wpLog(`同步打开远端片源《${media.title}》，补发 watching 态`);
-        return;
       }
       if (media.kind === 'quark-drive' && this.resolveMediaForBroadcast) {
         this.triggerAsyncDriveBroadcast(media, '本机开播');
@@ -2260,27 +2291,45 @@ export class WatchPartyService {
     this.emitState();
   }
 
-  /** v4.6.11：对方缓冲结束后自动恢复本地播放（不上行发 play 防回声） */
+  /** v4.6.11/v4.6.15：对方缓冲结束后原地恢复本地播放（不前跳进未缓冲区间，设 6s 冷却杜绝乒乓振荡） */
   private resumeAfterPeerBuffering(notice: string): void {
+    const holdSec = this.peerBufferingHoldSec;
     this.pausedForPeerBuffering = false;
+    this.peerBufferingHoldSec = -1;
+    this.peerBufferCooldownUntil = Date.now() + 6_000;
     if (this.peerBufferGraceTimer) { clearTimeout(this.peerBufferGraceTimer); this.peerBufferGraceTimer = null; }
+    if (this.peerBufferResumeTimer) { clearTimeout(this.peerBufferResumeTimer); this.peerBufferResumeTimer = null; }
     if (this.peerBufferSafetyTimer) { clearTimeout(this.peerBufferSafetyTimer); this.peerBufferSafetyTimer = null; }
     if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
     const pb = this.playback;
-    const targetSec = pb ? predictPlaybackPosition(pb, localNowMs(), this.clockOffsetMs) : this.localPositionNowSec();
-    const speed = this.clampSpeed(pb?.speed ?? 1);
+    const sampled = this.sampleLocalPosition();
+    const resumeSec = Math.max(
+      0,
+      holdSec >= 0 ? holdSec : (sampled ? sampled.positionSec : this.localPositionNowSec()),
+    );
+    const speed = this.clampSpeed(pb?.speed ?? sampled?.speed ?? 1);
+    const nowServer = Math.round(localNowMs() + this.clockOffsetMs);
     const resumePb: WatchPartyPlayback = {
       paused: false,
-      positionSec: Math.max(0, targetSec),
+      positionSec: resumeSec,
       speed,
-      serverTime: Math.round(localNowMs() + this.clockOffsetMs),
+      serverTime: nowServer,
       updatedBy: pb?.updatedBy || '一起看',
     };
-    this.suppressControlUntil = Date.now() + 900;
+    /* 同步重定本机房间时间轴基线 + 2.5s 漂移宽限，防止下一秒 driftLoop 把本机往前猛跳引发二次缓冲 */
+    this.playback = resumePb;
+    this.localHint = { positionSec: resumeSec, paused: false, speed, at: Date.now() };
+    this.driftSuspendUntil = Date.now() + 2_500;
+    this.suppressControlUntil = Date.now() + 1_500;
     try {
-      this.onRemoteControl?.({ action: 'play', playback: resumePb, targetPositionSec: resumePb.positionSec, actorNick: '一起看' });
+      this.onRemoteControl?.({ action: 'play', playback: resumePb, targetPositionSec: resumeSec, actorNick: '一起看' });
     } catch { /* */ }
     this.emitEvent({ kind: 'info', actorNick: '一起看', message: notice });
+    const tAnchor = setTimeout(() => {
+      if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
+      this.sendAnchor(null);
+    }, 900);
+    tAnchor.unref?.();
   }
 
   /** 本机退出播放时通知对方恢复空闲态（`starbase-sync` 发送 `presence: idle`） */

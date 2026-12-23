@@ -7,7 +7,7 @@
  *    退出播放或切换新片时，旧异步换源循环与后台清理立刻作废。
  */
 import type { PlaybackState } from '../../shared/types';
-import type { LivePlayMeta, ShareBrowseContext, ShareEpisode } from '../../shared/ipc-contract';
+import type { HudSnapshot, LivePlayMeta, ShareBrowseContext, ShareEpisode } from '../../shared/ipc-contract';
 import { createStore } from './create-store';
 
 export type PlayOrigin = 'quark' | 'discover' | 'library';
@@ -171,6 +171,45 @@ export const playbackActions = {
     readonly shareBrowse?: ShareBrowseContext | null;
   }): void {
     playbackStore.setState(patch);
+  },
+
+  /**
+   * v4.6.15：接收主进程权威 `evt:snapshot`，把全屏 HUD 切集/切目录后的最新选集状态
+   * 实时同步回主窗口 `playbackStore` —— 彻底消除退出全屏后点选集蹦回旧集的顽疾。
+   */
+  syncFromHudSnapshot(snap: HudSnapshot | null | undefined): void {
+    if (!snap) return;
+    const cur = playbackStore.getState();
+    if (!cur.playing || cur.liveMeta) return;
+    const nextEpisodes = Array.isArray(snap.episodes) && snap.episodes.length > 0 ? snap.episodes : null;
+    const nextIndex = typeof snap.epIndex === 'number' && Number.isFinite(snap.epIndex) ? snap.epIndex : null;
+    const nextBrowse = snap.shareBrowse !== undefined ? (snap.shareBrowse ?? null) : undefined;
+    const nextTitle = typeof snap.title === 'string' && snap.title.trim() ? snap.title.trim() : null;
+
+    const patch: { -readonly [K in keyof PlaybackStoreState]?: PlaybackStoreState[K] } = {};
+    if (nextEpisodes) {
+      const sameList = nextEpisodes.length === cur.episodes.length
+        && nextEpisodes.every((e, idx) => e.fid === cur.episodes[idx]?.fid && e.name === cur.episodes[idx]?.name);
+      if (!sameList) patch.episodes = nextEpisodes;
+    }
+    if (nextIndex !== null && nextIndex !== cur.epIndex) {
+      patch.epIndex = nextIndex;
+      patch.epPending = null;
+    } else if (cur.epPending !== null && nextIndex !== null && cur.epPending === nextIndex) {
+      patch.epPending = null;
+    }
+    if (nextBrowse !== undefined) {
+      const sameBrowse = (cur.shareBrowse?.shareId ?? '') === (nextBrowse?.shareId ?? '')
+        && (cur.shareBrowse?.pdirFid ?? '') === (nextBrowse?.pdirFid ?? '')
+        && (cur.shareBrowse?.folders.length ?? 0) === (nextBrowse?.folders.length ?? 0);
+      if (!sameBrowse) patch.shareBrowse = nextBrowse;
+    }
+    if (nextTitle && nextTitle !== cur.title && (patch.epIndex !== undefined || patch.episodes !== undefined)) {
+      patch.title = nextTitle;
+    }
+    if (Object.keys(patch).length > 0) {
+      playbackStore.setState(patch);
+    }
   },
 
   clearPlaybackUi(): void {

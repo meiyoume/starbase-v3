@@ -153,9 +153,9 @@ export function Hud(): JSX.Element {
   /** v4.6.6：点画面关菜单时吞掉紧随的那一次 click */
   const swallowNextClickRef = useRef(false);
   const swallowClickUntilRef = useRef(0);
-  /** v4.6.6：全屏选集面板（剧集列表 + 子目录切换状态由 hook 持有） */
+  /** v4.6.6/v4.6.15：全屏选集面板（完整目录浏览态与窗口右侧抽屉统一） */
   const episodeRows = snap?.episodes ?? [];
-  const { dirVideos, dirLoading, switchDir } = useHudEpisodesDir(menu === 'episodes', snap?.shareBrowse, snap?.title);
+  const { browsePage, dirVideos, dirLoading, dirError, switchDir } = useHudEpisodesDir(menu === 'episodes', snap?.shareBrowse, snap?.title);
 
   /** 本地乐观音量 + 30ms 节流 */
   const [localVol, setLocalVol] = useState<number>(100);
@@ -652,7 +652,7 @@ export function Hud(): JSX.Element {
           data-fs={isFullscreen}
           data-role="hud-menu"
           data-menu-keep="1"
-          style={menu === 'subtitle' ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' } : menuStyle}
+          style={menu === 'subtitle' ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' } : menu === 'episodes' ? { ...menuStyle, width: 392, minWidth: 340, maxWidth: 'calc(100vw - 24px)' } : menuStyle}
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -677,8 +677,8 @@ export function Hud(): JSX.Element {
           ) : menu === 'audio' ? (
             <HudAudioMenu audioTracks={audioTracks} onClose={() => setMenu(null)} />
           ) : menu === 'episodes' ? (
-            <HudEpisodesPanel episodes={episodeRows} epIndex={snap?.epIndex ?? 0} browse={snap?.shareBrowse ?? null}
-              dirVideos={dirVideos} dirLoading={dirLoading} onClose={() => setMenu(null)} onSwitchDir={switchDir} />
+            <HudEpisodesPanel episodes={episodeRows} epIndex={snap?.epIndex ?? 0} browse={snap?.shareBrowse ?? null} browsePage={browsePage}
+              dirVideos={dirVideos} dirLoading={dirLoading} dirError={dirError} onClose={() => setMenu(null)} onSwitchDir={switchDir} />
           ) : (
             <SharedSubtitleMenu
               subTracks={subTracks}

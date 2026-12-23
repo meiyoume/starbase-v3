@@ -178,11 +178,17 @@ export class PlaybackController {
     } catch { /* 单测替身 */ }
   }
 
-  /** 向全屏 HUD 推送最新权威快照（换片 / 停播 / 切台 / 切画质 / 挂字幕后必须调用） */
+  /** 向全屏 HUD 与主窗口同时推送最新权威快照（全屏切集/切目录后主窗口选集态立刻同步，防退出全屏蹦回旧集） */
   pushHudSnapshot(): void {
-    if (!this.hud) return;
     void this.snapshotHud()
-      .then((snap) => { this.hud?.send('evt:snapshot', snap); })
+      .then((snap) => {
+        try { this.hud?.send('evt:snapshot', snap); } catch { /* HUD 未创建或已销毁 */ }
+        try {
+          if (!this.mainWindow.isDestroyed()) {
+            this.mainWindow.webContents.send('evt:snapshot', snap);
+          }
+        } catch { /* 主窗口已销毁 */ }
+      })
       .catch(() => { /* HUD 未创建或已销毁 */ });
   }
 
@@ -1075,6 +1081,16 @@ export class PlaybackController {
     }
 
     if (paused !== this.lastWpPaused) {
+      /* v4.6.15：新片刚加载/未出首帧或起播保护窗内的 00:00 暂态绝不广播 pause/play，防后入/切集把对端拉回 00:00 暂停 */
+      const startupPauseGlitch = s.fileLoaded === false
+        || s.seeking === true
+        || (now < this.mpvStartupGuardUntil && pos < 1.5 && paused);
+      if (startupPauseGlitch) {
+        this.lastWpPaused = paused;
+        this.lastWpPos = pos;
+        this.lastWpAt = now;
+        return;
+      }
       this.clearWpRateNudge(true);
       this.lastWpPaused = paused;
       this.lastWpPos = pos;
@@ -1231,8 +1247,8 @@ export class PlaybackController {
           } else if (Date.now() < this.wpHardSeekCooldownUntil) {
             /* 冷却期内只做死区判断，不调速率 */
             if (driftMs < PlaybackController.DEADZONE_MS && this.wpRateNudging) this.clearWpRateNudge(true);
-          } else if (Date.now() < this.wpFastSyncUntil && driftMs >= 850) {
-            /* v4.6.13：开播/拖动后 4.5s 快速收敛窗，850~1500ms 误差直接一步跳齐 */
+          } else if (Date.now() < this.wpFastSyncUntil && driftMs >= 1_100) {
+            /* v4.6.15：开播/拖动后 4.5s 快速收敛窗，>=1.1s 误差一步跳齐；<1.1s 走 ±15~20% 平滑追平避免多余 seek */
             this.clearWpRateNudge(false);
             if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
             const lead = this.mpvSeekLeadSec(baseSpeed);

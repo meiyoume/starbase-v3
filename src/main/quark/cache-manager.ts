@@ -536,18 +536,33 @@ export class RollingCache {
  * 而报 `EBUSY`/`EPERM`。实测重试 6 次 ×120ms 能覆盖绝大多数情况。
  */
 export async function removeDirForce(dir: string, log?: (m: string) => void): Promise<boolean> {
-  let lastErr: string = '';
-  for (let i = 0; i < CACHE_DELETE_RETRIES; i++) {
+  let lastErr = '';
+  const delays = [CACHE_DELETE_RETRY_GAP_MS, 200, 320, 500, 800, 1200];
+  const attempts = Math.max(CACHE_DELETE_RETRIES, delays.length);
+  for (let i = 0; i < attempts; i++) {
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 0 });
       if (!existsSync(dir)) return true;
     } catch (e) {
       lastErr = e instanceof Error ? e.message : String(e);
     }
-    await new Promise((r) => setTimeout(r, CACHE_DELETE_RETRY_GAP_MS));
+    const waitMs = delays[Math.min(i, delays.length - 1)] ?? CACHE_DELETE_RETRY_GAP_MS;
+    await new Promise((r) => setTimeout(r, waitMs));
   }
   const ok = !existsSync(dir);
-  if (!ok && log) log('[cache] 删除目录失败 ' + dir + ': ' + lastErr);
+  if (!ok) {
+    /* Windows 切集瞬间 mpv 可能尚未释放句柄：3s 后静默补删一次，减少日志噪声与残留目录 */
+    if (/EPERM|EBUSY|EACCES/i.test(lastErr)) {
+      const t = setTimeout(() => {
+        try {
+          if (existsSync(dir)) rmSync(dir, { recursive: true, force: true, maxRetries: 2 });
+        } catch { /* 下次启动由 sweepOrphanSessions 兜底 */ }
+      }, 3_000);
+      t.unref?.();
+    } else if (log) {
+      log('[cache] 删除目录失败 ' + dir + ': ' + lastErr);
+    }
+  }
   return ok;
 }
 

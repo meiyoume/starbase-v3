@@ -246,8 +246,9 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     playbackActions.settlePending();
   }, []);
 
-  /** 切集：0ms 响应，带切集序号 + 会话令牌双校验，失败回退 */
+  /** 切集：0ms 响应，带切集序号 + 会话令牌双校验 + 同集防连点，失败回退 */
   const selectEpisode = useCallback(async (i: number) => {
+    if (playbackStore.getState().epPending === i) return;
     const mySeq = playbackActions.bumpEpSwitchSeq();
     const myPlaySeq = playbackActions.currentPlaySession();
     const prev = playbackStore.getState().epIndex;
