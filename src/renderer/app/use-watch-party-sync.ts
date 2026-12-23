@@ -189,13 +189,14 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       }
 
       const explicitSubdir = Boolean(media.pdirFid && media.pdirFid !== '0');
-      const tryBrowse = async (useSubdir: boolean): Promise<ShareBrowsePage | 'auth' | null> => {
+      const tryBrowse = async (useSubdir: boolean, force = false): Promise<ShareBrowsePage | 'auth' | null> => {
         const br = await b.invoke('quark:browseShare', {
           shareId: media.shareId,
           passcode: media.passcode,
           pdirFid: useSubdir ? (media.pdirFid || '0') : '0',
           ...(useSubdir && media.crumbs && media.crumbs.length > 0 ? { crumbs: media.crumbs } : {}),
           ...(useSubdir ? { noAutoUnwrap: true } : {}),
+          ...(force ? { force: true } : {}),
         });
         if (!alive || mySeq !== syncSeqRef.current) return null;
         if (!br.ok) {
@@ -213,12 +214,13 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         return br.data;
       };
 
-      const runOnce = async (): Promise<'ok' | 'auth' | 'cancelled' | 'retryable'> => {
-        /** 0) v4.6.13 同目录 0ms 零网络快切：当前已在播同一分享的同一目录且列表命中目标集时，直接 selectEpisode */
+      const runOnce = async (forceRefresh = false): Promise<'ok' | 'auth' | 'cancelled' | 'retryable'> => {
+        /** 0) v4.6.13 同目录 0ms 零网络快切：当前已在播同一分享的同一目录且列表命中目标集时，直接 selectEpisode；重试时跳过快切直刷目录 */
         const curPb = playbackStore.getState();
         const curBrowse = curPb.shareBrowse;
         const sameShareDir = Boolean(
-          curPb.playing
+          !forceRefresh
+          && curPb.playing
           && curBrowse
           && curBrowse.shareId === media.shareId
           && curPb.episodes.length > 0
@@ -256,11 +258,11 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         }
 
         /** 1) 先走精确子目录或自动穿透外壳目录的快路（~300ms） */
-        let page = await tryBrowse(explicitSubdir);
+        let page = await tryBrowse(explicitSubdir, forceRefresh);
         if (page === 'auth') return 'auth';
         if (!alive || mySeq !== syncSeqRef.current) return 'cancelled';
         if (explicitSubdir && (!page || page.videos.length === 0)) {
-          page = await tryBrowse(false);
+          page = await tryBrowse(false, forceRefresh);
           if (page === 'auth') return 'auth';
           if (!alive || mySeq !== syncSeqRef.current) return 'cancelled';
         }
@@ -327,12 +329,12 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
       };
 
       try {
-        let outcome = await runOnce();
+        let outcome = await runOnce(false);
         if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current) {
-          /* 瞬时转存/网络抖动自动重试 1 次（不打扰用户） */
+          /* 瞬时转存/网络抖动自动重试 1 次（v4.6.16 强制刷新 stoken 与目录缓存，跳过陈旧快切） */
           await new Promise<void>((res) => setTimeout(res, 800));
           if (!alive || mySeq !== syncSeqRef.current) return;
-          outcome = await runOnce();
+          outcome = await runOnce(true);
         }
         if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current && media.driveFid) {
           /* 兜底：若夸克拒绝转存自己刚生成的临时分享（同账号但 ownerTag 未命中），再尝试直连原文件 */

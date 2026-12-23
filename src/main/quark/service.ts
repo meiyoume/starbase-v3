@@ -914,13 +914,18 @@ export class QuarkService {
       const safe = Math.max(0, Math.min(Math.floor(index || 0), ctx.episodes.length - 1));
       const target = ctx.episodes[safe];
       if (!target) return fail(appError('BAD_INPUT', '选集下标越界'));
+      /*
+        v4.6.16：绝不把上一集的 ctx.syncShareMeta 盲传给另一集！
+        超过 50 集分批边界（第 50 → 51 集）或首集降级单集分享时，旧 shareId 里根本没有目标集，
+        盲传会导致对端 100% 找不到剧集。交由 buildOwnDriveResult 按 target.fid 查每集独立的 driveShareCache，
+        未命中时自动走 ensureTempShareForOwnFile 为新批次生成临时分享。
+      */
       return this.playOwnFile({
         fid: target.fid,
         pdirFid: ctx.pdirFid,
         dirName: ctx.dirName,
         fileName: target.name,
         siblings: ctx.entries,
-        ...(ctx.syncShareMeta ? { syncShareMeta: ctx.syncShareMeta } : {}),
       });
     }
     if (!this.lastResolution) {
@@ -1093,7 +1098,7 @@ export class QuarkService {
     this.invalidateShareCaches(pwdId);
     const ctx = this.currentBrowseContext;
     if (ctx && ctx.shareId === pwdId) {
-      const br = await this.browseShare({
+      let br = await this.browseShare({
         shareId: ctx.shareId,
         passcode: ctx.passcode,
         pdirFid: ctx.pdirFid,
@@ -1101,6 +1106,18 @@ export class QuarkService {
         force: true,
         noAutoUnwrap: true,
       });
+      /* v4.6.16：若旧子目录 fid 在扁平临时分享中不可列或为空，自动回退根目录 '0' 刷新令牌 */
+      if ((!br.ok || br.data.videos.length === 0) && ctx.pdirFid && ctx.pdirFid !== '0') {
+        const rootBr = await this.browseShare({
+          shareId: ctx.shareId,
+          passcode: ctx.passcode,
+          pdirFid: '0',
+          crumbs: [],
+          force: true,
+          noAutoUnwrap: true,
+        });
+        if (rootBr.ok && rootBr.data.videos.length > 0) br = rootBr;
+      }
       if (br.ok && this.lastResolution && this.lastResolution.pwdId === pwdId) {
         const freshMap = new Map(this.lastResolution.fidTokens);
         for (const v of br.data.videos) {
@@ -1113,7 +1130,7 @@ export class QuarkService {
           fidTokens: freshMap,
           resolvedAt: Date.now(),
         };
-        this.currentBrowseContext = { ...ctx, stoken: br.data.stoken };
+        this.currentBrowseContext = { ...ctx, stoken: br.data.stoken, pdirFid: br.data.pdirFid || ctx.pdirFid };
         this.log(`[quark] 已刷新分享目录令牌（stoken + ${br.data.videos.length} 集 share_fid_token）`);
         return true;
       }
@@ -1959,8 +1976,9 @@ export class QuarkService {
     }
     const title = cleanDirName || curEp.name || fallbackName;
     const cachedShare = this.cachedDriveShare(fid);
-    const syncShareId = req.syncShareMeta?.shareId || cachedShare?.shareId || '';
-    const syncPasscode = req.syncShareMeta?.passcode ?? cachedShare?.passcode ?? '';
+    /* v4.6.16：按 fid 独立的 driveShareCache 优先，req.syncShareMeta 仅作同账号直开该单集时的初始兜底 */
+    const syncShareId = cachedShare?.shareId || req.syncShareMeta?.shareId || '';
+    const syncPasscode = cachedShare ? cachedShare.passcode : (req.syncShareMeta?.passcode ?? '');
     const ownerTag = this.ownerTag() || req.syncShareMeta?.ownerTag || '';
     this.ownDriveContext = {
       pdirFid: pdirFid || '0',
