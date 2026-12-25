@@ -215,6 +215,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
 
   const onQuarkPlayed = useCallback((r: QuarkPlayedPayload) => {
     const seq = playbackActions.currentPlaySession();
+    if (uiStore.getState().nav !== 'quark') uiActions.setNav('quark');
     playbackActions.setActiveVod({
       title: r.title,
       episodes: r.episodes,
@@ -233,14 +234,18 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     libraryActions.bumpLibrary();
   }, [scheduleRectSync]);
 
-  /** 0ms 进入舞台（点击即响应，不等网络） */
+  /** 0ms 进入舞台（点击即响应，不等网络）；强制切到 quark 路由确保 PlayerStage 挂载、mpv 绝不盖住发现页 */
   const enterStagePending = useCallback((title: string) => {
+    if (uiStore.getState().nav !== 'quark') uiActions.setNav('quark');
     const seq = playbackActions.enterPending(title);
     scheduleRectSync(seq, [120]);
   }, [scheduleRectSync]);
 
   const leaveStagePending = useCallback(() => {
+    playbackActions.bumpPlaySession();
     playbackActions.leavePending();
+    /* 防止超时的异步 quark:playFile 稍后完成把孤儿 mpv 窗口弹到当前页上 */
+    void bridge().invoke('mpv:stop').catch(() => { /* */ });
   }, []);
 
   const settleStagePending = useCallback(() => {
@@ -403,9 +408,9 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     uiActions.clearToasts();
     uiActions.setGlobalPaste('');
     uiActions.pushDiscoverSearch(raw);
-    uiActions.setNav('discover');
+    goto('discover');
     uiActions.pushToast(`正在搜索「${raw}」…`);
-  }, [playBrowsedEpisode]);
+  }, [goto, playBrowsedEpisode]);
 
   /**
    * 发现页点「打开播放 / 选集」（v4.4.0 对齐安卓版选集体验，彻底移除后台静默 8 源乱切）。
@@ -631,6 +636,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       let r = await resumeViaBrowseDir(h, (c, ...a) => bridge().invoke(c, ...a));
       if (seq !== playbackActions.currentPlaySession()) return;
       if (!r) {
+        const ownPdir = String(h.pdirFid || h.dirFid || '').trim();
         r = useShare
           ? await bridge().invoke('quark:playShare', {
             rawText: shareKey,
@@ -639,7 +645,12 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
             ...(h.title ? { titleHint: h.title } : {}),
             ...epMatch,
           })
-          : await bridge().invoke('quark:playFile', h.fid);
+          : await bridge().invoke('quark:playFile', {
+            fid: h.fid,
+            ...(ownPdir && ownPdir !== '0' ? { pdirFid: ownPdir } : {}),
+            ...(h.episodeName ? { fileName: h.episodeName } : {}),
+            ...(h.title ? { dirName: h.title } : {}),
+          });
       }
       if (seq !== playbackActions.currentPlaySession()) return;
       if (!r.ok && useShare && h.fid && !/41012|41031|41008|41010|41011/.test(`${r.error?.detail ?? ''} ${r.error?.message ?? ''}`)) {

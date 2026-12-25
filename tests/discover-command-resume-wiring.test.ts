@@ -44,7 +44,7 @@ describe('顶栏命令条双模分流', () => {
     const body = app.slice(at, at + 2200);
     /** v4.0.0：seed 换成 { kw, seq } 对象，统一走 pushDiscoverSearch */
     expect(body).toContain('pushDiscoverSearch(raw)');
-    expect(body).toContain("setNav('discover')");
+    expect(body).toContain("goto('discover')");
     /** 旧行为（关键词 → 直接 setQuarkSearchSeed）必须消失 */
     expect(body).not.toContain('setQuarkSearchSeed(raw)');
   });
@@ -53,7 +53,7 @@ describe('顶栏命令条双模分流', () => {
     const at = app.indexOf('const runCommand = useCallback');
     const body = app.slice(at, at + 2200);
     const linkIdx = body.indexOf('pan\\.quark\\.cn');
-    const discoverIdx = body.indexOf("setNav('discover')");
+    const discoverIdx = body.indexOf("goto('discover')");
     expect(linkIdx).toBeGreaterThan(-1);
     expect(discoverIdx).toBeGreaterThan(linkIdx);
   });

@@ -254,7 +254,7 @@ export function Hud(): JSX.Element {
       setVisible(f.hudVisible);
       setFsState({ fullscreen: f.fullscreen, menuOpen: f.menuOpen });
       setSnap((old) => (old ? { ...old, fullscreen: f.fullscreen, menuOpen: f.menuOpen } : old));
-      if (f.fullscreen) pullFreshSnapshot();
+      if (f.fullscreen && !snapRef.current) pullFreshSnapshot(); else if (f.fullscreen) pullFreshSnapshot();
     });
     const offVis = window.hud.onHudVisible((v) => {
       setVisible(v);

@@ -537,6 +537,8 @@ export class WatchPartyService {
       if (this.localBufferingReported) {
         this.localBufferingReported = false;
         this.sendJson({ type: 'buffering', buffering: false });
+        /* v5.0.1：本机明显卡顿恢复后立即向对端拉取最新实时锚点，无需手动暂停重对齐 */
+        this.requestLiveAnchor();
       }
     }
   }
@@ -1305,12 +1307,24 @@ export class WatchPartyService {
     return Number(pos.positionSec) - targetSec;
   }
 
-  /** v4.6.12/v4.6.15 权威实时进度保鲜：watching 且正常播放时每 2s 上报真实位置锚点（服务端广播 sync_tick 给对端） */
+  /**
+   * v5.0.1：确定性单一权威时钟主节点判定（与安卓端 WatchTogetherBridge.isClockLeader 严格同口径）。
+   * 多端同房观影时，仅成员列表首位 `watching` 成员周期推送 2s `anchor`，
+   * 杜绝跟随端用滞后进度反向覆盖权威时间轴造成 2 秒级振荡；显式 `report_pos` 回包不受限。
+   */
+  private isAuthoritativeClockLeader(): boolean {
+    const watching = this.members.filter((m) => m.mode === 'watching');
+    if (watching.length <= 1) return true;
+    return watching[0]!.id === this.clientId;
+  }
+
+  /** v4.6.12/v4.6.15/v5.0.1 权威实时进度保鲜：仅权威时钟主节点每 2s 上报真实位置锚点 */
   private startAnchorLoop(seq: number): void {
     if (this.anchorTimer) clearInterval(this.anchorTimer);
     this.anchorTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.isConnected() || this.activeProtocol !== 'starbase-sync') return;
       if (this.lateJoining || this.barrier || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
+      if (!this.isAuthoritativeClockLeader()) return;
       if (this.lastReportPosAt > 0 && localNowMs() - this.lastReportPosAt < 1_700) return;
       this.sendAnchor(null);
     }, 2_000);
@@ -1817,7 +1831,7 @@ export class WatchPartyService {
               if (this.pausedForPeerBuffering) this.resumeAfterPeerBuffering('等待缓冲超时，继续播放');
             }, 15_000);
             this.peerBufferSafetyTimer.unref?.();
-          }, 1_800);
+          }, 1_100);
           this.peerBufferGraceTimer.unref?.();
         } else if (!this.pausedForPeerBuffering) {
           this.emitEvent({ kind: 'info', actorNick, message: `${actorNick} 正在缓冲…` });
@@ -2217,6 +2231,7 @@ export class WatchPartyService {
         this.postReleaseAnchorTimer = setTimeout(() => {
           this.postReleaseAnchorTimer = null;
           if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
+          if (!this.isAuthoritativeClockLeader()) return;
           this.sendAnchor(null);
         }, 1_400);
         this.postReleaseAnchorTimer.unref?.();
@@ -2386,10 +2401,12 @@ export class WatchPartyService {
       this.onRemoteControl?.({ action: 'play', playback: resumePb, targetPositionSec: resumeSec, actorNick: '一起看' });
     } catch { /* */ }
     this.emitEvent({ kind: 'info', actorNick: '一起看', message: notice });
+    /* v5.0.1：原地恢复瞬间立刻推送真实锚点（0ms），让刚结束卡顿的对端 1 RTT 内对齐，再于 700ms 补一次确认 */
+    this.sendAnchor(null);
     const tAnchor = setTimeout(() => {
       if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
       this.sendAnchor(null);
-    }, 900);
+    }, 700);
     tAnchor.unref?.();
   }
 

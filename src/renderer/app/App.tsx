@@ -377,22 +377,22 @@ export function App(): JSX.Element {
   /* ---------------- 稳定回调（确保 memo 子页面零无谓重渲染） ---------------- */
   const cbOpenLocal = useCallback(() => { void openLocalVideo(); }, [openLocalVideo]);
   const cbPanManage = useCallback(() => {
-    uiActions.setNav('discover');
+    goto('discover');
     uiActions.bumpOpenSources();
-  }, []);
+  }, [goto]);
   const cbSidebarWidth = useCallback((w: number) => {
     void bridge().invoke('stage:setSidebarWidth', w).catch(() => { /* */ });
   }, []);
   const cbCmdSubmit = useCallback((t: string) => { void runCommand(t); }, [runCommand]);
   const cbCmdSearch = useCallback((q: string) => {
     uiActions.pushDiscoverSearch(q);
-    uiActions.setNav('discover');
-  }, []);
+    goto('discover');
+  }, [goto]);
   const cbCmdPanDirect = useCallback((q: string) => {
     uiActions.pushDiscoverSearch(q);
-    uiActions.setNav('discover');
+    goto('discover');
     uiActions.pushToast(`正在全网搜「${q}」的夸克片源`);
-  }, []);
+  }, [goto]);
   const cbLiveState = useCallback((m: LivePlayMeta | null) => { playbackActions.setLiveMeta(m); }, []);
   const cbRequestFullscreen = useCallback(() => { void bridge().invoke('stage:setFullscreen', true); }, []);
   const cbQuarkSeedUsed = useCallback(() => { uiActions.setQuarkSearchSeed(''); }, []);

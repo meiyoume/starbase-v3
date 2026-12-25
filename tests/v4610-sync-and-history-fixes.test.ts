@@ -46,7 +46,7 @@ describe('v4.6.10 跨端一起看、历史续播、补帧与全屏选集回归�
     const acts = read('src/renderer/app/use-playback-actions.ts');
     const at = acts.indexOf('const resumeFromHistory');
     expect(at).toBeGreaterThan(-1);
-    const body = acts.slice(at, at + 3500);
+    const body = acts.slice(at, at + 4200);
     expect(body).toContain('browseContext: r.data.browseContext ?? null');
   });
 

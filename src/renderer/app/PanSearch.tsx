@@ -421,6 +421,15 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
     } finally { setBusy(false); }
   }, [props]);
 
+  /** v5.0.1：声明模态锁（对齐 ShareBrowserModal / WatchPartyModal，避免 Airspace 导致原生视频层盖住搜盘源弹窗） */
+  useEffect(() => {
+    if (!props.open) return;
+    void bridge().invoke('stage:setModalOpen', true).catch(() => { /* */ });
+    return () => {
+      void bridge().invoke('stage:setModalOpen', false).catch(() => { /* */ });
+    };
+  }, [props.open]);
+
   if (!props.open) return null;
 
   const toggle = (id: string): void => {

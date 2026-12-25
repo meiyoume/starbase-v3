@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { QuarkAccountStatus, QuarkEntry, QuarkListing, ShareEpisode, SharePlayResult } from '../../shared/ipc-contract';
 import { formatErrorMessage } from '../../shared/format-error';
+import { playbackActions } from '../store/playback-store';
 import { bridge } from './bridge';
 
 /** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
@@ -287,6 +288,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
     if (openingRef.current) return;
     openingRef.current = true;
     props.onOpening?.(e.name);
+    const playSeq = playbackActions.currentPlaySession();
     setBusy('正在解析夸克原画流…');
     try {
       const curDir = listing?.fid || crumbStack[crumbStack.length - 1]?.fid || '0';
@@ -299,6 +301,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         fileName: e.name,
         ...(useListingSiblings && listing ? { siblings: listing.entries } : {}),
       });
+      if (playSeq !== playbackActions.currentPlaySession()) return;
       if (!r.ok) {
         setBusy('');
         props.onOpenFailed?.();
@@ -312,6 +315,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       props.onPlayed({ title: d.title, episodes: d.episodes, index: d.index, total: d.total });
     } catch (err) {
       setBusy('');
+      if (playSeq !== playbackActions.currentPlaySession()) return;
       props.onOpenFailed?.();
       if (props.onError) props.onError(err);
       else props.onToast(formatErrorMessage(err), 'error');

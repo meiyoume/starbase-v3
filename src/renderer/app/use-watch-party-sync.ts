@@ -84,6 +84,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           }
           playbackActions.setEpisodeState({ epPending: null });
           if (sr.ok) {
+            uiActions.setNav('quark');
             onQuarkPlayedRef.current({
               title: opts.title || sr.data.title,
               episodes: sr.data.episodes,
