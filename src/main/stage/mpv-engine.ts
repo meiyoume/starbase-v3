@@ -571,6 +571,8 @@ export class MpvEngine {
       '--demuxer-max-bytes=256MiB',
       '--demuxer-max-back-bytes=64MiB',
       '--demuxer-readahead-secs=30',
+      '--network-timeout=15',
+      '--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2',
       '--keep-open=yes',
       '--input-conf=' + inputPath,
       '--input-ipc-server=' + this.pipePath,

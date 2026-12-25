@@ -193,6 +193,29 @@ export function LivePage(props: LivePageProps): JSX.Element {
     void bridge().invoke('stage:setRailOpen', railOpen).catch(() => { /* 主进程没就绪 */ });
   }, [railOpen, props.visible]);
 
+  /** v4.6.17：可见态或切台后补报舞台矩形，确保跨端一起看切入直播时 EmbedEngine/mpv 绝不黑屏 */
+  useEffect(() => {
+    if (props.visible === false) return;
+    const pushRect = (): void => {
+      const el = props.stageRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 2 && r.height > 2) {
+        void bridge().invoke('stage:setVideoRect', {
+          left: r.left, top: r.top, width: r.width, height: r.height,
+        } as never).catch(() => { /* */ });
+      }
+    };
+    const raf = requestAnimationFrame(pushRect);
+    const t1 = window.setTimeout(pushRect, 180);
+    const t2 = window.setTimeout(pushRect, 480);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [props.visible, props.liveMeta?.channelId, props.stageRef]);
+
   /* 播放态轮询（3s 低频 + 隐藏页停轮询 + 指纹去重） */
   useEffect(() => {
     if (props.visible === false) return;

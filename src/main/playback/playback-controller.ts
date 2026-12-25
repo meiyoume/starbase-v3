@@ -477,7 +477,11 @@ export class PlaybackController {
     } catch { /* */ }
   }
 
-  async playPrepared(prep: SharePlayResult, expectedSession?: number): Promise<Result<SharePlayResult>> {
+  async playPrepared(
+    prep: SharePlayResult,
+    expectedSession?: number,
+    opts?: { readonly episodeSwitch?: boolean },
+  ): Promise<Result<SharePlayResult>> {
     if (!prep.streamUrl) return fail(appError('NETWORK', '没拿到可播放的地址，请重试'));
     if (expectedSession !== undefined) { const c = this.abortIfCancelled(expectedSession); if (c) return c; }
     this.cancelMpvIdleRecycle();
@@ -525,7 +529,9 @@ export class PlaybackController {
       reason: 'too-early' | 'finished' | 'invalid' | '';
     } = { resume: false, atSec: 0, percent: 0, currentTime: 0, duration: 0, reason: '' };
 
-    if (this.library && !this.watchParty?.isApplyingRemoteMedia()) {
+    /* v4.6.17：一起看期间本机主动切集与安卓端保持一致，禁用本地历史断点续播，确保双端统一从 00:00 零偏差对齐 */
+    const skipResumeForSyncSwitch = opts?.episodeSwitch === true && this.watchParty?.isConnected() === true;
+    if (this.library && !this.watchParty?.isApplyingRemoteMedia() && !skipResumeForSyncSwitch) {
       const h = this.library.getHistory(hId);
       if (h) {
         const sameEpisode = sourceType !== 'quark-share'
@@ -637,6 +643,9 @@ export class PlaybackController {
   async playLiveChannel(id: string): Promise<IpcRet<'live:playChannel'>> {
     if (!this.live) return fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
     await this.ensureHud?.().catch(() => false);
+    if (!this.watchParty?.isApplyingRemoteMedia()) {
+      this.watchParty?.beginLocalMediaSwitch();
+    }
     const t0 = Date.now();
     rlog('live', `起播请求：${id}`);
     this.cancelMpvIdleRecycle();
@@ -685,6 +694,9 @@ export class PlaybackController {
   async stepLiveChannel(delta: number): Promise<IpcRet<'live:stepChannel'>> {
     if (!this.live) return fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
     await this.ensureHud?.().catch(() => false);
+    if (!this.watchParty?.isApplyingRemoteMedia()) {
+      this.watchParty?.beginLocalMediaSwitch();
+    }
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
     this.playbackSessionSeq++;

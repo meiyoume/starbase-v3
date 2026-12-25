@@ -389,8 +389,11 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         playbackActions.clearPlaybackUi();
         void b.invoke('mpv:stop').catch(() => { /* 未在播点播时忽略 */ });
         uiActions.setNav('live');
+        /* v4.6.17：等待 LivePage 渲染并向主进程上报舞台 videoRect，杜绝 EmbedEngine 因零尺寸矩形黑屏 */
+        await new Promise<void>((res) => requestAnimationFrame(() => requestAnimationFrame(() => res())));
+        if (!alive || mySeq !== syncSeqRef.current) return;
         try {
-          /** 跨端匹配电视台：先按精确 channelId，未命中（如安卓稳定 hash ID ↔ 电脑 `cctv:cctv1`）则按规范化台名匹配 */
+          /** 跨端匹配电视台：先按精确 channelId，未命中（如安卓稳定 hash ID ↔ 电脑 `cctv:cctv1`）则按规范化台名/ID 匹配 */
           let targetId = media.channelId;
           try {
             const catalog = await b.invoke('live:catalog');
@@ -398,9 +401,15 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
             if (Array.isArray(catalog) && catalog.length > 0) {
               const exact = catalog.find((c) => c.id === media.channelId);
               if (!exact) {
-                const wantKey = normalizeLiveChannelKey(media.title || media.channelId);
-                const byName = wantKey
-                  ? catalog.find((c) => normalizeLiveChannelKey(c.name) === wantKey || normalizeLiveChannelKey(c.id) === wantKey)
+                const wantKeys = [media.title, media.channelId]
+                  .map((x) => normalizeLiveChannelKey(x || ''))
+                  .filter(Boolean);
+                const byName = wantKeys.length > 0
+                  ? catalog.find((c) => {
+                    const nk = normalizeLiveChannelKey(c.name);
+                    const ik = normalizeLiveChannelKey(c.id);
+                    return wantKeys.some((k) => k === nk || k === ik);
+                  })
                   : undefined;
                 if (byName) targetId = byName.id;
               }
@@ -411,10 +420,12 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           if (r.ok) {
             playbackActions.setLiveMeta(r.data);
           } else {
+            void b.invoke('party:abortPendingSync', `同步切台失败：${r.error.message}`).catch(() => { /* */ });
             uiActions.pushToast(`同步切台失败：${r.error.message}`, 'error');
           }
         } catch (e) {
           if (alive && mySeq === syncSeqRef.current) {
+            void b.invoke('party:abortPendingSync', '同步切台异常').catch(() => { /* */ });
             uiActions.pushToast(`同步切台失败：${formatErrorMessage(e)}`, 'error');
           }
         }

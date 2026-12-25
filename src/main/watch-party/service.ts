@@ -146,6 +146,9 @@ export class WatchPartyService {
   /** 防回声抑制窗口与版本去重 */
   private suppressControlUntil = 0;
   private suppressMediaUntil = 0;
+  /** v4.6.17：本地主动切集/切台保护窗，防止在途旧集 state/liveAnchor 回弹把本机拽回上一集 */
+  private localMediaSwitchGuardUntil = 0;
+  private localSwitchFromMedia: WatchPartyMedia | null = null;
   /** v4.6.6：远端控制异步链在飞计数（替代固定 850ms 窗口，慢 seek 也不会反弹） */
   private remoteControlInFlight = 0;
   /** v4.6.6：换画质/本地重载期间的漂移挂起截止时刻 */
@@ -566,8 +569,46 @@ export class WatchPartyService {
     this.lateJoining = false;
   }
 
+  /** v4.6.17：本地主动发起切集/切台瞬间（转存/解析前 t=0）立即启用防回弹保护窗 */
+  beginLocalMediaSwitch(): void {
+    this.localSwitchFromMedia = this.localMedia;
+    this.localMediaSwitchGuardUntil = Date.now() + 6_500;
+    this.suppressMediaUntil = 0;
+    this.pendingSyncMedia = null;
+    this.awaitingBarrierMedia = false;
+    if (this.lateJoining) this.clearLateJoin();
+    if (this.barrier) this.clearBarrierState();
+    this.clearPeerBufferingState();
+  }
+
+  /** v4.6.17：本地刚主动切集/切台期间，屏蔽携带旧集/非 media_change 的在途状态包，彻底杜绝「点下一集播回上一集」 */
+  private isStaleMediaDuringLocalSwitch(incoming: WatchPartyMedia | null, op?: string): boolean {
+    if (!incoming || Date.now() >= this.localMediaSwitchGuardUntil) return false;
+    if (op === 'media_change') {
+      /* 仅当对方的 media_change 指向的不是我们刚离开的旧集时才放行，防旧集延迟回包反杀 */
+      return !!this.localSwitchFromMedia
+        && isSameWatchPartyMedia(this.localSwitchFromMedia, incoming)
+        && !isSameWatchPartyMedia(this.localMedia, incoming);
+    }
+    if (this.localSwitchFromMedia && isSameWatchPartyMedia(this.localSwitchFromMedia, incoming)) {
+      return true;
+    }
+    return !!this.localMedia && !isSameWatchPartyMedia(this.localMedia, incoming);
+  }
+
   private activateBarrier(id: string, readyIds: string[] | null, memberIds: string[] | null, timeoutMs = 0): void {
     if (!id) return;
+    /* v4.6.17：直播频道无时间轴进度，绝不因点播屏障暂停直播流；已在同台立即回报 ready */
+    if (this.media?.kind === 'live') {
+      this.lateJoining = false;
+      if (isSameWatchPartyMedia(this.localMedia, this.media)) {
+        this.awaitingBarrierMedia = false;
+        this.sendJson({ type: 'ready', barrierId: id });
+        this.markSelfPresence('watching');
+      }
+      this.emitState();
+      return;
+    }
     const ttl = Number(timeoutMs) > 0 ? Number(timeoutMs) : 25_000;
     const members = memberIds && memberIds.length ? memberIds : this.members.map((m) => m.id);
     const nextPosSec = this.playback ? Math.max(0, Number(this.playback.positionSec) || 0) : -1;
@@ -991,6 +1032,8 @@ export class WatchPartyService {
     this.awaitingBarrierMedia = false;
     this.lateJoining = false;
     this.pendingSyncMedia = null;
+    this.localMediaSwitchGuardUntil = 0;
+    this.localSwitchFromMedia = null;
     this.pendingMediaPlayAck = false;
     this.emitState();
 
@@ -1031,6 +1074,8 @@ export class WatchPartyService {
     this.awaitingBarrierMedia = false;
     this.lateJoining = false;
     this.pendingSyncMedia = null;
+    this.localMediaSwitchGuardUntil = 0;
+    this.localSwitchFromMedia = null;
     if (this.joinResolver) {
       const fn = this.joinResolver;
       this.joinResolver = null;
@@ -1583,6 +1628,12 @@ export class WatchPartyService {
         this.clockSamples = 1;
       }
       const snapMedia = fromStarbaseSyncMedia(msg['media']);
+      /* v4.6.17：本地刚切集/切台期间，忽略携带旧集的 liveAnchor/快照，防止被拽回上一集 */
+      if (this.isStaleMediaDuringLocalSwitch(snapMedia, 'snapshot')) {
+        this.wpLog(`忽略本地切集保护窗内的旧快照《${snapMedia?.title ?? ''}》`);
+        this.emitState();
+        return;
+      }
       this.media = snapMedia;
       this.playback = snapMedia ? this.buildStarbaseSyncPlayback(msg, partner?.nick || '对方') : null;
       this.status = 'connected';
@@ -1649,7 +1700,7 @@ export class WatchPartyService {
           this.emitState();
           return;
         }
-        const roomPlaying = !!this.playback && !this.playback.paused;
+        const roomPlaying = snapMedia.kind !== 'live' && !!this.playback && !this.playback.paused;
         if (roomPlaying) this.beginLateJoin();
         this.pendingSyncMedia = snapMedia;
         this.suppressMediaUntil = Date.now() + 20_000;
@@ -1659,16 +1710,18 @@ export class WatchPartyService {
         this.emitEvent({
           kind: 'sync-media',
           actorNick: watchingPeer?.nick || '对方',
-          message: roomPlaying
-            ? `正在缓冲并同步至房间进度…`
-            : `💕 正在同步对方正在看的《${snapMedia.title}》…`,
+          message: snapMedia.kind === 'live'
+            ? `💕 正在同步对方正在看的直播 ${snapMedia.title}…`
+            : (roomPlaying
+              ? `正在缓冲并同步至房间进度…`
+              : `💕 正在同步对方正在看的《${snapMedia.title}》…`),
           media: snapMedia,
           ...(this.playback ? { playback: this.playback } : {}),
           action: 'media',
           ...(roomPlaying ? { lateJoining: true } : {}),
         });
-        /* 入房即向权威观影者要一次实时位置，回包 liveAnchor 覆盖过期时间外推 */
-        this.requestLiveAnchor();
+        /* 入房即向权威观影者要一次实时位置（直播无需时间轴锚点） */
+        if (snapMedia.kind !== 'live') this.requestLiveAnchor();
       } else if (local) {
         /** 房间里没有其他观影设备：本机正在播的内容才是权威，覆盖可能残留的旧 media 并带上真实进度 */
         this.pushLocalMediaToRoom('入房推送本机片源');
@@ -1811,6 +1864,10 @@ export class WatchPartyService {
       const actorNick = String(from['nickname'] || '对方').trim() || '对方';
       const incoming = fromStarbaseSyncMedia(msg['media']);
       if (!incoming) return;
+      if (this.isStaleMediaDuringLocalSwitch(incoming, 'peer_watching')) {
+        this.wpLog(`忽略本地切集保护窗内的旧 peer_watching《${incoming.title}》`);
+        return;
+      }
       if (this.localMedia && !isSameWatchPartyMedia(this.localMedia, incoming)) {
         /** 待机态广播不得反向劫持本机正在播放的内容，只重申自己的观影态 */
         this.wpLog(`忽略 peer_watching《${incoming.title}》← ${actorNick}（本机正在播《${this.localMedia.title}》）`);
@@ -1826,11 +1883,13 @@ export class WatchPartyService {
          * v4.6.6：空闲设备被 peer_watching 拉起时直接进后入预缓冲并拉一次锚点，
          * 避免起播后从 00:00 开始再慢慢追。
          */
-        const idleLocal = !this.localMedia;
+        const idleLocal = !this.localMedia && incoming.kind !== 'live';
         if (idleLocal) {
           this.pendingSyncMedia = incoming;
           this.beginLateJoin();
           this.requestLiveAnchor();
+        } else if (!this.localMedia && incoming.kind === 'live') {
+          this.pendingSyncMedia = incoming;
         }
         this.emitState();
         this.emitEvent({
@@ -1889,13 +1948,23 @@ export class WatchPartyService {
 
       const prevMedia = this.media;
       const incoming = fromStarbaseSyncMedia(msg['media']);
+      /* v4.6.17：本地刚切集/切台期间，绝不被对方在途的旧集 play/pause/seek 拽回上一集 */
+      if (this.isStaleMediaDuringLocalSwitch(incoming, op)) {
+        this.wpLog(`忽略本地切集保护窗内的旧集 ${op}《${incoming?.title ?? ''}》`);
+        return;
+      }
       if (incoming) this.media = incoming;
       const pb = this.buildStarbaseSyncPlayback(msg, actorNick);
       this.playback = pb;
       const sameLocal = isSameWatchPartyMedia(this.localMedia, incoming);
+      if (sameLocal && incoming && Date.now() < this.localMediaSwitchGuardUntil && !isSameWatchPartyMedia(this.localSwitchFromMedia, incoming)) {
+        /* 服务端已确认进入新集，放行常规同步 */
+        this.localMediaSwitchGuardUntil = 0;
+        this.localSwitchFromMedia = null;
+      }
       const pendingSame = !sameLocal && isSameWatchPartyMedia(this.pendingSyncMedia, incoming);
-      /* v4.6.10：只要本机没在播也没在拉起该片（哪怕 prevMedia 曾残留同片），就必须挂 awaitingBarrierMedia */
-      if (incoming && incoming.kind !== 'local' && !sameLocal && !pendingSame) {
+      /* v4.6.10：只要本机没在播也没在拉起该片（哪怕 prevMedia 曾残留同片），就必须挂 awaitingBarrierMedia（直播不进点播屏障） */
+      if (incoming && incoming.kind !== 'local' && incoming.kind !== 'live' && !sameLocal && !pendingSame) {
         this.awaitingBarrierMedia = true;
       }
       if (incomingBarrier && typeof incomingBarrier === 'object' && incomingBarrierId) {
@@ -2201,7 +2270,8 @@ export class WatchPartyService {
 
   /** 告知同步服务当前本机打开的新内容（夸克分享/直播/本地） */
   notifyLocalMedia(media: WatchPartyMedia, init: { positionSec?: number; paused?: boolean; speed?: number } = {}): void {
-    const sameLocal = isSameWatchPartyMedia(this.localMedia, media);
+    const prevLocalMedia = this.localMedia;
+    const sameLocal = isSameWatchPartyMedia(prevLocalMedia, media);
     const prevPredicted = sameLocal ? this.localPositionNowSec() : 0;
     const initPos = typeof init.positionSec === 'number' && Number.isFinite(init.positionSec)
       ? Math.max(0, init.positionSec)
@@ -2235,9 +2305,16 @@ export class WatchPartyService {
         }
         return;
       }
-      /* 用户主动换片/播片一律解掉等待态与后入态，并清除 pending 片源标记 */
+      /* 用户主动换片/播片一律解掉等待态、旧屏障与后入态，并刷新防回弹保护窗 */
+      if (!sameLocal) {
+        if (!this.localSwitchFromMedia || Date.now() >= this.localMediaSwitchGuardUntil) {
+          this.localSwitchFromMedia = prevLocalMedia;
+        }
+        this.localMediaSwitchGuardUntil = Date.now() + 4_500;
+      }
       this.pendingSyncMedia = null;
       this.awaitingBarrierMedia = false;
+      if (this.barrier) this.clearBarrierState();
       if (this.lateJoining) {
         this.clearLateJoin();
         this.wpLog(`用户主动播放《${media.title}》，退出后入预缓冲`);
@@ -2339,6 +2416,8 @@ export class WatchPartyService {
     this.localHint = null;
     this.pendingSyncMedia = null;
     this.awaitingBarrierMedia = false;
+    this.localMediaSwitchGuardUntil = 0;
+    this.localSwitchFromMedia = null;
     this.clearPeerBufferingState();
     if (this.barrier || this.lateJoining) {
       this.clearBarrierState();

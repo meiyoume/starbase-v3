@@ -507,8 +507,13 @@ export function registerIpc(ctx: IpcContext): void {
     label: string,
     prepare: () => Promise<import('../shared/types').Result<import('../shared/ipc-contract').SharePlayResult>>,
     titleHint?: string,
+    opts?: { readonly episodeSwitch?: boolean },
   ) => {
     const pendingSeq = playback.beginPendingSession();
+    /* v4.6.17：本地主动切集在转存/解析前（t=0）即启用防回弹窗，杜绝在途旧集包把本机拽回上一集 */
+    if (opts?.episodeSwitch && !watchParty?.isApplyingRemoteMedia()) {
+      watchParty?.beginLocalMediaSwitch();
+    }
     const prep = await prepare();
     if (!playback.isSessionCurrent(pendingSeq)) {
       log(`[play] ${label}已在加载期间取消，丢弃结果`);
@@ -520,7 +525,7 @@ export function registerIpc(ctx: IpcContext): void {
       return prep;
     }
     const hint = String(titleHint || '').trim();
-    return playback.playPrepared(hint ? { ...prep.data, title: hint } : prep.data, pendingSeq);
+    return playback.playPrepared(hint ? { ...prep.data, title: hint } : prep.data, pendingSeq, opts);
   };
 
   handle('quark:resolveShare', async (rawText: string) => (quark ? quark.resolve(rawText) : noQuark()));
@@ -529,7 +534,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playShareFile', async (req) => {
     if (!quark) return noQuark();
     log(`[play] 选集起播 → share=${req.shareId} pdir=${req.pdirFid} idx=${req.index}/${req.videos.length}`);
-    return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint);
+    return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint, { episodeSwitch: true });
   });
 
   handle('quark:playShare', async (req) => {
@@ -555,7 +560,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:selectEpisode', async (index: number) => {
     if (!quark) return noQuark();
     log(`[play] 请求切集 → index=${index}`);
-    return runQuarkPlay('切集', () => quark.selectEpisode(Number(index) || 0));
+    return runQuarkPlay('切集', () => quark.selectEpisode(Number(index) || 0), undefined, { episodeSwitch: true });
   });
 
   handle('quark:cacheStats', () => (quark

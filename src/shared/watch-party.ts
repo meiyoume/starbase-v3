@@ -490,11 +490,16 @@ export function fromStarbaseSyncMedia(raw: unknown): WatchPartyMedia | null {
   return null;
 }
 
-/** 规范化直播台名/ID 以便电脑与安卓跨端精确匹配同一电视台（如 `cctv:cctv1` ↔ `CCTV-1 综合`） */
+/** 规范化直播台名/ID 以便电脑与安卓跨端精确匹配同一电视台（如 `cctv:cctv5plus` ↔ `CCTV-5+ 体育赛事`、`cctv:cctvjilu` ↔ `CCTV-9 纪录`） */
 export function normalizeLiveChannelKey(raw: string): string {
   const s = String(raw || '').trim().toLowerCase();
   if (!s) return '';
-  const cctvM = /cctv[\s\-:_]*(\d+\+?|5\+|4k|8k)/i.exec(s);
+  /* 央视官网非数字 slug 与别名先归一，避免 `cctv5plus` 被误截成 `cctv5`、`cctvjilu`/`cctvchild`/`cctv4k` 跨端失配 */
+  if (/cctv[\s\-:_]*(?:5plus|5\+)/i.test(s)) return 'cctv5+';
+  if (/cctv[\s\-:_]*jilu/i.test(s) || /cctv[\s\-:_]*9\b/i.test(s)) return 'cctv9';
+  if (/cctv[\s\-:_]*child/i.test(s) || /cctv[\s\-:_]*14\b/i.test(s)) return 'cctv14';
+  if (/cctv[\s\-:_]*16\b/i.test(s) || /奥林匹克/.test(s) || /^cctv:cctv4k$/.test(s)) return 'cctv16';
+  const cctvM = /cctv[\s\-:_]*(\d+\+?|4k|8k)/i.exec(s);
   if (cctvM?.[1]) return `cctv${cctvM[1].toLowerCase()}`;
   return s.replace(/^cctv:/, '').replace(/[\s\-_·•()（）\[\]【】]/g, '').replace(/(高清|超清|标清|4k|hd)$/i, '');
 }
@@ -531,8 +536,17 @@ export function isSameWatchPartyMedia(a: WatchPartyMedia | null, b: WatchPartyMe
   if (driveA && driveB) return driveA === driveB;
   if (a.kind !== b.kind) return false;
   if (a.kind === 'live' && b.kind === 'live') {
-    return a.channelId === b.channelId
-      || (Boolean(a.title && b.title) && normalizeLiveChannelKey(a.title) === normalizeLiveChannelKey(b.title));
+    if (a.channelId === b.channelId) return true;
+    const ka = normalizeLiveChannelKey(a.title || a.channelId);
+    const kb = normalizeLiveChannelKey(b.title || b.channelId);
+    if (ka && kb && ka === kb) return true;
+    const kia = normalizeLiveChannelKey(a.channelId);
+    const kib = normalizeLiveChannelKey(b.channelId);
+    return Boolean(
+      (kia && kb && kia === kb)
+      || (ka && kib && ka === kib)
+      || (kia && kib && kia === kib),
+    );
   }
   if (a.kind === 'local' && b.kind === 'local') return a.title === b.title;
   if (a.kind === 'quark-drive' && b.kind === 'quark-drive') {

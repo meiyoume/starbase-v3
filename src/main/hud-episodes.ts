@@ -11,14 +11,19 @@ import type { QuarkService } from './quark/service';
 
 export interface HudEpisodeDeps {
   readonly quark?: QuarkService;
-  readonly run: (label: string, fn: () => Promise<Result<SharePlayResult>>) => Promise<Result<SharePlayResult>>;
+  readonly run: (
+    label: string,
+    fn: () => Promise<Result<SharePlayResult>>,
+    titleHint?: string,
+    opts?: { readonly episodeSwitch?: boolean },
+  ) => Promise<Result<SharePlayResult>>;
 }
 
 const NO_QUARK = () => fail(appError('UNKNOWN', '夸克模块没启动，请重启软件'));
 
 export function hudSelectEpisode(deps: HudEpisodeDeps, index: number): Promise<Result<SharePlayResult>> {
   if (!deps.quark) return Promise.resolve(NO_QUARK());
-  return deps.run('全屏切集', () => deps.quark!.selectEpisode(Number(index) || 0));
+  return deps.run('全屏切集', () => deps.quark!.selectEpisode(Number(index) || 0), undefined, { episodeSwitch: true });
 }
 
 export function hudPlayBrowsedEpisode(deps: HudEpisodeDeps, index: number): Promise<Result<SharePlayResult>> {
@@ -38,5 +43,5 @@ export function hudPlayBrowsedEpisode(deps: HudEpisodeDeps, index: number): Prom
     folders: page.folders,
     videos: page.videos,
     index: idx,
-  }));
+  }), undefined, { episodeSwitch: true });
 }
