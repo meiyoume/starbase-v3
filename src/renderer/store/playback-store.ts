@@ -193,10 +193,14 @@ export const playbackActions = {
         && nextEpisodes.every((e, idx) => e.fid === cur.episodes[idx]?.fid && e.name === cur.episodes[idx]?.name);
       if (!sameList) patch.episodes = nextEpisodes;
     }
-    if (nextIndex !== null && nextIndex !== cur.epIndex) {
+    /* v5.0.3：本地正在切集等待（epPending!==null）期间，拒绝用主进程仍停留在旧集的快照把选集高亮弹回旧集 */
+    if (cur.epPending !== null) {
+      if (nextIndex !== null && nextIndex === cur.epPending) {
+        patch.epIndex = nextIndex;
+        patch.epPending = null;
+      }
+    } else if (nextIndex !== null && nextIndex !== cur.epIndex) {
       patch.epIndex = nextIndex;
-      patch.epPending = null;
-    } else if (cur.epPending !== null && nextIndex !== null && cur.epPending === nextIndex) {
       patch.epPending = null;
     }
     if (nextBrowse !== undefined) {

@@ -217,15 +217,19 @@ export class QuarkService {
     readonly episodes: ShareResolution['episodes'];
     readonly syncShareMeta?: { readonly shareId: string; readonly passcode: string; readonly ownerTag?: string };
   } | null = null;
-  /** v4.6.14：我的网盘自动临时分享缓存（按文件 fid 索引，12 小时内复用同一条分享链接，避免重复建分享） */
+  /** v4.6.14 / v5.0.3：我的网盘自动临时分享缓存（按文件 fid 索引，附带 batchIndex 防止 >50 集分批广播越界） */
   private readonly driveShareCache = new Map<string, {
     readonly shareId: string;
     readonly passcode: string;
     readonly shareUrl: string;
+    readonly batchIndex: number;
     readonly createdAt: number;
   }>();
   /** v4.6.14：同一文件创建临时分享并发去重 */
-  private readonly driveShareInflight = new Map<string, Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string }>>>();
+  private readonly driveShareInflight = new Map<string, Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string; readonly batchIndex: number }>>>();
+  /** v5.0.3：直链续签单飞锁 + 短窗时间戳，杜绝 4 路并发 403/502 引发 4 倍续签风暴 */
+  private readonly refreshInflight = new Map<string, Promise<string | null>>();
+  private readonly lastRefreshedAt = new Map<string, number>();
 
   /**
    * **`file/download` 的 23018 记忆**。
@@ -685,8 +689,13 @@ export class QuarkService {
       }
     }
     /** 需要直达非首集或精确匹配 fid/文件名时，必须做完整解析（不能 stopAtFirstVideo） */
+    const seqBeforeResolve = this.playSeq;
     const res = await this.resolve(normalized, { fast: opts.fast === true && wantIdx === 0 && !wantFid && !wantName });
     if (!res.ok) return res;
+    /* v5.0.3：若解析期间已被更新的起播请求抢占，绝不覆写活跃会话的 currentBrowseContext */
+    if (this.playSeq !== seqBeforeResolve) {
+      return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
+    }
     /* 完整解析是跨子目录扁平列表：清掉残留的旧子目录上下文，防止广播错 pdirFid */
     this.currentBrowseContext = null;
     const exactIdx = matchEpisodeIdx(res.data.episodes);
@@ -875,6 +884,11 @@ export class QuarkService {
       episodes: req.videos,
       filtered: [],
     };
+    const prevRawShare = this.lastRawShare;
+    const prevResolution = this.lastResolution;
+    const prevBrowseCtx = this.currentBrowseContext;
+    const prevOwnCtx = this.ownDriveContext;
+
     this.lastRawShare = { raw: buildShareLink(req.shareId, req.passcode), fast: false };
     this.lastResolution = {
       pwdId: req.shareId,
@@ -898,7 +912,16 @@ export class QuarkService {
 
     const safeIdx = Math.max(0, Math.min(Math.floor(req.index || 0), req.videos.length - 1));
     const played = await this.playResolved(res, safeIdx);
-    if (!played.ok) return played;
+    if (!played.ok) {
+      /* v5.0.3：子目录起播失败时无损回滚旧会话上下文，防破坏正在播剧集的选集抽屉 */
+      if (this.lastResolution?.pwdId === req.shareId && this.currentBrowseContext === ctx) {
+        this.lastRawShare = prevRawShare;
+        this.lastResolution = prevResolution;
+        this.currentBrowseContext = prevBrowseCtx;
+        this.ownDriveContext = prevOwnCtx;
+      }
+      return played;
+    }
     return ok({ ...played.data, browseContext: ctx });
   }
 
@@ -967,7 +990,7 @@ export class QuarkService {
     const delivery = this.buildStreamDelivery(fid, dl.link, dl.viaPlayApi, fileName);
     const qualities = buildQualities(dl.link.transcode);
     const selected = dl.viaPlayApi ? (dl.link.transcode[0]?.id ?? 'original') : 'original';
-    const built = await this.buildOwnDriveResult(fid, fileName, dl.link.sizeBytes, req);
+    const built = await this.buildOwnDriveResult(fid, fileName, dl.link.sizeBytes, req, stale);
     if (stale()) return fail(appError('BAD_INPUT', '已切换到其他视频，取消本次起播'));
     this.lastResolution = null;
     this.currentBrowseContext = null;
@@ -1638,13 +1661,13 @@ export class QuarkService {
         },
         signal: ctl.signal,
       });
-      // 防御 CDN 忽略 Range 返回 200 OK 整部大文件导致 OOM：按需流式读取并设上限
+      // v5.0.3：严格拒绝 CDN 忽略 Range 返回 200 OK（start>0）——无论文件大小绝不把偏移 0 写入非 0 块导致花屏/解码错误
       const maxReadBytes = Math.max(CACHE_CHUNK_BYTES * 2, (a.end - a.start) + 65536);
       const cl = parseInt(res.headers.get('content-length') ?? '0', 10);
-      if (res.status === 200 && Number.isFinite(cl) && cl > maxReadBytes && a.start > 0) {
+      if (res.status === 200 && a.start > 0) {
         try { await res.body?.cancel(); } catch { /* */ }
-        this.log(`[quark] 上游忽略 Range 返回全量 200（${cl} B），已中止防 OOM`);
-        return { body: Buffer.alloc(0), status: 502, totalBytes: cl, start: a.start, end: a.start };
+        this.log(`[quark] 上游忽略 Range(start=${a.start}) 返回 200（${cl || 'chunked'} B），已拒收防流错位`);
+        return { body: Buffer.alloc(0), status: 502, totalBytes: Number.isFinite(cl) && cl > 0 ? cl : 0, start: a.start, end: a.start };
       }
       let buf: Buffer;
       if (res.body && res.status === 200 && (a.end - a.start) > 0) {
@@ -1676,14 +1699,25 @@ export class QuarkService {
         buf = Buffer.from(await res.arrayBuffer());
       }
       let total = 0;
+      let actualStart = a.start;
       const cr = res.headers.get('content-range');
       if (cr) {
-        const m = /\/(\d+)\s*$/.exec(cr);
-        if (m && m[1]) total = parseInt(m[1], 10) || 0;
+        const mRange = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)\s*$/i.exec(cr.trim());
+        if (mRange) {
+          actualStart = parseInt(mRange[1]!, 10);
+          if (mRange[3] && mRange[3] !== '*') total = parseInt(mRange[3], 10) || 0;
+        } else {
+          const m = /\/(\d+)\s*$/.exec(cr);
+          if (m && m[1]) total = parseInt(m[1], 10) || 0;
+        }
       } else if (res.status === 200 && Number.isFinite(cl) && cl > 0) {
         total = cl;
       }
-      return { body: buf, status: res.status, totalBytes: total, start: a.start, end: a.start + buf.length };
+      if (res.status === 206 && actualStart !== a.start) {
+        this.log(`[quark] 上游 206 Content-Range 偏移不符（want=${a.start}, got=${actualStart}），已拒收`);
+        return { body: Buffer.alloc(0), status: 502, totalBytes: total, start: a.start, end: a.start };
+      }
+      return { body: buf, status: res.status, totalBytes: total, start: actualStart, end: actualStart + buf.length };
     } catch (e) {
       if (a.signal.aborted) throw e;
       this.log('[quark] 上游拉取失败: ' + (e instanceof Error ? e.message : String(e)));
@@ -1699,44 +1733,79 @@ export class QuarkService {
     }
   }
 
-  /** 直链续签（CDN 401/403/502 时流代理会调一次） */
+  /** 直链续签（CDN 401/403/502 时流代理会调一次；v5.0.3 单飞锁 + 禁止原画跨容器降级） */
   private async refreshDirectUrl(fid: string): Promise<string | null> {
-    const cur = this.current;
-    // 若当前在播的是官方转码档，优先续签对应转码档，避免中途换回原画导致流编码突变崩溃
-    if (cur && cur.cloudFid === fid && cur.selectedQuality !== 'original') {
-      const wantId = cur.selectedQuality;
-      const playRes = await this.api.getPlayUrl(fid);
-      if (playRes.ok) {
-        const streams = playRes.data.transcode ?? [];
-        const map = this.transcodeUrlsByFid(fid);
-        for (const s of streams) { if (s.url) map.set(s.id, s.url); }
-        const matched = streams.find((s) => s.id === wantId && s.url);
-        if (matched) {
-          this.directUrls.set(fid, matched.url);
-          if (this.current && this.current.cloudFid === fid && this.current.selectedQuality === wantId) {
-            this.current = { ...this.current, directUrl: matched.url, transcodeUrls: new Map(map) };
-          }
-          this.log(`[quark] 转码档(${wantId})直链已续签`);
-          return matched.url;
-        }
-      }
-      /** 正在播转码档但续签未命中时绝不退回原画 MKV 直链，避免把 MKV 字节流硬塞进 fmp4 解码器 */
-      this.log(`[quark] 转码档(${wantId})续签未命中，放弃跨编码回落`);
-      return null;
+    const recentAt = this.lastRefreshedAt.get(fid) ?? 0;
+    const cachedUrl = this.directUrls.get(fid);
+    if (cachedUrl && Date.now() - recentAt < 3_000) {
+      return cachedUrl;
     }
+    const inflight = this.refreshInflight.get(fid);
+    if (inflight) return inflight;
 
-    const r = await this.resolveStreamFor(fid);
-    if (!r.ok) {
-      this.log('[quark] 直链续签失败：' + r.error.message);
-      return null;
+    const job = (async (): Promise<string | null> => {
+      const cur = this.current;
+      // 若当前在播的是官方转码档，优先续签对应转码档，避免中途换回原画导致流编码突变崩溃
+      if (cur && cur.cloudFid === fid && cur.selectedQuality !== 'original') {
+        const wantId = cur.selectedQuality;
+        const playRes = await this.api.getPlayUrl(fid);
+        if (playRes.ok) {
+          const streams = playRes.data.transcode ?? [];
+          const map = this.transcodeUrlsByFid(fid);
+          for (const s of streams) { if (s.url) map.set(s.id, s.url); }
+          const matched = streams.find((s) => s.id === wantId && s.url);
+          if (matched) {
+            this.directUrls.set(fid, matched.url);
+            this.lastRefreshedAt.set(fid, Date.now());
+            if (this.current && this.current.cloudFid === fid && this.current.selectedQuality === wantId) {
+              this.current = { ...this.current, directUrl: matched.url, transcodeUrls: new Map(map) };
+            }
+            this.log(`[quark] 转码档(${wantId})直链已续签`);
+            return matched.url;
+          }
+        }
+        /** 正在播转码档但续签未命中时绝不退回原画 MKV 直链，避免把 MKV 字节流硬塞进 fmp4 解码器 */
+        this.log(`[quark] 转码档(${wantId})续签未命中，放弃跨编码回落`);
+        return null;
+      }
+
+      /* v5.0.3：原画会话续签严格只走 file/download，严禁降级到 v2/play 把 m3u8/fMP4 字节拼进 MKV 代理流 */
+      if (cur && cur.cloudFid === fid && cur.selectedQuality === 'original' && cur.originalDirectUrl) {
+        const dlRes = await this.api.getDownloadUrl(fid);
+        if (!dlRes.ok || !dlRes.data.url) {
+          this.log(`[quark] 原画直链续签失败（拒绝跨容器降级）：${dlRes.ok ? '空地址' : dlRes.error.message}`);
+          return null;
+        }
+        this.directUrls.set(fid, dlRes.data.url);
+        this.lastRefreshedAt.set(fid, Date.now());
+        if (this.current && this.current.cloudFid === fid && this.current.selectedQuality === 'original') {
+          this.current = { ...this.current, directUrl: dlRes.data.url, originalDirectUrl: dlRes.data.url };
+        }
+        this.log('[quark] 原画直链已续签（单飞）');
+        return dlRes.data.url;
+      }
+
+      const r = await this.resolveStreamFor(fid);
+      if (!r.ok) {
+        this.log('[quark] 直链续签失败：' + r.error.message);
+        return null;
+      }
+      this.directUrls.set(fid, r.data.link.url);
+      this.lastRefreshedAt.set(fid, Date.now());
+      if (this.current && this.current.cloudFid === fid) {
+        this.current = { ...this.current, directUrl: r.data.link.url, originalDirectUrl: r.data.viaPlayApi ? this.current.originalDirectUrl : r.data.link.url };
+      }
+      this.log('[quark] 直链已续签（按 fid 记住）'
+        + (r.data.viaPlayApi ? ' · 走官方播放流' : ''));
+      return r.data.link.url;
+    })();
+
+    this.refreshInflight.set(fid, job);
+    try {
+      return await job;
+    } finally {
+      if (this.refreshInflight.get(fid) === job) this.refreshInflight.delete(fid);
     }
-    this.directUrls.set(fid, r.data.link.url);
-    if (this.current && this.current.cloudFid === fid) {
-      this.current = { ...this.current, directUrl: r.data.link.url, originalDirectUrl: r.data.link.url };
-    }
-    this.log('[quark] 直链已续签（按 fid 记住）'
-      + (r.data.viaPlayApi ? ' · 走官方播放流' : ''));
-    return r.data.link.url;
   }
 
   /* ============================================================
@@ -1861,7 +1930,7 @@ export class QuarkService {
         : undefined;
       const best = exactSize ?? exactName ?? normSize;
       if (best) {
-        return { fid: best.fid, name: best.name, pdirFid: '' };
+        return { fid: best.fid, name: best.name, pdirFid: best.pdirFid || '' };
       }
     }
     return null;
@@ -1897,14 +1966,14 @@ export class QuarkService {
   }
 
   /** 查询某个网盘文件是否已有 12 小时内未过期的临时分享缓存 */
-  cachedDriveShare(fid: string): { readonly shareId: string; readonly passcode: string; readonly shareUrl: string } | null {
+  cachedDriveShare(fid: string): { readonly shareId: string; readonly passcode: string; readonly shareUrl: string; readonly batchIndex: number } | null {
     const hit = this.driveShareCache.get(fid);
     if (!hit) return null;
     if (Date.now() - hit.createdAt > DRIVE_SHARE_CACHE_MS) {
       this.driveShareCache.delete(fid);
       return null;
     }
-    return { shareId: hit.shareId, passcode: hit.passcode, shareUrl: hit.shareUrl };
+    return { shareId: hit.shareId, passcode: hit.passcode, shareUrl: hit.shareUrl, batchIndex: hit.batchIndex };
   }
 
   /**
@@ -1919,7 +1988,7 @@ export class QuarkService {
     readonly title: string;
     readonly dirName?: string;
     readonly siblingVideoFids?: readonly string[];
-  }): Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string }>> {
+  }): Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string; readonly batchIndex: number }>> {
     await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
     const fid = String(input.fid || '').trim();
@@ -1930,7 +1999,7 @@ export class QuarkService {
     const inflight = this.driveShareInflight.get(fid);
     if (inflight) return inflight;
 
-    const job = (async (): Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string }>> => {
+    const job = (async (): Promise<Result<{ readonly shareId: string; readonly passcode: string; readonly shareUrl: string; readonly batchIndex: number }>> => {
       const pdir = String(input.pdirFid || '').trim();
       const dirName = String(input.dirName || '').trim();
       const allowBatch = Boolean(
@@ -1957,22 +2026,27 @@ export class QuarkService {
         res = await this.api.createShare({ fids: [fid], title: shareTitle, urlType: 1, expiredType: 2 });
       }
       if (!res.ok) return res;
-      const entry = {
-        shareId: res.data.pwdId,
-        passcode: res.data.passcode,
-        shareUrl: res.data.shareUrl,
-        createdAt: Date.now(),
-      };
-      for (const f of batchFids) this.driveShareCache.set(f, entry);
+      const nowAt = Date.now();
+      for (let bi = 0; bi < batchFids.length; bi++) {
+        const f = batchFids[bi]!;
+        this.driveShareCache.set(f, {
+          shareId: res.data.pwdId,
+          passcode: res.data.passcode,
+          shareUrl: res.data.shareUrl,
+          batchIndex: bi,
+          createdAt: nowAt,
+        });
+      }
+      const myBatchIndex = Math.max(0, batchFids.indexOf(fid));
       if (this.ownDriveContext && this.ownDriveContext.episodes.some((e) => e.fid === fid)) {
         const tag = this.ownerTag();
         this.ownDriveContext = {
           ...this.ownDriveContext,
-          syncShareMeta: { shareId: entry.shareId, passcode: entry.passcode, ...(tag ? { ownerTag: tag } : {}) },
+          syncShareMeta: { shareId: res.data.pwdId, passcode: res.data.passcode, ...(tag ? { ownerTag: tag } : {}) },
         };
       }
-      this.log(`[quark] 我的网盘临时分享已就绪（共 ${batchFids.length} 集，12 小时内复用）`);
-      return ok({ shareId: entry.shareId, passcode: entry.passcode, shareUrl: entry.shareUrl });
+      this.log(`[quark] 我的网盘临时分享已就绪（共 ${batchFids.length} 集，批内下标 ${myBatchIndex}，12 小时内复用）`);
+      return ok({ shareId: res.data.pwdId, passcode: res.data.passcode, shareUrl: res.data.shareUrl, batchIndex: myBatchIndex });
     })();
 
     this.driveShareInflight.set(fid, job);
@@ -1989,6 +2063,7 @@ export class QuarkService {
     fallbackName: string,
     sizeBytes: number,
     req: OwnFilePlayRequest,
+    isStale?: () => boolean,
   ): Promise<{
     readonly index: number;
     readonly title: string;
@@ -2019,24 +2094,27 @@ export class QuarkService {
       idx = 0;
     }
     const curEp = episodes[idx]!;
-    if (curEp.subtitleFid && curEp.subtitleName) {
-      this.pendingSubtitle = { fid: curEp.subtitleFid, name: curEp.subtitleName };
-    } else {
-      this.pendingSubtitle = null;
-    }
     const title = cleanDirName || curEp.name || fallbackName;
     const cachedShare = this.cachedDriveShare(fid);
     /* v4.6.16：按 fid 独立的 driveShareCache 优先，req.syncShareMeta 仅作同账号直开该单集时的初始兜底 */
     const syncShareId = cachedShare?.shareId || req.syncShareMeta?.shareId || '';
     const syncPasscode = cachedShare ? cachedShare.passcode : (req.syncShareMeta?.passcode ?? '');
     const ownerTag = (await this.ensureOwnerTag()) || req.syncShareMeta?.ownerTag || '';
-    this.ownDriveContext = {
-      pdirFid: pdirFid || '0',
-      dirName: cleanDirName,
-      entries,
-      episodes,
-      ...(syncShareId ? { syncShareMeta: { shareId: syncShareId, passcode: syncPasscode, ...(ownerTag ? { ownerTag } : {}) } } : {}),
-    };
+    /* v5.0.3：await 回来若请求已被更新的起播覆盖（stale），严禁污染 ownDriveContext 与 pendingSubtitle */
+    if (!isStale?.()) {
+      if (curEp.subtitleFid && curEp.subtitleName) {
+        this.pendingSubtitle = { fid: curEp.subtitleFid, name: curEp.subtitleName };
+      } else {
+        this.pendingSubtitle = null;
+      }
+      this.ownDriveContext = {
+        pdirFid: pdirFid || '0',
+        dirName: cleanDirName,
+        entries,
+        episodes,
+        ...(syncShareId ? { syncShareMeta: { shareId: syncShareId, passcode: syncPasscode, ...(ownerTag ? { ownerTag } : {}) } } : {}),
+      };
+    }
     return {
       index: idx,
       title,

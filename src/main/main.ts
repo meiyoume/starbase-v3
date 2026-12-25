@@ -643,7 +643,7 @@ app.whenReady().then(async () => {
       if (!emb?.togglePause) return;
       void emb.togglePause().then((paused) => {
         if (typeof paused === 'boolean') {
-          watchParty?.notifyLocalControl(paused ? 'pause' : 'play', { positionSec: 0, paused, speed: 1 });
+          watchParty?.notifyLocalControl(paused ? 'pause' : 'play', { positionSec: 0, paused, speed: 1 }, { force: true });
         }
       }).catch(() => null);
     },
@@ -829,7 +829,8 @@ app.whenReady().then(async () => {
             title: media.title,
             shareId: shareRes.data.shareId,
             passcode: shareRes.data.passcode,
-            episodeIndex: media.episodeIndex,
+            /* v5.0.3：>50 集分批临时分享必须传批内下标 batchIndex，防止广播原目录全局下标越界错播最后一集 */
+            episodeIndex: shareRes.data.batchIndex,
             episodeFid: media.driveFid,
             ...(media.episodeName ? { episodeName: media.episodeName } : {}),
             driveFid: media.driveFid,

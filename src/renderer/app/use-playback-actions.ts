@@ -338,7 +338,9 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       });
       if (seq !== playbackActions.currentPlaySession()) return false;
       if (!r.ok) {
+        /* v5.0.3：退回大厅清播放 UI 时必须同步停掉 mpv，防止旧视频窗口继续盖住发现页 */
         playbackActions.clearPlaybackUi();
+        void bridge().invoke('mpv:stop').catch(() => { /* */ });
         uiActions.setNav(origin === 'discover' ? 'discover' : origin === 'library' ? 'library' : 'quark');
         uiActions.pushToast(r.error.message || '起播失败，请重试', 'error');
         return false;

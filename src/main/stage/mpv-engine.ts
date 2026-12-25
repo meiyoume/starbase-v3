@@ -128,6 +128,7 @@ const OBSERVED_PROPS = [
   'width',
   'height',
   'idle-active',
+  'eof-reached',
   'path',
   'paused-for-cache',
   'seeking',
@@ -840,6 +841,13 @@ export class MpvEngine {
           ready: value !== true,
           ...(value === true ? { fileLoaded: false, pausedForCache: false, seeking: false, bufferedSec: 0 } : {}),
         };
+        break;
+      }
+      case 'eof-reached': {
+        /* v5.0.3：--keep-open=yes 片尾不发 end-file，观测 eof-reached 将 playing 复位，支持空闲回收与自动收尾 */
+        if (value === true) {
+          this.state = { ...this.state, playing: false };
+        }
         break;
       }
       case 'paused-for-cache': this.state = { ...this.state, pausedForCache: value === true }; break;
@@ -1597,6 +1605,14 @@ export class MpvEngine {
     const pid = proc?.pid ?? null;
     this.proc = null;
     this.ready = false;
+
+    /* v5.0.3：已无进程与连接时立即秒返，消灭卫视切央视无谓空等 600ms */
+    if (!proc && !this.sock) {
+      this.lines.reset();
+      for (const [, p] of this.pendingById) { clearTimeout(p.timer); p.reject(new Error('mpv 已关闭')); }
+      this.pendingById.clear();
+      return;
+    }
 
     if (this.sock) {
       try { this.sock.write(JSON.stringify({ command: ['quit'] }) + '\n'); } catch { /* */ }

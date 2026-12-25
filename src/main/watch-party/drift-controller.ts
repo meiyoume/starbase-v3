@@ -136,6 +136,14 @@ export class DriftController {
     const driftMs = Math.abs(signedErr) * 1000;
     const speedMismatch = Math.abs((input.localSpeed || 1) - baseSpeed) > 0.01;
 
+    /* v5.0.3：冷却窗必须先于常规硬跳生效（仅允许 >15s 极端漂移破冷却），彻底终结 4K 慢 seek 连环硬跳死循环 */
+    if (input.nowMs < this.hardSeekCooldownUntilMs && driftMs < 15_000) {
+      if (driftMs < DriftController.DEADZONE_MS && input.isRateNudging) {
+        return { kind: 'restore_speed', speed: baseSpeed };
+      }
+      return { kind: 'none' };
+    }
+
     if (driftMs >= DriftController.HARD_SEEK_DRIFT_MS) {
       this.noteHardSeek(input.nowMs);
       return {
@@ -144,13 +152,6 @@ export class DriftController {
         resetSpeed: speedMismatch,
         speed: baseSpeed,
       };
-    }
-
-    if (input.nowMs < this.hardSeekCooldownUntilMs) {
-      if (driftMs < DriftController.DEADZONE_MS && input.isRateNudging) {
-        return { kind: 'restore_speed', speed: baseSpeed };
-      }
-      return { kind: 'none' };
     }
 
     if (input.nowMs < this.fastSyncUntilMs && driftMs >= DriftController.FAST_SYNC_SEEK_MS) {

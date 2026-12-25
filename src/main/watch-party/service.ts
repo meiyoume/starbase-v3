@@ -123,6 +123,8 @@ export class WatchPartyService {
   private clientId = '';
   private roomCode = '';
   private hostId = '';
+  /** v5.0.3：实时追踪与服务端 room.authorityId 对齐的权威时钟主节点 clientId */
+  private authorityClientId = '';
   private hostOnly = false;
   private members: readonly WatchPartyMember[] = [];
   private media: WatchPartyMedia | null = null;
@@ -374,7 +376,8 @@ export class WatchPartyService {
   }
 
   getDriftTargetSec(): number | null {
-    if (this.awaitingBarrierMedia || this.barrier || this.lateJoining) return null;
+    if (this.awaitingBarrierMedia || this.barrier || this.lateJoining || this.pausedForPeerBuffering) return null;
+    if (Date.now() < this.driftSuspendUntil) return null;
     if (!this.playback || this.playback.paused) return null;
     if (!this.localMedia || !this.media || !isSameWatchPartyMedia(this.localMedia, this.media)) return null;
     return predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
@@ -448,7 +451,7 @@ export class WatchPartyService {
       positionSec: pos,
       paused: !!state.paused,
       speed: this.clampSpeed(state.speed ?? this.localHint?.speed ?? 1),
-      at: Date.now(),
+      at: localNowMs(),
     };
   }
 
@@ -462,7 +465,7 @@ export class WatchPartyService {
     const h = this.localHint;
     if (!h) return 0;
     if (h.paused) return Math.max(0, h.positionSec);
-    const elapsed = Math.max(0, Math.min(6 * 3600, (Date.now() - h.at) / 1000));
+    const elapsed = Math.max(0, Math.min(6 * 3600, (localNowMs() - h.at) / 1000));
     return Math.max(0, h.positionSec + elapsed * h.speed);
   }
 
@@ -644,9 +647,10 @@ export class WatchPartyService {
 
   private completeLateJoin(): void {
     if (!this.lateJoining) return;
-    this.clearLateJoin();
     const pb = this.playback;
+    /* v5.0.3：若 peer_watching 拉片时首帧早于 liveAnchor 到达（playback 尚为空），保留 lateJoining 等待快照到达再开播 */
     if (!pb) { this.emitState(); return; }
+    this.clearLateJoin();
     /* v4.6.6：本机拉的必须仍是房间那一片；且严格跟随房间暂停态，绝不把暂停房间强播起来 */
     if (this.media && !isSameWatchPartyMedia(this.localMedia, this.media)) {
       this.wpLog('后入预缓冲就绪但片源不符，等待正确片源');
@@ -701,7 +705,7 @@ export class WatchPartyService {
           positionSec: this.playback.positionSec,
           paused: true,
           speed: this.clampSpeed(this.playback.speed),
-          at: Date.now(),
+          at: localNowMs(),
         };
       }
       this.wpLog(`上报 ready barrier=${this.barrier.id} (${this.barrier.ready.size}/${this.barrier.participants.size})`);
@@ -1308,14 +1312,19 @@ export class WatchPartyService {
   }
 
   /**
-   * v5.0.1 / v5.0.2：确定性单一权威时钟主节点判定。
-   * 按服务端权威成员顺序（房主 / 最先观影者优先），在 `mode === 'watching'` 成员中优先取未处于缓冲的首位；
-   * 仅当该成员就是本机 `this.clientId` 时返回 true（修复 watching.length===1 但本机是 idle 时误判 leader 的 Bug）。
+   * v5.0.3：与现网服务端 `room.authorityId` 对齐的权威时钟主节点判定。
+   * - 若已追踪到服务端实时 `authorityClientId`（发操作/收 state/收 sync_tick 自动锁定）且其仍在 `watching` 且未缓冲，以它为权威；
+   * - 否则按服务端权威成员序取首位未缓冲（含本机 localBufferingReported 排除）的 `watching` 成员。
    */
   private isAuthoritativeClockLeader(): boolean {
     const watching = this.members.filter((m) => m.mode === 'watching');
     if (watching.length === 0) return false;
-    const healthy = watching.filter((m) => !this.peerBufferingIds.has(m.id));
+    const isMemberBuffering = (id: string): boolean =>
+      this.peerBufferingIds.has(id) || (id === this.clientId && this.localBufferingReported);
+    if (this.authorityClientId && watching.some((m) => m.id === this.authorityClientId) && !isMemberBuffering(this.authorityClientId)) {
+      return this.authorityClientId === this.clientId;
+    }
+    const healthy = watching.filter((m) => !isMemberBuffering(m.id));
     const pool = healthy.length > 0 ? healthy : watching;
     return pool[0]!.id === this.clientId;
   }
@@ -1380,12 +1389,16 @@ export class WatchPartyService {
     this.sendJson({ type: 'sync_pull' });
   }
 
-  /** v4.6.6：渲染层拉片失败/遇到 local 片源时调用，立刻解掉等待新片与后入预缓冲两把锁 */
+  /** v4.6.6 / v5.0.3：渲染层拉片失败/遇到 local 片源时调用，立刻解掉等待新片、屏障与后入预缓冲锁，并切 idle 防房间白等 25s */
   abortPendingSync(reason: string): void {
-    if (!this.awaitingBarrierMedia && !this.lateJoining && !this.pendingSyncMedia) return;
+    if (!this.awaitingBarrierMedia && !this.lateJoining && !this.pendingSyncMedia && !this.barrier) return;
     this.pendingSyncMedia = null;
     this.awaitingBarrierMedia = false;
+    this.clearBarrierState();
     this.clearLateJoin();
+    if (!this.localMedia || !isSameWatchPartyMedia(this.localMedia, this.media)) {
+      this.markSelfPresence('idle');
+    }
     this.wpLog(`解除等待态（${reason}）`);
     this.emitState();
   }
@@ -1393,6 +1406,9 @@ export class WatchPartyService {
   private scheduleReconnect(): void {
     if (!this.wantConnected || !this.roomCode) return;
     if (process.env[OFFLINE_ENV_KEY] === '1' && !isLoopbackUrl(this.config.serverUrl)) return;
+    /* v5.0.3：断线重连重置版本号与权威节点，防止房间重建 seq=1 被旧 lastAppliedRev 丢弃永久假死 */
+    this.lastAppliedRev = 0;
+    this.authorityClientId = '';
     const delays = [2000, 4000, 8000, 15000];
     const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)]!;
     this.reconnectAttempt++;
@@ -1594,8 +1610,8 @@ export class WatchPartyService {
       const from = (msg['from'] ?? {}) as Record<string, unknown>;
       const fromId = String(from['clientId'] || '');
       if (fromId && fromId === this.clientId) return;
-      /* v5.0.2：本机已是权威时钟主节点时，忽略非主节点发来的常规 sync_tick，杜绝双向 2 秒级拉锯 */
-      if (this.isAuthoritativeClockLeader()) return;
+      /* v5.0.3：服务端仅转发权威端 anchor 产生的 sync_tick；收到即自动锁定该端为当前权威，不再误丢权威心跳 */
+      if (fromId) this.authorityClientId = fromId;
       const actorNick = String(from['nickname'] || '对方').trim() || '对方';
       this.playback = this.buildStarbaseSyncPlayback(msg, actorNick);
       if (Date.now() < this.driftSuspendUntil || Date.now() < this.suppressControlUntil) return;
@@ -1815,7 +1831,7 @@ export class WatchPartyService {
             this.peerBufferingHoldSec = holdSec;
             const speed = this.clampSpeed(cur.speed);
             this.suppressControlUntil = Date.now() + 2_000;
-            this.localHint = { positionSec: holdSec, paused: true, speed, at: Date.now() };
+            this.localHint = { positionSec: holdSec, paused: true, speed, at: localNowMs() };
             try {
               this.onRemoteControl?.({
                 action: 'pause',
@@ -1873,8 +1889,6 @@ export class WatchPartyService {
       const from = (msg['from'] ?? {}) as Record<string, unknown>;
       const fromId = String(from['clientId'] || '');
       if (fromId && fromId === this.clientId) return;
-      /* v5.0.2：本机已是权威时钟主节点时，忽略非主节点发来的常规 sync_tick，杜绝双向 2 秒级拉锯 */
-      if (this.isAuthoritativeClockLeader()) return;
       const actorNick = String(from['nickname'] || '对方').trim() || '对方';
       const incoming = fromStarbaseSyncMedia(msg['media']);
       if (!incoming) return;
@@ -1928,6 +1942,9 @@ export class WatchPartyService {
       if (Array.isArray(msg['members'])) {
         this.members = this.parseStarbaseSyncMembers(msg['members']);
         this.hostId = this.members[0]?.id ?? '';
+      }
+      if (fromId && fromId !== 'server' && (op === 'play' || op === 'pause' || op === 'seek' || op === 'speed' || op === 'media_change')) {
+        this.authorityClientId = fromId;
       }
       const incomingBarrierId = String(msg['barrierId'] || '');
       const incomingBarrier = msg['barrier'] as Record<string, unknown> | undefined;
@@ -2003,6 +2020,10 @@ export class WatchPartyService {
       const isBarrierRelease = op === 'play'
         && (!!incomingBarrierId || Number(msg['startAtServerTime'] || 0) > 0);
       if (incoming && (sameLocal || pendingSame) && !isBarrierRelease) {
+        /* v5.0.3：屏障放行倒计时（releaseDelay）期间收到对方 pause，必须立即取消倒计时并执行暂停，绝不可被 if (this.barrier) 吞掉 */
+        if (op === 'pause' && this.barrier) {
+          this.clearBarrierState();
+        }
         this.emitState();
         if (this.barrier) return;
         if (op === 'play' || op === 'pause' || op === 'seek' || op === 'speed' || op === 'media_change') {
@@ -2217,7 +2238,7 @@ export class WatchPartyService {
       const startPos = Math.max(0, pb.positionSec);
       const speed = this.clampSpeed(pb.speed);
       this.suppressControlUntil = Date.now() + releaseDelay + 900;
-      this.localHint = { positionSec: startPos, paused: true, speed, at: Date.now() };
+      this.localHint = { positionSec: startPos, paused: true, speed, at: localNowMs() };
       if (this.barrierReleaseTimer) clearTimeout(this.barrierReleaseTimer);
       this.barrierReleaseTimer = setTimeout(() => {
         this.barrierReleaseTimer = null;
@@ -2237,7 +2258,7 @@ export class WatchPartyService {
         try {
           this.onRemoteControl?.({ action: 'play', playback: firePb, targetPositionSec: startPos, actorNick: actor });
         } catch { /* */ }
-        this.localHint = { positionSec: startPos, paused: false, speed, at: Date.now() };
+        this.localHint = { positionSec: startPos, paused: false, speed, at: localNowMs() };
         this.emitEvent({ kind: 'sync-control', actorNick: actor, action: 'play', playback: firePb, message: `💕 ${actor} 开始了播放 (${fmtClockShort(startPos)})` });
         if (this.postReleaseAnchorTimer) clearTimeout(this.postReleaseAnchorTimer);
         this.postReleaseAnchorTimer = setTimeout(() => {
@@ -2507,8 +2528,9 @@ export class WatchPartyService {
       if (action === 'play' || action === 'pause') {
         this.clearPeerBufferingState();
       }
-      if (!force && Date.now() < this.suppressControlUntil) return;
+      if (!force && (Date.now() < this.suppressControlUntil || Date.now() < this.driftSuspendUntil)) return;
       const now = Date.now();
+      if (this.clientId) this.authorityClientId = this.clientId;
       const basePosSec = Math.max(0, Number(state.positionSec) || 0);
       /* v4.6.13：去重 350ms 内同动作同暂停态的重复上报（防止 mpv 状态泵与 IPC 双发 play/pause） */
       if (

@@ -516,7 +516,8 @@ export class QuarkApi {
     if (!r.ok) return r;
     const d = asObj((r.data as Record<string, unknown>)['data']);
     const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
-    return ok(list.map(toEntry).filter((e): e is QuarkEntry => !!e).filter((e) => !e.isDir));
+    /* v5.0.3：网盘搜索保留文件夹条目（方便直达剧集目录），仅过滤无效项 */
+    return ok(list.map(toEntry).filter((e): e is QuarkEntry => !!e));
   }
 
   /* ============================================================
@@ -1190,8 +1191,11 @@ export function toEntry(raw: unknown): QuarkEntry | null {
    * 要的就是它。漏掉会变成"全是空串"，真机上直接转存失败。
    */
   const tok = o['share_fid_token'] ?? o['shareFidToken'];
+  const pdirRaw = String(o['pdir_fid'] ?? o['pdirFid'] ?? '').trim();
   return {
-    fid, name, isDir, sizeBytes, modifiedAt,
+    fid,
+    ...(pdirRaw ? { pdirFid: pdirRaw } : {}),
+    name, isDir, sizeBytes, modifiedAt,
     isVideo: !isDir && isVideoName(name),
     isSubtitle: !isDir && isSubtitleName(name),
     ...(typeof tok === 'string' && tok ? { shareFidToken: tok } : {}),

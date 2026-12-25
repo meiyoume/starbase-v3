@@ -145,8 +145,10 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
       buffRef.current = buffRatio;
     }
     liveRatioRef.current = localRatio !== null || holdRatio !== null || dragging;
-    if (!liveRatioRef.current) applyDom(ratioRef.current, buffRatio);
-  }, [realRatio, buffRatio, localRatio, holdRatio, dragging, applyDom]);
+    /* v5.0.3：无论是否拖动/松手锁定，始终用真实显示比例 + buffRef 同步更新白点与缓冲条，杜绝白点冻结不动与缓冲条被擦除 */
+    const activeRatio = localRatio !== null ? localRatio : (holdRatio !== null ? holdRatio : ratioRef.current);
+    applyDom(activeRatio, buffRef.current);
+  }, [realRatio, buffRatio, props.bufferedSec, localRatio, holdRatio, dragging, applyDom]);
 
   const ratio = localRatio !== null ? localRatio : (holdRatio !== null ? holdRatio : ratioRef.current);
 
@@ -261,7 +263,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
      * **窗口失焦 = 静默取消**（v4.2.5）：mpv 原生窗口会抢走 pointerup，
      * 拖动状态卡死后鼠标一挪就自动跳。失焦立刻放弃姿态，不提交 seek。
      */
-    const onBlur = (): void => {
+    const cancelDrag = (): void => {
       if (!draggingRef.current) return;
       draggingRef.current = false;
       setDragging(false);
@@ -269,12 +271,12 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
       reportPreview(null);
     };
     window.addEventListener('pointerup', onWindowUp, true);
-    window.addEventListener('pointercancel', onWindowUp, true);
-    window.addEventListener('blur', onBlur);
+    window.addEventListener('pointercancel', cancelDrag, true);
+    window.addEventListener('blur', cancelDrag);
     return () => {
       window.removeEventListener('pointerup', onWindowUp, true);
-      window.removeEventListener('pointercancel', onWindowUp, true);
-      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pointercancel', cancelDrag, true);
+      window.removeEventListener('blur', cancelDrag);
     };
   }, [dragging, commitDrag, reportPreview]);
 
@@ -315,7 +317,13 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={finishDrag}
-      onPointerCancel={finishDrag}
+      onPointerCancel={() => {
+        if (!draggingRef.current) return;
+        draggingRef.current = false;
+        setDragging(false);
+        setLocalRatio(null);
+        reportPreview(null);
+      }}
       onPointerLeave={() => {
         setHoverRatio(null);
         if (!draggingRef.current) reportPreview(null);
@@ -347,9 +355,9 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
           ref={bufferedRef}
           style={{
             width: '100%',
-            transform: `scaleX(${Math.max(buffRatio, ratio)})`,
+            transform: `scaleX(${Math.max(buffRef.current, ratio)})`,
             transformOrigin: 'left center',
-            opacity: buffRatio > 0.001 ? 1 : 0,
+            opacity: buffRef.current > 0.001 ? 1 : 0,
             background: 'rgba(255,255,255,.30)',
             height: thick ? 6 : trackH,
             top: thick ? (trackH - 6) / 2 : 0,
@@ -379,7 +387,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
           style={{
             width: 12, height: 12,
             left: -6,
-            transform: 'translate3d(0,0,0)',
+            transform: `translate3d(${trackW.current * ratio}px,0,0)`,
             top: (trackH - 12) / 2,
             background: '#fff',
             boxShadow: '0 1px 6px rgba(0,0,0,.55)',

@@ -158,7 +158,9 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         if (seq !== dirSeqRef.current) return;
         if (r.ok) {
           setListing(r.data);
-          setCrumbStack(r.data.crumbs);
+          setSearchHits(null);
+          /* v5.0.3：刷新当前子目录时保留真实多层面包屑，不被后端默认「当前目录」覆盖 */
+          setCrumbStack((prev) => (prev.length > 1 && prev[prev.length - 1]?.fid === startFid ? prev : r.data.crumbs));
           return;
         }
         if (startFid !== '0') {
@@ -219,6 +221,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
 
   async function openDir(fid: string, folderName?: string): Promise<void> {
     const seq = ++dirSeqRef.current;
+    const prevListing = listing;
     setListing(null);
     setSearchHits(null);
     setBusy('正在列目录…');
@@ -226,6 +229,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       const r = await bridge().invoke('quark:list', fid);
       if (seq !== dirSeqRef.current) return;
       if (!r.ok) {
+        setListing(prevListing);
         setBusy('');
         if (props.onError) { props.onError({ message: r.error.message, code: r.error.code }, '夸克登录已失效，请重新扫码'); return; }
         props.onToast(r.error.message, 'error');
@@ -243,6 +247,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       setBusy('');
     } catch (e) {
       if (seq !== dirSeqRef.current) return;
+      setListing(prevListing);
       setBusy('');
       if (props.onError) props.onError(e);
       else props.onToast(formatErrorMessage(e), 'error');
@@ -294,9 +299,11 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       const curDir = listing?.fid || crumbStack[crumbStack.length - 1]?.fid || '0';
       const curDirName = crumbStack[crumbStack.length - 1]?.name || '';
       const useListingSiblings = !searchHits && Boolean(listing && listing.entries.some((it) => it.fid === e.fid));
+      /* v5.0.3：网盘搜索结果透传真实 pdirFid，确保搜索起播也能自动加载同目录全部选集 */
+      const targetPdir = useListingSiblings ? curDir : (e.pdirFid || '0');
       const r = await invokeWithTimeout('quark:playFile', {
         fid: e.fid,
-        pdirFid: useListingSiblings ? curDir : '0',
+        pdirFid: targetPdir,
         ...(useListingSiblings && curDirName ? { dirName: curDirName } : {}),
         fileName: e.name,
         ...(useListingSiblings && listing ? { siblings: listing.entries } : {}),

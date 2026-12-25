@@ -391,7 +391,9 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
          * 会让直播热键错乱，回网盘页时还会看到一个卡死的播放壳。
          */
         playbackActions.clearPlaybackUi();
-        void b.invoke('mpv:stop').catch(() => { /* 未在播点播时忽略 */ });
+        /* v5.0.3：必须先 await mpv:stop 完成再切直播，避免异步停播后发 presence:idle 反杀刚起播的直播同步态 */
+        await b.invoke('mpv:stop').catch(() => { /* 未在播点播时忽略 */ });
+        if (!alive || mySeq !== syncSeqRef.current) return;
         uiActions.setNav('live');
         /* v4.6.17：等待 LivePage 渲染并向主进程上报舞台 videoRect，杜绝 EmbedEngine 因零尺寸矩形黑屏 */
         await new Promise<void>((res) => requestAnimationFrame(() => requestAnimationFrame(() => res())));
@@ -470,16 +472,18 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         }
         if (st.media.driveFid && nowEp.fid === st.media.driveFid) return true;
         const ctx = ps.shareBrowse;
-        if (ctx?.shareId && ctx.shareId !== st.media.shareId) return false;
+        /* v5.0.3：当前无分享上下文（播自己网盘/拍平分享）时绝不能拿对方 st.media.shareId 冒充本机 shareId 误判为同一集 */
+        if (!ctx?.shareId) return false;
+        if (ctx.shareId !== st.media.shareId) return false;
         const mine: WatchPartyMedia = {
           kind: 'quark-share',
           title: ps.title || '',
-          shareId: ctx?.shareId || st.media.shareId,
-          passcode: ctx?.passcode || '',
+          shareId: ctx.shareId,
+          passcode: ctx.passcode || '',
           episodeIndex: ps.epIndex,
           ...(nowEp.fid ? { episodeFid: nowEp.fid } : {}),
           ...(nowEp.name ? { episodeName: nowEp.name } : {}),
-          ...(ctx?.pdirFid && ctx.pdirFid !== '0' ? { pdirFid: ctx.pdirFid } : {}),
+          ...(ctx.pdirFid && ctx.pdirFid !== '0' ? { pdirFid: ctx.pdirFid } : {}),
         };
         return isSameWatchPartyMedia(st.media, mine);
       })();

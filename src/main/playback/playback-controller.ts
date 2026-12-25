@@ -97,9 +97,11 @@ export class PlaybackController {
   private wpRecheckTimer2: NodeJS.Timeout | null = null;
   /** v5.0.0：确定性追帧控制器（集中管理四级纠偏、起播保护窗、硬跳冷却与 seek 提前量） */
   private readonly drift = new DriftController();
-  /** v4.6.11：屏障稳定窗口（避免快进/换集还没进缓冲就抢跑上报 ready） */
+  /** v4.6.11 / v5.0.3：屏障稳定窗口 + 到期主动复查定时器（避免 paused=true 停泵后永久卡 12s/25s 超时） */
   private wpBarrierKey = '';
   private wpBarrierSettleUntil = 0;
+  private wpBarrierSettleTimer: NodeJS.Timeout | null = null;
+  private wpControlSeq = 0;
 
   constructor(opts: PlaybackControllerOptions) {
     this.mainWindow = opts.mainWindow;
@@ -117,6 +119,16 @@ export class PlaybackController {
 
     const raw = Number(process.env['STARBASE_MPV_IDLE_MS'] || 0);
     this.mpvIdleRecycleMs = Number.isFinite(raw) && raw >= 1000 ? Math.round(raw) : 2 * 60 * 1000;
+
+    /* v5.0.3：挂接画面单击/空格/方向键 0ms 直报一起看同步（屏障中也可立即响应并记 noteLocalSeek） */
+    try {
+      (this.stage as unknown as {
+        setPlaybackSyncHooks?: (h: { onUserPause?: (p: boolean) => void; onUserSeek?: (t: number) => void } | null) => void;
+      }).setPlaybackSyncHooks?.({
+        onUserPause: (paused) => { this.notifyWatchPartyPause(paused); },
+        onUserSeek: (targetSec) => { this.notifyWatchPartySeek(targetSec); },
+      });
+    } catch { /* 单测替身 */ }
 
     /** file-loaded 到达后主动补推一次完整 HUD 快照，确保内封音轨/字幕轨与真实片名立刻送达全屏 HUD */
     if (typeof this.mpv.onEvent === 'function') {
@@ -277,6 +289,8 @@ export class PlaybackController {
     this.resetWatchPartyTrack();
     const sessionSeq = ++this.playbackSessionSeq;
     await this.ensureHud?.().catch(() => false);
+    /* v5.0.3：本地视频起播前同样清理直播态，防从央视台切本地片后全屏 HUD 变直播条 */
+    await this.clearLiveBeforeVod();
     if (!this.isSessionCurrent(sessionSeq)) return { ok: false, error: '已取消本次播放' };
     resetSubtitleLast();
     const r = await this.stage.play(opts);
@@ -450,7 +464,8 @@ export class PlaybackController {
    */
   private async clearLiveBeforeVod(): Promise<void> {
     try {
-      if (this.stage.activeKind() !== 'embed') return;
+      const hasLive = this.stage.activeKind() === 'embed' || Boolean(this.live?.currentChannelId?.());
+      if (!hasLive) return;
       const r = this.live ? await this.live.stop() : null;
       try { this.stage.embedEngine()?.hideView?.(); } catch { /* */ }
       this.log(`[play] 点播起播前清理直播态${r && !r.ok ? `（失败：${r.error.message}）` : ''}`);
@@ -476,16 +491,10 @@ export class PlaybackController {
     resetSubtitleLast();
     const t0 = Date.now();
     const sourceType = prep.shareKey ? 'quark-share' : 'quark';
-    /**
-     * **v4.6.7 同剧合并**：主键只认分享维度，不再把 `#ep=N` 拼进去
-     * （旧实现让同一部剧每集一条记录 —— 真机账单里 37 条）。集号改存进
-     * `episodeIndex` / `episodeLabel`，切集时覆盖更新同一条。
-     */
     const ep = prep.episodes[prep.index];
     const ctx = prep.browseContext;
     const pwdId = ctx?.shareId
       || (prep.shareKey ? (parseShareText(prep.shareKey)?.shareId ?? '') : '');
-    /** 真实剧名：外部干净片名（titleHint/prep.title）优先于分享包原名 → 面包屑 → 文件名去噪 → 兜底 */
     const preferredTitle = !isWeakTitle(prep.title) ? prep.title : (ctx?.shareTitle || prep.title);
     const realTitle = pickRealTitle({
       shareTitle: preferredTitle,
@@ -495,12 +504,13 @@ export class PlaybackController {
     });
     const shareKeyForHistory = prep.shareKey ?? undefined;
     const hId = historyId({ sourceType, fid: prep.fid, shareKey: shareKeyForHistory });
-    const epLabel = formatEpisodeLabel(ep?.name, prep.index);
+    const isSeries = prep.episodes.length > 1 || Boolean(ctx && (ctx.folders.length > 0 || ctx.crumbs.length > 1));
+    const epLabel = isSeries ? formatEpisodeLabel(ep?.name, prep.index) : '';
     /** 集元信息：随进度一起写入，续播才能回到正确的集与子目录 */
     const effectivePdirFid = ctx?.pdirFid || (prep.driveContext?.pdirFid && prep.driveContext.pdirFid !== '0' ? prep.driveContext.pdirFid : '');
     const epMeta = {
       episodeIndex: prep.index,
-      episodeLabel: epLabel,
+      ...(epLabel ? { episodeLabel: epLabel } : {}),
       ...(ep?.name ? { episodeName: ep.name } : {}),
       ...(ep?.fid ? { episodeFid: ep.fid } : {}),
       ...(effectivePdirFid ? { pdirFid: effectivePdirFid } : {}),
@@ -864,7 +874,7 @@ export class PlaybackController {
     let st: import('../../shared/types').PlaybackState;
     try { st = this.mpv.getState(); } catch { return; }
     if (!st.ready) { this.scheduleWpRecheck(250); return; }
-    if (st.fileLoaded === false || st.pausedForCache) { this.scheduleWpRecheck(250); return; }
+    if (st.fileLoaded === false || st.pausedForCache || st.seeking) { this.scheduleWpRecheck(250); return; }
     if (st.paused) return;
     this.applyWatchPartyControl({ action: 'heartbeat', playback: party.playback, targetPositionSec: target });
   }
@@ -1039,9 +1049,21 @@ export class PlaybackController {
         const landed = Math.abs(pos - targetSec) <= 2.0 || now >= this.wpBarrierSettleUntil + 3_000;
         if (!partyNow.awaitingBarrierMedia && s.fileLoaded === true && !s.seeking && !s.pausedForCache
           && now >= this.wpBarrierSettleUntil && landed) {
+          if (this.wpBarrierSettleTimer) { clearTimeout(this.wpBarrierSettleTimer); this.wpBarrierSettleTimer = null; }
           this.watchParty.notifyLocalPlayerReady();
+        } else if (!partyNow.awaitingBarrierMedia && !this.wpBarrierSettleTimer) {
+          /* v5.0.3：startStatePump 在 paused=true 时会停泵，必须安排到期复查定时，彻底消灭缓存命中后白等 12s/25s 超时！ */
+          const waitMs = now < this.wpBarrierSettleUntil
+            ? Math.max(30, this.wpBarrierSettleUntil - now + 25)
+            : 200;
+          this.wpBarrierSettleTimer = setTimeout(() => {
+            this.wpBarrierSettleTimer = null;
+            try { this.onMpvStateTick(this.mpv.getState()); } catch { /* */ }
+          }, waitMs);
+          this.wpBarrierSettleTimer.unref?.();
         }
       } else if (s.fileLoaded === true && !s.seeking && !s.pausedForCache) {
+        if (this.wpBarrierSettleTimer) { clearTimeout(this.wpBarrierSettleTimer); this.wpBarrierSettleTimer = null; }
         this.wpBarrierKey = '';
         this.watchParty.notifyLocalPlayerReady();
       }
@@ -1053,6 +1075,7 @@ export class PlaybackController {
       this.lastWpAt = now;
       return;
     }
+    if (this.wpBarrierSettleTimer) { clearTimeout(this.wpBarrierSettleTimer); this.wpBarrierSettleTimer = null; }
     this.wpBarrierKey = '';
     this.wpBarrierSettleUntil = 0;
     if (!paused) {
@@ -1182,18 +1205,21 @@ export class PlaybackController {
     this.lastWpPaused = opts.playback.paused;
     this.lastWpSpeed = baseSpeed;
     this.lastWpPos = opts.targetPositionSec;
-    /* 记心跳间隔（交由 DriftController 估算动态硬跳提前量） */
+    /* 仅真实心跳才记心跳间隔（供 DriftController 估算动态硬跳提前量，避免显式控制污染采样） */
     const nowMs = Date.now();
-    this.drift.recordHeartbeatSample(nowMs);
+    if (opts.action === 'heartbeat') {
+      this.drift.recordHeartbeatSample(nowMs);
+    }
     this.lastWpAt = nowMs;
 
     /**
-     * v4.6.6：整条异步链在引用计数闸门内执行 —— seek 超过旧 850ms 窗口也不会把暂停态反弹回房间；
-     * 全部 await 落地后释放闸门并延 450ms，再刷新 lastWp* 基准。
+     * v4.6.6 / v5.0.3：整条异步链在引用计数闸门 + 递增代次内执行 —— 丢弃过期并发任务。
      */
+    const ctrlSeq = ++this.wpControlSeq;
     this.watchParty?.beginRemoteControl();
     void (async () => {
       try {
+        if (ctrlSeq !== this.wpControlSeq) return;
         if (opts.action === 'pause') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);

@@ -396,13 +396,15 @@ export class LibraryStore {
        * 集号会被抹成 undefined，续播就回不到正确的集。所以把旧值补齐。
        */
       const old = this.history[at]!;
+      const sameEpisodeFid = !entry.episodeFid || !old.episodeFid || entry.episodeFid === old.episodeFid;
       const merged: HistoryEntry = {
         ...entry,
         episodeIndex: entry.episodeIndex ?? old.episodeIndex,
-        episodeLabel: entry.episodeLabel ?? old.episodeLabel,
+        episodeLabel: entry.episodeLabel ?? (sameEpisodeFid ? old.episodeLabel : undefined),
         episodeName: entry.episodeName ?? old.episodeName,
         episodeFid: entry.episodeFid ?? old.episodeFid,
-        pdirFid: entry.pdirFid ?? old.pdirFid,
+        /* v5.0.3：切换不同 episodeFid 且新条目未带 pdirFid 时绝不继承旧集子目录 fid，防续播去错目录 */
+        pdirFid: entry.pdirFid ?? (sameEpisodeFid ? old.pdirFid : undefined),
         pwdId: entry.pwdId ?? old.pwdId,
         poster: entry.poster || old.poster,
         dirFid: entry.dirFid || old.dirFid,

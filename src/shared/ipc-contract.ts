@@ -1112,6 +1112,8 @@ export interface QuarkAccountStatus {
 export interface QuarkEntry {
   /** 文件 id（fid）；目录也有 fid */
   readonly fid: string;
+  /** 父目录 fid（v5.0.3：网盘搜索与 41017 自转存直开用于精准恢复同目录选集） */
+  readonly pdirFid?: string;
   readonly name: string;
   readonly isDir: boolean;
   readonly sizeBytes: number;

@@ -429,7 +429,8 @@ export class FxController {
         try { await this.mpv.applyProps(rest); } catch { /* */ }
       }
       const nextBaseline: Record<string, unknown> = { ...(this.lastAppliedProps ?? {}) };
-      nextBaseline['vf'] = '';
+      /* v5.0.3：仅当 vf 确实应用成功才写空基线，避免关补帧超时失败后被 diff 永久跳过再也关不掉 */
+      if (r.applied.includes('vf')) nextBaseline['vf'] = '';
       for (const k of r.applied) nextBaseline[k] = nextProps[k];
       for (const k of Object.keys(rest)) nextBaseline[k] = rest[k];
       this.lastAppliedProps = nextBaseline;

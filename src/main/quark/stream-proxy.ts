@@ -392,10 +392,9 @@ export class StreamProxy {
 
       if (req.method === 'GET') {
         s.cache.setPlayhead(start);
-        this.restartPrefetch(s, start);
       }
 
-      /* v5.0.2：进入 prepareFirstChunk 前立刻把 ctl 登记进 s.inflight，确保切集/停播瞬间中断首块请求 */
+      /* v5.0.2 / v5.0.3：先完成首块探测/直吐再启动后台预读，避免预读同步抢光全部 4 路并发槽稀释首帧带宽 */
       s.inflight.push(ctl);
       try {
         const first = await this.prepareFirstChunk(s, start, end, ctl.signal);
@@ -404,6 +403,10 @@ export class StreamProxy {
           return;
         }
         if (ctl.signal.aborted) return;
+
+        if (req.method === 'GET') {
+          this.restartPrefetch(s, start);
+        }
 
         const realTotal = s.cache.totalBytes > 0 ? s.cache.totalBytes : total;
         const effEnd = openEnd && realTotal > 0 ? realTotal : (realTotal > 0 ? Math.min(end, realTotal) : end);
@@ -449,7 +452,10 @@ export class StreamProxy {
 
     const chunkIndex = Math.floor(start / CACHE_CHUNK_BYTES);
     const chunkStart = chunkIndex * CACHE_CHUNK_BYTES;
-    const chunkEnd = chunkStart + CACHE_CHUNK_BYTES;
+    /* v5.0.3：末尾块统一按 totalBytes 截断，与 runPrefetch 去重键 100% 一致，杜绝末尾块重复拉流与越界 Range */
+    const chunkEnd = s.cache.totalBytes > 0
+      ? Math.min(chunkStart + CACHE_CHUNK_BYTES, s.cache.totalBytes)
+      : chunkStart + CACHE_CHUNK_BYTES;
 
     const got = await this.fetchWithConcurrency(s, chunkStart, chunkEnd, signal, false);
     if (!got) {
@@ -492,10 +498,10 @@ export class StreamProxy {
       while (pos < end) {
         if (aborted || ctl.signal.aborted || res.writableEnded || res.destroyed) return;
 
-        // ---- 1. 先吃本地缓存（异步读取，不阻塞主进程） ----
+        // ---- 1. 先吃本地缓存（v5.0.3：严格按 512 KiB 流式小块吐给 mpv，彻底根治命中大缓存一次性读数百 MiB + Buffer.concat 导致的卡顿/内存暴涨） ----
         const avail = s.cache.availableFrom(pos);
         if (avail > 0) {
-          const want = Math.min(avail, end - pos);
+          const want = Math.min(avail, end - pos, 512 * 1024);
           const buf = await s.cache.readLocalAsync(pos, want);
           if (aborted || ctl.signal.aborted || res.writableEnded || res.destroyed) return;
           if (buf.length > 0) {
@@ -508,12 +514,16 @@ export class StreamProxy {
           }
         }
 
-        // ---- 2. 缺块：按块对齐取上游 ----
+        // ---- 2. 缺块：按块对齐取上游（末尾块按 totalBytes 截断） ----
         const chunkIndex = Math.floor(pos / CACHE_CHUNK_BYTES);
         const chunkStart = chunkIndex * CACHE_CHUNK_BYTES;
-        const chunkEnd = chunkStart + CACHE_CHUNK_BYTES;
+        const chunkEnd = s.cache.totalBytes > 0
+          ? Math.min(chunkStart + CACHE_CHUNK_BYTES, s.cache.totalBytes)
+          : chunkStart + CACHE_CHUNK_BYTES;
 
-        const got = await this.fetchWithConcurrency(s, chunkStart, chunkEnd, ctl.signal, false);
+        /* 若块内已消费一部分后发生上游短读，只补拉剩余区间 [pos, chunkEnd)，避免重拉整块或提前 res.end() 断流 */
+        const reqStart = pos > chunkStart ? pos : chunkStart;
+        const got = await this.fetchWithConcurrency(s, reqStart, chunkEnd, ctl.signal, false);
         if (!got) {
           if (!res.writableEnded && !ctl.signal.aborted) this.failAfterHeaders(res);
           else if (!res.writableEnded) { try { res.end(); } catch { /* */ } }
@@ -527,8 +537,12 @@ export class StreamProxy {
           if (!res.writableEnded) res.end();
           return;
         }
-        /** 先立刻把字节吐给 mpv，同时异步写盘，避免 Windows NTFS 写盘延迟拖慢 Seek 首帧 */
-        const writeP = s.cache.writeChunkAsync(chunkIndex, got.body).catch(() => { /* 缓存写盘失败不影响直吐 */ });
+        /* 仅当拿到完整对齐块（或到达文件尾）时写盘缓存，避免残缺短读块污染磁盘索引 */
+        const expectedFullLen = (s.cache.totalBytes > 0 ? Math.min(chunkStart + CACHE_CHUNK_BYTES, s.cache.totalBytes) : chunkEnd) - chunkStart;
+        const isCompleteChunk = got.start === chunkStart && (got.body.length >= expectedFullLen || (s.cache.totalBytes > 0 && got.start + got.body.length >= s.cache.totalBytes));
+        const writeP = isCompleteChunk
+          ? s.cache.writeChunkAsync(chunkIndex, got.body).catch(() => { /* 缓存写盘失败不影响直吐 */ })
+          : Promise.resolve();
 
         const readWant = Math.min(Math.max(0, got.start + got.body.length - pos), end - pos);
         if (readWant <= 0) { await writeP; if (!res.writableEnded) res.end(); return; }
@@ -737,13 +751,10 @@ export class StreamProxy {
    */
   private restartPrefetch(s: Session, fromByte: number): void {
     const prev = this.prefetchers.get(s.token);
-    /**
-     * **顺播不重启，但任意向后 Seek（超过 1 块）或大幅前跳必须立刻改道**：
-     * 顺播 Range 永远向前落在 [prefetchFrom, prefetchFrom + 128MiB) 内；
-     * 若用户往回拖进度条（fromByte < prefetchFrom - CACHE_CHUNK_BYTES），必须立刻 abort 旧预读。
-     */
+    /* v5.0.3：顺播容忍紧邻播放头（≤8 MiB 且不超过预读总窗），真实前向/后向 Seek 立刻改道防饿死 pump */
+    const maxForwardWindow = Math.min(CACHE_CHUNK_BYTES * 2, STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES);
     const forwardInWindow = fromByte >= s.prefetchFrom - CACHE_CHUNK_BYTES
-      && (fromByte - s.prefetchFrom) < STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+      && (fromByte - s.prefetchFrom) <= maxForwardWindow;
     if (prev && !prev.signal.aborted && forwardInWindow) {
       return;
     }
@@ -831,6 +842,8 @@ export class StreamProxy {
             while (!signal.aborted) {
               const item = queue[qi++];
               if (!item) break;
+              /* v5.0.3：消费前复查最新 playhead，已落到播放头后面的旧块立刻跳过不浪费并发槽 */
+              if (item.end <= s.cache.currentPlayhead()) continue;
               await this.prefetchOne(s, item.start, item.end, signal);
             }
           })());

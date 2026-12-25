@@ -228,6 +228,18 @@ export class StageCoordinator {
   private menuZTimer: NodeJS.Timeout | null = null;
   /** v4.6.6：窗口态居中浮层延迟弹出（避开双击窗口，否则第二下会被新 HWND 吞掉） */
   private centerOverlayTimer: NodeJS.Timeout | null = null;
+  /** v5.0.3：用户经由画面单击/空格/方向键触发暂停或快进时 0ms 直报一起看同步（绕过 250ms 泵延迟并记 noteLocalSeek） */
+  private playbackSyncHooks: {
+    readonly onUserPause?: (paused: boolean) => void;
+    readonly onUserSeek?: (targetSec: number) => void;
+  } | null = null;
+
+  setPlaybackSyncHooks(hooks: {
+    readonly onUserPause?: (paused: boolean) => void;
+    readonly onUserSeek?: (targetSec: number) => void;
+  } | null): void {
+    this.playbackSyncHooks = hooks;
+  }
   private centerOverlayActive = false;
 
   /** HUD 自动隐藏计时 */
@@ -567,7 +579,7 @@ export class StageCoordinator {
    */
   async setEngine(kind: EngineKind | null): Promise<EngineKind | null> {
     if (kind === (this.active?.kind ?? null)) return this.active?.kind ?? null;
-    this.bumpEpoch();
+    const epoch = this.bumpEpoch();
     /**
      * **切换前先把旧引擎彻底停掉并 dispose**。
      * 两个原生显示栈同时可见必然穿帮：
@@ -580,6 +592,7 @@ export class StageCoordinator {
       try { await this.active.dispose(); } catch { /* */ }
       this.active = null;
     }
+    if (this.disposed || this.transitionEpoch !== epoch) return null;
     /** 切引擎时旧的守卫必须立刻作废，否则它会继续摆一个已经不存在的窗口 */
     this.stopClaimGuard();
     this.mpvHwnd = null;
@@ -604,25 +617,18 @@ export class StageCoordinator {
         this.log(`[stage] 预置 mpv 初始几何 → ${target.x},${target.y} ${target.width}x${target.height}`);
       }
       const r = await this.mpv.start();
+      /* v5.0.3：await mpv.start() 期间若已停播或切走引擎，绝不写回 active 或把 mpv 窗弹回发现页 */
+      if (this.disposed || this.transitionEpoch !== epoch) {
+        this.hideMpvWindowNow('setEngine-aborted');
+        return null;
+      }
       if (!r.ok) {
         this.log('[stage] mpv 起不来: ' + (r.reason ?? ''));
         return null;
       }
       this.active = this.mpv as unknown as MediaEngine;
-      /**
-       * ⚠ **不再在这里空等窗口**（v3.4.0）。
-       *
-       * 旧实现 `applyLayerOrder()` 里有 `for (i<25 && !usable)` 的 25×120ms 循环
-       * —— 而 `--force-window=no` 下窗口要等 `loadfile` 解出首帧才出现，
-       * 此刻它**一定不存在**，于是每次起播都白等满 3 秒。
-       * 更糟的是 3 秒后仍拿不到句柄，`video-reconfig` 到达时 `mpvHwnd` 还是 null，
-       * 那次事件里的摆位被直接跳过 —— 这就是"大窗挂了一秒多"的另一半原因。
-       *
-       * 现在只做**一次**快速尝试（有的构建会提前建占位窗），
-       * 真正的句柄认领交给 `video-reconfig` / `file-loaded` 事件（零延迟）。
-       */
       await this.applyLayerOrder({ claimWindow: 'quick' });
-      return this.active.kind;
+      return this.active?.kind ?? null;
     }
 
     if (kind === 'embed') {
@@ -631,6 +637,7 @@ export class StageCoordinator {
         return null;
       }
       const r = await this.embed.start();
+      if (this.disposed || this.transitionEpoch !== epoch) return null;
       if (!r.ok) {
         this.log('[stage] 内嵌引擎起不来: ' + (r.reason ?? ''));
         return null;
@@ -639,7 +646,7 @@ export class StageCoordinator {
       // 视图刚创建 → 立刻按当前模式摆好（窗口态=视频区 / 全屏=整屏）
       this.applyEmbedBounds();
       await this.applyLayerOrder();
-      return this.active.kind;
+      return this.active?.kind ?? null;
     }
     return null;
   }
@@ -964,45 +971,14 @@ export class StageCoordinator {
    * 所以 owner 链 = "谁压在谁上面"的声明式表达，不需要任何 topmost。
    */
   async applyLayerOrder(opts: { claimWindow?: 'quick' | 'wait' } = {}): Promise<void> {
-    /**
-     * 1) mpv 窗口：**只在 mpv 是活跃引擎时才找它**。
-     *
-     * 内嵌（央视）模式下 mpv 是停掉的，它的窗口可能还残留一小会儿（`--keep-open`）。
-     * 这时如果还去 `configureVideoWindow` + `setOwner`，会得到一个**压在央视画面上方的
-     * 黑窗口**（实测就是这样："切到央视后整块黑的，但音频在响"）。
-     * 所以这里按引擎类型分支：不是 mpv 就把 hwnd 清掉并跳过。
-     */
+    /* v5.0.3：抓拍进入代次，任何 await 苏醒后若已退播/切走或弹窗打开，绝不再调用 SWP_SHOWWINDOW 把 mpv 弹回发现页！ */
+    const epoch = this.transitionEpoch;
     if (this.active?.kind === 'mpv') {
       const pid = this.mpv.getPid();
       if (pid !== null) {
-        /**
-         * **等待策略**（v3.4.0 关键改动）。
-         *
-         * 旧实现固定 `for (i<25 && !usable)` —— 25×120ms = **3 秒**。
-         * 而 `--force-window=no` 下窗口要等 `loadfile` 解出首帧才存在，
-         * 这个循环在"刚 spawn、还没 loadfile"时**必然白等满 3 秒**。
-         *
-         * 现在两种口径：
-         *  · `'quick'`（`setEngine` 用）：只试 **3 次 × 60ms**。
-         *    有的构建会提前建占位窗，能抓到就立刻摆；抓不到就交给事件。
-         *  · `'wait'`（显式重排用，如退全屏、restore）：保留原来的长等待，
-         *    因为那时窗口通常已经存在，等一等是为了扛住 mpv 重建窗口。
-         *
-         * 真正"零延迟接管"的是 `video-reconfig` / `file-loaded` 事件
-         * → `syncMpvBounds` → `ensureMpvWindow()`：那里不等，直接认领 + 摆位。
-         */
         const quick = opts.claimWindow === 'quick';
         const rounds = quick ? 3 : 25;
         const gapMs = quick ? 60 : 120;
-        /**
-         * ⚠ **"有窗口"不等于"窗口能装画面"**（v3.1.0 真机血泪）。
-         * mpv 建窗是一段过程：先是一个 `1x1@173,26` 的占位窗，
-         * 要到解出第一帧才扩到真实几何。旧判据只要非空就跳出，
-         * 于是锁死在那个 1x1 窗上 —— 后续所有 `placeWindow` 都摆它，
-         * 真实画面窗从未被摆位也没被配样式，表现为
-         * `win32Snapshot.mpv = {2x2}`（含 1px 边框）、画面"看不见"。
-         * 现在要求**宽高都 ≥ 60px** 才认，否则继续找。
-         */
         const usable = (h: bigint | null): boolean => {
           if (!h) return false;
           try {
@@ -1010,23 +986,21 @@ export class StageCoordinator {
             if (!b) return false;
             return b.width >= 60 && b.height >= 60;
           } catch {
-            /**
-             * 拿不到几何（原生层不可用 / 单元测试替身）时**按可用处理**，
-             * 不能因为量不到就让循环空转十几秒 —— 那会把
-             * `applyLayerOrder()` 拖成秒级，一次引擎往返就超时。
-             */
             return true;
           }
         };
         for (let i = 0; i < rounds && !usable(this.mpvHwnd); i++) {
+          if (this.disposed || this.transitionEpoch !== epoch || this.active?.kind !== 'mpv') return;
           const found = findWindowByPid(pid);
           if (found) this.mpvHwnd = found;
           if (usable(this.mpvHwnd)) break;
           if (i === rounds - 1) break;
           await sleep(gapMs);
+          if (this.disposed || this.transitionEpoch !== epoch || this.active?.kind !== 'mpv') return;
         }
       }
-      if (this.mpvHwnd) {
+      if (this.disposed || this.transitionEpoch !== epoch || this.active?.kind !== 'mpv') return;
+      if (this.mpvHwnd && !this.modalHidden && !this.mpvHiddenByMinimize) {
         /**
          * **必须每次重排都配一遍样式**：mpv 在某些情况下会重建自己的窗口
          * （起播切换 vo、`--keep-open` 重置等），重建后 exStyle 回到默认，
@@ -1088,14 +1062,14 @@ export class StageCoordinator {
            */
           for (let k = 0; k < 2; k++) {
             await new Promise((r) => setTimeout(r, 180));
+            /* v5.0.3：180ms 复核苏醒后必须严格核验代次、活跃引擎与隐藏态，彻底杜绝退回首页后 mpv 窗弹回盖住发现页！ */
+            if (this.disposed || this.transitionEpoch !== epoch || this.active?.kind !== 'mpv' || this.modalHidden || this.mpvHiddenByMinimize) {
+              break;
+            }
             const pid2 = this.mpv.getPid();
             if (pid2 === null) break;
             const fresh = findWindowByPid(pid2);
             if (fresh && fresh !== this.mpvHwnd) this.mpvHwnd = fresh;
-            /**
-             * 量不到几何时**不重摆**（原生层不可用 / 测试替身），
-             * 否则每次重排都要白等两轮。
-             */
             let actual: { width: number; height: number } | null = null;
             try { actual = this.mpvHwnd ? getVisibleBounds(this.mpvHwnd) : null; } catch { actual = null; }
             if (!actual) break;
@@ -2073,6 +2047,7 @@ export class StageCoordinator {
       const r = await this.mpv.togglePause();
       this.gestureFlips += 1;
       this.lastTogglePaused = r;
+      try { this.playbackSyncHooks?.onUserPause?.(r); } catch { /* */ }
       this.log(`[stage] click toggle done → ${r ? 'P' : 'N'}（本手势第 ${this.gestureFlips} 翻）`);
       return r;
     });
@@ -2102,6 +2077,7 @@ export class StageCoordinator {
       if (needFlip && this.active?.kind === 'mpv') {
         const r = await this.mpv.togglePause();
         this.lastTogglePaused = r;
+        try { this.playbackSyncHooks?.onUserPause?.(r); } catch { /* */ }
         this.log(`[stage] 双击补翻一次抵消（本手势共 ${flips} 翻）→ ${r ? 'P' : 'N'}`);
         return r;
       }
@@ -2114,8 +2090,13 @@ export class StageCoordinator {
   }
 
   actTogglePause(): void {
-    if (this.active?.kind === 'mpv') this.queuePause(() => this.mpv.togglePause());
-    else if (this.active?.kind === 'embed') {
+    if (this.active?.kind === 'mpv') {
+      this.queuePause(async () => {
+        const r = await this.mpv.togglePause();
+        try { this.playbackSyncHooks?.onUserPause?.(r); } catch { /* */ }
+        return r;
+      });
+    } else if (this.active?.kind === 'embed') {
       if (this.onEmbedTogglePause) this.onEmbedTogglePause();
       else if (this.embed?.togglePause) void this.embed.togglePause().catch(() => null);
     } else if (this.fullscreen) this.showHud();
@@ -2137,7 +2118,14 @@ export class StageCoordinator {
   }
 
   actSeek(delta: number): void {
-    if (this.active?.kind === 'mpv') void this.mpv.seekBy(delta);
+    if (this.active?.kind !== 'mpv') return;
+    const st = this.mpv.getState();
+    const cur = Number(st.positionSec) || 0;
+    const dur = Number(st.durationSec) || 0;
+    const target = Math.max(0, dur > 0 ? Math.min(dur, cur + delta) : cur + delta);
+    void this.mpv.seekBy(delta).then(() => {
+      try { this.playbackSyncHooks?.onUserSeek?.(target); } catch { /* */ }
+    }).catch(() => { /* */ });
   }
 
   /**
@@ -2399,7 +2387,7 @@ export class StageCoordinator {
   setCenterOverlayActive(active: boolean): void {
     const want = !!active;
     if (this.centerOverlayActive === want) {
-      if (want && this.active?.kind === 'mpv' && !this.hud.isVisible()) {
+      if (want && this.active?.kind === 'mpv' && !this.hud.isVisible() && !this.modalHidden && !this.mpvHiddenByMinimize) {
         this.presentHudAboveVideo();
         this.onHudVisible?.(true);
       }
@@ -2409,6 +2397,7 @@ export class StageCoordinator {
     if (want) {
       if (this.active?.kind !== 'mpv') { this.centerOverlayActive = false; return; }
       this.clearIdleTimer();
+      if (this.modalHidden || this.mpvHiddenByMinimize) return;
       /**
        * v4.6.6：**窗口态弹出必须延迟 ~260ms（大于双击窗口）**。
        * 否则单击暂停后 HUD 窗口立刻浮出，第二下点击落在另一个 HWND 上被吞，
@@ -2707,9 +2696,22 @@ export class StageCoordinator {
    * 幂等：窗口没建（`mpvHwnd` 为空）或已销毁都直接返回。
    */
   hideMpvWindowNow(reason: string): void {
-    if (!this.mpvHwnd) return;
-    try { setWindowVisible(this.mpvHwnd, false); } catch { /* 窗口可能已销毁 */ }
-    this.log(`[stage] 已隐藏 mpv 窗口（${reason}）`);
+    /* v5.0.3：先自增代次作废一切在途 applyLayerOrder 复核；若 mpvHwnd 尚未认领则按 PID 兜底查找并隐藏 */
+    this.bumpEpoch();
+    const targets = new Set<bigint>();
+    if (this.mpvHwnd) targets.add(this.mpvHwnd);
+    const pid = this.mpv.getPid();
+    if (pid !== null) {
+      try {
+        const found = findWindowByPid(pid);
+        if (found) targets.add(found);
+      } catch { /* */ }
+    }
+    if (targets.size === 0) return;
+    for (const h of targets) {
+      try { setWindowVisible(h, false); } catch { /* 窗口可能已销毁 */ }
+    }
+    this.log(`[stage] 已隐藏 mpv 窗口（${reason}，共 ${targets.size} 个句柄）`);
   }
 
   /** 诊断：HUD 的 Win32 真实可见性（不走 JS 缓存） */
