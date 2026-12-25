@@ -120,6 +120,8 @@ const OBSERVED_PROPS = [
   'pause',
   'time-pos',
   'duration',
+  'demuxer-cache-time',
+  'demuxer-cache-duration',
   'volume',
   'mute',
   'speed',
@@ -296,6 +298,7 @@ export class MpvEngine {
     paused: false,
     positionSec: 0,
     durationSec: 0,
+    bufferedSec: 0,
     volume: mkVolume(100),
     muted: false,
     speed: 1,
@@ -306,6 +309,9 @@ export class MpvEngine {
     pausedForCache: false,
     seeking: false,
   };
+  /** 优先采纳 demuxer-cache-time；缺失时用 positionSec + demuxer-cache-duration 兜底 */
+  private hasCacheTime = false;
+  private rawCacheDuration = 0;
 
   private tracksCache: MediaTrack[] = [];
   private titleCache = '';
@@ -789,14 +795,53 @@ export class MpvEngine {
   private applyProperty(name: ObservedProp, value: unknown): void {
     switch (name) {
       case 'pause': this.state = { ...this.state, paused: value === true }; break;
-      case 'time-pos': this.state = { ...this.state, positionSec: num(value) }; break;
+      case 'time-pos': {
+        const pos = num(value);
+        if (!this.hasCacheTime && this.rawCacheDuration > 0) {
+          const cap = this.state.durationSec > 0 ? this.state.durationSec : Number.POSITIVE_INFINITY;
+          this.state = { ...this.state, positionSec: pos, bufferedSec: Math.min(cap, Math.max(pos, pos + this.rawCacheDuration)) };
+        } else {
+          this.state = { ...this.state, positionSec: pos };
+        }
+        break;
+      }
       case 'duration': this.state = { ...this.state, durationSec: num(value) }; break;
+      case 'demuxer-cache-time': {
+        const v = Number(value);
+        if (Number.isFinite(v) && v >= 0) {
+          this.hasCacheTime = true;
+          const cap = this.state.durationSec > 0 ? this.state.durationSec : Number.POSITIVE_INFINITY;
+          this.state = { ...this.state, bufferedSec: Math.min(cap, Math.max(0, v)) };
+        }
+        break;
+      }
+      case 'demuxer-cache-duration': {
+        const d = Math.max(0, num(value));
+        this.rawCacheDuration = d;
+        if (!this.hasCacheTime) {
+          const pos = this.state.positionSec ?? 0;
+          const cap = this.state.durationSec > 0 ? this.state.durationSec : Number.POSITIVE_INFINITY;
+          this.state = { ...this.state, bufferedSec: d > 0 ? Math.min(cap, pos + d) : 0 };
+        }
+        break;
+      }
       case 'volume': this.state = { ...this.state, volume: mkVolume(num(value)) }; break;
       case 'mute': this.state = { ...this.state, muted: value === true }; break;
       case 'speed': this.state = { ...this.state, speed: num(value) || 1 }; break;
       case 'width': this.state = { ...this.state, width: num(value) }; break;
       case 'height': this.state = { ...this.state, height: num(value) }; break;
-      case 'idle-active': this.state = { ...this.state, ready: value !== true, ...(value === true ? { fileLoaded: false, pausedForCache: false, seeking: false } : {}) }; break;
+      case 'idle-active': {
+        if (value === true) {
+          this.hasCacheTime = false;
+          this.rawCacheDuration = 0;
+        }
+        this.state = {
+          ...this.state,
+          ready: value !== true,
+          ...(value === true ? { fileLoaded: false, pausedForCache: false, seeking: false, bufferedSec: 0 } : {}),
+        };
+        break;
+      }
       case 'paused-for-cache': this.state = { ...this.state, pausedForCache: value === true }; break;
       case 'seeking': this.state = { ...this.state, seeking: value === true }; break;
       /**
@@ -1133,7 +1178,9 @@ export class MpvEngine {
        */
       try { await this.setProp('pause', false); } catch { /* 老 mpv 不支持就靠状态兜底 */ }
 
-      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
+      this.hasCacheTime = false;
+      this.rawCacheDuration = 0;
+      this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, bufferedSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
       /**
        * **片名优先用调用方显式传的**（v4.2.1）。
        *
@@ -1287,7 +1334,9 @@ export class MpvEngine {
   }
 
   async stop(): Promise<void> {
-    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
+    this.hasCacheTime = false;
+    this.rawCacheDuration = 0;
+    this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, bufferedSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
     try { await this.command(['stop']); } catch { /* 已停 */ }
   }
 

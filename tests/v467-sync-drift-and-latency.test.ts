@@ -12,51 +12,44 @@ const read = (p: string): string => readSourceCluster(p);
 
 describe('① 播放器侧四级纠偏阶梯', () => {
   const pc = read('src/main/playback/playback-controller.ts');
+  const dc = read('src/main/watch-party/drift-controller.ts');
 
   it('四条阈值都在', () => {
-    expect(pc).toContain('DEADZONE_MS = 120');
-    expect(pc).toContain('GENTLE_DRIFT_MS = 350');
-    expect(pc).toContain('HARD_SEEK_DRIFT_MS = 1_500');
-    expect(pc).toContain('HARD_SEEK_COOLDOWN_MS = 2_500');
+    expect(dc).toContain('DEADZONE_MS = 120');
+    expect(dc).toContain('GENTLE_DRIFT_MS = 350');
+    expect(dc).toContain('HARD_SEEK_DRIFT_MS = 1_500');
+    expect(dc).toContain('HARD_SEEK_COOLDOWN_MS = 2_500');
   });
 
   it('死区内不动速率（避免持续微抖）', () => {
-    const at = pc.indexOf("opts.action === 'heartbeat'");
-    expect(at).toBeGreaterThan(-1);
-    const body = pc.slice(at, at + 3200);
-    expect(body).toMatch(/driftMs >= (?:PlaybackController\.)?DEADZONE_MS/);
-    /* 死区内走到的是"恢复标称速率"，不是继续微调 */
-    expect(body).toMatch(/else if \(this\.wpRateNudging\) \{\s*this\.clearWpRateNudge\(true\)/);
+    expect(dc).toContain('driftMs >= DriftController.DEADZONE_MS');
+    expect(dc).toContain("kind: 'restore_speed'");
+    expect(pc).toContain("else if (decision.kind === 'restore_speed')");
+    expect(pc).toContain('this.clearWpRateNudge(true)');
   });
 
   it('120–350ms ±5%，350–1500ms ±12–20% 线性', () => {
-    const at = pc.indexOf("opts.action === 'heartbeat'");
-    const body = pc.slice(at, at + 3200);
-    expect(body).toContain('1.05 : 0.95');
+    expect(dc).toContain('1.05 : 0.95');
     /* 线性插值：0.12 + 0.08 * t */
-    expect(body).toContain('0.12 + 0.08 * t');
+    expect(dc).toContain('0.12 + 0.08 * t');
   });
 
-  it('≥1800ms 硬跳 + 动态补偿 + 4.5s 冷却（不再固定 0.20×speed）', () => {
-    const at = pc.indexOf("opts.action === 'heartbeat'");
-    const body = pc.slice(at, at + 3200);
-    expect(body).toMatch(/driftMs >= (?:PlaybackController\.)?HARD_SEEK_DRIFT_MS/);
-    expect(body).toContain('this.mpvSeekLeadSec(baseSpeed)');
-    expect(body).toMatch(/wpHardSeekCooldownUntil = Date\.now\(\) \+ (?:PlaybackController\.)?HARD_SEEK_COOLDOWN_MS/);
+  it('≥1500ms 硬跳 + 动态补偿 + 2.5s 冷却（不再固定 0.20×speed）', () => {
+    expect(dc).toContain('driftMs >= DriftController.HARD_SEEK_DRIFT_MS');
+    expect(dc).toContain('this.computeSeekLeadSec(baseSpeed)');
+    expect(dc).toContain('this.hardSeekCooldownUntilMs = nowMs + DriftController.HARD_SEEK_COOLDOWN_MS');
     /* 旧的双重提前量必须消失 */
-    expect(body).not.toContain('0.20 * baseSpeed');
+    expect(dc).not.toContain('0.20 * baseSpeed');
   });
 
   it('硬跳补偿按心跳间隔动态取值', () => {
     expect(pc).toContain('private mpvSeekLeadSec(baseSpeed: number): number');
-    expect(pc).toContain('0.10 + 0.08 * t');
-    expect(pc).toContain('wpHeartbeatGapMs');
+    expect(dc).toContain('0.10 + 0.08 * t');
+    expect(dc).toContain('this.heartbeatGapMs');
   });
 
   it('冷却期内不硬跳（防止连续 seek 抖动）', () => {
-    const at = pc.indexOf("opts.action === 'heartbeat'");
-    const body = pc.slice(at, at + 3200);
-    expect(body).toContain('Date.now() < this.wpHardSeekCooldownUntil');
+    expect(dc).toContain('input.nowMs < this.hardSeekCooldownUntilMs');
   });
 
   it('速率微调抽成单一助手（去掉三处重复）', () => {

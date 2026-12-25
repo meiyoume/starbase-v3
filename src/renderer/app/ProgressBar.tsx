@@ -94,7 +94,11 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     const pr = playedRef.current;
     if (pr) pr.style.transform = `scaleX(${r})`;
     const br = bufferedRef.current;
-    if (br) br.style.transform = `scaleX(${Math.max(buff, r)})`;
+    if (br) {
+      const clampedBuff = Math.min(1, Math.max(0, buff));
+      br.style.transform = `scaleX(${Math.max(clampedBuff, r)})`;
+      br.style.opacity = clampedBuff > 0.001 ? '1' : '0';
+    }
     const kn = knobRef.current;
     if (kn) kn.style.transform = `translate3d(${trackW.current * r}px,0,0)`;
     if (hitRef.current) hitRef.current.setAttribute('aria-valuenow', String(Math.round(r * durRef.current)));
@@ -137,7 +141,9 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
       lastPropRatio.current = realRatio;
       ratioRef.current = realRatio;
     }
-    buffRef.current = buffRatio;
+    if (props.bufferedSec !== undefined) {
+      buffRef.current = buffRatio;
+    }
     liveRatioRef.current = localRatio !== null || holdRatio !== null || dragging;
     if (!liveRatioRef.current) applyDom(ratioRef.current, buffRatio);
   }, [realRatio, buffRatio, localRatio, holdRatio, dragging, applyDom]);
@@ -334,22 +340,22 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
             top: thick ? (trackH - 6) / 2 : 0,
           }}
         />
-        {/* 缓冲条（网络片源的已缓存区间） */}
-        {buffRatio > 0 ? (
-          <div
-            className="absolute left-0 rounded-full transition-[height] duration-150"
-            data-role="progress-buffered"
-            ref={bufferedRef}
-            style={{
-              width: '100%',
-              transform: `scaleX(${Math.max(buffRatio, ratio)})`,
-              transformOrigin: 'left center',
-              background: 'rgba(255,255,255,.24)',
-              height: thick ? 6 : trackH,
-              top: thick ? (trackH - 6) / 2 : 0,
-            }}
-          />
-        ) : null}
+        {/* 缓冲条（网络片源的已缓存区间；常驻挂载以便 apiRef 命令式 0 重渲染推进） */}
+        <div
+          className="absolute left-0 rounded-full transition-[height] duration-150"
+          data-role="progress-buffered"
+          ref={bufferedRef}
+          style={{
+            width: '100%',
+            transform: `scaleX(${Math.max(buffRatio, ratio)})`,
+            transformOrigin: 'left center',
+            opacity: buffRatio > 0.001 ? 1 : 0,
+            background: 'rgba(255,255,255,.30)',
+            height: thick ? 6 : trackH,
+            top: thick ? (trackH - 6) / 2 : 0,
+            pointerEvents: 'none',
+          }}
+        />
         {/* 已播放 */}
         <div
           className="absolute left-0 rounded-full transition-[height] duration-150"

@@ -397,17 +397,17 @@ describe('v4.5.0 · 3. 远程双人一起看（协议、记忆、防回声与红
     expect(mpv).toContain("'--hr-seek=yes'");
 
     const pc = readSrc('src/main/playback/playback-controller.ts');
+    const dc = readSrc('src/main/watch-party/drift-controller.ts');
     expect(pc).toContain('notifyWatchPartyPause(paused: boolean)');
     expect(pc).toContain('notifyWatchPartySpeed(rate: number)');
     expect(pc).toContain("if (!paused && (this.watchParty.isHost() || this.watchParty.getState().protocol === 'starbase-sync'))");
     expect(pc).toContain('{ exact: true }');
     expect(pc).toContain('this.wpRateNudging = true');
-    /* v4.6.7：四级纠偏阶梯（120ms 死区 / 350ms ±12–15% / 1800ms 硬跳 + 4.5s 冷却）
-       常量在嵌套闭包里引用，必须带 PlaybackController. 前缀（裸名编译不过） */
-    expect(pc).toMatch(/driftMs >= (?:PlaybackController\.)?HARD_SEEK_DRIFT_MS/);
-    expect(pc).toMatch(/driftMs >= (?:PlaybackController\.)?GENTLE_DRIFT_MS/);
-    expect(pc).toMatch(/driftMs >= (?:PlaybackController\.)?DEADZONE_MS/);
-    expect(pc).toContain('HARD_SEEK_COOLDOWN_MS');
+    /* v5.0.0：四级纠偏阶梯已抽为独立确定性 DriftController */
+    expect(dc).toMatch(/driftMs >= DriftController\.HARD_SEEK_DRIFT_MS/);
+    expect(dc).toMatch(/driftMs >= DriftController\.GENTLE_DRIFT_MS/);
+    expect(dc).toMatch(/driftMs >= DriftController\.DEADZONE_MS/);
+    expect(dc).toContain('HARD_SEEK_COOLDOWN_MS');
     expect(pc).toContain('mpvSeekLeadSec');
     expect(pc).toContain('this.wpSpeedSuppressUntil');
     expect(pc).toContain('scheduleWpRecheck(350)');

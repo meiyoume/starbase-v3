@@ -133,8 +133,9 @@ export function Hud(): JSX.Element {
   const [state, setState] = useState<PlaybackState | null>(null);
   const posRef = useRef(0);
   const posAtRef = useRef(0);
+  const buffSecRef = useRef(0);
   const hudTimeRef = useRef<HTMLSpanElement | null>(null);
-  const hudProgressApiRef = useRef<{ sync: (sec: number) => void } | null>(null);
+  const hudProgressApiRef = useRef<{ sync: (sec: number) => void; setBuffered: (sec: number) => void } | null>(null);
   /** 离散字段上一次取值（v4.6.7：替代 `hudDiscreteKey` 的 JSON 串） */
   const hudDiscreteRef = useRef<readonly unknown[]>(EMPTY_DISCRETE);
 
@@ -190,7 +191,12 @@ export function Hud(): JSX.Element {
   /** v4.6.6：把一份快照落进所有显示态（初始化/重拉/推送三处共用） */
   const applySnapshot = useCallback((s: HudSnapshot): void => {
     setSnap(s);
-    if (s.state) { posRef.current = Number(s.state.positionSec) || 0; posAtRef.current = performance.now(); }
+    if (s.state) {
+      posRef.current = Number(s.state.positionSec) || 0;
+      posAtRef.current = performance.now();
+      buffSecRef.current = Math.max(0, Number(s.state.bufferedSec) || 0);
+      hudProgressApiRef.current?.setBuffered(buffSecRef.current);
+    }
     setState(s.state);
     setTracks(s.tracks);
     setLive(s.live ?? null);
@@ -230,6 +236,11 @@ export function Hud(): JSX.Element {
     const offState = window.hud.onState((s) => {
       const p = Number(s && s.positionSec);
       if (Number.isFinite(p) && p >= 0) { posRef.current = p; posAtRef.current = performance.now(); }
+      const b = Number(s && s.bufferedSec);
+      if (Number.isFinite(b) && b >= 0) {
+        buffSecRef.current = b;
+        hudProgressApiRef.current?.setBuffered(b);
+      }
       /* v4.6.7：逐字段比较替代 JSON.stringify（4Hz × 11 字段的字符串分配） */
       const next = discreteOf(s);
       if (sameDiscrete(hudDiscreteRef.current, next)) {
@@ -243,9 +254,7 @@ export function Hud(): JSX.Element {
       setVisible(f.hudVisible);
       setFsState({ fullscreen: f.fullscreen, menuOpen: f.menuOpen });
       setSnap((old) => (old ? { ...old, fullscreen: f.fullscreen, menuOpen: f.menuOpen } : old));
-      /** 每次进入全屏都强制刷新快照（根治切第 2 部片进全屏时标题/轨道/搜字幕词滞留在第 1 部片） */
-      if (f.fullscreen && !snapRef.current) pullFreshSnapshot();
-      else if (f.fullscreen) pullFreshSnapshot();
+      if (f.fullscreen) pullFreshSnapshot();
     });
     const offVis = window.hud.onHudVisible((v) => {
       setVisible(v);
@@ -254,17 +263,9 @@ export function Hud(): JSX.Element {
         void window.hud.fullscreen().then((f) => { if (f) setFsState({ fullscreen: !!f.fullscreen, menuOpen: !!f.menuOpen }); }).catch(() => { /* */ });
       }
     });
-    const offOpen = window.hud.onOpenMenu((r) => {
-      setAnchor(r.anchorDip && r.anchorDip.width > 0 ? r.anchorDip : null);
-      setMenu(r.kind);
-    });
+    const offOpen = window.hud.onOpenMenu((r) => { setAnchor(r.anchorDip && r.anchorDip.width > 0 ? r.anchorDip : null); setMenu(r.kind); });
     const offClose = window.hud.onCloseMenu(() => { setMenu(null); setAnchor(null); });
-    const offSnap = window.hud.onSnapshot((s) => {
-      /* v4.6.6：切集/换片后进度基准必须跟着换，否则进度条沿用上一集旧秒数 */
-      applySnapshot(s);
-      /* 切集/换片后强制重新比对一次离散字段 */
-      hudDiscreteRef.current = EMPTY_DISCRETE;
-    });
+    const offSnap = window.hud.onSnapshot((s) => { applySnapshot(s); hudDiscreteRef.current = EMPTY_DISCRETE; });
     const offQ = window.hud.onQuarkQuality((u) => {
       setSnap((old) => (old && old.quark
         ? { ...old, quark: { ...old.quark, qualities: u.qualities, selectedQuality: u.selectedQuality } }
@@ -284,20 +285,12 @@ export function Hud(): JSX.Element {
     return () => { alive = false; };
   }, [visible, snap?.quark, state?.ready, live]);
 
-  /** 直播态轮询（HUD 可见且处于直播态时 1.5s 一次） */
+  /** 直播态按需拉一次权威元数据（v5.0.0：主进程切台/暂停已主动推 evt:snapshot，取消 1.5s 盲轮询） */
   useEffect(() => {
-    if (!visible) return;
-    if (!snap?.live && live === null) return;
+    if (!visible || (!snap?.live && live === null)) return;
     let alive = true;
-    const tick = async (): Promise<void> => {
-      try {
-        const m = await window.hud.live();
-        if (alive) setLive(m);
-      } catch { /* */ }
-    };
-    void tick();
-    const timer = window.setInterval(() => { void tick(); }, 1500);
-    return () => { alive = false; window.clearInterval(timer); };
+    void window.hud.live().then((m) => { if (alive) setLive(m); }).catch(() => { /* */ });
+    return () => { alive = false; };
   }, [visible, snap?.live, live === null]);
 
   useEffect(() => {
@@ -538,6 +531,8 @@ export function Hud(): JSX.Element {
             positionSec={pos}
             positionRef={posRef}
             positionAtRef={posAtRef}
+            bufferedSec={state?.bufferedSec ?? 0}
+            bufferedRef={buffSecRef}
             playing={!!state?.playing}
             paused={!!state?.paused}
             speed={state?.speed ?? 1}

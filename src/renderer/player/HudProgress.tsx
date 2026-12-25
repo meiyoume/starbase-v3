@@ -7,14 +7,16 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 export interface HudProgressProps {
   readonly positionSec: number;
   readonly durationSec: number;
+  readonly bufferedSec?: number;
   readonly onSeek: (sec: number) => void;
   readonly positionRef?: { current: number };
   readonly positionAtRef?: { current: number };
+  readonly bufferedRef?: { current: number };
   readonly playing?: boolean;
   readonly paused?: boolean;
   readonly speed?: number;
   readonly timeRef?: React.RefObject<HTMLSpanElement | null>;
-  readonly apiRef?: React.MutableRefObject<{ sync: (sec: number) => void } | null>;
+  readonly apiRef?: React.MutableRefObject<{ sync: (sec: number) => void; setBuffered: (sec: number) => void } | null>;
 }
 
 function fmt(s: number): string {
@@ -37,9 +39,11 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   const suppressTimer = useRef(0);
   const dragResetTimer = useRef(0);
   const playedRef = useRef<HTMLDivElement | null>(null);
+  const bufferedDomRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
   const trackW = useRef(0);
   const ratioRef = useRef(0);
+  const buffRatioRef = useRef(0);
   const dragRef = useRef<number | null>(null);
   const lastSec = useRef(-1);
   const localPos = useRef(props.positionSec);
@@ -56,10 +60,19 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
     return Math.min(1, Math.max(0, (clientX - r.left) / r.width));
   };
 
+  const applyBufferDom = useCallback((br: number, pr: number): void => {
+    const el = bufferedDomRef.current;
+    if (!el) return;
+    const clamped = Math.min(1, Math.max(0, br));
+    el.style.transform = `scaleX(${Math.max(clamped, pr)})`;
+    el.style.opacity = clamped > 0.001 ? '1' : '0';
+  }, []);
+
   const applyDom = useCallback((r: number): void => {
     if (playedRef.current) playedRef.current.style.transform = `scaleX(${r})`;
+    applyBufferDom(buffRatioRef.current, r);
     if (knobRef.current) knobRef.current.style.transform = `translate3d(${trackW.current * r}px,0,0)`;
-  }, []);
+  }, [applyBufferDom]);
 
   useEffect(() => () => {
     if (suppressTimer.current) window.clearTimeout(suppressTimer.current);
@@ -91,6 +104,13 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   }, [dur, props.timeRef]);
 
   useEffect(() => {
+    const setBuffered = (sec: number): void => {
+      const b = Math.max(0, Number(sec) || 0);
+      const br = dur > 0 ? Math.min(1, Math.max(0, b / dur)) : 0;
+      buffRatioRef.current = br;
+      const curR = dragRef.current !== null ? dragRef.current : ratioRef.current;
+      applyBufferDom(br, curR);
+    };
     const sync = (sec: number, force = false): void => {
       const pos = Math.max(0, sec);
       const r = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
@@ -98,7 +118,13 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
       if (dragRef.current === null) applyDom(r);
       writeTime(pos, force);
     };
-    if (props.apiRef) props.apiRef.current = { sync: (sec: number) => sync(sec, false) };
+    if (props.apiRef) {
+      props.apiRef.current = {
+        sync: (sec: number) => sync(sec, false),
+        setBuffered,
+      };
+    }
+    setBuffered(props.bufferedRef?.current ?? props.bufferedSec ?? 0);
     if (props.paused || !props.playing) {
       sync(posRef.current, true);
       return () => { if (props.apiRef) props.apiRef.current = null; };
@@ -118,7 +144,7 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
       cancelAnimationFrame(raf);
       if (props.apiRef) props.apiRef.current = null;
     };
-  }, [props.playing, props.paused, props.speed, dur, applyDom, writeTime, props.apiRef, posRef, atRef]);
+  }, [props.playing, props.paused, props.speed, props.bufferedSec, dur, applyDom, applyBufferDom, writeTime, props.apiRef, props.bufferedRef, posRef, atRef]);
 
   useEffect(() => {
     if (drag !== null) applyDom(drag);
@@ -224,8 +250,20 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
         <div style={{
           position: 'absolute', left: 0, right: 0, borderRadius: 999,
           height: thick ? 6 : 4, top: thick ? -1 : 0,
-          background: 'rgba(255,255,255,.24)', transition: 'height .15s, top .15s',
+          background: 'rgba(255,255,255,.16)', transition: 'height .15s, top .15s',
         }} />
+        <div
+          ref={bufferedDomRef}
+          data-role="hud-progress-buffered"
+          style={{
+            position: 'absolute', left: 0, width: '100%', borderRadius: 999,
+            transform: `scaleX(${Math.max(buffRatioRef.current, ratio)})`, transformOrigin: 'left center',
+            opacity: buffRatioRef.current > 0.001 ? 1 : 0,
+            height: thick ? 6 : 4, top: thick ? -1 : 0,
+            background: 'rgba(255,255,255,.32)', transition: 'height .15s, top .15s',
+            pointerEvents: 'none',
+          }}
+        />
         <div
           ref={playedRef}
           style={{

@@ -81,6 +81,7 @@ export async function resumeViaBrowseDir(
       folders: page.data.folders,
       videos: page.data.videos,
       index: match.index,
+      resumeHistory: true,
       ...(h.title ? { titleHint: h.title } : {}),
     });
   } catch {

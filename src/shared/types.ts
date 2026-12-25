@@ -175,6 +175,8 @@ export interface PlaybackState {
   readonly paused: boolean;
   readonly positionSec: number;
   readonly durationSec: number;
+  /** mpv 当前已缓存到的绝对时间点（秒，来源 demuxer-cache-time；0 表示无缓存数据） */
+  readonly bufferedSec?: number;
   readonly volume: Volume;
   readonly muted: boolean;
   readonly speed: number;

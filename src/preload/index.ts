@@ -91,6 +91,7 @@ const CHANNELS: readonly string[] = [
   'quark:playFile',
   'quark:ownerTag',
   'quark:selectEpisode',
+  'quark:stepEpisode',
   'quark:cacheStats',
   'quark:playMeta',
   'quark:streamUrl',
@@ -179,6 +180,7 @@ const CHANNELS: readonly string[] = [
   'party:skipBarrier',
   'party:pullAnchor',
   'party:abortPendingSync',
+  'party:executeRemoteSync',
   'hud:selectEpisode',
   'hud:playBrowsedEpisode',
 ];

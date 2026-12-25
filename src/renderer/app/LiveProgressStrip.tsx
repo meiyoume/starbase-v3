@@ -33,6 +33,7 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
   bumpRender('LiveProgressStrip');
   const anchorPos = useRef(0);
   const anchorAt = useRef(0);
+  const bufferedSecRef = useRef(0);
   const shownRef = useRef(0);
   const lastSec = useRef(-1);
   const barApi = useRef<ProgressBarApi | null>(null);
@@ -57,9 +58,21 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     }
   };
 
-  /* ---- 订阅 evt:state（只关心 positionSec） ---- */
+  const paintBuffer = (sec: number): void => {
+    const c = cfg.current;
+    const clamped = c.dur > 0 ? Math.min(c.dur, Math.max(0, sec)) : Math.max(0, sec);
+    bufferedSecRef.current = clamped;
+    const br = c.dur > 0 ? Math.min(1, Math.max(0, clamped / c.dur)) : 0;
+    barApi.current?.setBufferedRatio(br);
+  };
+
+  /* ---- 订阅 evt:state（positionSec + bufferedSec，全部命令式直写 DOM） ---- */
   useEffect(() => {
     const off = bridge().on('evt:state', (s: PlaybackState) => {
+      const b = Number(s && s.bufferedSec);
+      if (Number.isFinite(b) && b >= 0) {
+        paintBuffer(b);
+      }
       const p = Number(s && s.positionSec);
       if (!Number.isFinite(p) || p < 0) return;
       anchorPos.current = p;
@@ -69,6 +82,10 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     });
     return () => { try { off(); } catch { /* */ } };
   }, []);
+
+  useEffect(() => {
+    paintBuffer(bufferedSecRef.current);
+  }, [dur]);
 
   /* ---- rAF 平滑外推（只写 DOM，不 setState） ---- */
   useEffect(() => {

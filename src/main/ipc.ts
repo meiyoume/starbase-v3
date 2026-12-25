@@ -40,6 +40,7 @@ import {
 } from './subtitle/service';
 import { FxController } from './fx/fx-controller';
 import { PlaybackController, displayTitleOf } from './playback/playback-controller';
+import { MediaSessionOrchestrator } from './session/media-session-orchestrator';
 import { hudPlayBrowsedEpisode, hudSelectEpisode } from './hud-episodes';
 
 export { displayTitleOf };
@@ -502,31 +503,14 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:list', async (fid: string, opts?: { force?: boolean }) => (quark ? quark.list(fid, opts ?? {}) : noQuark()));
   handle('quark:search', async (kw: string) => (quark ? quark.search(kw) : noQuark()));
   handle('quark:mkdir', async (parentFid: string, name: string) => (quark ? quark.api.mkdir(parentFid, name) : noQuark()));
-  /** 统一给夸克起播前加待播会话守卫：加载期间用户退出/切页即作废，杜绝后台偷播 */
-  const runQuarkPlay = async (
+  /** v5.0.0：主进程统一媒体会话编排器（收口全部点播切集/网盘/历史续播/远端同步） */
+  const session = new MediaSessionOrchestrator({ playback, quark, live, watchParty, log });
+  const runQuarkPlay = (
     label: string,
     prepare: () => Promise<import('../shared/types').Result<import('../shared/ipc-contract').SharePlayResult>>,
     titleHint?: string,
-    opts?: { readonly episodeSwitch?: boolean },
-  ) => {
-    const pendingSeq = playback.beginPendingSession();
-    /* v4.6.17：本地主动切集在转存/解析前（t=0）即启用防回弹窗，杜绝在途旧集包把本机拽回上一集 */
-    if (opts?.episodeSwitch && !watchParty?.isApplyingRemoteMedia()) {
-      watchParty?.beginLocalMediaSwitch();
-    }
-    const prep = await prepare();
-    if (!playback.isSessionCurrent(pendingSeq)) {
-      log(`[play] ${label}已在加载期间取消，丢弃结果`);
-      return fail(appError('BAD_INPUT', '已取消本次播放'));
-    }
-    if (!prep.ok) {
-      log(`[play] ${label}失败：${prep.error.code}/${prep.error.message}`
-        + (prep.error.detail ? `（${prep.error.detail}）` : ''));
-      return prep;
-    }
-    const hint = String(titleHint || '').trim();
-    return playback.playPrepared(hint ? { ...prep.data, title: hint } : prep.data, pendingSeq, opts);
-  };
+    opts?: { readonly episodeSwitch?: boolean; readonly intent?: import('./session/media-session-orchestrator').VodLaunchIntent },
+  ) => session.runQuarkPlay(label, prepare, titleHint, opts);
 
   handle('quark:resolveShare', async (rawText: string) => (quark ? quark.resolve(rawText) : noQuark()));
   handle('quark:browseShare', async (req) => (quark ? quark.browseShare(req) : noQuark()));
@@ -534,7 +518,8 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playShareFile', async (req) => {
     if (!quark) return noQuark();
     log(`[play] 选集起播 → share=${req.shareId} pdir=${req.pdirFid} idx=${req.index}/${req.videos.length}`);
-    return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint, { episodeSwitch: true });
+    const intent = req.resumeHistory ? 'history_resume' : 'episode_switch';
+    return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint, { intent, episodeSwitch: intent === 'episode_switch' });
   });
 
   handle('quark:playShare', async (req) => {
@@ -545,14 +530,14 @@ export function registerIpc(ctx: IpcContext): void {
       ...(typeof req.episodeIndex === 'number' ? { episodeIndex: req.episodeIndex } : {}),
       ...(req.episodeFid ? { episodeFid: req.episodeFid } : {}),
       ...(req.episodeName ? { episodeName: req.episodeName } : {}),
-    }), req.titleHint);
+    }), req.titleHint, { intent: 'share_play' });
   });
 
   handle('quark:playFile', async (req) => {
     if (!quark) return noQuark();
     const fid = typeof req === 'string' ? req : req?.fid;
     log(`[play] 点播网盘文件 → fid=${String(fid || '').slice(0, 10)}…`);
-    return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(req));
+    return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(req), undefined, { intent: 'drive_play' });
   });
 
   handle('quark:ownerTag', async () => (quark ? quark.ensureOwnerTag() : ''));
@@ -560,8 +545,10 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:selectEpisode', async (index: number) => {
     if (!quark) return noQuark();
     log(`[play] 请求切集 → index=${index}`);
-    return runQuarkPlay('切集', () => quark.selectEpisode(Number(index) || 0), undefined, { episodeSwitch: true });
+    return runQuarkPlay('切集', () => quark.selectEpisode(Number(index) || 0), undefined, { intent: 'episode_switch', episodeSwitch: true });
   });
+
+  handle('quark:stepEpisode', async (delta: number) => session.stepEpisode(Number(delta) || 1));
 
   handle('quark:cacheStats', () => (quark
     ? quark.cacheStats()
@@ -719,6 +706,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('party:syncAfterMediaReady', () => { playback.syncWatchPartyWhenReady(); });
   handle('party:pushCurrentMedia', () => (watchParty ? watchParty.pushLocalMedia() : noWp())); handle('party:skipBarrier', () => playback.skipWatchPartyBarrier());
   handle('party:pullAnchor', () => watchParty?.requestLiveAnchor()); handle('party:abortPendingSync', (r) => watchParty?.abortPendingSync(String(r || '加载失败')));
+  handle('party:executeRemoteSync', (media) => session.executeRemoteMediaSync(media));
 }
 
 /* ============================================================
@@ -786,6 +774,7 @@ function currentKey(ctx: IpcContext): string {
       s.playing ? 1 : 0, s.paused ? 1 : 0,
       s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0,
       Math.round((s.positionSec ?? 0) * 10),
+      Math.round((s.bufferedSec ?? 0) * 2),
       s.durationSec ?? 0, s.volume ?? 0, s.muted ? 1 : 0,
       s.speed ?? 1, s.ready ? 1 : 0, s.width ?? 0, s.height ?? 0,
     ].join('|');

@@ -41,6 +41,7 @@ import {
   type WatchPartyStatus,
 } from '../../shared/watch-party';
 import { rlog } from '../log/runtime-log';
+import { SyncSessionFsm } from './sync-fsm';
 import { NodeWebSocket, type WsCtor, type WsLike } from './ws-client';
 
 export interface WatchPartyServiceOptions {
@@ -146,9 +147,8 @@ export class WatchPartyService {
   /** 防回声抑制窗口与版本去重 */
   private suppressControlUntil = 0;
   private suppressMediaUntil = 0;
-  /** v4.6.17：本地主动切集/切台保护窗，防止在途旧集 state/liveAnchor 回弹把本机拽回上一集 */
-  private localMediaSwitchGuardUntil = 0;
-  private localSwitchFromMedia: WatchPartyMedia | null = null;
+  /** v5.0.0：显式有限状态机（集中管理 mediaEpoch、本地切集防回弹、屏障/后入/缓冲互等阶段） */
+  private readonly fsm = new SyncSessionFsm();
   /** v4.6.6：远端控制异步链在飞计数（替代固定 850ms 窗口，慢 seek 也不会反弹） */
   private remoteControlInFlight = 0;
   /** v4.6.6：换画质/本地重载期间的漂移挂起截止时刻 */
@@ -569,10 +569,9 @@ export class WatchPartyService {
     this.lateJoining = false;
   }
 
-  /** v4.6.17：本地主动发起切集/切台瞬间（转存/解析前 t=0）立即启用防回弹保护窗 */
+  /** v5.0.0：本地主动发起切集/切台瞬间（t=0）经由 SyncSessionFsm 递增 mediaEpoch 并清理旧态 */
   beginLocalMediaSwitch(): void {
-    this.localSwitchFromMedia = this.localMedia;
-    this.localMediaSwitchGuardUntil = Date.now() + 6_500;
+    this.fsm.beginLocalMediaSwitch(this.localMedia);
     this.suppressMediaUntil = 0;
     this.pendingSyncMedia = null;
     this.awaitingBarrierMedia = false;
@@ -581,19 +580,9 @@ export class WatchPartyService {
     this.clearPeerBufferingState();
   }
 
-  /** v4.6.17：本地刚主动切集/切台期间，屏蔽携带旧集/非 media_change 的在途状态包，彻底杜绝「点下一集播回上一集」 */
+  /** v5.0.0：统一委托 SyncSessionFsm 判断在途旧集状态包是否属于切集回弹 */
   private isStaleMediaDuringLocalSwitch(incoming: WatchPartyMedia | null, op?: string): boolean {
-    if (!incoming || Date.now() >= this.localMediaSwitchGuardUntil) return false;
-    if (op === 'media_change') {
-      /* 仅当对方的 media_change 指向的不是我们刚离开的旧集时才放行，防旧集延迟回包反杀 */
-      return !!this.localSwitchFromMedia
-        && isSameWatchPartyMedia(this.localSwitchFromMedia, incoming)
-        && !isSameWatchPartyMedia(this.localMedia, incoming);
-    }
-    if (this.localSwitchFromMedia && isSameWatchPartyMedia(this.localSwitchFromMedia, incoming)) {
-      return true;
-    }
-    return !!this.localMedia && !isSameWatchPartyMedia(this.localMedia, incoming);
+    return this.fsm.isStaleMediaDuringLocalSwitch(incoming, this.localMedia, op);
   }
 
   private activateBarrier(id: string, readyIds: string[] | null, memberIds: string[] | null, timeoutMs = 0): void {
@@ -1032,8 +1021,8 @@ export class WatchPartyService {
     this.awaitingBarrierMedia = false;
     this.lateJoining = false;
     this.pendingSyncMedia = null;
-    this.localMediaSwitchGuardUntil = 0;
-    this.localSwitchFromMedia = null;
+    this.fsm.transitionToConnectedIdle();
+    this.fsm.clearLocalSwitchGuard();
     this.pendingMediaPlayAck = false;
     this.emitState();
 
@@ -1074,8 +1063,7 @@ export class WatchPartyService {
     this.awaitingBarrierMedia = false;
     this.lateJoining = false;
     this.pendingSyncMedia = null;
-    this.localMediaSwitchGuardUntil = 0;
-    this.localSwitchFromMedia = null;
+    this.fsm.transitionToDisconnected();
     if (this.joinResolver) {
       const fn = this.joinResolver;
       this.joinResolver = null;
@@ -1957,10 +1945,9 @@ export class WatchPartyService {
       const pb = this.buildStarbaseSyncPlayback(msg, actorNick);
       this.playback = pb;
       const sameLocal = isSameWatchPartyMedia(this.localMedia, incoming);
-      if (sameLocal && incoming && Date.now() < this.localMediaSwitchGuardUntil && !isSameWatchPartyMedia(this.localSwitchFromMedia, incoming)) {
+      if (sameLocal && incoming) {
         /* 服务端已确认进入新集，放行常规同步 */
-        this.localMediaSwitchGuardUntil = 0;
-        this.localSwitchFromMedia = null;
+        this.fsm.confirmLocalSwitchAck(incoming, this.localMedia);
       }
       const pendingSame = !sameLocal && isSameWatchPartyMedia(this.pendingSyncMedia, incoming);
       /* v4.6.10：只要本机没在播也没在拉起该片（哪怕 prevMedia 曾残留同片），就必须挂 awaitingBarrierMedia（直播不进点播屏障） */
@@ -2307,10 +2294,7 @@ export class WatchPartyService {
       }
       /* 用户主动换片/播片一律解掉等待态、旧屏障与后入态，并刷新防回弹保护窗 */
       if (!sameLocal) {
-        if (!this.localSwitchFromMedia || Date.now() >= this.localMediaSwitchGuardUntil) {
-          this.localSwitchFromMedia = prevLocalMedia;
-        }
-        this.localMediaSwitchGuardUntil = Date.now() + 4_500;
+        this.fsm.extendLocalSwitchGuard(prevLocalMedia, Date.now(), 4_500);
       }
       this.pendingSyncMedia = null;
       this.awaitingBarrierMedia = false;
@@ -2416,8 +2400,8 @@ export class WatchPartyService {
     this.localHint = null;
     this.pendingSyncMedia = null;
     this.awaitingBarrierMedia = false;
-    this.localMediaSwitchGuardUntil = 0;
-    this.localSwitchFromMedia = null;
+    this.fsm.clearLocalSwitchGuard();
+    this.fsm.transitionToConnectedIdle();
     this.clearPeerBufferingState();
     if (this.barrier || this.lateJoining) {
       this.clearBarrierState();

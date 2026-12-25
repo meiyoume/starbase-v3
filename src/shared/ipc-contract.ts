@@ -470,6 +470,18 @@ export interface IpcMap {
   'party:pullAnchor': { args: []; ret: void };
   /** v4.6.6：渲染层拉片失败或遇到 local 片源时立刻解除 awaitingBarrierMedia / lateJoining */
   'party:abortPendingSync': { args: [string]; ret: void };
+  /** v5.0.0：主进程统一执行远端一起看媒体同步（点播/网盘/直播单一编排入口） */
+  'party:executeRemoteSync': {
+    args: [import('./watch-party').WatchPartyMedia];
+    ret: Result<{
+      readonly kind: 'vod' | 'live' | 'noop';
+      readonly vod?: SharePlayResult;
+      readonly live?: LivePlayMeta;
+      readonly title?: string;
+    }>;
+  };
+  /** v5.0.0：统一点播上一集/下一集步进 */
+  'quark:stepEpisode': { args: [number]; ret: Result<SharePlayResult> };
   /** v4.6.6：全屏 HUD 选集面板直接切集（与窗口态同一份 selectEpisode 逻辑） */
   'hud:selectEpisode': { args: [number]; ret: import('./types').Result<unknown> };
   /** v4.6.6：全屏 HUD 切换夸克分享子目录并播放指定集 */
@@ -644,6 +656,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'quark:playFile',
   'quark:ownerTag',
   'quark:selectEpisode',
+  'quark:stepEpisode',
   'quark:cacheStats',
   'quark:playMeta',
   'quark:streamUrl',
@@ -717,6 +730,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'party:skipBarrier',
   'party:pullAnchor',
   'party:abortPendingSync',
+  'party:executeRemoteSync',
   'hud:selectEpisode',
   'hud:playBrowsedEpisode',
 ] as const;
@@ -1258,6 +1272,8 @@ export interface SharePlayFileRequest {
   readonly folders: readonly ShareBrowseFolder[];
   readonly videos: readonly ShareBrowseFile[];
   readonly index: number;
+  /** v5.0.0：历史续播快路标记（true 时保留历史断点续播，不按切集重置到 00:00） */
+  readonly resumeHistory?: boolean;
 }
 
 /** 从「我的网盘」起播文件（支持携带同目录上下文构建选集与一起看同步） */
