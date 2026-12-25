@@ -22,13 +22,15 @@ import type { Result } from '../../shared/types';
 import { appError, fail, ok } from '../../shared/types';
 import {
   type CacheEntry, type DiscoverCategory, type DiscoverItem, type DiscoverSort, type DiscoverSubjectDetail,
-  CHART_TYPE, CATEGORY_TAG, categoryType, cacheFresh, isDoubanImage, mergeUnique,
-  normalizePoster, parseChartTopList, parseSearchSubjects, parseSubjectAbstract, parseSuggest,
+  CHART_TYPE, CATEGORY_TAG, REXXAR_COLLECTION, categoryType, cacheFresh, isDoubanImage, mergeUnique,
+  normalizePoster, parseChartTopList, parseRexxarCollection, parseSearchSubjects, parseSubjectAbstract, parseSuggest,
   sortItems,
 } from './types';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 const DOUBAN_REFERER = 'https://movie.douban.com/';
+const DOUBAN_MOBILE_REFERER = 'https://m.douban.com/movie/';
 const SEARCH_LIMIT = 24;
 /**
  * **每批海报数**（v4.0.1：4 → 8）。
@@ -236,25 +238,36 @@ export class DiscoverService {
     }
   }
 
+  private async fetchRexxar(cat: DiscoverCategory, sort: DiscoverSort, start: number): Promise<Result<readonly DiscoverItem[]>> {
+    const col = REXXAR_COLLECTION[cat];
+    if (!col) return fail(appError('BAD_INPUT', '未知豆瓣集合'));
+    const url = `https://m.douban.com/rexxar/api/v2/subject_collection/${col}/items?start=${start}&count=${SEARCH_LIMIT}&items_only=1&for_mobile=1`;
+    const r = await this.requestJson(url, true);
+    if (!r.ok) return r;
+    const items = parseRexxarCollection(r.data);
+    if (!items.length) return fail(appError('NETWORK', '豆瓣移动端集合返回空列表'));
+    return ok(sortItems(items, sort));
+  }
+
   private async fetchSearch(cat: DiscoverCategory, sort: DiscoverSort, start: number): Promise<Result<readonly DiscoverItem[]>> {
+    /* v5.0.2：优先走移动端 Rexxar 接口（规避桌面 /j/* HTTP 403 拦截），失败再回退桌面接口 */
+    const rx = await this.fetchRexxar(cat, sort, start);
+    if (rx.ok && rx.data.length > 0) return rx;
     const tag = CATEGORY_TAG[cat];
     const type = categoryType(cat);
     const url = `https://movie.douban.com/j/search_subjects?type=${type}&tag=${encodeURIComponent(tag)}&page_limit=${SEARCH_LIMIT}&page_start=${start}`;
     const r = await this.requestJson(url);
     if (!r.ok) return r;
     const items = parseSearchSubjects(r.data);
-    /** 搜索接口不带年份/地区/主演 —— 用详情接口补太贵（24 条 = 24 次请求）。
-     *  这里只做排序，缺失字段由详情面板按需补。 */
     return ok(sortItems(items, sort));
   }
 
   /**
-   * 豆瓣高分：走 `chart/top_list`（真·按评分排序）。
-   *
-   * 为什么不用 `search_subjects?tag=豆瓣高分`：实测那个 tag 返回的是杂乱热门片，
-   * 根本不是高分片（`tools/_probe-douban2.cjs` 验证）。
+   * 豆瓣高分：优先走 Rexxar `movie_top250`，失败再回退桌面 `chart/top_list`。
    */
   private async fetchChart(cat: DiscoverCategory, sort: DiscoverSort): Promise<Result<readonly DiscoverItem[]>> {
+    const rx = await this.fetchRexxar(cat, sort, 0);
+    if (rx.ok && rx.data.length > 0) return rx;
     const type = cat === 'anime' ? 'anime' : 'movie';
     const code = CHART_TYPE[type];
     const url = `https://movie.douban.com/j/chart/top_list?type=${code}&interval_id=100:90&action=&start=0&limit=${SEARCH_LIMIT}`;
@@ -501,11 +514,11 @@ export class DiscoverService {
 
   /* ---------------- 内部 ---------------- */
 
-  private async requestJson(url: string): Promise<Result<unknown>> {
+  private async requestJson(url: string, mobile = false): Promise<Result<unknown>> {
     const r = await this.http.request(url, {
       headers: {
-        'User-Agent': UA,
-        Referer: DOUBAN_REFERER,
+        'User-Agent': mobile ? MOBILE_UA : UA,
+        Referer: mobile ? DOUBAN_MOBILE_REFERER : DOUBAN_REFERER,
         Accept: 'application/json, text/plain, */*',
         'Accept-Language': 'zh-CN,zh;q=0.9',
       },

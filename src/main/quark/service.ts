@@ -35,7 +35,7 @@ import { QuarkApi, friendlyRateLimit, QUARK_PC_CLIENT_UA,
   type QuarkEndpoint, type QuarkDirectLink, type QuarkTranscode } from './api';
 import { QuarkAuth, QUARK_PARTITION, buildCookieHeader } from './auth';
 import { CloudCleaner } from './cloud-cleaner';
-import { isFileNotFound } from './error-body';
+import { isFileNotFound, isSelfShareSaveError } from './error-body';
 import { resolveShare, pickFidsToSave } from './share-resolver';
 import {
   buildEpisodes, buildShareLink, cleanDirectoryEntries, guessTitle, normalizeShareKey, parseShareText,
@@ -1300,9 +1300,26 @@ export class QuarkService {
         saved = await saveOnce(dir2.data);
       }
       /**
-       * v4.6.13：非鉴权/非频控/非空间不足的转存失败，大概率是 stoken 或 share_fid_token 提前过期 →
-       * 刷新令牌后再试一次。
+       * v4.6.13 / v5.0.2：命中 41017（禁止转存自己的分享）立即 0 重试短路，
+       * 并自动在自己网盘按文件名+体积定位原文件无缝直开，绝不再白撞写接口或弹出 41017 报错！
        */
+      if (!saved.ok && isSelfShareSaveError(saved.error)) {
+        const located = await this.findOwnDriveFileForSelfShare(ep.name, ep.sizeBytes);
+        if (located) {
+          this.log(`[quark] 命中 41017 自转存 → 自动直开自己网盘原文件 ${located.name} (${located.fid})`);
+          return this.playOwnFile({
+            fid: located.fid,
+            ...(located.pdirFid ? { pdirFid: located.pdirFid } : {}),
+            fileName: located.name,
+            syncShareMeta: {
+              shareId: lr.pwdId,
+              passcode: lr.res.passcode || '',
+              ...(this.ownerTag() ? { ownerTag: this.ownerTag() } : {}),
+            },
+          });
+        }
+        return saved;
+      }
       if (!saved.ok
         && saved.error.code !== 'AUTH'
         && saved.error.code !== 'RATE_LIMIT'
@@ -1810,11 +1827,44 @@ export class QuarkService {
     return ok({ deleted: r.deleted, failed: r.failed });
   }
 
-  /** v4.6.14：当前登录夸克账号的不可逆 12 位短哈希（PC/安卓字节级一致，用于判断同账号直连秒开） */
+  /** v4.6.14 / v5.0.2：当前登录夸克账号的不可逆 12 位短哈希（回退读 auth.current().nickname 防止冷启动漏传） */
   ownerTag(): string {
-    const nick = String(this.statusCache?.value?.loggedIn ? this.statusCache.value.nickname : '').trim();
+    const statusNick = this.statusCache?.value?.loggedIn ? this.statusCache.value.nickname : '';
+    const authNick = this.auth.current()?.nickname ?? '';
+    const nick = String(statusNick || authNick || '').trim();
     if (!nick || nick === '夸克用户') return '';
     return computeQuarkOwnerTag(nick);
+  }
+
+  /** v5.0.2：命中 41017 自转存时，按文件名 + 体积在自己网盘精准定位原文件 */
+  private async findOwnDriveFileForSelfShare(
+    fileName: string,
+    sizeBytes?: number,
+  ): Promise<{ readonly fid: string; readonly name: string; readonly pdirFid: string } | null> {
+    const raw = String(fileName || '').trim();
+    if (!raw) return null;
+    const stem = raw.replace(/\.[^.]+$/, '').trim();
+    const keywords = [...new Set([raw, stem].filter(Boolean))];
+    const normWant = normalizeEpisodeFileName(raw);
+    const wantSize = Number(sizeBytes || 0);
+    for (const kw of keywords) {
+      const r = await this.api.search(kw).catch(() => null);
+      if (!r?.ok || !r.data.length) continue;
+      const files = r.data.filter((e) => !e.isDir && e.fid);
+      if (!files.length) continue;
+      const exactSize = wantSize > 0
+        ? files.find((e) => e.name === raw && e.sizeBytes === wantSize)
+        : undefined;
+      const exactName = files.find((e) => e.name.toLowerCase() === raw.toLowerCase());
+      const normSize = wantSize > 0 && normWant
+        ? files.find((e) => e.sizeBytes === wantSize && normalizeEpisodeFileName(e.name) === normWant)
+        : undefined;
+      const best = exactSize ?? exactName ?? normSize;
+      if (best) {
+        return { fid: best.fid, name: best.name, pdirFid: '' };
+      }
+    }
+    return null;
   }
 
   /** 确保已拿到当前账号 ownerTag（若缓存为空且已登录则拉一次账号状态） */
@@ -1979,7 +2029,7 @@ export class QuarkService {
     /* v4.6.16：按 fid 独立的 driveShareCache 优先，req.syncShareMeta 仅作同账号直开该单集时的初始兜底 */
     const syncShareId = cachedShare?.shareId || req.syncShareMeta?.shareId || '';
     const syncPasscode = cachedShare ? cachedShare.passcode : (req.syncShareMeta?.passcode ?? '');
-    const ownerTag = this.ownerTag() || req.syncShareMeta?.ownerTag || '';
+    const ownerTag = (await this.ensureOwnerTag()) || req.syncShareMeta?.ownerTag || '';
     this.ownDriveContext = {
       pdirFid: pdirFid || '0',
       dirName: cleanDirName,
@@ -2102,6 +2152,10 @@ export class QuarkService {
       return fail(appError('BAD_INPUT', '没有这一档画质'));
     }
     if (next === c.selectedQuality) {
+      if (!c.streamToken && c.directUrl && isHlsUrl(c.directUrl)) {
+        const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
+        return ok({ streamUrl: c.directUrl, quality: next, streamHeaders: headers });
+      }
       return ok({ streamUrl: this.streamUrlOf(c.streamToken, c.title), quality: next });
     }
 
@@ -2127,7 +2181,7 @@ export class QuarkService {
     const isHls = /\.m3u8(\?|$)/i.test(url);
     if (isHls) {
       this.directUrls.set(c.cloudFid, url);
-      this.current = { ...c, directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
+      this.current = { ...c, streamToken: '', directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
       this.speedSample = null;
       const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
       this.log(`[quark] 画质切到 ${next}（HLS 直出）`);
@@ -2189,10 +2243,15 @@ export class QuarkService {
         this.log('[quark] v2/play 没有返回转码档（该片可能未转码）');
         return;
       }
+      /* v5.0.2：先写入按 fid 索引的持久化转码表，防止补拉早于 this.current 赋值到达时被静默丢弃 */
+      const fidMap = this.transcodeUrlsByFid(fid);
+      for (const s of streams) {
+        if (s.url) fidMap.set(s.id, s.url);
+      }
       const cur = this.current;
       /** 到货时可能已经切集/换片 —— 只认当前 fid 的结果 */
       if (!cur || cur.cloudFid !== fid) {
-        this.log('[quark] 转码档到货但当前已不是这个文件，丢弃');
+        this.log('[quark] 转码档到货已暂存 fid 表，当前非该文件');
         return;
       }
       /** 把新档并进 transcodeUrls（原画 id 'original' 不动） */

@@ -83,6 +83,7 @@ export const playbackActions = {
     latestPositionSec = s.positionSec ?? 0;
     const key = [
       s.playing ? 1 : 0, s.paused ? 1 : 0, s.ready ? 1 : 0,
+      s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0,
       Math.round(s.durationSec ?? 0),
       s.width ?? 0, s.height ?? 0,
       s.volume ?? 0, s.muted ? 1 : 0, s.speed ?? 1,

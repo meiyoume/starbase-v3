@@ -1113,14 +1113,11 @@ app.whenReady().then(async () => {
     } catch { busy = false; }
     if (!busy) return;
     /**
-     * v4.6.6：弹窗开着时 Esc 只关弹窗 —— 放行给页面，绝不在这里落到「请求关播放」。
-     * 页面（WatchPartyModal 等）已在 window 捕获相 preventDefault，不会再冒泡回来。
+     * v4.6.6 / v5.0.2：弹窗开着时统一放行给页面，绝不误吞空格/F/方向键操控背后视频，也不误触关播放。
      */
-    if (norm === 'Escape') {
-      let modal = false;
-      try { modal = stage?.isModalOpen() ?? false; } catch { modal = false; }
-      if (modal) return;
-    }
+    let modal = false;
+    try { modal = stage?.isModalOpen() ?? false; } catch { modal = false; }
+    if (modal) return;
     /**
      * **必须吞掉按键**。`before-input-event` 处理完不回灌页面，否则页面
      * 的 `keydown` 还会再转一次 `stage:escape` / `stage:toggleFullscreen` ——

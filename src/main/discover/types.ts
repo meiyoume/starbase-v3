@@ -49,6 +49,58 @@ export const CHART_TYPE: Readonly<Record<'movie' | 'tv' | 'anime', number>> = {
   anime: 25,   // 动画
 };
 
+/** 豆瓣移动端 Rexxar 集合映射（对齐安卓 v5.0.3，绕开桌面 /j/* 403 登录跳转限制） */
+export const REXXAR_COLLECTION: Readonly<Record<DiscoverCategory, string>> = {
+  movie: 'movie_hot_gaia',
+  tv: 'tv_hot',
+  show: 'tv_variety_show',
+  anime: 'tv_animation',
+  top: 'movie_top250',
+};
+
+/** 解析豆瓣移动端 Rexxar `subject_collection/{col}/items` 响应 */
+export function parseRexxarCollection(raw: unknown): DiscoverItem[] {
+  const obj = raw as { subject_collection_items?: unknown } | null;
+  const arr = obj && Array.isArray(obj.subject_collection_items) ? obj.subject_collection_items : [];
+  const out: DiscoverItem[] = [];
+  const seen = new Set<string>();
+  for (const s of arr) {
+    const o = s as Record<string, unknown>;
+    const id = str(o.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const title = str(o.title).trim();
+    if (!title) continue;
+    const rating = (o.rating && typeof o.rating === 'object') ? (o.rating as Record<string, unknown>) : null;
+    const pic = (o.pic && typeof o.pic === 'object') ? (o.pic as Record<string, unknown>) : null;
+    const cover = (o.cover && typeof o.cover === 'object') ? (o.cover as Record<string, unknown>) : null;
+    const poster = str(pic?.normal) || str(pic?.large) || str(cover?.url) || str(o.cover_url);
+    const cardSub = str(o.card_subtitle);
+    const subParts = cardSub.split('/').map((p) => p.trim()).filter(Boolean);
+    const year = yearOf(o.year, o.release_date, subParts[0]);
+    const region = subParts.length >= 2 && /^(19|20)\d{2}/.test(subParts[0] ?? '') ? subParts[1]! : '';
+    const genresRaw = subParts.length >= 3 && /^(19|20)\d{2}/.test(subParts[0] ?? '') ? subParts[2]! : '';
+    const genres = genresRaw ? genresRaw.split(/\s+/).filter(Boolean).slice(0, 4) : [];
+    const rawUrl = str(o.url);
+    const url = rawUrl.startsWith('https://movie.douban.com/subject/')
+      ? rawUrl
+      : `https://movie.douban.com/subject/${id}/`;
+    out.push({
+      id,
+      title,
+      score: num(rating?.value),
+      votes: num(rating?.count),
+      year,
+      region,
+      genres,
+      poster,
+      url,
+      actors: strArr(o.actors).slice(0, 10),
+    });
+  }
+  return out;
+}
+
 /** 字符串安全取值（豆瓣在不同接口里字段类型不稳定） */
 function str(v: unknown): string {
   return typeof v === 'string' ? v : (typeof v === 'number' ? String(v) : '');

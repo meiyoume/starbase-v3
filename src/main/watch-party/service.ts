@@ -342,7 +342,7 @@ export class WatchPartyService {
       members: this.members,
       media: this.media,
       playback: this.playback,
-      rttMs: this.rttMs,
+      rttMs: Math.round(this.rttMs),
       clockOffsetMs: Math.round(this.clockOffsetMs),
       lastRoomCode: this.config.lastRoomCode,
       autoReconnect: this.config.autoReconnect,
@@ -1308,14 +1308,16 @@ export class WatchPartyService {
   }
 
   /**
-   * v5.0.1：确定性单一权威时钟主节点判定（与安卓端 WatchTogetherBridge.isClockLeader 严格同口径）。
-   * 多端同房观影时，仅成员列表首位 `watching` 成员周期推送 2s `anchor`，
-   * 杜绝跟随端用滞后进度反向覆盖权威时间轴造成 2 秒级振荡；显式 `report_pos` 回包不受限。
+   * v5.0.1 / v5.0.2：确定性单一权威时钟主节点判定。
+   * 按服务端权威成员顺序（房主 / 最先观影者优先），在 `mode === 'watching'` 成员中优先取未处于缓冲的首位；
+   * 仅当该成员就是本机 `this.clientId` 时返回 true（修复 watching.length===1 但本机是 idle 时误判 leader 的 Bug）。
    */
   private isAuthoritativeClockLeader(): boolean {
     const watching = this.members.filter((m) => m.mode === 'watching');
-    if (watching.length <= 1) return true;
-    return watching[0]!.id === this.clientId;
+    if (watching.length === 0) return false;
+    const healthy = watching.filter((m) => !this.peerBufferingIds.has(m.id));
+    const pool = healthy.length > 0 ? healthy : watching;
+    return pool[0]!.id === this.clientId;
   }
 
   /** v4.6.12/v4.6.15/v5.0.1 权威实时进度保鲜：仅权威时钟主节点每 2s 上报真实位置锚点 */
@@ -1592,6 +1594,8 @@ export class WatchPartyService {
       const from = (msg['from'] ?? {}) as Record<string, unknown>;
       const fromId = String(from['clientId'] || '');
       if (fromId && fromId === this.clientId) return;
+      /* v5.0.2：本机已是权威时钟主节点时，忽略非主节点发来的常规 sync_tick，杜绝双向 2 秒级拉锯 */
+      if (this.isAuthoritativeClockLeader()) return;
       const actorNick = String(from['nickname'] || '对方').trim() || '对方';
       this.playback = this.buildStarbaseSyncPlayback(msg, actorNick);
       if (Date.now() < this.driftSuspendUntil || Date.now() < this.suppressControlUntil) return;
@@ -1790,6 +1794,12 @@ export class WatchPartyService {
           clearTimeout(this.peerBufferResumeTimer);
           this.peerBufferResumeTimer = null;
         }
+        /* v5.0.2：3 台及以上设备同房观影时，不再因单台弱网成员抖动暂停全部流畅设备（仅轻提示，防多端雪崩一卡一停） */
+        const watchingCount = this.members.filter((m) => m.mode === 'watching').length;
+        if (watchingCount >= 3 && !this.pausedForPeerBuffering) {
+          this.emitEvent({ kind: 'info', actorNick, message: `${actorNick} 正在缓冲…` });
+          return;
+        }
         const coolingDown = Date.now() < this.peerBufferCooldownUntil;
         if (!coolingDown && !this.barrier && !this.lateJoining && !this.awaitingBarrierMedia && this.localMedia
           && !this.pausedForPeerBuffering && !this.peerBufferGraceTimer) {
@@ -1863,6 +1873,8 @@ export class WatchPartyService {
       const from = (msg['from'] ?? {}) as Record<string, unknown>;
       const fromId = String(from['clientId'] || '');
       if (fromId && fromId === this.clientId) return;
+      /* v5.0.2：本机已是权威时钟主节点时，忽略非主节点发来的常规 sync_tick，杜绝双向 2 秒级拉锯 */
+      if (this.isAuthoritativeClockLeader()) return;
       const actorNick = String(from['nickname'] || '对方').trim() || '对方';
       const incoming = fromStarbaseSyncMedia(msg['media']);
       if (!incoming) return;
@@ -2401,13 +2413,18 @@ export class WatchPartyService {
       this.onRemoteControl?.({ action: 'play', playback: resumePb, targetPositionSec: resumeSec, actorNick: '一起看' });
     } catch { /* */ }
     this.emitEvent({ kind: 'info', actorNick: '一起看', message: notice });
-    /* v5.0.1：原地恢复瞬间立刻推送真实锚点（0ms），让刚结束卡顿的对端 1 RTT 内对齐，再于 700ms 补一次确认 */
-    this.sendAnchor(null);
-    const tAnchor = setTimeout(() => {
-      if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
+    /* v5.0.1 / v5.0.2：仅权威时钟主节点推送恢复锚点，跟随端改为请求实时锚点对齐，杜绝多端反向覆盖时间轴 */
+    if (this.isAuthoritativeClockLeader()) {
       this.sendAnchor(null);
-    }, 700);
-    tAnchor.unref?.();
+      const tAnchor = setTimeout(() => {
+        if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia || this.pausedForPeerBuffering) return;
+        if (!this.isAuthoritativeClockLeader()) return;
+        this.sendAnchor(null);
+      }, 700);
+      tAnchor.unref?.();
+    } else {
+      this.requestLiveAnchor();
+    }
   }
 
   /** 本机退出播放时通知对方恢复空闲态（`starbase-sync` 发送 `presence: idle`） */

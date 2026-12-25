@@ -638,7 +638,7 @@ export class QuarkApi {
       hostKey: 'quark-cdn',
     });
     if (!r.ok) return fail(r.error);
-    this.absorbSetCookies(r.data.headers);
+    this.absorbSetCookies(r.data);
     if (r.data.status !== 200) return fail(appError('NETWORK', `字幕下载返回 ${r.data.status}`));
     if (!r.data.rawBytes.length) return fail(appError('NETWORK', '字幕下载到 0 字节'));
     if (r.data.rawBytes.length > maxBytes) return fail(appError('BAD_INPUT', '字幕文件超过大小上限'));
@@ -892,7 +892,18 @@ export class QuarkApi {
       if (!done.ok) return done;
       return done;
     }
-    const list = Array.isArray(d?.['save_as']?.toString ? [] : (d?.['list'] ?? [])) ? d!['list'] as unknown[] : [];
+    const saveAs = asObj(d?.['save_as']);
+    const saveAsFids = Array.isArray(saveAs?.['save_as_top_fids'])
+      ? (saveAs!['save_as_top_fids'] as unknown[]).map((x) => String(x ?? '').trim()).filter(Boolean)
+      : [];
+    if (saveAsFids.length > 0) {
+      return ok(saveAsFids.map((fid) => ({
+        fid,
+        name: '',
+        dirFid: input.toPdirFid,
+      })));
+    }
+    const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
     const out: QuarkSaveResult[] = [];
     for (const it of list) {
       const o = asObj(it);

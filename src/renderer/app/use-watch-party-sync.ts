@@ -215,7 +215,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         return br.data;
       };
 
-      const runOnce = async (forceRefresh = false): Promise<'ok' | 'auth' | 'cancelled' | 'retryable'> => {
+      const runOnce = async (forceRefresh = false): Promise<'ok' | 'auth' | 'cancelled' | 'retryable' | 'self_share'> => {
         /** 0) v4.6.13 同目录 0ms 零网络快切：当前已在播同一分享的同一目录且列表命中目标集时，直接 selectEpisode；重试时跳过快切直刷目录 */
         const curPb = playbackStore.getState();
         const curBrowse = curPb.shareBrowse;
@@ -315,6 +315,9 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
             uiActions.pushToast(`同步打开《${media.title}》失败：${r.error.message}`, 'error');
             return 'auth';
           }
+          if (/41017|禁止转存自己|转存自己的分享/.test(String(r.error.message || ''))) {
+            return 'self_share';
+          }
           return 'retryable';
         }
         playbackActions.settlePending();
@@ -337,8 +340,8 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           if (!alive || mySeq !== syncSeqRef.current) return;
           outcome = await runOnce(true);
         }
-        if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current && media.driveFid) {
-          /* 兜底：若夸克拒绝转存自己刚生成的临时分享（同账号但 ownerTag 未命中），再尝试直连原文件 */
+        if ((outcome === 'retryable' || outcome === 'self_share') && alive && mySeq === syncSeqRef.current && media.driveFid) {
+          /* 兜底：若夸克拒绝转存自己刚生成的临时分享（同账号但 ownerTag 未命中），立即短路直连原文件 */
           const directFallback = await tryPlayOwnDriveDirect({
             driveFid: media.driveFid,
             ...(media.drivePdirFid ? { drivePdirFid: media.drivePdirFid } : {}),
@@ -349,7 +352,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           });
           if (directFallback === 'ok' || directFallback === 'auth' || directFallback === 'cancelled') return;
         }
-        if (outcome === 'retryable' && alive && mySeq === syncSeqRef.current) {
+        if ((outcome === 'retryable' || outcome === 'self_share') && alive && mySeq === syncSeqRef.current) {
           void b.invoke('party:abortPendingSync', '同步拉片重试仍失败').catch(() => { /* */ });
           uiActions.pushToast(`同步打开《${media.title}》失败，请稍后重试或手动选集`, 'error');
         }

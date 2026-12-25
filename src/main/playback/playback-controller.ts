@@ -497,12 +497,13 @@ export class PlaybackController {
     const hId = historyId({ sourceType, fid: prep.fid, shareKey: shareKeyForHistory });
     const epLabel = formatEpisodeLabel(ep?.name, prep.index);
     /** 集元信息：随进度一起写入，续播才能回到正确的集与子目录 */
+    const effectivePdirFid = ctx?.pdirFid || (prep.driveContext?.pdirFid && prep.driveContext.pdirFid !== '0' ? prep.driveContext.pdirFid : '');
     const epMeta = {
       episodeIndex: prep.index,
       episodeLabel: epLabel,
       ...(ep?.name ? { episodeName: ep.name } : {}),
       ...(ep?.fid ? { episodeFid: ep.fid } : {}),
-      ...(ctx?.pdirFid ? { pdirFid: ctx.pdirFid } : {}),
+      ...(effectivePdirFid ? { pdirFid: effectivePdirFid } : {}),
       ...(pwdId ? { pwdId } : {}),
     };
     let startSec = 0;

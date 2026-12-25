@@ -390,56 +390,43 @@ export class StreamProxy {
         return;
       }
 
-      // 让缓存知道"播放点在哪儿"（淘汰方向 + 预读锁）
       if (req.method === 'GET') {
         s.cache.setPlayhead(start);
-        /**
-         * **每个新 Range 请求都重启预读**（v3.3.0）。
-         *
-         * mpv 拖进度条时会带一个全新的 `Range: bytes=N-`，那一刻播放位置变了：
-         * 旧位置的预读必须立刻 abort（否则 4 个名额全被旧位置占着，
-         * 新位置反而要排队 —— 就是"越拖越卡"）。
-         * `restartPrefetch` 内部先 abort 上一组，再从新位置重排。
-         */
         this.restartPrefetch(s, start);
       }
 
-      /**
-       * **必须先成功拿到第一块数据，再发 206 头。**
-       *
-       * 踩过的坑：先 `writeHead(206, {Content-Length: N})` 再去上游取数，
-       * 一旦上游 403/429 就只剩"头发了、体是 0 字节"，客户端（mpv）
-       * 会一直等满 N 字节直到超时 —— 表现为"卡住不动"而不是"报错"。
-       * 先取数再发头，失败就能干净地回 502/429，mpv 立刻知道这一段拿不到。
-       */
-      const first = await this.prepareFirstChunk(s, start, end, ctl.signal);
-      if (!first.ok) {
-        // 客户端已经断开就不必再写响应了
-        if (!ctl.signal.aborted) this.fail(res, first.status, first.message);
-        return;
-      }
-      if (ctl.signal.aborted) return;   // 取块途中用户拖走了，别发无用的头
+      /* v5.0.2：进入 prepareFirstChunk 前立刻把 ctl 登记进 s.inflight，确保切集/停播瞬间中断首块请求 */
+      s.inflight.push(ctl);
+      try {
+        const first = await this.prepareFirstChunk(s, start, end, ctl.signal);
+        if (!first.ok) {
+          if (!ctl.signal.aborted) this.fail(res, first.status, first.message);
+          return;
+        }
+        if (ctl.signal.aborted) return;
 
-      // 上游可能刚告诉我们真实总长度（prepareFirstChunk 里已 setTotalBytes）
-      const realTotal = s.cache.totalBytes > 0 ? s.cache.totalBytes : total;
-      /** 开放 Range（如换画质 totalBytes=0 时 mpv 发 bytes=0-）：学到真实总长后扩展到片尾，避免被截断成 4MiB */
-      const effEnd = openEnd && realTotal > 0 ? realTotal : (realTotal > 0 ? Math.min(end, realTotal) : end);
-      const headers: Record<string, string> = {
-        'Content-Type': guessContentType(s.fileName),
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-store',
-      };
-      if (realTotal > 0 && (hasRangeHeader || start > 0 || effEnd < realTotal)) {
-        headers['Content-Range'] = `bytes ${start}-${effEnd - 1}/${realTotal}`;
-        headers['Content-Length'] = String(Math.max(0, effEnd - start));
-        res.writeHead(206, headers);
-      } else {
-        headers['Content-Length'] = String(realTotal > 0 ? realTotal : len);
-        res.writeHead(200, headers);
-      }
-      if (req.method === 'HEAD') { res.end(); return; }
+        const realTotal = s.cache.totalBytes > 0 ? s.cache.totalBytes : total;
+        const effEnd = openEnd && realTotal > 0 ? realTotal : (realTotal > 0 ? Math.min(end, realTotal) : end);
+        const headers: Record<string, string> = {
+          'Content-Type': guessContentType(s.fileName),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+        };
+        if (realTotal > 0 && (hasRangeHeader || start > 0 || effEnd < realTotal)) {
+          headers['Content-Range'] = `bytes ${start}-${effEnd - 1}/${realTotal}`;
+          headers['Content-Length'] = String(Math.max(0, effEnd - start));
+          res.writeHead(206, headers);
+        } else {
+          headers['Content-Length'] = String(realTotal > 0 ? realTotal : len);
+          res.writeHead(200, headers);
+        }
+        if (req.method === 'HEAD') { res.end(); return; }
 
-      await this.pump(s, start, effEnd, res, ctl);
+        await this.pump(s, start, effEnd, res, ctl);
+      } finally {
+        const idx = s.inflight.indexOf(ctl);
+        if (idx >= 0) s.inflight.splice(idx, 1);
+      }
     } catch (e) {
       this.log('[stream] handle 异常: ' + (e instanceof Error ? e.message : String(e)));
       try { if (!res.headersSent) this.fail(res, 500, '本地流服务出错'); else res.end(); } catch { /* */ }

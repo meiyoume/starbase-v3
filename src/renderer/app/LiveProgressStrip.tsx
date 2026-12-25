@@ -5,6 +5,7 @@ import { ProgressBar, type ProgressBarApi } from './ProgressBar';
 import { fmtClock } from './use-optimistic';
 import { bumpRender } from './perf-probe';
 import { isSilentMode } from './silent-mode';
+import { playbackActions } from '../store/playback-store';
 
 /**
  * **高频进度订阅条**（v4.2.0 性能核心，v4.2.7 零 React 重渲染）。
@@ -31,10 +32,11 @@ const MAX_EXTRAPOLATE_MS = 1200;
 
 function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
   bumpRender('LiveProgressStrip');
-  const anchorPos = useRef(0);
-  const anchorAt = useRef(0);
+  const initialPos = Math.max(0, playbackActions.getLatestPositionSec());
+  const anchorPos = useRef(initialPos);
+  const anchorAt = useRef(performance.now());
   const bufferedSecRef = useRef(0);
-  const shownRef = useRef(0);
+  const shownRef = useRef(initialPos);
   const lastSec = useRef(-1);
   const barApi = useRef<ProgressBarApi | null>(null);
   const timeRef = useRef<HTMLSpanElement | null>(null);

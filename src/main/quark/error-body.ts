@@ -95,6 +95,20 @@ export function isRateLimited(err: {
 }
 
 /**
+ * **禁止转存自己的分享**（v5.0.2，纯函数）：
+ * 夸克业务码 `41017`（用户禁止转存自己的分享）。绝不盲目重试转存，应直接转入自己网盘原文件直开。
+ */
+export function isSelfShareSaveError(err: {
+  readonly code?: string;
+  readonly message?: string;
+  readonly detail?: string;
+} | null | undefined): boolean {
+  const text = `${String(err?.detail ?? '')} ${String(err?.message ?? '')}`;
+  if (/\b41017\b/.test(text)) return true;
+  return /禁止转存自己|转存自己的分享/.test(text);
+}
+
+/**
  * 把一次失败响应的 `status` + `body` 压成一句可落盘的人话。
  *
  * @example
