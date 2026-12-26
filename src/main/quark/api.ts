@@ -488,16 +488,33 @@ export class QuarkApi {
      浏览
      ============================================================ */
 
-  /** 列出目录（fid='0' 为「我的网盘」根） */
+  /** 列出目录（fid='0' 为「我的网盘」根；支持 >200 集自动分页至最多 5 页 1000 条） */
   async listDir(fid: string): Promise<Result<QuarkEntry[]>> {
     const f = fid || '0';
-    const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=${encodeURIComponent(f)}`
-      + '&_page=1&_size=200&_sort=file_type:asc,updated_at:desc';
-    const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
-    if (!r.ok) return r;
-    const d = asObj((r.data as Record<string, unknown>)['data']);
-    const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
-    return ok(list.map(toEntry).filter((e): e is QuarkEntry => !!e));
+    const PAGE_SIZE = 200;
+    const MAX_PAGES = 5;
+    const all: QuarkEntry[] = [];
+    const seen = new Set<string>();
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=${encodeURIComponent(f)}`
+        + `&_page=${page}&_size=${PAGE_SIZE}&_sort=file_type:asc,updated_at:desc`;
+      const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
+      if (!r.ok) {
+        if (page === 1) return r;
+        break;
+      }
+      const d = asObj((r.data as Record<string, unknown>)['data']);
+      const list = Array.isArray(d?.['list']) ? d!['list'] as unknown[] : [];
+      const parsed = list.map(toEntry).filter((e): e is QuarkEntry => !!e);
+      for (const e of parsed) {
+        if (!seen.has(e.fid)) {
+          seen.add(e.fid);
+          all.push(e);
+        }
+      }
+      if (list.length < PAGE_SIZE) break;
+    }
+    return ok(all);
   }
 
   /** 带面包屑的目录列表（需要维护路径栈，由上层传入） */

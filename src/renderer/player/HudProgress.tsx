@@ -41,6 +41,7 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   const playedRef = useRef<HTMLDivElement | null>(null);
   const bufferedDomRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
+  const hoverTipRef = useRef<HTMLDivElement | null>(null);
   const trackW = useRef(0);
   const ratioRef = useRef(0);
   const buffRatioRef = useRef(0);
@@ -51,6 +52,24 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   dragRef.current = drag;
   const posRef = props.positionRef ?? localPos;
   const atRef = props.positionAtRef ?? localAt;
+
+  const setInteracting = useCallback((on: boolean): void => {
+    try { (window.hud as unknown as { setInteracting?: (v: boolean) => void })?.setInteracting?.(on); } catch { /* */ }
+  }, []);
+
+  const updateHoverTipDom = useCallback((r: number | null): void => {
+    const el = hoverTipRef.current;
+    if (!el) return;
+    if (r === null || dur <= 0) {
+      el.style.display = 'none';
+      return;
+    }
+    const w = trackW.current || ref.current?.getBoundingClientRect().width || 0;
+    const clampedX = w > 52 ? Math.max(26, Math.min(w - 26, r * w)) : r * w;
+    el.style.display = 'block';
+    el.style.left = `${Math.round(clampedX)}px`;
+    el.textContent = fmt(r * dur);
+  }, [dur]);
 
   const ratioAt = (clientX: number): number => {
     const el = ref.current;
@@ -77,7 +96,8 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   useEffect(() => () => {
     if (suppressTimer.current) window.clearTimeout(suppressTimer.current);
     if (dragResetTimer.current) window.clearTimeout(dragResetTimer.current);
-  }, []);
+    setInteracting(false);
+  }, [setInteracting]);
 
   useEffect(() => {
     const el = ref.current;
@@ -152,6 +172,7 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
   }, [drag, applyDom]);
 
   const commitSeek = useCallback((): void => {
+    setInteracting(false);
     if (dur > 0) props.onSeek(pending.current);
     if (dragResetTimer.current) window.clearTimeout(dragResetTimer.current);
     dragResetTimer.current = window.setTimeout(() => { setDrag(null); dragResetTimer.current = 0; }, 400);
@@ -161,7 +182,7 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
       suppressClick.current = false;
       suppressTimer.current = 0;
     }, 500);
-  }, [dur, props]);
+  }, [dur, props, setInteracting]);
 
   useEffect(() => {
     const up = (): void => {
@@ -172,28 +193,22 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
     const blur = (): void => {
       if (!dragging.current) return;
       dragging.current = false;
+      setInteracting(false);
       setDrag(null);
       pending.current = 0;
     };
     window.addEventListener('pointerup', up, true);
-    window.addEventListener('pointercancel', up, true);
+    window.addEventListener('pointercancel', blur, true);
     window.addEventListener('blur', blur);
     return () => {
       window.removeEventListener('pointerup', up, true);
-      window.removeEventListener('pointercancel', up, true);
+      window.removeEventListener('pointercancel', blur, true);
       window.removeEventListener('blur', blur);
     };
-  }, [commitSeek]);
+  }, [commitSeek, setInteracting]);
 
-  const hoverSec = hover !== null ? hover * dur : null;
   /**
-   * v4.6.7：**hover 只用布尔**驱动 DOM 加粗/旋钮显隐，
-   * 秒值（`hoverSec`）只喂气泡文本。
-   *
-   * 旧写法 `thick = drag !== null || hover !== null` 在每次 `pointermove`
-   * 都会因 hover 秒值变化而重渲染整个进度条（含 `transform` 重算）；
-   * 一秒钟 60 次 pointermove 就是 60 次 React 提交，鼠标横扫进度条时
-   * 主线程直接被占满 —— 表现为"拖动时画面掉帧"。
+   * 悬停仅用布尔 state（hover !== null）切换加粗，气泡坐标与时间全部 DOM ref 直写，0 重渲染且贴边钳位防裁切。
    */
   const thick = drag !== null || hover !== null;
   const ratio = drag !== null ? drag : ratioRef.current;
@@ -213,14 +228,18 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* */ }
         const r = ratioAt(e.clientX);
         dragging.current = true;
+        setInteracting(true);
         setDrag(r);
         pending.current = r * dur;
+        updateHoverTipDom(r);
       }}
       onPointerMove={(e) => {
         const r = ratioAt(e.clientX);
-        setHover(r);
+        if (hover === null) setHover(1);
+        updateHoverTipDom(r);
         if (dragging.current && (e.buttons & 1) === 0) {
           dragging.current = false;
+          setInteracting(false);
           setDrag(null);
           pending.current = 0;
           return;
@@ -235,7 +254,12 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
         try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* */ }
         commitSeek();
       }}
-      onPointerLeave={() => { if (!dragging.current) setHover(null); }}
+      onPointerLeave={() => {
+        if (!dragging.current) {
+          setHover(null);
+          updateHoverTipDom(null);
+        }
+      }}
       onClick={(e) => {
         if (suppressClick.current) {
           suppressClick.current = false;
@@ -283,16 +307,18 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
             opacity: thick ? 1 : 0, transition: 'opacity .15s', pointerEvents: 'none',
           }}
         />
-        {hoverSec !== null ? (
-          <div style={{
-            position: 'absolute', left: `calc(${(hover ?? 0) * 100}% - 22px)`, bottom: 15,
+        <div
+          ref={hoverTipRef}
+          style={{
+            display: 'none',
+            position: 'absolute', left: 0, bottom: 15, transform: 'translateX(-50%)',
             padding: '2px 6px', borderRadius: 6, fontSize: 11,
             fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap',
             background: 'rgba(12,14,18,.92)', color: '#fff',
             border: '1px solid rgba(255,255,255,.16)',
             boxShadow: '0 4px 14px rgba(0,0,0,.5)', pointerEvents: 'none',
-          }}>{fmt(hoverSec)}</div>
-        ) : null}
+          }}
+        />
       </div>
     </div>
   );

@@ -174,13 +174,15 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
     return () => { alive = false; window.clearInterval(t); };
   }, [active, api, isHud, onFxChange, refreshFps]);
 
-  /** 0ms 乐观更新 + 异步下发（不拿返回 settings 回写覆盖本地乐观态） */
+  /** 0ms 乐观更新 + 异步下发；失败时按后端真实 settings 回滚 UI，且不在 setState updater 内调父回调 */
   const apply = useCallback((patch: Partial<FxSettings>, label: string): void => {
+    let optimisticNext: FxSettings | null = null;
     setFx((old) => {
       const next = old ? { ...old, ...patch } : old;
-      if (next) onFxChange?.(next);
+      optimisticNext = next;
       return next;
     });
+    if (optimisticNext) onFxChange?.(optimisticNext);
     optimisticUntil.current = Date.now() + 3000;
     inflightFxRef.current += 1;
     setBusy(label);
@@ -194,6 +196,12 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
             : `「${label}」部分设置未生效：${bad.map((f) => f.name).join('、')}`;
           setFxError(msg);
           onToast?.(msg, 'error');
+          /* 补帧/滤镜失败必须用后端实际生效配置回滚 UI，不能一直亮着“已开启” */
+          if (r.settings) {
+            optimisticUntil.current = Date.now() - 1;
+            setFx(r.settings);
+            onFxChange?.(r.settings);
+          }
         } else {
           setFxError('');
         }

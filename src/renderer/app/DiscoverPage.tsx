@@ -229,6 +229,8 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
 
   useEffect(() => {
     if (query) return;
+    const scroller = document.querySelector('[data-page="discover"]');
+    if (scroller) scroller.scrollTop = 0;
     void loadList();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cat, sort]);

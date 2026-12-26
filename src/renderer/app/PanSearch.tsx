@@ -425,10 +425,18 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
   useEffect(() => {
     if (!props.open) return;
     void bridge().invoke('stage:setModalOpen', true).catch(() => { /* */ });
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        props.onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
     return () => {
+      window.removeEventListener('keydown', onKey);
       void bridge().invoke('stage:setModalOpen', false).catch(() => { /* */ });
     };
-  }, [props.open]);
+  }, [props.open, props.onClose]);
 
   if (!props.open) return null;
 
@@ -456,7 +464,7 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
   };
 
   return (
-    <div className="absolute inset-0 z-30 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.42)' }}
+    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.42)' }}
       onClick={props.onClose}>
       <div
         data-role="pan-sources-dialog"

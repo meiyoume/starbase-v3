@@ -18,7 +18,7 @@
  *   ④ `#genre#` 分组：`央视,#genre#` 之后的频道都归到「央视」组。
  *   ⑤ txt（"台名,地址"每行一条，兼容 `,` 与全角 `，`、`=` 分隔）。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import {
   LIVE_LOCAL_EXTS, LIVE_LOCAL_MAX_BYTES, LIVE_SOURCES_FILE,
@@ -236,15 +236,22 @@ export function toLiveChannels(
   sourceId: string,
   sourceName: string,
 ): LiveChannel[] {
-  return parsed.map((p, i) => ({
-    id: `${sourceId}#${i}`,
-    name: p.urls.length > 1 ? `${p.name}（${p.urls.length} 线路）` : p.name,
-    kind: 'custom' as const,
-    url: p.urls[0] ?? '',
-    group: p.group || sourceName,
-    short: p.name.replace(/(卫视|电视台|频道|直播)$/, '').trim().slice(0, 2) || p.name.slice(0, 2),
-    available: !!p.urls[0],
-  }));
+  return parsed.map((p, i) => {
+    const hdrs: Record<string, string> = {};
+    if (p.headers.userAgent) hdrs['User-Agent'] = p.headers.userAgent;
+    if (p.headers.referrer) hdrs['Referer'] = p.headers.referrer;
+    return {
+      id: `${sourceId}#${i}`,
+      name: p.urls.length > 1 ? `${p.name}（${p.urls.length} 线路）` : p.name,
+      kind: 'custom' as const,
+      url: p.urls[0] ?? '',
+      ...(p.urls.length > 1 ? { urls: p.urls } : {}),
+      ...(Object.keys(hdrs).length > 0 ? { headers: hdrs } : {}),
+      group: p.group || sourceName,
+      short: p.name.replace(/(卫视|电视台|频道|直播)$/, '').trim().slice(0, 2) || p.name.slice(0, 2),
+      available: !!p.urls[0],
+    };
+  });
 }
 
 /* ============================================================
@@ -422,13 +429,38 @@ export class CustomLiveStore {
     };
     this.records.push(rec);
     this.channelsById.set(id, toLiveChannels(parsed.channels, id, displayName));
+    this.saveUrlCache(id, input.text);
     this.save();
     return ok(rec);
   }
 
-  /** 启动时重解析本地文件源（文件可能被用户改过/删了） */
+  private urlCachePath(id: string): string {
+    return join(dirname(this.filePath), 'live-sources', `${id}.m3u`);
+  }
+
+  private saveUrlCache(id: string, text: string): void {
+    try {
+      const p = this.urlCachePath(id);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, text, 'utf8');
+    } catch { /* 缓存失败不阻断添加 */ }
+  }
+
+  /** 启动时重解析本地文件源及已缓存的网络源（重启后网络订阅源不再归零） */
   rehydrate(): void {
     for (const r of this.records) {
+      if (r.origin === 'url') {
+        const cacheFile = this.urlCachePath(r.id);
+        if (!existsSync(cacheFile)) continue;
+        try {
+          const text = readFileSync(cacheFile, 'utf8');
+          const parsed = parseLiveSource(text, r.name);
+          this.channelsById.set(r.id, toLiveChannels(parsed.channels, r.id, r.name));
+        } catch {
+          this.channelsById.set(r.id, []);
+        }
+        continue;
+      }
       if (r.origin !== 'file') continue;
       const fr = readLiveFile(r.target);
       if (!fr.ok) {
@@ -445,6 +477,7 @@ export class CustomLiveStore {
     const before = this.records.length;
     this.records = this.records.filter((r) => r.id !== id);
     this.channelsById.delete(id);
+    try { unlinkSync(this.urlCachePath(id)); } catch { /* */ }
     if (this.records.length === before) return fail(appError('BAD_INPUT', '没找到这条源'));
     this.save();
     return ok(undefined);

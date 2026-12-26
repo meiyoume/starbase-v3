@@ -264,6 +264,10 @@ export class StageCoordinator {
   private mpvHiddenByMinimize = false;
   /** 是否因渲染层全屏弹窗（如「一起看」房间管理弹窗）临时让位视频层（防 Airspace 遮挡弹窗） */
   private modalHidden = false;
+  /** 模态弹窗引用计数：多个弹窗交错开关时仅归零才恢复原生视频层 */
+  private modalCount = 0;
+  /** 全屏 HUD 正在拖拽进度条/按住控件期间暂停自动隐藏 */
+  private hudInteracting = false;
   /** 状态切换代次：切引擎 / 进退全屏 / 停播时自增，作废一切过期延迟摆位回调 */
   private transitionEpoch = 0;
   /** 全屏切换专用代次：只由 setFullscreen / dispose 自增，防止 play() / scheduleBoundsCheck() 误中止进行中的退全屏 */
@@ -381,11 +385,20 @@ export class StageCoordinator {
        * 所以在这个事件上**主动重算一次**（`syncMpvBounds`），不等渲染层。
        */
       if (e.kind === 'video-reconfig' || e.kind === 'file-loaded') {
-        /** 停播 / 切央视 / 最小化期间忽略残留 mpv 的 video-reconfig，避免误摆或弹回桌面 */
-        if (this.active?.kind === 'mpv' && !this.mpvHiddenByMinimize) {
+        /** 停播 / 切央视 / 最小化 / 弹窗期间忽略残留 mpv 的 video-reconfig，避免误摆或弹回桌面 */
+        if (this.active?.kind === 'mpv' && !this.mpvHiddenByMinimize && !this.modalHidden) {
           this.syncMpvBounds(e.kind);
         }
         if (e.kind === 'file-loaded') void this.mpv.getTracks().catch(() => { /* 轨道可选 */ });
+      }
+      if (e.kind === 'shutdown') {
+        if (this.active?.kind === 'mpv') {
+          this.stopClaimGuard();
+          this.mpvHwnd = null;
+          this.styledHwnd = null;
+          this.active = null;
+          this.hideHudForIdle('mpv-shutdown');
+        }
       }
       if (e.kind === 'script-message') this.handleScriptMessage(e.args);
       this.onState?.(this.mpv.getState());
@@ -396,12 +409,26 @@ export class StageCoordinator {
      几何
      ============================================================ */
 
+  /** 混 DPI 多显示器下优先经 Electron `dipToScreenRect` 获取真实物理矩形，单测/降级时回退 `displayPhysical` */
+  private displayPhysicalRect(d: { readonly id: number; readonly bounds: { x: number; y: number; width: number; height: number }; readonly scaleFactor: number }): PhysicalRect {
+    try {
+      const dipToScreen = (screen as unknown as { dipToScreenRect?: (win: BrowserWindow | null, rect: { x: number; y: number; width: number; height: number }) => { x: number; y: number; width: number; height: number } }).dipToScreenRect;
+      if (typeof dipToScreen === 'function') {
+        const sr = dipToScreen(null, d.bounds);
+        if (sr && Number.isFinite(sr.width) && Number.isFinite(sr.height) && sr.width > 0 && sr.height > 0) {
+          return physicalRect(Math.round(sr.x), Math.round(sr.y), Math.round(sr.width), Math.round(sr.height));
+        }
+      }
+    } catch { /* fallback */ }
+    return displayPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor });
+  }
+
   getGeometry(): StageGeometry {
     const d = this.currentDisplay();
     return {
       /** 没量过就报"允许播放的盒子"，别把那个假的 1280x720 递出去 */
       videoDip: this.videoRectValid ? this.videoDip : this.safeVideoDip(),
-      displayPhysical: displayPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor }),
+      displayPhysical: this.displayPhysicalRect(d),
       scaleFactor: d.scaleFactor,
       fullscreen: this.fullscreen,
     };
@@ -499,12 +526,7 @@ export class StageCoordinator {
   listDisplays(): DisplayInfo[] {
     return screen.getAllDisplays().map((d) => ({
       id: d.id,
-      physical: physicalRect(
-        Math.round(d.bounds.x * d.scaleFactor),
-        Math.round(d.bounds.y * d.scaleFactor),
-        Math.round(d.bounds.width * d.scaleFactor),
-        Math.round(d.bounds.height * d.scaleFactor),
-      ),
+      physical: this.displayPhysicalRect(d),
       scaleFactor: d.scaleFactor,
       primary: d.id === screen.getPrimaryDisplay().id,
     }));
@@ -835,7 +857,10 @@ export class StageCoordinator {
       } catch { ownerOk = false; }
     }
 
-    /** ④ 摆到目标舞台，并核对误差 ≤ 2px */
+    /** ④ 摆到目标舞台，并核对误差 ≤ 2px（模态弹窗打开或最小化期间绝不把隐藏窗弹回屏幕） */
+    if (this.modalHidden || this.mpvHiddenByMinimize || (typeof this.main.isMinimized === 'function' && this.main.isMinimized())) {
+      return false;
+    }
     const want = this.targetStagePhysical();
     let geometryOk = false;
     if (want) {
@@ -1197,12 +1222,12 @@ export class StageCoordinator {
      * mpv 模式：走 `placeWindow`（物理像素，koffi）。
      * 两条路分开，就是为了不让"物理 vs DIP"混进同一个函数（旧项目那个 bug 的根因）。
      */
+    if (this.modalHidden || this.mpvHiddenByMinimize || (typeof this.main.isMinimized === 'function' && this.main.isMinimized())) {
+      return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
+    }
     if (this.active?.kind === 'embed') {
       this.applyEmbedBounds();
       this.layoutHud();
-      return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
-    }
-    if (this.mpvHiddenByMinimize || (typeof this.main.isMinimized === 'function' && this.main.isMinimized())) {
       return this.fullscreen ? this.fullscreenPhysical() : this.videoPhysical();
     }
     let target: PhysicalRect;
@@ -1392,12 +1417,18 @@ export class StageCoordinator {
    *    主窗客户区做一次溢出检查并写日志，用于 `video-reconfig` / 主窗
    *    move/resize/maximize/restore 这些"必须立刻对齐"的时刻。
    */
-  /** 渲染层高层弹窗打开/关闭时临时让位原生视频层，防止 Airspace 盖住弹窗 */
+  /** 渲染层高层弹窗打开/关闭时临时让位原生视频层（引用计数支持多弹窗交错开关） */
   setModalOpen(open: boolean): void {
-    const next = !!open;
-    if (next === this.modalHidden) return;
-    this.modalHidden = next;
+    const prev = this.modalHidden;
+    if (open) {
+      this.modalCount++;
+    } else {
+      this.modalCount = Math.max(0, this.modalCount - 1);
+    }
+    const next = this.modalCount > 0;
+    if (next === prev) return;
     if (next) {
+      this.modalHidden = true;
       try { this.hud.hideHard(); } catch { /* */ }
       if (this.mpvHwnd && this.active?.kind === 'mpv') {
         try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ }
@@ -1405,15 +1436,22 @@ export class StageCoordinator {
       if (this.active?.kind === 'embed') {
         try { this.embed?.hideView?.(); } catch { /* */ }
       }
-    } else if (!this.mpvHiddenByMinimize) {
-      if (this.active?.kind === 'mpv') {
-        this.syncMpvBounds('modal-close');
-        if (this.mpvHwnd) {
-          try { setWindowVisible(this.mpvHwnd, true); } catch { /* */ }
+    } else {
+      this.modalHidden = false;
+      if (!this.mpvHiddenByMinimize) {
+        if (this.active?.kind === 'mpv') {
+          this.syncMpvBounds('modal-close');
+          if (this.mpvHwnd) {
+            try { setWindowVisible(this.mpvHwnd, true); } catch { /* */ }
+          }
+          if (this.centerOverlayActive) {
+            this.presentHudAboveVideo();
+            this.onHudVisible?.(true);
+          }
+        } else if (this.active?.kind === 'embed') {
+          this.applyEmbedBounds();
+          this.layoutHud();
         }
-      } else if (this.active?.kind === 'embed') {
-        this.applyEmbedBounds();
-        this.layoutHud();
       }
     }
   }
@@ -1532,11 +1570,17 @@ export class StageCoordinator {
     const onRestoreFromMin = (): void => {
       if (!this.mpvHiddenByMinimize) return;
       this.mpvHiddenByMinimize = false;
+      if (this.modalHidden) return;
       this.syncMpvBounds('restore-from-minimize');
       if (this.mpvHwnd && this.active?.kind === 'mpv') {
         try { setWindowVisible(this.mpvHwnd, true); } catch { /* */ }
       }
-      if (this.fullscreen) { try { this.showHud(); } catch { /* */ } }
+      if (this.fullscreen) {
+        try { this.showHud(); } catch { /* */ }
+      } else if (this.centerOverlayActive && this.active?.kind === 'mpv') {
+        this.presentHudAboveVideo();
+        this.onHudVisible?.(true);
+      }
     };
 
     this.main.on('resize', onResize);
@@ -1556,6 +1600,11 @@ export class StageCoordinator {
     });
     this.main.on('leave-full-screen', () => {
       if (this.fullscreen) { this.fullscreen = false; }
+      this.stopAutoHide();
+      if (this.windowedVideoDip) {
+        this.videoDip = this.windowedVideoDip;
+        this.videoRectValid = true;
+      }
       /**
        * 若主窗刚离开全屏但 Windows 尚未把客户区缩回普通窗口尺寸（client.width 仍等于整屏宽），
        * 此时摆位会把 mpv 错放到 client.x=0 坐标闪一帧 → 留给紧随的 move/resize 与退全屏补刷摆正。
@@ -1564,21 +1613,20 @@ export class StageCoordinator {
       const fs = this.fullscreenPhysical();
       const stillFullClient = client && client.width >= fs.width - 2;
       if (!stillFullClient) this.syncActiveBounds('main-leave-full-screen');
-      this.setHudVisible(this.menuOpen);
+      const keepCenter = this.centerOverlayActive && !this.modalHidden && !this.mpvHiddenByMinimize && this.active?.kind === 'mpv';
+      if (keepCenter) {
+        this.presentHudAboveVideo();
+      } else {
+        this.setHudVisible(this.menuOpen);
+      }
       this.onFullscreen?.(false, this.hud.isVisible());
     });
   }
 
-  /**
-   * **重新摆放当前活跃的引擎**（不改矩形，只用现有状态再摆一次）。
-   *
-   * 起播后调用：此时渲染层可能刚好完成一次排版，`videoDip` 也可能刚被量准。
-   * ⚠ **绝不能再喂 `getGeometry().videoDip` 进 `setVideoRect`** ——
-   * 那是本轮事故的第二个根因：`getGeometry()` 在"还没有可信量测"时会返回
-   * `safeVideoDip()`（一个**猜的**盒子），把它送进 `setVideoRect` 就等于
-   * 把猜测**洗成了真实量测**（`videoRectValid=true`），之后所有校验都会被绕过。
-   */
   async relayoutActive(): Promise<void> {
+    if (this.modalHidden || this.mpvHiddenByMinimize || (typeof this.main.isMinimized === 'function' && this.main.isMinimized())) {
+      return;
+    }
     if (this.active?.kind === 'embed') {
       this.applyEmbedBounds();
     } else if (this.active?.kind === 'mpv' && this.mpvHwnd) {
@@ -1775,21 +1823,20 @@ export class StageCoordinator {
 
   private fullscreenPhysical(): PhysicalRect {
     const d = this.currentDisplay();
+    try {
+      const dipToScreen = (screen as unknown as { dipToScreenRect?: (win: BrowserWindow | null, rect: { x: number; y: number; width: number; height: number }) => { x: number; y: number; width: number; height: number } }).dipToScreenRect;
+      if (typeof dipToScreen === 'function') {
+        const sr = dipToScreen(null, d.bounds);
+        if (sr && Number.isFinite(sr.width) && Number.isFinite(sr.height) && sr.width > 0 && sr.height > 0) {
+          return physicalRect(Math.round(sr.x), Math.round(sr.y), Math.round(sr.width), Math.round(sr.height));
+        }
+      }
+    } catch { /* fallback */ }
     return fullscreenVideoPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor });
   }
 
-  /**
-   * 进/退全屏。
-   *
-   * 进入时：
-   *  · 主窗口 `setFullScreen(true)`（Electron 会自己处理窗口样式）
-   *  · mpv **严格铺满当前显示器的整块物理矩形**（不减任务栏、不减边框）
-   *  · HUD 覆盖同一块矩形，顶部/底部分别是片名条与控制条
-   *  · 主窗口的常驻控制栏由渲染层隐藏（`evt:fullscreen` 事件）
-   *  · 启动 2.5s 静止计时器 + 80ms 光标轮询
-   */
   async setFullscreen(on: boolean): Promise<StageGeometry> {
-    if (on) this.modalHidden = false;
+    if (on) { this.modalCount = 0; this.modalHidden = false; }
     /**
      * **绝不短路——这是"进全屏退不出来"的核心修复点之一。**
      *
@@ -1884,8 +1931,10 @@ export class StageCoordinator {
       this.showHud();
     } else {
       this.stopAutoHide();
-      // 退全屏：HUD 只在有菜单时可见
-      this.setHudVisible(this.menuOpen);
+      // 退全屏：菜单打开或暂停居中浮层激活时保持 HUD 可见，避免暂停图标被吞
+      const keepCenter = this.centerOverlayActive && !this.modalHidden && !this.mpvHiddenByMinimize && this.active?.kind === 'mpv';
+      if (keepCenter) this.presentHudAboveVideo();
+      else this.setHudVisible(this.menuOpen);
       /**
        * **退全屏必须补刷两次**：Windows 退全屏有 200~400ms 的动画，
        * 动画期间 `getClientBounds` 拿到的还是全屏尺寸，我们按它算的矩形是错的。
@@ -1957,6 +2006,11 @@ export class StageCoordinator {
     }
     this.lastEscapeAt = now;
     if (this.menuOpen) { this.setMenuOpen(false); return; }
+    if (this.sidePanelOpen) {
+      this.sidePanelOpen = false;
+      try { this.onMenuClosedByClick?.(); } catch { /* */ }
+      return;
+    }
     const actual = this.main.isFullScreen();
     if (this.fullscreen || actual) {
       void this.setFullscreen(false);
@@ -2027,6 +2081,7 @@ export class StageCoordinator {
       this.sidePanelOpen = false;
       this.disarmMenuZGuard();
       if (this.fullscreen) this.armIdleTimer();
+      else if (this.centerOverlayActive && !this.modalHidden && !this.mpvHiddenByMinimize) this.presentHudAboveVideo();
       else this.setHudVisible(false);
       try { this.onMenuClosedByClick?.(); } catch { /* */ }
       this.log('[stage] 点视频 → 收起' + (hadSide ? '增强面板' : '菜单') + '并吞掉本次暂停');
@@ -2286,6 +2341,16 @@ export class StageCoordinator {
    * **右侧「画面增强」面板开合同步**（v4.0.4）。
    * 渲染层开关变化时调用；`actClick()` 据此决定"先收面板不暂停"。
    */
+  setHudInteracting(on: boolean): void {
+    this.hudInteracting = !!on;
+    if (this.hudInteracting) {
+      this.clearIdleTimer();
+    } else if (this.fullscreen && this.hud.isVisible()) {
+      this.lastMoveAt = Date.now();
+      this.armIdleTimer();
+    }
+  }
+
   setSidePanelOpen(open: boolean): void {
     this.sidePanelOpen = !!open;
   }
@@ -2327,6 +2392,8 @@ export class StageCoordinator {
       this.disarmMenuZGuard();
       if (this.fullscreen) {
         this.armIdleTimer();
+      } else if (this.centerOverlayActive && !this.modalHidden && !this.mpvHiddenByMinimize && this.active?.kind === 'mpv') {
+        this.presentHudAboveVideo();
       } else {
         // 窗口态：菜单关掉就收 HUD（避免常驻一条压在视频上的栏）
         this.setHudVisible(false);
@@ -2358,7 +2425,7 @@ export class StageCoordinator {
    */
   private shouldDeferHudHide(): boolean {
     try {
-      if (this.centerOverlayActive) return true;
+      if (this.centerOverlayActive || this.hudInteracting) return true;
       const typing = typeof (this.hud as unknown as { isTypingFocusable?: () => boolean }).isTypingFocusable === 'function'
         && (this.hud as unknown as { isTypingFocusable: () => boolean }).isTypingFocusable();
       if (typing) return true;
@@ -2640,7 +2707,7 @@ export class StageCoordinator {
   /** 底部控制条区域（物理像素）——验收断言"无残条"用 */
   bottomBarPhysical(): PhysicalRect {
     const d = this.currentDisplay();
-    const whole = displayPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor });
+    const whole = this.displayPhysicalRect(d);
     const h = Math.round(HUD_BOTTOM_BAR_DIP * d.scaleFactor);
     return physicalRect(whole.x, whole.y + whole.height - h, whole.width, h);
   }
@@ -2673,7 +2740,10 @@ export class StageCoordinator {
    */
   hideHudForIdle(why = ''): void {
     this.menuOpen = false;
+    this.sidePanelOpen = false;
+    this.hudInteracting = false;
     this.centerOverlayActive = false;
+    if (this.centerOverlayTimer) { clearTimeout(this.centerOverlayTimer); this.centerOverlayTimer = null; }
     this.clearIdleTimer();
     /**
      * ⚠ 这里**必须**停光标监听：光标轮询的唯一职责是把全屏 HUD 叫回来，
@@ -2740,6 +2810,8 @@ export class StageCoordinator {
     this.disposed = true;
     this.fsEpoch++;
     this.bumpEpoch();
+    if (this.syncTimer) { clearTimeout(this.syncTimer); this.syncTimer = null; }
+    if (this.centerOverlayTimer) { clearTimeout(this.centerOverlayTimer); this.centerOverlayTimer = null; }
     try { this.stopClaimGuard(); } catch { /* */ }
     try { this.disarmMenuZGuard(); } catch { /* */ }
     try { this.stopAutoHide(); } catch { /* */ }
@@ -2830,6 +2902,8 @@ export class StageCoordinator {
     this.stopClaimGuard();
     this.disarmMenuZGuard();
     this.stopAutoHide();
+    if (this.syncTimer) { clearTimeout(this.syncTimer); this.syncTimer = null; }
+    if (this.centerOverlayTimer) { clearTimeout(this.centerOverlayTimer); this.centerOverlayTimer = null; }
     if (this.active) {
       try { await this.active.dispose(); } catch { /* */ }
       this.active = null;

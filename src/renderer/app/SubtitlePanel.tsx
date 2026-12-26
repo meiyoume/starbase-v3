@@ -36,6 +36,8 @@ const CINEMA = {
 export interface SubtitlePanelProps {
   /** 当前片名（用于预填搜索框；主进程已清洗过，不会是流地址） */
   readonly title: string;
+  /** 当前集数索引（切集但片名相同时仍需刷新内封轨/外挂轨） */
+  readonly epIndex?: number;
   readonly onToast: (text: string, kind?: 'info' | 'error') => void;
   readonly onClose: () => void;
 }
@@ -62,6 +64,8 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
   const kwTouched = useRef(false);
   /** 已为哪部片触发过「开抽屉一键自动搜」（避免切集不重搜或打字每键重搜） */
   const autoTriggeredForRef = useRef('');
+  /** 搜索请求序号，丢弃乱序晚到的旧响应 */
+  const searchSeqRef = useRef(0);
   const alive = useRef(true);
 
   const subTracks = tracks.filter((t) => t.type === 'sub');
@@ -69,6 +73,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
   /** 拉轨道 + 字幕状态（打开抽屉或切集换片时刷新） */
   useEffect(() => {
     alive.current = true;
+    searchSeqRef.current += 1;
     setTracksLoaded(false);
     setResults([]);
     setFallbackNote('');
@@ -87,7 +92,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
       })
       .catch(() => { /* 读不到就保持 0 */ });
     return () => { alive.current = false; };
-  }, [props.title]);
+  }, [props.title, props.epIndex]);
 
   /** 预填片名（只在用户没动过输入框时） */
   useEffect(() => {
@@ -102,11 +107,12 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
     if (!q) { setMsg('先填一个片名'); return; }
     if (!kw.trim()) { kwTouched.current = true; setKw(q); }
     autoSearched.add(q);
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setMsg('');
     try {
       const r = await bridge().invoke('subtitle:search', q);
-      if (!alive.current) return;
+      if (!alive.current || seq !== searchSeqRef.current) return;
       setResults(r.items);
       setFallbackNote(String(r.fallbackNote || ''));
       if (r.offlineBlocked) {
@@ -119,9 +125,9 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
         setMsg(`「${r.query}」命中 ${r.items.length} 条${note}`);
       }
     } catch (e) {
-      if (alive.current) setMsg(e instanceof Error ? e.message : '搜索失败');
+      if (alive.current && seq === searchSeqRef.current) setMsg(e instanceof Error ? e.message : '搜索失败');
     } finally {
-      if (alive.current) setSearching(false);
+      if (alive.current && seq === searchSeqRef.current) setSearching(false);
     }
   }, [kw, props.title]);
 
@@ -275,6 +281,12 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
    * （只有本组件知道怎么刷新轨道列表和延迟读数）。
    */
   useEffect(() => {
+    const win = window as unknown as { __sbxPendingDropSubtitle?: File[] };
+    const pending = win.__sbxPendingDropSubtitle;
+    if (pending && pending.length) {
+      delete win.__sbxPendingDropSubtitle;
+      void onDropFiles(pending);
+    }
     const onDropEvent = (e: Event): void => {
       const detail = (e as CustomEvent<{ files?: File[] }>).detail;
       const files = detail?.files ?? [];
@@ -538,7 +550,7 @@ export function SubtitlePanel(props: SubtitlePanelProps): JSX.Element {
             {([
               ['subhd', 'SubHD'],
               ['zimuku', '字幕库'],
-              ['assrt', 'A4K'],
+              ['assrt', '伪射手'],
             ] as const).map(([k, label]) => (
               <button
                 key={k}

@@ -90,7 +90,18 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
   const [busy, setBusy] = useState('');
   const [kw, setKw] = useState('');
   const [listing, setListing] = useState<QuarkListing | null>(null);
-  const [crumbStack, setCrumbStack] = useState<readonly { fid: string; name: string }[]>([{ fid: '0', name: '我的网盘' }]);
+  const [crumbStack, setCrumbStack] = useState<readonly { fid: string; name: string }[]>(() => {
+    try {
+      const raw = window.sessionStorage.getItem('sbx:quark:lastCrumbs');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Array<{ fid?: string; name?: string }>;
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((c) => typeof c.fid === 'string' && typeof c.name === 'string')) {
+          return parsed as { fid: string; name: string }[];
+        }
+      }
+    } catch { /* */ }
+    return [{ fid: '0', name: '我的网盘' }];
+  });
   const [searchHits, setSearchHits] = useState<QuarkEntry[] | null>(null);
   const forceRefreshRef = useRef(false);
   const dirSeqRef = useRef(0);
@@ -209,8 +220,13 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
     setBusy('正在退出登录…');
     try {
       await bridge().invoke('quark:logout');
+      try {
+        window.sessionStorage.removeItem(LAST_DIR_KEY);
+        window.sessionStorage.removeItem('sbx:quark:lastCrumbs');
+      } catch { /* */ }
       setStatus({ loggedIn: false, nickname: '', vip: false, usedBytes: -1, totalBytes: -1, reason: '已退出登录' });
       setListing(null);
+      setCrumbStack([{ fid: '0', name: '我的网盘' }]);
       setSearchHits(null);
       setDirLoaded(false);
       props.onToast('已退出夸克登录');
@@ -238,10 +254,15 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       setListing(r.data);
       const targetFid = fid || '0';
       setCrumbStack((prev) => {
-        if (targetFid === '0') return [{ fid: '0', name: '我的网盘' }];
-        const existing = prev.findIndex((c) => c.fid === targetFid);
-        if (existing >= 0) return prev.slice(0, existing + 1);
-        return [...prev, { fid: targetFid, name: folderName || '当前目录' }];
+        let next: readonly { fid: string; name: string }[];
+        if (targetFid === '0') {
+          next = [{ fid: '0', name: '我的网盘' }];
+        } else {
+          const existing = prev.findIndex((c) => c.fid === targetFid);
+          next = existing >= 0 ? prev.slice(0, existing + 1) : [...prev, { fid: targetFid, name: folderName || '当前目录' }];
+        }
+        try { window.sessionStorage.setItem('sbx:quark:lastCrumbs', JSON.stringify(next)); } catch { /* */ }
+        return next;
       });
       try { window.sessionStorage.setItem(LAST_DIR_KEY, targetFid); } catch { /* */ }
       setBusy('');
@@ -305,6 +326,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
         fid: e.fid,
         pdirFid: targetPdir,
         ...(useListingSiblings && curDirName ? { dirName: curDirName } : {}),
+        ...(useListingSiblings && crumbStack.length > 0 ? { crumbs: crumbStack } : {}),
         fileName: e.name,
         ...(useListingSiblings && listing ? { siblings: listing.entries } : {}),
       });

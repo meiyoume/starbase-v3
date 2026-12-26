@@ -1,7 +1,7 @@
 /**
  * 媒体库与搜盘失效状态 Store：观看历史（「继续观看」横排）、收藏 ID 集合、已知死链 shareId。
  */
-import type { HistoryEntry } from '../../shared/library';
+import { decideResume, type HistoryEntry } from '../../shared/library';
 import { bridge } from '../app/bridge';
 import { createStore } from './create-store';
 import { uiActions } from './ui-store';
@@ -38,7 +38,7 @@ export const libraryActions = {
   async refreshHistory(): Promise<void> {
     try {
       const list = await bridge().invoke('library:history');
-      const alive = list.filter((h) => h.percent > 0.5 && h.percent < 95).slice(0, 6);
+      const alive = list.filter((h) => decideResume(h.currentTime, h.duration).action === 'resume').slice(0, 6);
       libraryStore.setState({ resumeList: alive, resumeEntry: alive[0] ?? null });
     } catch {
       libraryStore.setState({ resumeList: [], resumeEntry: null });
@@ -53,16 +53,21 @@ export const libraryActions = {
   },
 
   removeResumeEntry(h: HistoryEntry): void {
-    libraryStore.setState((s) => ({
-      resumeList: s.resumeList.filter((x) => x.id !== h.id),
-      resumeEntry: s.resumeEntry?.id === h.id ? null : s.resumeEntry,
-    }));
+    const prevList = libraryStore.getState().resumeList;
+    const prevEntry = libraryStore.getState().resumeEntry;
+    const nextList = prevList.filter((x) => x.id !== h.id);
+    const nextEntry = prevEntry?.id === h.id ? (nextList[0] ?? null) : prevEntry;
+    libraryStore.setState({ resumeList: nextList, resumeEntry: nextEntry });
     void bridge().invoke('library:removeHistory', h.id)
       .then((ok) => {
+        if (!ok) {
+          libraryStore.setState({ resumeList: prevList, resumeEntry: prevEntry });
+        }
         uiActions.pushToast(ok ? `已移除「${h.title}」` : '删除失败，请稍后再试', ok ? 'info' : 'error');
         libraryActions.bumpLibrary();
       })
       .catch(() => {
+        libraryStore.setState({ resumeList: prevList, resumeEntry: prevEntry });
         uiActions.pushToast('删除失败，请稍后再试', 'error');
         libraryActions.bumpLibrary();
       });

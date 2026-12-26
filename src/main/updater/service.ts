@@ -286,7 +286,7 @@ export function parseCnbReleasesPage(html: string): ReleaseInfo | null {
   const setupName = `Starbase-v${bestVer}-Win-x64-Setup.exe`;
   const hasSetup = text.includes(setupName);
   /** 从页面里抠该 tag 的更新说明（`<h3>验证</h3>` 之前那段可读文本比较脆，这里只取标题） */
-  const titleRe = new RegExp(`releases/tag/${bestTag.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}"[^>]*>([^<]{1,80})<`);
+  const titleRe = new RegExp(`releases/tag/${bestTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*>([^<]{1,80})<`);
   const title = (titleRe.exec(text)?.[1] || '').trim();
   return {
     version: bestVer,
@@ -397,6 +397,9 @@ export function isOfflineMode(flag?: boolean): boolean {
 export class UpdateService {
   private state: UpdateState;
   private release: ReleaseInfo | null = null;
+  /** 检查更新防重入复用锁 */
+  private checkingPromise: Promise<Result<UpdateState>> | null = null;
+  private checkManualRequested = false;
   /** 下载取消标记 */
   private cancelled = false;
   private downloading = false;
@@ -424,6 +427,15 @@ export class UpdateService {
 
   private get offline(): boolean { return isOfflineMode(this.opts.offline); }
 
+  private isGithubHost(rawUrl: string): boolean {
+    try {
+      const h = new URL(rawUrl).hostname.toLowerCase();
+      return h === 'github.com' || h === 'api.github.com' || h.endsWith('.github.com');
+    } catch {
+      return false;
+    }
+  }
+
   /* -------------------- 检测 -------------------- */
 
   /**
@@ -433,9 +445,20 @@ export class UpdateService {
    * 不是"发出去再拦"。`verify:packaged` / `audit:offline` 都靠这条。
    */
   async check(opts: { silent?: boolean } = {}): Promise<Result<UpdateState>> {
+    if (!opts.silent) this.checkManualRequested = true;
+    if (this.checkingPromise) return this.checkingPromise;
+    this.checkManualRequested = !opts.silent;
+    const task = this.runCheck(opts).finally(() => {
+      if (this.checkingPromise === task) this.checkingPromise = null;
+    });
+    this.checkingPromise = task;
+    return task;
+  }
+
+  private async runCheck(opts: { silent?: boolean }): Promise<Result<UpdateState>> {
     if (this.offline) {
       this.log('[updater] 离线模式：跳过检查，零外网请求');
-      if (!opts.silent) this.set({ phase: 'uptodate', message: '' });
+      if (this.checkManualRequested) this.set({ phase: 'uptodate', message: '' });
       return ok(this.state);
     }
     this.set({ phase: 'checking', message: '' });
@@ -477,16 +500,16 @@ export class UpdateService {
             ? '这个仓库还没有发布过任何版本（GitHub 返回 404）。发布 Release 后就能在这里检查到。'
             : '这个仓库是私有的，匿名访问一律返回 404。请到「设置 → 更新」填入有仓库读取权限的 GitHub 令牌；或者手动下载新安装包覆盖安装。')
           : `GitHub 返回 ${res.status}，暂时查不到更新。`;
-        return this.failCheck(msg, opts.silent);
+        return this.failCheck(msg, !this.checkManualRequested);
       }
       const json = await res.json() as unknown;
       const info = parseRelease(json);
-      if (!info) return this.failCheck('没查到已发布的版本。', opts.silent);
+      if (!info) return this.failCheck('没查到已发布的版本。', !this.checkManualRequested);
       this.release = info;
       return this.applyRelease(info, opts);
     } catch (e) {
       const aborted = e instanceof Error && /abort/i.test(e.name + e.message);
-      return this.failCheck(aborted ? '检查超时，请检查网络。' : '网络异常，暂时查不到更新。', opts.silent);
+      return this.failCheck(aborted ? '检查超时，请检查网络。' : '网络异常，暂时查不到更新。', !this.checkManualRequested);
     }
   }
 
@@ -644,10 +667,10 @@ export class UpdateService {
       const cnbUrl = info.source === 'cnb'
         ? info.setupUrl
         : (info.cnbTag ? cnbAssetUrl(info.cnbTag, `Starbase-v${info.version}-Win-x64-Setup.exe`) : '');
-      const ghUrl = info.setupApiUrl || info.setupUrl;
+      const ghUrl = info.source === 'github' ? (info.setupApiUrl || info.setupUrl) : '';
       const sources: Array<{ readonly name: string; readonly url: string; readonly auth: boolean }> = [];
       if (cnbUrl) sources.push({ name: 'CNB', url: cnbUrl, auth: false });
-      if (ghUrl && ghUrl !== cnbUrl) sources.push({ name: 'GitHub', url: ghUrl, auth: true });
+      if (ghUrl && ghUrl !== cnbUrl) sources.push({ name: 'GitHub', url: ghUrl, auth: this.isGithubHost(ghUrl) });
       if (!sources.length) throw new Error('下载失败：发布信息里没有可用地址。');
 
       let res: Response | null = null;
@@ -686,7 +709,16 @@ export class UpdateService {
       const hash = createHash('sha256');
       try {
         for (;;) {
-          const { done, value } = await reader.read();
+          let readTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+            try { ctrl.abort(new Error('download stall timeout')); } catch { /* */ }
+          }, 30_000);
+          let step: Awaited<ReturnType<typeof reader.read>>;
+          try {
+            step = await reader.read();
+          } finally {
+            if (readTimer) { clearTimeout(readTimer); readTimer = null; }
+          }
+          const { done, value } = step;
           if (done) break;
           if (this.cancelled) throw new Error('__CANCELLED__');
           const chunk = Buffer.from(value);
@@ -722,10 +754,20 @@ export class UpdateService {
       /** ---- SHA256 校验 ---- */
       const localHash = hash.digest('hex').toLowerCase();
       let wantHash = '';
-      /** 校验清单也优先 CNB 直链（无 token），失败再走 GitHub 端点 */
+      /** 校验清单也优先 CNB 直链（绝不带 GitHub token），仅严格校验属于 GitHub 域时才附鉴权头 */
       const sumsCandidates: Array<{ url: string; auth: boolean }> = [];
-      if (cnbUrl) sumsCandidates.push({ url: info.sumsUrl || cnbAssetUrl(info.cnbTag || '', SUMS_NAME), auth: false });
-      if (info.sumsUrl && info.sumsUrl !== cnbUrl) sumsCandidates.push({ url: info.sumsApiUrl || info.sumsUrl, auth: true });
+      const seenSums = new Set<string>();
+      const pushSums = (u: string, wantAuth: boolean): void => {
+        if (!u || seenSums.has(u)) return;
+        seenSums.add(u);
+        sumsCandidates.push({ url: u, auth: wantAuth && this.isGithubHost(u) });
+      };
+      const cnbSums = info.source === 'cnb'
+        ? (info.sumsUrl || (info.cnbTag ? cnbAssetUrl(info.cnbTag, SUMS_NAME) : ''))
+        : (info.cnbTag ? cnbAssetUrl(info.cnbTag, SUMS_NAME) : '');
+      const ghSums = info.source === 'github' ? (info.sumsApiUrl || info.sumsUrl) : '';
+      pushSums(cnbSums, false);
+      pushSums(ghSums, true);
       for (const cand of sumsCandidates) {
         if (!cand.url) continue;
         try {

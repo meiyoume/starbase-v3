@@ -56,7 +56,15 @@ export function useHudEpisodesDir(
       setDirLoading(false);
       setDirError('');
     }
-  }, [menuOpen, title, base?.shareId, base?.pdirFid]);
+  }, [menuOpen]);
+
+  /* 底层剧集/目录切换（如一起看远端切剧）时，即使菜单正开着也要立即清空旧目录浏览态 */
+  useEffect(() => {
+    seqRef.current += 1;
+    setBrowsePage(null);
+    setDirLoading(false);
+    setDirError('');
+  }, [title, base?.shareId, base?.pdirFid]);
 
   const switchDir = async (
     pdirFid: string,

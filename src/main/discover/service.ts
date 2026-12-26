@@ -160,6 +160,9 @@ export class DiscoverService {
    * Map 的插入顺序就是 LRU 顺序（命中时 delete+set 把它推到末尾）。
    */
   private readonly posterBinMem = new Map<string, { at: number; bytes: Buffer; mime: string }>();
+  /** 正在下载的海报合并去重（同一张图并发请求不重复打图床与竞写 `.tmp`） */
+  private readonly posterInflight = new Map<string, Promise<{ bytes: Buffer; mime: string } | null>>();
+  private tmpSeq = 0;
   /** 正在后台刷新的 key（同一 key 不重复打） */
   private readonly refreshing = new Set<string>();
 
@@ -210,7 +213,7 @@ export class DiscoverService {
       }
     }
 
-    const fetched = cat === 'top' ? await this.fetchChart(cat, sort) : await this.fetchSearch(cat, sort, start);
+    const fetched = cat === 'top' ? await this.fetchChart(cat, sort, start) : await this.fetchSearch(cat, sort, start);
     if (!fetched.ok) return fetched;
 
     this.mem.set(key, { at: this.now(), value: fetched.data });
@@ -228,7 +231,7 @@ export class DiscoverService {
     if (this.refreshing.has(key)) return;
     this.refreshing.add(key);
     try {
-      const fetched = cat === 'top' ? await this.fetchChart(cat, sort) : await this.fetchSearch(cat, sort, start);
+      const fetched = cat === 'top' ? await this.fetchChart(cat, sort, start) : await this.fetchSearch(cat, sort, start);
       if (!fetched.ok || !fetched.data.length) return;
       this.mem.set(key, { at: this.now(), value: fetched.data });
       await this.writeDisk(key, fetched.data);
@@ -263,14 +266,14 @@ export class DiscoverService {
   }
 
   /**
-   * 豆瓣高分：优先走 Rexxar `movie_top250`，失败再回退桌面 `chart/top_list`。
+   * 豆瓣高分：优先走 Rexxar `movie_top250`（支持分页），失败再回退桌面 `chart/top_list`。
    */
-  private async fetchChart(cat: DiscoverCategory, sort: DiscoverSort): Promise<Result<readonly DiscoverItem[]>> {
-    const rx = await this.fetchRexxar(cat, sort, 0);
+  private async fetchChart(cat: DiscoverCategory, sort: DiscoverSort, start = 0): Promise<Result<readonly DiscoverItem[]>> {
+    const rx = await this.fetchRexxar(cat, sort, start);
     if (rx.ok && rx.data.length > 0) return rx;
     const type = cat === 'anime' ? 'anime' : 'movie';
     const code = CHART_TYPE[type];
-    const url = `https://movie.douban.com/j/chart/top_list?type=${code}&interval_id=100:90&action=&start=0&limit=${SEARCH_LIMIT}`;
+    const url = `https://movie.douban.com/j/chart/top_list?type=${code}&interval_id=100:90&action=&start=${start}&limit=${SEARCH_LIMIT}`;
     const r = await this.requestJson(url);
     if (!r.ok) return r;
     const items = parseChartTopList(r.data);
@@ -287,32 +290,33 @@ export class DiscoverService {
     if (cacheFresh(cached, this.now())) return ok(cached!.value);
 
     /**
-     * **带退避的轻量重试**（v3.7.0）。
-     *
-     * 真机实测：豆瓣 `subject_suggest` 偶发返回 `[]` 或 403（连打几次就被限流），
-     * 用户看到的就是"搜索有时搜不出来"。这里对**空结果/失败**补打一次，
-     * 退避 400ms —— 太短等于连着打，太长用户等不了。
+     * **带退避的轻量重试**（v3.7.0，v5.0.4 遇 403/418 风控立刻短路不放大请求）。
      */
-    const trySuggest = async (): Promise<readonly DiscoverItem[]> => {
+    const trySuggest = async (): Promise<Result<readonly DiscoverItem[]>> => {
       const sug = await this.requestJson(`https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`);
-      return sug.ok ? parseSuggest(sug.data) : [];
+      if (!sug.ok) return sug;
+      return ok(parseSuggest(sug.data));
     };
-    let items = await trySuggest();
+    let sugRes = await trySuggest();
+    if (!sugRes.ok && sugRes.error.code === 'RATE_LIMITED') return sugRes;
+    let items = sugRes.ok ? sugRes.data : [];
     if (!items.length) {
       await new Promise<void>((r) => setTimeout(r, 400));
-      items = await trySuggest();
+      sugRes = await trySuggest();
+      if (!sugRes.ok && sugRes.error.code === 'RATE_LIMITED') return sugRes;
+      items = sugRes.ok ? sugRes.data : [];
       if (!items.length) this.log(`[discover] suggest 重试仍为空（${q}）`);
     }
     if (items.length) {
       this.mem.set(key, { at: this.now(), value: items });
       return ok(items);
     }
-    /** suggest 空 → 退回 search_subjects（按 tag 检索），失败也补打一次 */
+    /** suggest 空 → 退回 search_subjects（按 tag 检索），遇风控不重试 */
     const tryFallback = async () => this.requestJson(
       `https://movie.douban.com/j/search_subjects?type=movie&tag=${encodeURIComponent(q)}&page_limit=${SEARCH_LIMIT}&page_start=0`,
     );
     let fb = await tryFallback();
-    if (!fb.ok) {
+    if (!fb.ok && fb.error.code !== 'RATE_LIMITED') {
       await new Promise<void>((r) => setTimeout(r, 600));
       fb = await tryFallback();
     }
@@ -462,32 +466,44 @@ export class DiscoverService {
       } catch { /* 不存在或读失败：走网络 */ }
     }
 
-    /** ③ 走图床（带正确 Referer，见文件头注释） */
-    const r = await this.imgHttp.request(u, { headers: { Referer: DOUBAN_REFERER, Accept: 'image/*' } });
-    if (!r.ok) return null;
-    if (r.data.status !== 200) {
-      this.log(`[discover] 海报 ${r.data.status}：${u.slice(0, 80)}`);
-      return null;
+    /** ③ 走图床（带正确 Referer；同 URL 并发共享同一请求，避免重复抓图与竞写 `.tmp`） */
+    const inflight = this.posterInflight.get(u);
+    if (inflight) return inflight;
+    const task = (async (): Promise<{ bytes: Buffer; mime: string } | null> => {
+      const r = await this.imgHttp.request(u, { headers: { Referer: DOUBAN_REFERER, Accept: 'image/*' } });
+      if (!r.ok) return null;
+      if (r.data.status !== 200) {
+        this.log(`[discover] 海报 ${r.data.status}：${u.slice(0, 80)}`);
+        return null;
+      }
+      const bytes = Buffer.from(r.data.rawBytes);
+      if (!bytes.length) return null;
+      const mime = mimeOfImageBytes(bytes)
+        || (r.data.headers['content-type'] || 'image/jpeg').split(';')[0]!.trim();
+      this.rememberPosterBin(u, bytes, mime);
+      if (diskPath) {
+        /**
+         * **异步原子写**：先落唯一 `.tmp` 再 rename（同分区 rename 是原子的）。
+         * `void` 掉：写盘失败只影响下次冷启动重取，不该拖慢这次出图。
+         */
+        const tmp = `${diskPath}.${process.pid}.${++this.tmpSeq}.tmp`;
+        void (async () => {
+          try {
+            await fsp.writeFile(tmp, bytes);
+            await fsp.rename(tmp, diskPath);
+          } catch {
+            try { await fsp.unlink(tmp); } catch { /* */ }
+          }
+        })();
+      }
+      return { bytes, mime };
+    })();
+    this.posterInflight.set(u, task);
+    try {
+      return await task;
+    } finally {
+      if (this.posterInflight.get(u) === task) this.posterInflight.delete(u);
     }
-    const bytes = Buffer.from(r.data.rawBytes);
-    if (!bytes.length) return null;
-    const mime = mimeOfImageBytes(bytes)
-      || (r.data.headers['content-type'] || 'image/jpeg').split(';')[0]!.trim();
-    this.rememberPosterBin(u, bytes, mime);
-    if (diskPath) {
-      /**
-       * **异步原子写**：先落 `.tmp` 再 rename（同分区 rename 是原子的）。
-       * `void` 掉：写盘失败只影响下次冷启动重取，不该拖慢这次出图。
-       */
-      void (async () => {
-        try {
-          const tmp = `${diskPath}.tmp`;
-          await fsp.writeFile(tmp, bytes);
-          await fsp.rename(tmp, diskPath);
-        } catch { /* 缓存写不进去就算了 */ }
-      })();
-    }
-    return { bytes, mime };
   }
 
   /** 写海报字节 LRU（超上限从最旧的开始淘汰） */
@@ -564,7 +580,7 @@ export class DiscoverService {
     const p = this.diskPathOf(key);
     if (!p) return;
     const payload: DiskCache = { at: this.now(), items };
-    const tmp = `${p}.tmp`;
+    const tmp = `${p}.${process.pid}.${++this.tmpSeq}.tmp`;
     try {
       await fsp.writeFile(tmp, JSON.stringify(payload), 'utf8');
       await fsp.rename(tmp, p);

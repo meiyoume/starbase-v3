@@ -62,7 +62,12 @@ export async function resumeViaBrowseDir(
   const shareId = shareIdOf(h.shareKey);
   if (!shareId) return null;
   try {
-    const page = await invoke('quark:browseShare', { shareId, passcode: passcodeOf(h.shareKey), pdirFid, noAutoUnwrap: true });
+    const page = await invoke('quark:browseShare', {
+      shareId,
+      passcode: passcodeOf(h.shareKey),
+      pdirFid,
+      ...(pdirFid !== '0' ? { noAutoUnwrap: true } : {}),
+    });
     if (!page.ok) return null;
     const match = decideSharePageMatch(page.data, {
       episodeFid: h.episodeFid,
@@ -365,6 +370,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     } catch (e) {
       if (seq !== playbackActions.currentPlaySession()) return false;
       playbackActions.clearPlaybackUi();
+      void bridge().invoke('mpv:stop').catch(() => { /* */ });
       uiActions.setNav(origin === 'discover' ? 'discover' : origin === 'library' ? 'library' : 'quark');
       uiActions.pushError(e);
       return false;
@@ -529,6 +535,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     }
     if (seq !== playbackActions.currentPlaySession()) return;
     playbackActions.clearPlaybackUi();
+    void bridge().invoke('mpv:stop').catch(() => { /* */ });
     uiActions.setNav('discover');
     libraryActions.markPanDead(dead);
     uiActions.pushToast(lastErr || '这条片源打不开，可以换一条源再试', 'error');
@@ -543,6 +550,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     const origin = playbackStore.getState().playOrigin;
     const b = bridge();
     void b.invoke('stage:hideHud').catch(() => { /* */ });
+    void b.invoke('live:hideNow').catch(() => { /* */ });
     playbackActions.clearPlaybackUi();
     if (origin === 'discover') {
       uiActions.setNav('discover');
@@ -553,6 +561,8 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     }
     libraryActions.bumpLibrary();
     void (async () => {
+      try { await b.invoke('live:stop'); } catch { /* */ }
+      if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('mpv:stop'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
@@ -567,11 +577,14 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     shareBrowserActions.close();
     const b = bridge();
     void b.invoke('stage:hideHud').catch(() => { /* */ });
+    void b.invoke('live:hideNow').catch(() => { /* */ });
     playbackActions.clearPlaybackUi();
     clearDiscoverSnap();
     uiActions.bumpDiscoverReset();
     uiActions.setNav('discover');
     void (async () => {
+      try { await b.invoke('live:stop'); } catch { /* */ }
+      if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('mpv:stop'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
@@ -665,6 +678,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       }
       if (!r.ok) {
         playbackActions.leavePending();
+        void bridge().invoke('mpv:stop').catch(() => { /* */ });
         uiActions.setNav(from === 'discover' ? 'discover' : from === 'quark' ? 'quark' : 'library');
         uiActions.pushToast(explainResumeFailure(r.error, h.title), 'error');
         return;
@@ -681,6 +695,8 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       playbackActions.setPlayOrigin(from);
     } catch (e) {
       playbackActions.leavePending();
+      void bridge().invoke('mpv:stop').catch(() => { /* */ });
+      uiActions.setNav(from === 'discover' ? 'discover' : from === 'quark' ? 'quark' : 'library');
       uiActions.pushError(e);
     }
   }, [onQuarkPlayed, playLocal, scheduleRectSync]);

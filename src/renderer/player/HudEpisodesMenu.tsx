@@ -44,7 +44,10 @@ export function HudEpisodesPanel(props: HudEpisodesMenuProps): JSX.Element {
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      void window.hud.hudTypingFocus(false).catch(() => { /* */ });
+    };
   }, []);
 
   const activeBrowse = props.browsePage ?? props.browse;
@@ -183,13 +186,19 @@ export function HudEpisodesPanel(props: HudEpisodesMenuProps): JSX.Element {
         </div>
       ) : null}
 
-      {/* 搜索输入框 */}
+      {/* 搜索输入框：在 WS_EX_NOACTIVATE 全屏 HUD 下需 onPointerDown 提前解锁可聚焦，卸载归还焦点态 */}
       <div className="ep-search-wrap">
         <input
           className="ep-search"
           data-role="hud-episodes-filter"
           placeholder="筛选集数或文件夹，如 001 / 177…"
           value={filter}
+          onPointerDown={(e) => {
+            const el = e.currentTarget;
+            void window.hud.hudTypingFocus(true).then(() => {
+              requestAnimationFrame(() => { try { el.focus(); } catch { /* */ } });
+            }).catch(() => { /* */ });
+          }}
           onFocus={() => { void window.hud.hudTypingFocus(true).catch(() => { /* */ }); }}
           onBlur={() => { void window.hud.hudTypingFocus(false).catch(() => { /* */ }); }}
           onChange={(e) => setFilter(e.target.value)}

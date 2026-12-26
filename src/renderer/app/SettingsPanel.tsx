@@ -527,7 +527,13 @@ function updTitle(u: UpdateState): string {
     case 'available': return `发现新版本 v${u.latestVersion}`;
     case 'downloading': return `正在下载 v${u.latestVersion}`;
     case 'downloaded': return `v${u.latestVersion} 已就绪`;
-    case 'error': return '更新检查失败';
+    case 'error': {
+      const m = u.message || '';
+      if (/校验|损坏/.test(m)) return '安装包校验失败';
+      if (/安装|启动/.test(m)) return '安装启动失败';
+      if (/下载/.test(m)) return '下载失败';
+      return '更新检查失败';
+    }
     default: return '检查更新';
   }
 }

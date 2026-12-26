@@ -278,7 +278,7 @@ export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
       <div className="cmd-pop" data-role="cmd-pop">
         {/* ① 检测到夸克分享链接 */}
         {quarkLink ? (
-          <button type="button" className="link-card" data-role="link-detected" onClick={() => submit(props.value)}>
+          <button type="button" className="link-card" data-role="link-detected" onMouseDown={(e) => e.preventDefault()} onClick={() => submit(props.value)}>
             <span className="pi-ic" style={{ width: 34, height: 34, borderRadius: 10, display: 'grid', placeItems: 'center' }}>
               <IcPlay />
             </span>
@@ -314,7 +314,7 @@ export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
                 <span className="pi-s" style={{ display: 'block' }}>豆瓣热门 · 海报墙</span>
               </span>
             </button>
-            <button type="button" className="pop-item" data-role="paste-clipboard" onClick={pasteFromClipboard}>
+            <button type="button" className="pop-item" data-role="paste-clipboard" onMouseDown={(e) => e.preventDefault()} onClick={pasteFromClipboard}>
               <span className="pi-ic"><IcLink /></span>
               <span style={{ minWidth: 0 }}>
                 <span className="pi-t" style={{ display: 'block' }}>粘贴夸克分享链接</span>

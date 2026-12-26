@@ -318,33 +318,22 @@ export class PlaybackController {
     return r;
   }
 
-  async stopMpv(): Promise<void> {
+  async stopMpv(opts?: { readonly silentWatchParty?: boolean }): Promise<void> {
     const mySeq = ++this.mpvStopSeq;
     const mySession = ++this.playbackSessionSeq;
     this.lastStoppedSessionSeq = mySession;
     this.resetWatchPartyTrack();
-    try { this.watchParty?.notifyPlaybackStopped(); } catch { /* */ }
+    if (!opts?.silentWatchParty) { try { this.watchParty?.notifyPlaybackStopped(); } catch { /* */ } }
     const tStop0 = Date.now();
-
-    /** 第一行同步作废一切在途的夸克分享转存/直链解析，彻底杜绝退出后后台偷播 */
     try { this.quark?.cancelPendingPlay(); } catch { /* */ }
-
-    /** 停播前同步 flush 并结束当前进度追踪，避免丢失最后 10 秒进度 */
     try { this.progress?.stop('停止播放'); } catch { /* */ }
     resetSubtitleLast();
-
-    // 停播即停掉补帧丢帧监视与 OSD 定时器，杜绝热待命期间每秒 14+ 次 IPC 空转
     this.fxController.stopAllWatches();
-
     try { this.stage.hideMpvWindowNow('mpv:stop'); } catch { /* */ }
     const tHide = Date.now() - tStop0;
+    setImmediate(() => { if (this.playbackSessionSeq === mySession) { try { this.stage.hideHudForIdle('mpv:stop'); } catch { /* */ } } });
     try { this.stage.forgetMpvWindow(); } catch { /* */ }
     try { this.stage.detachActiveEngine(); } catch { /* */ }
-
-    setImmediate(() => {
-      if (this.playbackSessionSeq !== mySession) return;
-      try { this.stage.hideHudForIdle('mpv:stop'); } catch { /* */ }
-    });
 
     // 异步停止与清滤镜前先校验代次，防止紧随的新片起播被旧停播误清空
     void (async () => {
@@ -466,11 +455,13 @@ export class PlaybackController {
     try {
       const hasLive = this.stage.activeKind() === 'embed' || Boolean(this.live?.currentChannelId?.());
       if (!hasLive) return;
-      const r = this.live ? await this.live.stop() : null;
-      try { this.stage.embedEngine()?.hideView?.(); } catch { /* */ }
-      this.log(`[play] 点播起播前清理直播态${r && !r.ok ? `（失败：${r.error.message}）` : ''}`);
-      /* 直播停掉后若 mpv 还挂着直播壳，一并停掉，避免旧壳顶掉新片 */
-      if (this.mpv.isReady()) { try { await this.mpv.stop(); } catch { /* */ } }
+      await this.liveSerial(async () => {
+        const r = this.live ? await this.live.stop() : null;
+        try { this.stage.embedEngine()?.hideView?.(); } catch { /* */ }
+        this.log(`[play] 点播起播前清理直播态${r && !r.ok ? `（失败：${r.error.message}）` : ''}`);
+        /* 直播停掉后若 mpv 还挂着直播壳，一并停掉，避免旧壳顶掉新片 */
+        if (this.mpv.isReady()) { try { await this.mpv.stop(); } catch { /* */ } }
+      });
     } catch { /* */ }
   }
 
@@ -737,13 +728,17 @@ export class PlaybackController {
     try { this.live?.abortPendingLoad(); } catch { /* */ }
     if (!this.live) return fail(appError('UNKNOWN', '直播模块没启动，请重启软件'));
     return this.liveSerial(async () => {
+      if (this.playbackSessionSeq !== mySession) return ok(undefined);
       const r = await this.live!.stop();
+      if (this.playbackSessionSeq !== mySession) return ok(undefined);
       if (this.mpv.isReady()) {
         try { this.stage.hideMpvWindowNow('live:stop'); } catch { /* */ }
         try { await this.mpv.stop(); } catch { /* */ }
+        if (this.playbackSessionSeq !== mySession) return ok(undefined);
         try { await this.mpv.releaseFilters(); } catch { /* */ }
         this.armMpvIdleRecycle();
       }
+      if (this.playbackSessionSeq !== mySession) return ok(undefined);
       try { this.stage.forgetMpvWindow(); } catch { /* */ }
       try { this.stage.hideHudForIdle('live:stop 收尾'); } catch { /* */ }
       this.pushHudSnapshot();
@@ -836,10 +831,18 @@ export class PlaybackController {
   }
 
   private resetWatchPartyTrack(): void {
+    this.wpControlSeq++;
     this.clearWpRateNudge(false);
+    if (this.wpRecheckTimer) { clearTimeout(this.wpRecheckTimer); this.wpRecheckTimer = null; }
+    if (this.wpRecheckTimer2) { clearTimeout(this.wpRecheckTimer2); this.wpRecheckTimer2 = null; }
+    if (this.wpBarrierSettleTimer) { clearTimeout(this.wpBarrierSettleTimer); this.wpBarrierSettleTimer = null; }
+    this.wpBarrierKey = '';
+    this.wpBarrierSettleUntil = 0;
+    this.pendingWpAlign = false;
     this.lastWpPaused = null;
-    this.lastWpSpeed = 1;
-    this.wpNominalSpeed = 1;
+    const curSpeed = Math.max(0.25, Math.min(4, Number(this.mpv.getState().speed) || 1));
+    this.lastWpSpeed = curSpeed;
+    this.wpNominalSpeed = curSpeed;
     this.lastWpPos = 0;
     this.lastWpAt = 0;
     this.drift.reset(Date.now());
@@ -895,6 +898,7 @@ export class PlaybackController {
     if (!this.watchParty) return;
     const ctx = prep.browseContext;
     const ep = prep.episodes[prep.index];
+    const curSpeed = Math.max(0.25, Math.min(4, Number(this.mpv.getState().speed) || 1));
     if (ctx?.shareId) {
       this.watchParty.notifyLocalMedia({
         kind: 'quark-share',
@@ -906,7 +910,7 @@ export class PlaybackController {
         episodeIndex: prep.index,
         ...(ep?.fid ? { episodeFid: ep.fid } : {}),
         ...(ep?.name ? { episodeName: ep.name } : {}),
-      }, { positionSec: startSec, paused: false, speed: 1 });
+      }, { positionSec: startSec, paused: false, speed: curSpeed });
       return;
     }
     if (prep.shareKey) {
@@ -920,7 +924,7 @@ export class PlaybackController {
           episodeIndex: prep.index,
           ...(ep?.fid ? { episodeFid: ep.fid } : {}),
           ...(ep?.name ? { episodeName: ep.name } : {}),
-        }, { positionSec: startSec, paused: false, speed: 1 });
+        }, { positionSec: startSec, paused: false, speed: curSpeed });
         return;
       }
     }
@@ -936,13 +940,13 @@ export class PlaybackController {
           title: prep.title,
           shareId: dc.syncShareId,
           passcode: dc.syncPasscode || '',
-          episodeIndex: prep.index,
+          episodeIndex: typeof dc.syncBatchIndex === 'number' && dc.syncBatchIndex >= 0 ? dc.syncBatchIndex : prep.index,
           episodeFid: driveFid,
           episodeName: epName,
           driveFid,
           ...(drivePdirFid ? { drivePdirFid } : {}),
           ...(ownerTag ? { ownerTag } : {}),
-        }, { positionSec: startSec, paused: false, speed: 1 });
+        }, { positionSec: startSec, paused: false, speed: curSpeed });
         return;
       }
       this.watchParty.notifyLocalMedia({
@@ -953,10 +957,10 @@ export class PlaybackController {
         episodeIndex: prep.index,
         episodeName: epName,
         ...(ownerTag ? { ownerTag } : {}),
-      }, { positionSec: startSec, paused: false, speed: 1 });
+      }, { positionSec: startSec, paused: false, speed: curSpeed });
       return;
     }
-    this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: 1 });
+    this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: curSpeed });
   }
 
   /** v4.6.4：一起看权威进度采样（report_pos 到达时立刻读 mpv 真实位置） */
@@ -1228,8 +1232,8 @@ export class PlaybackController {
         } else if (opts.action === 'play') {
           this.clearWpRateNudge(false);
           if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-          /* v4.6.13：阈值从 300ms 放宽至 500ms，避免屏障预缓冲就绪瞬间被微差触发二次重 seek */
-          if (driftMs > 500) await this.mpv.seek(opts.targetPositionSec + this.mpvSeekLeadSec(baseSpeed), { exact: true });
+          /* 双端对齐：起播免重 seek 容差放宽至 1000ms，交由快速收敛窗微调拉齐，减少开播二次缓冲 */
+          if (driftMs > 1_000) await this.mpv.seek(opts.targetPositionSec + this.mpvSeekLeadSec(baseSpeed), { exact: true });
           await this.mpv.setPaused(false);
           this.drift.noteFastSync(Date.now());
           this.scheduleWpRecheck(350);
@@ -1260,9 +1264,13 @@ export class PlaybackController {
             isRateNudging: this.wpRateNudging,
           });
           if (decision.kind === 'set_paused') {
-            this.clearWpRateNudge(false);
-            await this.mpv.setPaused(decision.paused);
-            if (decision.paused) this.clearWpRateNudge(true);
+            if (decision.paused) {
+              await this.mpv.setPaused(true);
+              this.clearWpRateNudge(true);
+            } else {
+              this.clearWpRateNudge(false);
+              await this.mpv.setPaused(false);
+            }
           } else if (decision.kind === 'hard_seek') {
             this.clearWpRateNudge(false);
             if (decision.resetSpeed) await this.mpv.setSpeed(decision.speed);

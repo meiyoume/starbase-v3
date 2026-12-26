@@ -193,9 +193,17 @@ export class FxController {
     this.fpsDropSample = null;
     this.fpsCached = null;
     this.fpsCachedAt = 0;
+    this.fxPending = null;
     this.lastKnownSize = null;
     this.lastAppliedProps = null;
     this.lastEngine = null;
+  }
+
+  /** 释放 mpv 事件订阅与所有定时器（退出/销毁时调用） */
+  dispose(): void {
+    this.stopAllWatches();
+    try { this.unsubMpvEvents?.(); } catch { /* */ }
+    this.unsubMpvEvents = null;
   }
 
   /** 排进统一串行链（链自身永不 reject） */

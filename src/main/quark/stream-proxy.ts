@@ -371,19 +371,39 @@ export class StreamProxy {
       const len = Math.max(0, end - start);
       if (len <= 0) { this.fail(res, 416, 'Range 为空'); return; }
 
-      // HEAD 探测：已知总长时直接回响应头，不触发 4MB 拉块与 32 路预读风暴
-      if (req.method === 'HEAD' && total > 0) {
+      // HEAD 探测：已知总长时直接回响应头；未知总长时只发 1 字节 Range 探测总长，绝不白下 4MiB
+      if (req.method === 'HEAD') {
+        let headTotal = total;
+        if (headTotal <= 0) {
+          s.inflight.push(ctl);
+          try {
+            const probe = await this.fetchWithConcurrency(s, 0, 1, ctl.signal, false);
+            if (!probe) {
+              if (!ctl.signal.aborted) this.fail(res, 502, '拿不到视频头信息（可能触发夸克频控，请稍后再试）');
+              return;
+            }
+            if (probe.totalBytes > 0) {
+              s.cache.setTotalBytes(probe.totalBytes);
+              headTotal = probe.totalBytes;
+            }
+          } finally {
+            const idx = s.inflight.indexOf(ctl);
+            if (idx >= 0) s.inflight.splice(idx, 1);
+          }
+          if (ctl.signal.aborted) return;
+        }
         const headHeaders: Record<string, string> = {
           'Content-Type': guessContentType(s.fileName),
           'Accept-Ranges': 'bytes',
           'Cache-Control': 'no-store',
         };
-        if (hasRangeHeader) {
-          headHeaders['Content-Range'] = `bytes ${start}-${Math.min(end, total) - 1}/${total}`;
-          headHeaders['Content-Length'] = String(Math.min(end, total) - start);
+        if (headTotal > 0 && hasRangeHeader) {
+          const effHeadEnd = openEnd ? headTotal : Math.min(end, headTotal);
+          headHeaders['Content-Range'] = `bytes ${start}-${Math.max(start, effHeadEnd - 1)}/${headTotal}`;
+          headHeaders['Content-Length'] = String(Math.max(0, effHeadEnd - start));
           res.writeHead(206, headHeaders);
         } else {
-          headHeaders['Content-Length'] = String(total);
+          if (headTotal > 0) headHeaders['Content-Length'] = String(headTotal);
           res.writeHead(200, headHeaders);
         }
         res.end();
@@ -420,12 +440,11 @@ export class StreamProxy {
           headers['Content-Length'] = String(Math.max(0, effEnd - start));
           res.writeHead(206, headers);
         } else {
-          headers['Content-Length'] = String(realTotal > 0 ? realTotal : len);
+          if (realTotal > 0) headers['Content-Length'] = String(realTotal);
           res.writeHead(200, headers);
         }
-        if (req.method === 'HEAD') { res.end(); return; }
 
-        await this.pump(s, start, effEnd, res, ctl);
+        await this.pump(s, start, effEnd, res, ctl, first.data.length > 0 ? { start: first.dataStart, body: first.data } : undefined);
       } finally {
         const idx = s.inflight.indexOf(ctl);
         if (idx >= 0) s.inflight.splice(idx, 1);
@@ -442,12 +461,22 @@ export class StreamProxy {
    * `signal` 由 `handle()` 传进来（绑了 `res.on('close')`）——
    * 这样 mpv 在"等第一块"期间拖走时，这次上游请求会被立刻取消、并发槽位立刻释放。
    */
+  /** 统一校验是否完整对齐块（或到达文件尾），残缺短读块绝不落盘污染缓存 */
+  private isCompleteChunk(s: Session, chunkIndex: number, gotStart: number, bodyLen: number): boolean {
+    if (bodyLen <= 0) return false;
+    const chunkStart = chunkIndex * CACHE_CHUNK_BYTES;
+    if (gotStart !== chunkStart) return false;
+    const total = s.cache.totalBytes;
+    const expectedLen = (total > 0 ? Math.min(chunkStart + CACHE_CHUNK_BYTES, total) : chunkStart + CACHE_CHUNK_BYTES) - chunkStart;
+    return bodyLen >= expectedLen || (total > 0 && gotStart + bodyLen >= total);
+  }
+
   private async prepareFirstChunk(
     s: Session, start: number, end: number, signal: AbortSignal,
-  ): Promise<{ ok: true; data: Buffer } | { ok: false; status: number; message: string }> {
+  ): Promise<{ ok: true; data: Buffer; dataStart: number } | { ok: false; status: number; message: string }> {
     // 本地已有就直接用（秒开）
     const avail = s.cache.availableFrom(start);
-    if (avail > 0) return { ok: true, data: Buffer.alloc(0) };
+    if (avail > 0) return { ok: true, data: Buffer.alloc(0), dataStart: start };
     if (signal.aborted) return { ok: false, status: 499, message: '客户端已取消' };
 
     const chunkIndex = Math.floor(start / CACHE_CHUNK_BYTES);
@@ -463,38 +492,45 @@ export class StreamProxy {
       return { ok: false, status: 502, message: '拿不到视频数据（可能触发夸克频控，请稍后再试）' };
     }
     if (got.totalBytes > 0 && got.totalBytes !== s.cache.totalBytes) s.cache.setTotalBytes(got.totalBytes);
-    if (got.body.length > 0) await s.cache.writeChunkAsync(chunkIndex, got.body);
+    if (this.isCompleteChunk(s, chunkIndex, got.start, got.body.length)) {
+      await s.cache.writeChunkAsync(chunkIndex, got.body);
+      return { ok: true, data: Buffer.alloc(0), dataStart: start };
+    }
     void end;
-    return { ok: true, data: Buffer.alloc(0) };
+    /* 上游短读：绝不写入磁盘缓存，仅把已拉回字节直吐给当前响应 */
+    return { ok: true, data: got.body, dataStart: got.start };
   }
 
   /**
-   * 核心：把 [start, end) 的字节吐给 mpv。
-   *
-   * 策略：
-   *  1. 先尽量从本地缓存读（可能是多块拼接）；
-   *  2. 缺的部分按**块对齐**向上游要，一次一块，边收边写缓存边吐；
-   *  3. 每要一块之前检查"客户端还在不在"（`res.writableEnded` / `destroyed`）
-   *     以及本会话是否被新的 seek 顶掉 —— 在飞请求用 AbortController 立刻砍。
-   */
-  /**
    * 把 [start, end) 的字节吐给 mpv。
    *
-   * `ctl` 是 `handle()` 建好的、已绑定 `res.on('close')` 的控制器。
-   * mpv 拖进度条时旧连接被关 → `ctl.abort()` → 当前 `fetchWithConcurrency`
-   * 里的上游请求立刻收到 abort、`acquire` 的等待被唤醒、并发名额立刻归还。
+   * `ctl` 是 `handle()` 建好的、已绑定 `res.on('close')` 的控制器（并已由 handle() 统一登记/摘除 s.inflight）。
    */
-  private async pump(s: Session, start: number, end: number, res: ServerResponse, ctl: AbortController): Promise<void> {
+  private async pump(
+    s: Session,
+    start: number,
+    end: number,
+    res: ServerResponse,
+    ctl: AbortController,
+    prefetched?: { readonly start: number; readonly body: Buffer },
+  ): Promise<void> {
     let pos = start;
     let aborted = false;
-    res.on('close', () => { aborted = true; });
-
-    // 登记到会话（课诊断/统计用；destroySession 时统一 abort）
-    s.inflight.push(ctl);
-    const onClose = (): void => { try { ctl.abort(); } catch { /* */ } };
+    const onClose = (): void => { aborted = true; try { ctl.abort(); } catch { /* */ } };
     res.on('close', onClose);
 
     try {
+      if (prefetched && prefetched.body.length > 0 && pos >= prefetched.start && pos < prefetched.start + prefetched.body.length) {
+        const off = pos - prefetched.start;
+        const want = Math.min(prefetched.body.length - off, end - pos);
+        if (want > 0) {
+          const slice = prefetched.body.subarray(off, off + want);
+          s.servedBytes += slice.length;
+          if (!res.write(slice)) await onceDrain(res);
+          pos += slice.length;
+          s.cache.setPlayhead(pos);
+        }
+      }
       while (pos < end) {
         if (aborted || ctl.signal.aborted || res.writableEnded || res.destroyed) return;
 
@@ -538,9 +574,8 @@ export class StreamProxy {
           return;
         }
         /* 仅当拿到完整对齐块（或到达文件尾）时写盘缓存，避免残缺短读块污染磁盘索引 */
-        const expectedFullLen = (s.cache.totalBytes > 0 ? Math.min(chunkStart + CACHE_CHUNK_BYTES, s.cache.totalBytes) : chunkEnd) - chunkStart;
-        const isCompleteChunk = got.start === chunkStart && (got.body.length >= expectedFullLen || (s.cache.totalBytes > 0 && got.start + got.body.length >= s.cache.totalBytes));
-        const writeP = isCompleteChunk
+        const isComplete = this.isCompleteChunk(s, chunkIndex, got.start, got.body.length);
+        const writeP = isComplete
           ? s.cache.writeChunkAsync(chunkIndex, got.body).catch(() => { /* 缓存写盘失败不影响直吐 */ })
           : Promise.resolve();
 
@@ -567,8 +602,6 @@ export class StreamProxy {
       try { if (!res.writableEnded) res.end(); } catch { /* */ }
     } finally {
       res.off('close', onClose);
-      const i = s.inflight.indexOf(ctl);
-      if (i >= 0) s.inflight.splice(i, 1);
     }
   }
 
@@ -585,6 +618,10 @@ export class StreamProxy {
     isPrefetch = false,
     meta?: { abortedByClient?: boolean },
   ): Promise<UpstreamFetchResult | null> {
+    if (signal.aborted) {
+      if (meta && !isPrefetch) meta.abortedByClient = true;
+      return null;
+    }
     /**
      * **同一区间在飞去重 + 引用计数取消**：
      *  - 多个请求命中同一 Range 时复用同一个上游请求；
@@ -887,7 +924,9 @@ export class StreamProxy {
       const segEnd = Math.min(chunkEnd, got.start + buf.length);
       const off = pos - got.start;
       const seg = buf.subarray(off, off + (segEnd - pos));
-      if (seg.length > 0) await s.cache.writeChunkAsync(idx, seg);
+      if (this.isCompleteChunk(s, idx, pos, seg.length)) {
+        await s.cache.writeChunkAsync(idx, seg);
+      }
       pos = segEnd;
     }
   }

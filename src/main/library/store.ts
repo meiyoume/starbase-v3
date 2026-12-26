@@ -291,17 +291,28 @@ export class LibraryStore {
     }
   }
 
-  /** 异步原子写（主线程不碰同步磁盘 IO） */
-  private async writeAsync(p: string, content: string): Promise<void> {
-    const tmp = `${p}.tmp`;
-    try {
-      await fsp.mkdir(this.dir, { recursive: true });
-      await fsp.writeFile(tmp, content, 'utf8');
-      await fsp.rename(tmp, p);
-    } catch (e) {
-      try { await fsp.unlink(tmp); } catch { /* */ }
-      this.log(`[library] 异步写入失败：${(e as Error).message}`);
-    }
+  private writeSeq = 0;
+  private readonly writeChain = new Map<string, Promise<void>>();
+
+  /** 异步原子写（唯一临时文件名 + 按路径串行化，防止并发防抖互踩 EBUSY/EPERM） */
+  private writeAsync(p: string, content: string): Promise<void> {
+    const prev = this.writeChain.get(p) ?? Promise.resolve();
+    const run = prev.catch(() => { /* */ }).then(async () => {
+      const tmp = `${p}.${process.pid}.${++this.writeSeq}.tmp`;
+      try {
+        await fsp.mkdir(this.dir, { recursive: true });
+        await fsp.writeFile(tmp, content, 'utf8');
+        await fsp.rename(tmp, p);
+      } catch (e) {
+        try { await fsp.unlink(tmp); } catch { /* */ }
+        this.log(`[library] 异步写入失败：${(e as Error).message}`);
+      }
+    });
+    this.writeChain.set(p, run);
+    void run.finally(() => {
+      if (this.writeChain.get(p) === run) this.writeChain.delete(p);
+    });
+    return run;
   }
 
   private write(p: string, data: unknown): void {

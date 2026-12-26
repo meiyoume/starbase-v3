@@ -4,6 +4,7 @@ import { SOURCE_LABEL, formatClock, formatWatchedAt } from '../../shared/library
 import { formatErrorMessage } from '../../shared/format-error';
 import { bridge } from './bridge';
 import { posterSrc } from './poster-src';
+import { libraryActions } from '../store/library-store';
 
 /** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
 export const HistoryPageMemo = memo(HistoryPage);
@@ -63,6 +64,8 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
       setConfirmClear(false);
       props.onToast(n > 0 ? `已清空 ${n} 条观看记录` : '本来就没有记录');
       await reload();
+      void libraryActions.refreshHistory();
+      libraryActions.bumpLibrary();
     } catch (e) {
       props.onToast(formatErrorMessage(e), 'error');
     }
@@ -73,6 +76,8 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
     try {
       await bridge().invoke('library:removeHistory', id);
       await reload();
+      void libraryActions.refreshHistory();
+      libraryActions.bumpLibrary();
     } catch (e) {
       props.onToast(formatErrorMessage(e), 'error');
     }
@@ -84,6 +89,8 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
       await bridge().invoke('library:removeFavorite', id);
       props.onToast(`已取消收藏《${title}》`);
       await reload();
+      void libraryActions.refreshFavorites();
+      libraryActions.bumpLibrary();
     } catch (e) {
       props.onToast(formatErrorMessage(e), 'error');
     }

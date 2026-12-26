@@ -80,6 +80,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
           playbackActions.setEpisodeState({ epPending: localIdx });
           const sr = await b.invoke('quark:selectEpisode', localIdx);
           if (!alive || opts.mySeq !== syncSeqRef.current || epSeq !== playbackActions.currentEpSwitchSeq()) {
+            playbackActions.setEpisodeState({ epPending: null });
             return 'cancelled';
           }
           playbackActions.setEpisodeState({ epPending: null });
@@ -240,6 +241,7 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
             playbackActions.setEpisodeState({ epPending: localIdx });
             const sr = await b.invoke('quark:selectEpisode', localIdx);
             if (!alive || mySeq !== syncSeqRef.current || epSeq !== playbackActions.currentEpSwitchSeq()) {
+              playbackActions.setEpisodeState({ epPending: null });
               return 'cancelled';
             }
             playbackActions.setEpisodeState({ epPending: null });
@@ -387,12 +389,13 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         watchPartyActions.close();
         uiActions.pushToast(ev.message || `💕 ${ev.actorNick || '对方'} 切换到了 ${media.title}`);
         /**
-         * v4.6.6：切台前先清掉点播壳 —— 否则夸克播放页残留的播放状态
-         * 会让直播热键错乱，回网盘页时还会看到一个卡死的播放壳。
+         * v4.6.6 / v5.0.4：切台前清掉点播壳；仅当确实在播点播时才静默停 mpv，绝不误发 presence:idle 踢掉直播同步态。
          */
+        const wasPlayingVod = playbackStore.getState().playing;
         playbackActions.clearPlaybackUi();
-        /* v5.0.3：必须先 await mpv:stop 完成再切直播，避免异步停播后发 presence:idle 反杀刚起播的直播同步态 */
-        await b.invoke('mpv:stop').catch(() => { /* 未在播点播时忽略 */ });
+        if (wasPlayingVod) {
+          await b.invoke('mpv:stop', { silentWatchParty: true }).catch(() => { /* 未在播点播时忽略 */ });
+        }
         if (!alive || mySeq !== syncSeqRef.current) return;
         uiActions.setNav('live');
         /* v4.6.17：等待 LivePage 渲染并向主进程上报舞台 videoRect，杜绝 EmbedEngine 因零尺寸矩形黑屏 */
@@ -401,12 +404,18 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         try {
           /** 跨端匹配电视台：先按精确 channelId，未命中（如安卓稳定 hash ID ↔ 电脑 `cctv:cctv1`）则按规范化台名/ID 匹配 */
           let targetId = media.channelId;
+          let matchedInCatalog = false;
+          let catalogLoaded = false;
           try {
             const catalog = await b.invoke('live:catalog');
             if (!alive || mySeq !== syncSeqRef.current) return;
             if (Array.isArray(catalog) && catalog.length > 0) {
+              catalogLoaded = true;
               const exact = catalog.find((c) => c.id === media.channelId);
-              if (!exact) {
+              if (exact) {
+                targetId = exact.id;
+                matchedInCatalog = true;
+              } else {
                 const wantKeys = [media.title, media.channelId]
                   .map((x) => normalizeLiveChannelKey(x || ''))
                   .filter(Boolean);
@@ -417,10 +426,19 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
                     return wantKeys.some((k) => k === nk || k === ik);
                   })
                   : undefined;
-                if (byName) targetId = byName.id;
+                if (byName) {
+                  targetId = byName.id;
+                  matchedInCatalog = true;
+                }
               }
             }
           } catch { /* catalog 失败时仍直接尝试 channelId */ }
+          if (catalogLoaded && !matchedInCatalog) {
+            const chLabel = media.title || media.channelId.replace(/^.*\u0000/, '') || '该频道';
+            void b.invoke('party:abortPendingSync', `电脑端暂无频道：${chLabel}`).catch(() => { /* */ });
+            uiActions.pushToast(`电脑端暂未添加频道《${chLabel}》直播源，请在直播页添加 m3u 源`, 'info');
+            return;
+          }
           const r = await b.invoke('live:playChannel', targetId);
           if (!alive || mySeq !== syncSeqRef.current) return;
           if (r.ok) {
@@ -472,18 +490,19 @@ export function useWatchPartySync(deps: WatchPartySyncDeps): void {
         }
         if (st.media.driveFid && nowEp.fid === st.media.driveFid) return true;
         const ctx = ps.shareBrowse;
+        const activeShareId = ctx?.shareId || ps.activeShareId;
         /* v5.0.3：当前无分享上下文（播自己网盘/拍平分享）时绝不能拿对方 st.media.shareId 冒充本机 shareId 误判为同一集 */
-        if (!ctx?.shareId) return false;
-        if (ctx.shareId !== st.media.shareId) return false;
+        if (!activeShareId) return false;
+        if (activeShareId !== st.media.shareId) return false;
         const mine: WatchPartyMedia = {
           kind: 'quark-share',
           title: ps.title || '',
-          shareId: ctx.shareId,
-          passcode: ctx.passcode || '',
+          shareId: activeShareId,
+          passcode: ctx?.passcode || '',
           episodeIndex: ps.epIndex,
           ...(nowEp.fid ? { episodeFid: nowEp.fid } : {}),
           ...(nowEp.name ? { episodeName: nowEp.name } : {}),
-          ...(ctx.pdirFid && ctx.pdirFid !== '0' ? { pdirFid: ctx.pdirFid } : {}),
+          ...(ctx?.pdirFid && ctx.pdirFid !== '0' ? { pdirFid: ctx.pdirFid } : {}),
         };
         return isSameWatchPartyMedia(st.media, mine);
       })();

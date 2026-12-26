@@ -13,7 +13,7 @@
  * 所有对外方法都返回 `Result<T>`：主进程不抛异常穿过 IPC。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import type {
   OwnDrivePlayContext, OwnFilePlayRequest,
@@ -930,9 +930,9 @@ export class QuarkService {
     ++this.playSeq;
   }
 
-  /** 切集（优先用分享解析结果；若正在播「我的网盘」剧集则切同目录对应集） */
+  /** 切集（按当前活跃播放源判定「我的网盘」或分享链接，避免播放网盘时解析过分享导致切集被劫持） */
   async selectEpisode(index: number): Promise<Result<SharePlayResult>> {
-    if (this.ownDriveContext && !this.lastResolution) {
+    if (this.ownDriveContext && (!this.current || this.current.pwdId === '')) {
       const ctx = this.ownDriveContext;
       const safe = Math.max(0, Math.min(Math.floor(index || 0), ctx.episodes.length - 1));
       const target = ctx.episodes[safe];
@@ -1341,7 +1341,10 @@ export class QuarkService {
             },
           });
         }
-        return saved;
+        return fail(appError(
+          'BAD_INPUT',
+          '这是你自己网盘分享的视频，夸克不允许转存自己的分享，请直接到「我的网盘」里打开播放',
+        ));
       }
       if (!saved.ok
         && saved.error.code !== 'AUTH'
@@ -1856,17 +1859,28 @@ export class QuarkService {
 
     const nextDir = typeof patch.dir === 'string' ? patch.dir.trim() : '';
     if (nextDir && nextDir !== this.cacheRoot) {
-      const old = this.cacheRoot;
-      // 旧目录：销毁当前会话 + 清扫全部 sess-*（本地硬零残留，不把残渣留在旧盘）
-      if (this.current) {
-        try { await this.proxy.destroySession(this.current.streamToken); } catch { /* */ }
-        this.current = null;
+      /* 切换缓存目录前先验证目标目录存在且可写，防止坏路径或拔掉的移动盘把配置写死 */
+      let writable = false;
+      try {
+        mkdirSync(nextDir, { recursive: true });
+        const probe = join(nextDir, `.starbase-probe-${process.pid}-${Date.now()}`);
+        writeFileSync(probe, 'ok', 'utf8');
+        try { unlinkSync(probe); } catch { /* */ }
+        writable = true;
+      } catch (e) {
+        this.log(`[quark] 目标缓存目录不可写（${nextDir}）：${e instanceof Error ? e.message : String(e)}，保留原目录`);
       }
-      try { await sweepOrphanSessions(old, this.log); } catch { /* */ }
-      this.cacheRoot = nextDir;
-      this.proxy.setCacheRoot(nextDir);
-      try { mkdirSync(this.cacheRoot, { recursive: true }); } catch { /* */ }
-      this.log('[quark] 缓存目录已切换：' + this.cacheRoot);
+      if (writable) {
+        const old = this.cacheRoot;
+        if (this.current) {
+          try { await this.proxy.destroySession(this.current.streamToken); } catch { /* */ }
+          this.current = null;
+        }
+        try { await sweepOrphanSessions(old, this.log); } catch { /* */ }
+        this.cacheRoot = nextDir;
+        this.proxy.setCacheRoot(nextDir);
+        this.log('[quark] 缓存目录已切换：' + this.cacheRoot);
+      }
     }
 
     saveCacheConfig(this.opts.userDataDir, {
@@ -2072,9 +2086,12 @@ export class QuarkService {
   }> {
     const pdirFid = String(req.pdirFid || '').trim();
     const rawDirName = String(req.dirName || '').trim();
-    const cleanDirName = (rawDirName && !GENERIC_DRIVE_DIR_NAMES.has(rawDirName)) ? rawDirName : '';
+    const cleanDirName = (rawDirName && !GENERIC_DRIVE_DIR_NAMES.has(rawDirName) && !isWeakTitle(rawDirName)) ? rawDirName : '';
+    const crumbNames = (req.crumbs ?? [])
+      .map((c) => String(c.name || '').trim())
+      .filter((n) => n && !GENERIC_DRIVE_DIR_NAMES.has(n));
     let entries: readonly QuarkEntry[] = req.siblings && req.siblings.length > 0 ? req.siblings : [];
-    if (entries.length === 0 && pdirFid && pdirFid !== '0') {
+    if (entries.length === 0 && pdirFid) {
       const cached = this.dirCache.get(pdirFid);
       if (cached && cached.entries.length > 0) {
         entries = cached.entries;
@@ -2094,11 +2111,19 @@ export class QuarkService {
       idx = 0;
     }
     const curEp = episodes[idx]!;
-    const title = cleanDirName || curEp.name || fallbackName;
+    const title = pickRealTitle({
+      shareTitle: cleanDirName,
+      crumbs: crumbNames,
+      fileName: curEp.name || fallbackName,
+      fallback: cleanDirName || curEp.name || fallbackName || '夸克网盘',
+    });
     const cachedShare = this.cachedDriveShare(fid);
-    /* v4.6.16：按 fid 独立的 driveShareCache 优先，req.syncShareMeta 仅作同账号直开该单集时的初始兜底 */
+    /* v4.6.16 / v5.0.4：按 fid 独立的 driveShareCache 优先，同时透传 batchIndex 防 >50 集广播越界 */
     const syncShareId = cachedShare?.shareId || req.syncShareMeta?.shareId || '';
     const syncPasscode = cachedShare ? cachedShare.passcode : (req.syncShareMeta?.passcode ?? '');
+    const syncBatchIndex = cachedShare
+      ? cachedShare.batchIndex
+      : (typeof req.syncShareMeta?.batchIndex === 'number' ? req.syncShareMeta.batchIndex : undefined);
     const ownerTag = (await this.ensureOwnerTag()) || req.syncShareMeta?.ownerTag || '';
     /* v5.0.3：await 回来若请求已被更新的起播覆盖（stale），严禁污染 ownDriveContext 与 pendingSubtitle */
     if (!isStale?.()) {
@@ -2109,7 +2134,7 @@ export class QuarkService {
       }
       this.ownDriveContext = {
         pdirFid: pdirFid || '0',
-        dirName: cleanDirName,
+        dirName: title,
         entries,
         episodes,
         ...(syncShareId ? { syncShareMeta: { shareId: syncShareId, passcode: syncPasscode, ...(ownerTag ? { ownerTag } : {}) } } : {}),
@@ -2123,10 +2148,11 @@ export class QuarkService {
         fid,
         pdirFid: pdirFid || '0',
         fileName: curEp.name || fallbackName,
-        ...(cleanDirName ? { dirName: cleanDirName } : {}),
+        ...(title ? { dirName: title } : {}),
         siblingVideoFids: episodes.map((e) => e.fid),
         ...(ownerTag ? { ownerTag } : {}),
         ...(syncShareId ? { syncShareId, syncPasscode } : {}),
+        ...(typeof syncBatchIndex === 'number' && syncBatchIndex >= 0 ? { syncBatchIndex } : {}),
       },
     };
   }
@@ -2288,7 +2314,14 @@ export class QuarkService {
   /** 按 fid 取（或建）转码直链表 */
   private transcodeUrlsByFid(fid: string): Map<string, string> {
     let m = this.transcodeUrlsByFidMap.get(fid);
-    if (!m) { m = new Map<string, string>(); this.transcodeUrlsByFidMap.set(fid, m); }
+    if (!m) {
+      if (this.transcodeUrlsByFidMap.size >= 64) {
+        const oldest = this.transcodeUrlsByFidMap.keys().next().value;
+        if (oldest !== undefined) this.transcodeUrlsByFidMap.delete(oldest);
+      }
+      m = new Map<string, string>();
+      this.transcodeUrlsByFidMap.set(fid, m);
+    }
     return m;
   }
 

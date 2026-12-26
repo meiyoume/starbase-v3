@@ -32,7 +32,7 @@ import { WatchPartyService } from './watch-party/service';
 import { fxToProps } from '../shared/fx-settings';
 import { DEFAULT_FX_SETTINGS } from '../shared/types';
 import { ensureMvtoolsReady, vsExtraEnv } from './fx/vs-mvtools-runtime';
-import { assertHandlers, evtName, pushFullscreen, pushHudVisible, pushState, registerIpc, startStatePump, syncCenterOverlayNow, type IpcContext } from './ipc';
+import { assertHandlers, evtName, pushFullscreen, pushHudVisible, pushState, registerIpc, resetOpenMenuKind, startStatePump, syncCenterOverlayNow, toggleActiveLivePause, type IpcContext } from './ipc';
 import { initRuntimeLog, rlog, runtimeLogPath, flushRuntimeLogSync } from './log/runtime-log';
 
 /* ============================================================
@@ -622,30 +622,21 @@ app.whenReady().then(async () => {
      * 窗口态的「画面增强」面板画在主窗口里，所以关菜单信号必须回到主窗。
      */
     onMenuClosedByClick: () => {
+      resetOpenMenuKind();
       try { hud.send(evtName('closeMenu'), null); } catch { /* HUD 可能未建 */ }
       try { mainWindow?.webContents.send('evt:closeMenu'); } catch { /* */ }
     },
-    /**
-     * **窗口态 Esc → 关闭播放**。
-     *
-     * 全屏态的 Esc 在 `actEscape()` 里已经处理（只退全屏，不关视频）；
-     * 只有"窗口态且在播"才会走到这里。这里做的正是渲染层「× 关闭」
-     * 那条闭环的同一套：停播 + 清缓存 + 硬藏 HUD + 通知界面回文件列表。
-     */
     onRequestClose: () => {
       rlog('stage', 'Esc（窗口态）→ 关闭播放');
+      if (stage?.activeKind() === 'embed') {
+        try { stage.embedEngine()?.hideView?.(); } catch { /* */ }
+      }
       if (quark) { void quark.stopPlayback().catch(() => { /* 已停 */ }); }
       if (!mainWindow) return;
       try { mainWindow.webContents.send('evt:closePlayback'); } catch { /* */ }
     },
     onEmbedTogglePause: () => {
-      const emb = stage?.embedEngine() as EmbedEngine | undefined;
-      if (!emb?.togglePause) return;
-      void emb.togglePause().then((paused) => {
-        if (typeof paused === 'boolean') {
-          watchParty?.notifyLocalControl(paused ? 'pause' : 'play', { positionSec: 0, paused, speed: 1 }, { force: true });
-        }
-      }).catch(() => null);
+      void toggleActiveLivePause().catch(() => null);
     },
   });
 

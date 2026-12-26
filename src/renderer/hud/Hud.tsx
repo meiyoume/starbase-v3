@@ -38,6 +38,7 @@ interface HudBridge {
   setQuality(id: string): Promise<{ ok: boolean; error?: { message: string } }>;
   live(): Promise<LivePlayMeta | null>;
   stepLive(delta: number): Promise<{ ok: boolean; data?: LivePlayMeta; error?: { message: string } }>;
+  liveTogglePause(): Promise<boolean | null>;
   liveVolume(v: number): Promise<number>;
   liveStop(): Promise<{ ok: boolean }>;
   cctvLogin(): Promise<{ ok: boolean; data?: { loggedIn: boolean; nickname: string }; error?: { message: string } }>;
@@ -69,9 +70,11 @@ interface HudBridge {
   onSnapshot(cb: (s: HudSnapshot) => void): () => void;
   onQuarkQuality(cb: (u: { qualities: readonly { id: string; label: string }[]; selectedQuality: string }) => void): () => void;
   onFx(cb: (s: FxSettings) => void): () => void;
-  /* ---- v4.6.6 全屏选集 / 切目录 ---- */
+  /* ---- v4.6.6 全屏选集 / 切目录 / 上下集 ---- */
   selectEpisode(index: number): Promise<Result<unknown>>;
+  stepEpisode(delta: number): Promise<Result<unknown>>;
   playBrowsedEpisode(index: number): Promise<Result<unknown>>;
+  setInteracting?(on: boolean): void;
   browseShare(req: ShareBrowseRequest): Promise<Result<ShareBrowsePage>>;
 }
 
@@ -158,12 +161,21 @@ export function Hud(): JSX.Element {
   const episodeRows = snap?.episodes ?? [];
   const { browsePage, dirVideos, dirLoading, dirError, switchDir } = useHudEpisodesDir(menu === 'episodes', snap?.shareBrowse, snap?.title);
 
-  /** 本地乐观音量 + 30ms 节流 */
+  /** 本地乐观音量 + 30ms 节流 + 非零音量记忆 */
   const [localVol, setLocalVol] = useState<number>(100);
+  const localVolRef = useRef(100);
+  const lastNonZeroVolRef = useRef(100);
+  const hudVolRef = useRef<HTMLInputElement | null>(null);
   const lastVolSend = useRef(0);
   const volTimer = useRef<number | null>(null);
+  const mutedRef = useRef(false);
+  mutedRef.current = !!state?.muted;
   useEffect(() => {
-    if (typeof state?.volume === 'number') setLocalVol(state.volume);
+    if (typeof state?.volume === 'number') {
+      setLocalVol(state.volume);
+      localVolRef.current = state.volume;
+      if (state.volume > 0) lastNonZeroVolRef.current = state.volume;
+    }
   }, [state?.volume]);
   useEffect(() => () => {
     if (volTimer.current !== null) window.clearTimeout(volTimer.current);
@@ -172,6 +184,11 @@ export function Hud(): JSX.Element {
   const changeVodVolume = useCallback((v: number): void => {
     const clamped = Math.max(0, Math.min(100, Math.round(v)));
     setLocalVol(clamped);
+    localVolRef.current = clamped;
+    if (clamped > 0) {
+      lastNonZeroVolRef.current = clamped;
+      if (mutedRef.current) void window.hud.setMuted(false);
+    }
     const now = Date.now();
     if (now - lastVolSend.current >= 30) {
       lastVolSend.current = now;
@@ -186,10 +203,24 @@ export function Hud(): JSX.Element {
     }
   }, []);
 
+  useEffect(() => {
+    const el = hudVolRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent): void => {
+      e.preventDefault();
+      changeVodVolume(localVolRef.current + (e.deltaY < 0 ? 5 : -5));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => { el.removeEventListener('wheel', onWheel); };
+  }, [changeVodVolume, fsState?.fullscreen]);
+
   const fxApi = useMemo(() => createHudFxBridge(), []);
 
   /** v4.6.6：把一份快照落进所有显示态（初始化/重拉/推送三处共用） */
   const applySnapshot = useCallback((s: HudSnapshot): void => {
+    if (snapRef.current && (snapRef.current.title !== s.title || snapRef.current.epIndex !== s.epIndex)) {
+      setQualityError('');
+    }
     setSnap(s);
     if (s.state) {
       posRef.current = Number(s.state.positionSec) || 0;
@@ -543,92 +574,58 @@ export function Hud(): JSX.Element {
           />
 
           <div className="hud-bar" ref={menuAnchor} data-menu-keep="1">
-            <button
-              className="hud-btn hud-btn--icon"
-              data-role="hud-play-pause"
-              onClick={() => void window.hud.togglePause()}
-              title="播放/暂停 (Space)"
-            >
+            <button className="hud-btn hud-btn--icon" data-role="hud-play-pause" onClick={() => void window.hud.togglePause()} title="播放/暂停 (Space)">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
                 {state?.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
               </svg>
             </button>
-            <button
-              className="hud-btn hud-btn--icon"
-              data-role="hud-seek-back"
-              onClick={() => void window.hud.seekBy(-10)}
-              title="后退 10 秒 (←)"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <button className="hud-btn hud-btn--icon" data-role="hud-seek-back" onClick={() => void window.hud.seekBy(-10)} title="后退 10 秒 (←)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M11 12a7 7 0 1 0 2.1-5" /><path d="M11 4.5V9h-4.5" />
               </svg>
               <span style={{ fontSize: 10 }}>10</span>
             </button>
-            <button
-              className="hud-btn hud-btn--icon"
-              data-role="hud-seek-fwd"
-              onClick={() => void window.hud.seekBy(10)}
-              title="前进 10 秒 (→)"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <button className="hud-btn hud-btn--icon" data-role="hud-seek-fwd" onClick={() => void window.hud.seekBy(10)} title="前进 10 秒 (→)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M13 12a7 7 0 1 1-2.1-5" /><path d="M13 4.5V9h4.5" />
               </svg>
               <span style={{ fontSize: 10 }}>10</span>
             </button>
+            {episodeRows.length > 1 ? (
+              <>
+                <button className="hud-btn hud-btn--icon" data-role="hud-prev-ep" disabled={(snap?.epIndex ?? 0) <= 0} onClick={() => void window.hud.stepEpisode(-1)} title="上一集">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" /></svg>
+                </button>
+                <button className="hud-btn hud-btn--icon" data-role="hud-next-ep" disabled={(snap?.epIndex ?? 0) >= episodeRows.length - 1} onClick={() => void window.hud.stepEpisode(1)} title="下一集">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" /></svg>
+                </button>
+              </>
+            ) : null}
             <span className="hud-time" ref={hudTimeRef}>{fmt(pos)} / {dur > 0 ? fmt(dur) : '--:--'}</span>
 
             <div style={{ flex: 1 }} />
 
             <button
-              className="hud-btn hud-btn--icon"
-              data-role="hud-mute"
-              data-muted={!!(state?.muted || localVol === 0)}
-              onClick={() => void window.hud.setMuted(!(state?.muted ?? false))}
-              title={state?.muted ? '取消静音 (M)' : '静音 (M)'}
+              className="hud-btn hud-btn--icon" data-role="hud-mute" data-muted={!!(state?.muted || localVol === 0)}
+              onClick={() => {
+                if (state?.muted || localVol === 0) {
+                  void window.hud.setMuted(false);
+                  if (localVol === 0) changeVodVolume(lastNonZeroVolRef.current || 50);
+                } else { void window.hud.setMuted(true); }
+              }}
+              title={state?.muted || localVol === 0 ? '取消静音 (M)' : '静音 (M)'}
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
-                {state?.muted ? (
-                  <path d="M16 9.5l5 5M21 9.5l-5 5" />
-                ) : (
-                  <>
-                    <path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" />
-                    <path d="M18.4 6.4a8.5 8.5 0 0 1 0 11.2" />
-                  </>
-                )}
+                {state?.muted || localVol === 0 ? <path d="M16 9.5l5 5M21 9.5l-5 5" /> : <><path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" /><path d="M18.4 6.4a8.5 8.5 0 0 1 0 11.2" /></>}
               </svg>
             </button>
-            <input
-              className="hud-vol"
-              type="range" min={0} max={100} step={1}
-              value={localVol}
-              onChange={(e) => changeVodVolume(Number(e.target.value))}
-              onWheel={(e) => { e.preventDefault(); changeVodVolume(localVol + (e.deltaY < 0 ? 5 : -5)); }}
-              aria-label="音量"
-            />
+            <input ref={hudVolRef} className="hud-vol" type="range" min={0} max={100} step={1} value={localVol} onChange={(e) => changeVodVolume(Number(e.target.value))} aria-label="音量" />
 
-            <button className="hud-btn" data-role="hud-speed-btn" data-on={menu === 'speed'} onClick={(e) => openMenu('speed', e.currentTarget)} title="倍速">
-              {fmtSpeed(state?.speed ?? 1)}
-            </button>
-            <button
-              className="hud-btn"
-              data-role="hud-quality-btn"
-              data-on={menu === 'quality'}
-              onClick={(e) => openMenu('quality', e.currentTarget)}
-              title={quarkQualityLabel ? `当前 ${quarkQualityLabel}（共 ${quarkQualityList.length} 档）` : '画质'}
-            >{qualityBtnText}</button>
-            <button
-              className="hud-btn"
-              data-on={menu === 'enhance'}
-              data-role="hud-enhance-btn"
-              onClick={(e) => openMenu('enhance', e.currentTarget)}
-              title="补帧（CPU 多核补帧 / 实时帧率）"
-            >
-              补帧
-              {fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
+            <button className="hud-btn" data-role="hud-speed-btn" data-on={menu === 'speed'} onClick={(e) => openMenu('speed', e.currentTarget)} title="倍速">{fmtSpeed(state?.speed ?? 1)}</button>
+            <button className="hud-btn" data-role="hud-quality-btn" data-on={menu === 'quality'} onClick={(e) => openMenu('quality', e.currentTarget)} title={quarkQualityLabel ? `当前 ${quarkQualityLabel}（共 ${quarkQualityList.length} 档）` : '画质'}>{qualityBtnText}</button>
+            <button className="hud-btn" data-on={menu === 'enhance'} data-role="hud-enhance-btn" onClick={(e) => openMenu('enhance', e.currentTarget)} title="补帧（CPU 多核补帧 / 实时帧率）">
+              补帧{fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
             </button>
             <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={(e) => openMenu('audio', e.currentTarget)} title="音轨">音轨</button>
             {episodeRows.length > 1 || (snap?.shareBrowse?.folders.length ?? 0) > 0 ? (
@@ -642,44 +639,23 @@ export function Hud(): JSX.Element {
 
       {menu ? (
         <div
-          ref={menuEl}
-          className="hud-menu"
-          data-fs={isFullscreen}
-          data-role="hud-menu"
-          data-menu-keep="1"
+          ref={menuEl} className="hud-menu" data-fs={isFullscreen} data-role="hud-menu" data-menu-keep="1"
           style={menu === 'subtitle' ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' } : menu === 'episodes' ? { ...menuStyle, width: 392, minWidth: 340, maxWidth: 'calc(100vw - 24px)' } : menuStyle}
-          onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
         >
           {menu === 'enhance' ? (
-            <SharedEnhancePanel
-              variant="hud"
-              api={fxApi}
-              active={visible && menu === 'enhance'}
-              onFxChange={setFxState}
-            />
+            <SharedEnhancePanel variant="hud" api={fxApi} active={visible && menu === 'enhance'} onFxChange={setFxState} />
           ) : menu === 'speed' ? (
             <HudSpeedMenu state={state} onClose={() => setMenu(null)} />
           ) : menu === 'quality' ? (
-            <HudQualityMenu
-              snap={snap}
-              videoTracks={videoTracks}
-              qualityError={qualityError}
-              quarkNote={quarkNote}
-              onQualityError={setQualityError}
-              onClose={() => setMenu(null)}
-            />
+            <HudQualityMenu snap={snap} videoTracks={videoTracks} qualityError={qualityError} quarkNote={quarkNote} onQualityError={setQualityError} onClose={() => setMenu(null)} />
           ) : menu === 'audio' ? (
             <HudAudioMenu audioTracks={audioTracks} onClose={() => setMenu(null)} />
           ) : menu === 'episodes' ? (
             <HudEpisodesPanel episodes={episodeRows} epIndex={snap?.epIndex ?? 0} browse={snap?.shareBrowse ?? null} browsePage={browsePage}
               dirVideos={dirVideos} dirLoading={dirLoading} dirError={dirError} onClose={() => setMenu(null)} onSwitchDir={switchDir} />
           ) : (
-            <SharedSubtitleMenu
-              subTracks={subTracks}
-              title={snap?.title ?? ''}
-              onCloseMenu={() => setMenu(null)}
-            />
+            <SharedSubtitleMenu subTracks={subTracks} title={snap?.title ?? ''} onCloseMenu={() => setMenu(null)} />
           )}
         </div>
       ) : null}

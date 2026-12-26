@@ -122,6 +122,11 @@ export function extractEpisode(raw: string): EpisodeMark | null {
   if (m) return { season: Number(m[1]), episode: Number(m[2]) };
   m = /第\s*(\d{1,2})\s*季[^\d]{0,6}第\s*(\d{1,3})\s*[集话話]/u.exec(s);
   if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+  /* 单季剧集兜底：第23集 / EP23 / E023 默认归入第 1 季 */
+  m = /第\s*(\d{1,3})\s*[集话話]/u.exec(s);
+  if (m && Number(m[1]) > 0) return { season: 1, episode: Number(m[1]) };
+  m = /(?:^|[^A-Za-z])E(?:P)?[\s._-]*(\d{1,3})(?![0-9])/i.exec(s);
+  if (m && Number(m[1]) > 0) return { season: 1, episode: Number(m[1]) };
   return null;
 }
 

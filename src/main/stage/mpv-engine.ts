@@ -653,6 +653,26 @@ export class MpvEngine {
       if (this.proc !== proc) return;
       this.proc = null;
       this.ready = false;
+      this.loadSeq++;
+      this.tracksCache = [];
+      this.titleCache = '';
+      this.titleExplicit = false;
+      this.hasCacheTime = false;
+      this.rawCacheDuration = 0;
+      this.state = {
+        ...this.state,
+        playing: false,
+        ready: false,
+        paused: false,
+        positionSec: 0,
+        durationSec: 0,
+        bufferedSec: 0,
+        width: 0,
+        height: 0,
+        fileLoaded: false,
+        pausedForCache: false,
+        seeking: false,
+      };
       this.sock?.destroy();
       this.sock = null;
       this.lines.reset();
@@ -1086,8 +1106,10 @@ export class MpvEngine {
      */
     const sx = x >= 0 ? `+${x}` : `${x}`;
     const sy = y >= 0 ? `+${y}` : `${y}`;
+    /* 负坐标在 mpv/X11 语法里被解释为距当前屏右/底边向内偏移而非虚拟桌面负坐标；左/上副屏仅用 autofit，由首帧 placeWindow 精确定位 */
+    const geomArg = x >= 0 && y >= 0 ? [`--geometry=${size}${sx}${sy}`] : [];
     return [
-      `--geometry=${size}${sx}${sy}`,
+      ...geomArg,
       `--autofit=${size}`,
       `--autofit-larger=${size}`,
       /**
@@ -1188,6 +1210,7 @@ export class MpvEngine {
 
       this.hasCacheTime = false;
       this.rawCacheDuration = 0;
+      this.tracksCache = [];
       this.state = { ...this.state, playing: true, ready: true, paused: false, positionSec: 0, durationSec: 0, bufferedSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
       /**
        * **片名优先用调用方显式传的**（v4.2.1）。
@@ -1342,8 +1365,12 @@ export class MpvEngine {
   }
 
   async stop(): Promise<void> {
+    this.loadSeq++;
     this.hasCacheTime = false;
     this.rawCacheDuration = 0;
+    this.tracksCache = [];
+    this.titleCache = '';
+    this.titleExplicit = false;
     this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, bufferedSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
     try { await this.command(['stop']); } catch { /* 已停 */ }
   }
@@ -1381,8 +1408,13 @@ export class MpvEngine {
      */
     const mode = opts?.exact ? 'absolute' : 'absolute+keyframes';
     this.state = { ...this.state, seeking: true };
-    await this.command(['seek', n, mode]);
-    this.state = { ...this.state, positionSec: Math.max(0, n) };
+    try {
+      await this.command(['seek', n, mode]);
+      this.state = { ...this.state, positionSec: Math.max(0, n) };
+    } catch (e) {
+      this.state = { ...this.state, seeking: false };
+      throw e;
+    }
   }
 
   async seekBy(deltaSec: number): Promise<void> {

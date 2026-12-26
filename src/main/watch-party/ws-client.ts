@@ -105,11 +105,17 @@ async function resolveHttpProxy(wsUrl: URL): Promise<ProxyEndpoint | null> {
   return fromEnv;
 }
 
+export interface WsEvent {
+  readonly data?: unknown;
+  readonly code?: number;
+  readonly reason?: string;
+}
+
 export interface WsLike {
   readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
-  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (ev: { readonly data?: unknown }) => void): void;
+  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (ev: WsEvent) => void): void;
 }
 
 export type WsCtor = new (url: string) => WsLike;
@@ -146,7 +152,7 @@ function buildMaskedFrame(opcode: number, payload: Buffer): Buffer {
 export class NodeWebSocket implements WsLike {
   readyState = 0; // 0 CONNECTING, 1 OPEN, 2 CLOSING, 3 CLOSED
 
-  private readonly listeners: Record<string, Array<(ev: { readonly data?: unknown }) => void>> = {
+  private readonly listeners: Record<string, Array<(ev: WsEvent) => void>> = {
     open: [],
     message: [],
     error: [],
@@ -424,7 +430,7 @@ export class NodeWebSocket implements WsLike {
     }
   }
 
-  close(code = 1000, reason = ''): void {
+  close(code = 1000, reason = '', emitCode?: number, emitReason?: string): void {
     if (this.readyState === 3) return;
     const prev = this.readyState;
     if (prev === 0) this.abortedBeforeOpen = true;
@@ -444,10 +450,10 @@ export class NodeWebSocket implements WsLike {
       try { this.socket.end(); } catch { /* */ }
       try { this.socket.destroy(); } catch { /* */ }
     }
-    this.emitClose();
+    this.emitClose(emitCode ?? code, emitReason ?? reason);
   }
 
-  private emit(type: string, ev: { readonly data?: unknown }): void {
+  private emit(type: string, ev: { readonly data?: unknown; readonly code?: number; readonly reason?: string }): void {
     for (const fn of [...(this.listeners[type] ?? [])]) {
       try { fn(ev); } catch { /* */ }
     }
@@ -459,12 +465,12 @@ export class NodeWebSocket implements WsLike {
     this.emit('error', {});
   }
 
-  private emitClose(): void {
+  private emitClose(code = 1005, reason = ''): void {
     if (this.closedEmitted) return;
     this.closedEmitted = true;
     this.readyState = 3;
     this.socket = null;
-    this.emit('close', {});
+    this.emit('close', { code, reason });
   }
 
   private onData(chunk: Buffer): void {
@@ -505,7 +511,9 @@ export class NodeWebSocket implements WsLike {
       this.rxBuf = this.rxBuf.subarray(total);
 
       if (opcode === 0x8) {
-        this.close(1000);
+        const remoteCode = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+        const remoteReason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+        this.close(1000, '', remoteCode, remoteReason);
         return;
       }
       if (opcode === 0x9) {

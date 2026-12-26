@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type { DiscoverSubjectDetail, PanResource, PanSearchResult } from '../../../shared/discover';
 import { PanResultList } from '../PanSearch';
 
@@ -40,6 +41,17 @@ export function DetailDrawer(props: DetailDrawerProps): JSX.Element {
   const d = props.detail;
   const panOpened = props.pan.opened ?? false;
   const setPanOpened = props.pan.onOpenChange ?? ((): void => { /* 未受控时降级 */ });
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        props.onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [props.onClose]);
 
   return (
     <>

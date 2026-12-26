@@ -23,6 +23,8 @@ export interface PlaybackStoreState {
   readonly epIndex: number;
   readonly epPending: number | null;
   readonly shareBrowse: ShareBrowseContext | null;
+  /** 无 shareBrowse 时的活跃分享 ID（供一起看「对齐进度」校验 sameEpisode，防误重载） */
+  readonly activeShareId: string;
   readonly liveMeta: LivePlayMeta | null;
 }
 
@@ -37,6 +39,7 @@ export const playbackStore = createStore<PlaybackStoreState>({
   epIndex: 0,
   epPending: null,
   shareBrowse: null,
+  activeShareId: '',
   liveMeta: null,
 });
 
@@ -51,7 +54,7 @@ export function liveMetaFingerprint(m: LivePlayMeta | null): string {
   const qs = m.qualities.map((q) => `${q.id}:${q.selected ? 1 : 0}:${q.requiresLogin ? 1 : 0}`).join(',');
   return [
     m.channelId, m.channelName, m.kind, m.index, m.total,
-    m.qualityId, m.volume, m.muted ? 1 : 0, m.loggedIn ? 1 : 0,
+    m.qualityId, m.volume, m.muted ? 1 : 0, m.paused ? 1 : 0, m.loggedIn ? 1 : 0,
     m.videoWidth, m.videoHeight, qs,
   ].join('|');
 }
@@ -83,16 +86,14 @@ export const playbackActions = {
     latestPositionSec = s.positionSec ?? 0;
     const key = [
       s.playing ? 1 : 0, s.paused ? 1 : 0, s.ready ? 1 : 0,
-      s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0,
+      s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0, s.seeking ? 1 : 0,
       Math.round(s.durationSec ?? 0),
       s.width ?? 0, s.height ?? 0,
       s.volume ?? 0, s.muted ? 1 : 0, s.speed ?? 1,
     ].join('|');
     if (key === lastDiscreteKey) return;
     lastDiscreteKey = key;
-    playbackStore.setState((prev) => ({
-      mpvState: { ...s, positionSec: prev.mpvState?.positionSec ?? s.positionSec },
-    }));
+    playbackStore.setState({ mpvState: { ...s } });
   },
 
   /** 接收 `live:playMeta`：字段未变时直接跳过，避免 3s 轮询反复触发 App 重渲染 */
@@ -114,28 +115,36 @@ export const playbackActions = {
   enterPending(title: string, origin?: PlayOrigin): number {
     const seq = ++playSessionSeq;
     lastLiveFingerprint = 'null';
+    lastDiscreteKey = '';
+    latestPositionSec = 0;
     playbackStore.setState((prev) => ({
       playOrigin: origin ?? prev.playOrigin,
       playing: true,
       parsing: true,
       title,
+      mpvState: null,
       episodes: [],
       epIndex: 0,
       epPending: null,
       shareBrowse: null,
+      activeShareId: '',
       liveMeta: null,
     }));
     return seq;
   },
 
   leavePending(): void {
+    lastDiscreteKey = '';
+    latestPositionSec = 0;
     playbackStore.setState({
       parsing: false,
       playing: false,
+      mpvState: null,
       episodes: [],
       epIndex: 0,
       epPending: null,
       shareBrowse: null,
+      activeShareId: '',
     });
   },
 
@@ -149,19 +158,24 @@ export const playbackActions = {
     readonly index: number;
     readonly origin?: PlayOrigin;
     readonly shareBrowse?: ShareBrowseContext | null;
+    readonly shareId?: string;
   }): void {
     lastLiveFingerprint = 'null';
-    playbackStore.setState((prev) => ({
-      playOrigin: opts.origin ?? prev.playOrigin,
-      playing: true,
-      parsing: false,
-      title: opts.title,
-      episodes: opts.episodes,
-      epIndex: opts.index,
-      epPending: null,
-      shareBrowse: opts.shareBrowse !== undefined ? opts.shareBrowse : prev.shareBrowse,
-      liveMeta: null,
-    }));
+    playbackStore.setState((prev) => {
+      const nextBrowse = opts.shareBrowse !== undefined ? opts.shareBrowse : prev.shareBrowse;
+      return {
+        playOrigin: opts.origin ?? prev.playOrigin,
+        playing: true,
+        parsing: false,
+        title: opts.title,
+        episodes: opts.episodes,
+        epIndex: opts.index,
+        epPending: null,
+        shareBrowse: nextBrowse,
+        activeShareId: opts.shareId ?? nextBrowse?.shareId ?? '',
+        liveMeta: null,
+      };
+    });
   },
 
   setEpisodeState(patch: {
@@ -200,14 +214,20 @@ export const playbackActions = {
         patch.epPending = null;
       }
     } else if (nextIndex !== null && nextIndex !== cur.epIndex) {
+      ++epSwitchSeq;
       patch.epIndex = nextIndex;
       patch.epPending = null;
     }
     if (nextBrowse !== undefined) {
       const sameBrowse = (cur.shareBrowse?.shareId ?? '') === (nextBrowse?.shareId ?? '')
         && (cur.shareBrowse?.pdirFid ?? '') === (nextBrowse?.pdirFid ?? '')
+        && (cur.shareBrowse?.stoken ?? '') === (nextBrowse?.stoken ?? '')
+        && (cur.shareBrowse?.crumbs.length ?? 0) === (nextBrowse?.crumbs.length ?? 0)
         && (cur.shareBrowse?.folders.length ?? 0) === (nextBrowse?.folders.length ?? 0);
-      if (!sameBrowse) patch.shareBrowse = nextBrowse;
+      if (!sameBrowse) {
+        patch.shareBrowse = nextBrowse;
+        if (nextBrowse?.shareId) patch.activeShareId = nextBrowse.shareId;
+      }
     }
     if (nextTitle && nextTitle !== cur.title && (patch.epIndex !== undefined || patch.episodes !== undefined)) {
       patch.title = nextTitle;
@@ -219,13 +239,17 @@ export const playbackActions = {
 
   clearPlaybackUi(): void {
     lastLiveFingerprint = 'null';
+    lastDiscreteKey = '';
+    latestPositionSec = 0;
     playbackStore.setState({
       playing: false,
       parsing: false,
+      mpvState: null,
       episodes: [],
       epIndex: 0,
       epPending: null,
       shareBrowse: null,
+      activeShareId: '',
       liveMeta: null,
     });
   },

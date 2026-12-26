@@ -297,8 +297,13 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
 
   const onKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>): void => {
     if (dur <= 0) return;
-    if (e.key === 'ArrowLeft') { e.preventDefault(); props.onSeek(Math.max(0, props.positionSec - 5)); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); props.onSeek(Math.min(dur, props.positionSec + 5)); }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      const curSec = liveRatioRef.current ? ratioRef.current * dur : props.positionSec;
+      const delta = e.key === 'ArrowLeft' ? -5 : 5;
+      props.onSeek(Math.max(0, Math.min(dur, curSec + delta)));
+    }
   }, [dur, props]);
 
   const thick = dragging || hoverRatio !== null;
@@ -453,23 +458,29 @@ export function VolumeSlider(props: {
     }
   }, []);
 
+  const volInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    const el = volInputRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent): void => {
+      e.preventDefault();
+      apply(localRef.current + (e.deltaY < 0 ? 5 : -5));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => { el.removeEventListener('wheel', onWheel); };
+  }, [apply]);
+
   return (
     <input
+      ref={volInputRef}
       type="range" min={0} max={100} step={1}
       value={local}
-      /**
-       * ⚠ **必须 `preventDefault`**：不拦的话滚轮会冒泡到外层，
-       * 顺手把页面/舞台滚动带一下（真机上表现为"调音量时画面抖一下"）。
-       */
-      onWheel={(e) => {
-        e.preventDefault();
-        apply(localRef.current + (e.deltaY < 0 ? 5 : -5));
-      }}
       className="pbar-vol"
       aria-label="音量"
       data-role="volume-slider"
       onPointerDown={() => setDragging(true)}
       onPointerUp={() => { setDragging(false); onChangeRef.current(localRef.current); }}
+      onWheel={(e) => { if (!e.defaultPrevented) apply(localRef.current + (e.deltaY < 0 ? 5 : -5)); }}
       onChange={(e) => apply(Number(e.target.value))}
     />
   );

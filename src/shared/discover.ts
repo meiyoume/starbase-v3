@@ -515,10 +515,14 @@ export function beautifyMediaTitle(raw: string): { title: string; year?: number;
   let year: number | undefined;
   for (const p of parts) {
     const low = p.toLowerCase();
-    /** 纯年份 → 记为 year 并继续往后看（后面通常是技术串，会被下一步截断） */
+    /** 纯年份 → 若前面已有片名则截断；首词就是年份的片名（如《2012》《1917》）先保留 */
     if (/^(19|20)\d{2}$/.test(p)) {
-      year = Number(p);
-      break;
+      if (kept.length > 0) {
+        year = Number(p);
+        break;
+      }
+      kept.push(p);
+      continue;
     }
     if (TECH_TOKENS.includes(low)) break;
     /** 形如 `DDP5`、`DD5.1`、`H265-10bit` 的组合词 */

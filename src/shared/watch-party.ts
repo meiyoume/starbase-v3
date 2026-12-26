@@ -51,6 +51,8 @@ export type WatchPartyMedia =
   | {
       readonly kind: 'local';
       readonly title: string;
+      /** 跨端不可直接拉起的片源（如安卓 cms_vod 站源），不进入点播屏障亦不误判本地同片 */
+      readonly unresolvable?: boolean;
     };
 
 export interface WatchPartyPlayback {
@@ -59,6 +61,8 @@ export interface WatchPartyPlayback {
   readonly speed: number;
   readonly serverTime: number;
   readonly updatedBy: string;
+  /** 发起本次状态变更的成员 clientId（同昵称多设备时用于准确区分自己与对方） */
+  readonly updatedById?: string;
   readonly startAtServerTime?: number;
 }
 
@@ -224,7 +228,7 @@ function base64UrlDecodeBytes(text: string): Uint8Array | null {
   return new Uint8Array(out);
 }
 
-/** 根据服务器 URL 自动识别协议（支持安卓版 `wss://.../sync` 与电脑版旧中继） */
+/** 根据服务器 URL 自动识别协议（支持安卓版 `wss://.../sync`、局域网 `ws://IP:8787` 与电脑版旧中继） */
 export function detectWatchPartyProtocol(serverUrl: string, explicit?: WatchPartyProtocol): WatchPartyProtocol {
   if (explicit === 'starbase-sync' || explicit === 'legacy') return explicit;
   const raw = String(serverUrl || '').trim();
@@ -233,7 +237,9 @@ export function detectWatchPartyProtocol(serverUrl: string, explicit?: WatchPart
     const u = new URL(raw);
     const p = u.pathname.toLowerCase();
     const h = u.hostname.toLowerCase();
-    if (p.includes('/sync') || h.startsWith('sync.') || (u.protocol === 'wss:' && !p.endsWith('/ws'))) {
+    const port = u.port;
+    if (p.endsWith('/ws') || port === '18920') return 'legacy';
+    if (p.includes('/sync') || h.startsWith('sync.') || port === '8787' || port === '8448' || u.protocol === 'wss:') {
       return 'starbase-sync';
     }
   } catch { /* */ }
@@ -485,23 +491,27 @@ export function fromStarbaseSyncMedia(raw: unknown): WatchPartyMedia | null {
     return { kind: 'live', channelId: channelId || title, title };
   }
   if (kind === 'cms_vod') {
-    return { kind: 'local', title: String(o['title'] || '手机站源视频').trim() };
+    return { kind: 'local', title: String(o['title'] || '手机站源视频').trim(), unresolvable: true };
   }
   return null;
 }
 
 /** 规范化直播台名/ID 以便电脑与安卓跨端精确匹配同一电视台（如 `cctv:cctv5plus` ↔ `CCTV-5+ 体育赛事`、`cctv:cctvjilu` ↔ `CCTV-9 纪录`） */
 export function normalizeLiveChannelKey(raw: string): string {
-  const s = String(raw || '').trim().toLowerCase();
+  const cleanedRaw = String(raw || '').replace(/^.*\u0000/, '').trim();
+  const s = cleanedRaw.toLowerCase();
   if (!s) return '';
   /* 央视官网非数字 slug 与别名先归一，避免 `cctv5plus` 被误截成 `cctv5`、`cctvjilu`/`cctvchild`/`cctv4k` 跨端失配 */
   if (/cctv[\s\-:_]*(?:5plus|5\+)/i.test(s)) return 'cctv5+';
-  if (/cctv[\s\-:_]*jilu/i.test(s) || /cctv[\s\-:_]*9\b/i.test(s)) return 'cctv9';
-  if (/cctv[\s\-:_]*child/i.test(s) || /cctv[\s\-:_]*14\b/i.test(s)) return 'cctv14';
-  if (/cctv[\s\-:_]*16\b/i.test(s) || /奥林匹克/.test(s) || /^cctv:cctv4k$/.test(s)) return 'cctv16';
+  if (/cctv[\s\-:_]*jilu/i.test(s) || /cctv[\s\-:_]*9(?!\d|\+)/i.test(s)) return 'cctv9';
+  if (/cctv[\s\-:_]*child/i.test(s) || /cctv[\s\-:_]*14(?!\d|\+)/i.test(s)) return 'cctv14';
+  if (/cctv[\s\-:_]*16(?!\d|\+)/i.test(s) || /奥林匹克/.test(s) || /^cctv:cctv4k$/.test(s)) return 'cctv16';
   const cctvM = /cctv[\s\-:_]*(\d+\+?|4k|8k)/i.exec(s);
   if (cctvM?.[1]) return `cctv${cctvM[1].toLowerCase()}`;
-  return s.replace(/^cctv:/, '').replace(/[\s\-_·•()（）\[\]【】]/g, '').replace(/(高清|超清|标清|4k|hd)$/i, '');
+  return s
+    .replace(/^cctv:/, '')
+    .replace(/[\s\-_·•()（）\[\]【】]/g, '')
+    .replace(/(?:超高清|全高清|高清|超清|标清|蓝光|1080p?|720p?|4k|8k|fhd|uhd|hd|频道|直播)+$/i, '');
 }
 
 /** 结合服务器时间戳与时钟偏移，推算此刻应处的精确播放位置（秒） */

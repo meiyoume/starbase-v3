@@ -25,6 +25,8 @@ export interface LiveProgressStripProps {
   readonly onPreviewSec?: (sec: number | null) => void;
   /** 是否渲染进度条本体（直播页不需要） */
   readonly withBar?: boolean;
+  /** 切集/换片时变化的标识，变化立即清零残留的上一集缓冲条与锚点 */
+  readonly resetKey?: string;
 }
 
 /** 外推安全上限：超过这么久没收到锚点就不再往前推（防暂停后飘走） */
@@ -89,9 +91,19 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     paintBuffer(bufferedSecRef.current);
   }, [dur]);
 
-  /* ---- rAF 平滑外推（只写 DOM，不 setState） ---- */
   useEffect(() => {
-    if (props.paused || !props.playing || preview !== null) {
+    if (props.resetKey === undefined) return;
+    bufferedSecRef.current = 0;
+    anchorPos.current = 0;
+    anchorAt.current = performance.now();
+    lastSec.current = -1;
+    barApi.current?.setBufferedRatio(0);
+    barApi.current?.setRatio(0);
+  }, [props.resetKey]);
+
+  /* ---- rAF 平滑外推（只写 DOM，不 setState；悬停预览不再中断进度条外推避免回跳） ---- */
+  useEffect(() => {
+    if (props.paused || !props.playing) {
       paint(anchorPos.current, true);
       return;
     }
@@ -116,7 +128,7 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     };
     raf = requestAnimationFrame(tick);
     return () => { alive = false; cancelAnimationFrame(raf); };
-  }, [props.paused, props.playing, props.speed, props.durationSec, preview]);
+  }, [props.paused, props.playing, props.speed, props.durationSec]);
 
   useEffect(() => {
     if (preview === null) paint(shownRef.current, true);

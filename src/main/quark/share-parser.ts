@@ -153,36 +153,29 @@ export function parseEpisodeNumber(name: string): number {
   // 纯数字文件名 12.mp4
   if (/^\d{1,4}$/.test(base.trim())) return clampEp(parseInt(base.trim(), 10));
 
+  // 先清洗编码/声道/年份，避免把 H.265 / DDP5.1 / 2024 误判为集号
+  const preCleaned = base
+    .replace(/\b\d{3,4}\s*[pPiI]\b/g, ' ')
+    .replace(/\b(?:480|540|576|720|1080|1440|2160|4320)\b/g, ' ')
+    .replace(/(?:^|[^A-Za-z0-9])(?:[xh]\.?26[45]|ddp?\s*\d(?:\.\d)?|aac\s*\d(?:\.\d)?|[57]\.[01]|hdr10\+?|10bit|8bit)(?![A-Za-z0-9])/gi, ' ')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ');
+
   // 末尾的 - 12 / _12 / 空格 12（取最后一个数字串，长度 1~4）
-  /**
-   * ⚠ 这里也必须排除分辨率：`baseName('movie.720.mkv')` = `'movie.720'`，
-   * `.720` 正好在末尾，会被 `[-\s._[](\d{1,4})$` 命中 → 误判成第 720 集。
-   * 实测踩过这条（比兜底那条更早触发，光修兜底不够）。
-   */
-  const tail = /[-\s._[](\d{1,4})(?:\s*(?:[\]\[]|$|1080|2160|720|4k|hdr|x26))/i.exec(base);
+  const tail = /[-\s._[](\d{1,4})(?:\s*(?:[\]\[]|$|1080|2160|720|4k|hdr|x26))/i.exec(preCleaned);
   if (tail && tail[1]) {
     const n = parseInt(tail[1], 10);
-    if (!isResolutionNumber(n)) return clampEp(n);
+    if (!isResolutionNumber(n) && !(n >= 1900 && n <= 2100)) return clampEp(n);
   }
 
   // 兜底：最后一个独立的 1~4 位数字（常见于 `[Group] Show Name - 07 [1080p]`）
-  /**
-   * ⚠ **先把分辨率/编码标记整段剔掉再找数字**。
-   * 之前是"找到数字后比对是不是 720/1080"，但 `movie.720.mkv` 这种
-   * 数字后面没有 `p`、也不是末尾，会被误当成集数 720
-   * （实测踩过：一部电影被解析成"第 720 集"）。
-   */
-  const cleaned = base
-    .replace(/\b\d{3,4}\s*[pPiI]\b/g, ' ')          // 1080p / 2160P / 1080i
-    .replace(/\b(?:480|540|576|720|1080|1440|2160|4320)\b/g, ' ')  // 裸分辨率
-    .replace(/\b(?:x|h)\.?26[45]\b/gi, ' ')          // x264 / h265
-    .replace(/\b(?:4k|8k|uhd|hdr|sdr|dv|atmos|dts|aac|flac|10bit|8bit)\b/gi, ' ');
+  const cleaned = preCleaned
+    .replace(/\b(?:4k|8k|uhd|hdr|sdr|dv|atmos|dts|aac|flac)\b/gi, ' ');
   const all = [...cleaned.matchAll(/(?:^|[^\d])(\d{1,4})(?![\d])/g)];
   if (all.length) {
     const last = all[all.length - 1];
     if (last && last[1]) {
       const n = parseInt(last[1], 10);
-      if (!isResolutionNumber(n)) return clampEp(n);
+      if (!isResolutionNumber(n) && !(n >= 1900 && n <= 2100)) return clampEp(n);
     }
   }
   return 0;

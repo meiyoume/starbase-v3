@@ -144,8 +144,11 @@ export function parseEpisodeNumber(text: string): EpisodeNumber {
     if (ep > 0) return { season: 0, episode: ep, hasSeason: false };
   }
 
-  /* ④ 独立数字段（拒绝年份/分辨率） */
-  const tokens = s.split(/[\s._\-–—()\[\]{}《》/\\]+/).filter(Boolean);
+  /* ④ 独立数字段（先剥离编码/声道/位深噪声段，拒绝 H.265/DDP5.1/年份/分辨率误判集号） */
+  const noCodec = s
+    .replace(/(?:^|[^A-Za-z0-9])(?:[hx]\.?26[45]|ddp?\s*\d(?:\.\d)?|aac\s*\d(?:\.\d)?|ac3|dts[\s._-]*hd|dts|hdr10\+?|dv|10bit|8bit|[57]\.[01])(?![A-Za-z0-9])/gi, ' ')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ');
+  const tokens = noCodec.split(/[\s._\-–—()\[\]{}《》/\\]+/).filter(Boolean);
   for (const tok of tokens) {
     if (!/^\d{1,4}$/.test(tok)) continue;
     const n = Number(tok);
@@ -159,11 +162,13 @@ export function parseEpisodeNumber(text: string): EpisodeNumber {
     return { season: 0, episode: n, hasSeason: false };
   }
 
-  /* ⑤ 尾段 `- 23`（上面 token 拆分已覆盖，这里兜底连写形态） */
-  const tail = /(?:^|[^0-9])(\d{1,3})$/.exec(s);
+  /* ⑤ 尾段 `- 23`（同样基于清洗后的串，兜底连写形态） */
+  const tail = /(?:^|[^0-9])(\d{1,3})$/.exec(noCodec.trim());
   if (tail && tail[1]) {
     const n = Number(tail[1]);
-    if (n > 0 && n <= 999) return { season: 0, episode: n, hasSeason: false };
+    if (n > 0 && n <= 999 && ![720, 480, 360, 240, 60, 120, 144].includes(n)) {
+      return { season: 0, episode: n, hasSeason: false };
+    }
   }
 
   return none;
@@ -207,7 +212,8 @@ export function titleFromFileName(raw: string): string {
    * 复合词拆成 token 后就认不出来了（`WEB` 与 `DL` 都不在单词表里），
    * 所以必须在分词前整段删掉。
    */
-  s = s.replace(/\b(web[\s._-]?dl|web[\s._-]?rip|blu[\s._-]?ray|bd[\s._-]?rip|h\.?26[45]|x\.?26[45]|dolby[\s._-]?vision|国粤双语|中英双字|蓝光原盘)\b/gi, ' ');
+  s = s.replace(/\b(web[\s._-]?dl|web[\s._-]?rip|blu[\s._-]?ray|bd[\s._-]?rip|h\.?26[45]|x\.?26[45]|dolby[\s._-]?vision)\b/gi, ' ');
+  s = s.replace(/(?:国粤双语|中英双字|蓝光原盘)/g, ' ');
   s = s.replace(/[.\s_\-–—()[\]{}]+/g, ' ');
   const toks = s.split(/\s+/).filter((t) => t && !isNoiseToken(t));
   const out = toks.join(' ').trim();

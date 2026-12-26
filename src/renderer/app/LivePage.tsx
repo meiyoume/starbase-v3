@@ -118,11 +118,27 @@ export function LivePage(props: LivePageProps): JSX.Element {
    * 渲染一张清晰的中文状态卡，并给「一键切到下一可播频道」按钮。
    */
   const [restrictedCh, setRestrictedCh] = useState<{ id: string; name: string; text: string } | null>(null);
-  /** Airspace 防遮挡：显示限播状态卡时立刻藏起原生 WebContentsView，避免盖住"下一台/去登录"按钮 */
+  const hadRestrictedRef = useRef(false);
+  /** Airspace 防遮挡：显示限播卡时藏起原生视图；关闭限播卡后立即重报矩形恢复原生视图防永久黑屏 */
   useEffect(() => {
-    if (!restrictedCh) return;
-    void bridge().invoke('live:hideNow').catch(() => { /* */ });
-  }, [restrictedCh]);
+    if (restrictedCh) {
+      hadRestrictedRef.current = true;
+      void bridge().invoke('live:hideNow').catch(() => { /* */ });
+      return;
+    }
+    if (hadRestrictedRef.current) {
+      hadRestrictedRef.current = false;
+      const el = props.stageRef.current;
+      if (el && props.visible !== false && props.liveMeta) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 2 && r.height > 2) {
+          void bridge().invoke('stage:setVideoRect', {
+            left: r.left, top: r.top, width: r.width, height: r.height,
+          } as never).catch(() => { /* */ });
+        }
+      }
+    }
+  }, [restrictedCh, props.stageRef, props.visible, props.liveMeta]);
   /**
    * **直播暂停态**（v4.0.4）：`null` = 未知/跟随 mpv，`true/false` = 央视
    * 内嵌 `<video>` 的实时状态。切台时重置成 null，避免上一个台的暂停态
@@ -137,11 +153,17 @@ export function LivePage(props: LivePageProps): JSX.Element {
   const lastMetaFpRef = useRef('');
   /** 音量滑条乐观值 + 30ms 节流 */
   const [localVol, setLocalVol] = useState<number | null>(null);
+  const lastNonZeroVolRef = useRef<number>(70);
   const volTimerRef = useRef<number | null>(null);
   const pendingVolRef = useRef<number | null>(null);
 
   const active = props.liveMeta;
   const shownVolume = localVol ?? active?.volume ?? 100;
+  if (shownVolume > 0) lastNonZeroVolRef.current = shownVolume;
+
+  useEffect(() => {
+    if (typeof active?.paused === 'boolean') setEmbedPaused(active.paused);
+  }, [active?.paused]);
 
   useEffect(() => {
     setLocalVol(null);
@@ -188,6 +210,9 @@ export function LivePage(props: LivePageProps): JSX.Element {
   useEffect(() => {
     if (props.visible === false) {
       playSeqRef.current += 1;
+      setPendingChannel(null);
+      setBusy('');
+      setRestrictedCh(null);
       return;
     }
     void bridge().invoke('stage:setRailOpen', railOpen).catch(() => { /* 主进程没就绪 */ });
@@ -772,7 +797,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
               className="btn btn-ghost h-8 w-8 shrink-0 px-0"
               title={shownVolume === 0 ? '恢复音量' : '静音'}
               onClick={() => {
-                const next = shownVolume === 0 ? 70 : 0;
+                const next = shownVolume === 0 ? (lastNonZeroVolRef.current || 70) : 0;
                 setLocalVol(next);
                 void bridge().invoke('live:setVolume', next);
               }}

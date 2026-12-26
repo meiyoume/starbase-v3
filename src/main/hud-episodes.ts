@@ -30,7 +30,7 @@ export function hudPlayBrowsedEpisode(deps: HudEpisodeDeps, index: number): Prom
   const quark = deps.quark;
   if (!quark) return Promise.resolve(NO_QUARK());
   const page = quark.activeBrowsePage();
-  if (!page) return Promise.resolve(fail(appError('BAD_INPUT', '目录还没加载完，请稍后重试')));
+  if (!page || page.videos.length === 0) return Promise.resolve(fail(appError('BAD_INPUT', '目录还没加载完，请稍后重试')));
   const idx = Math.max(0, Math.min(Number(index) || 0, page.videos.length - 1));
   return deps.run('全屏目录切集', () => quark.playShareFile({
     shareId: page.shareId,

@@ -87,14 +87,27 @@ export class FxStore {
   }
 
   private save(): void {
+    const tmp = this.file + '.tmp';
+    const old = this.file + '.old';
+    let movedOld = false;
     try {
       mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = this.file + '.tmp';
       writeFileSync(tmp, JSON.stringify(this.cur, null, 2), 'utf8');
-      if (existsSync(this.file)) { try { renameSync(this.file, this.file + '.old'); } catch { /* */ } }
+      if (existsSync(this.file)) {
+        try { renameSync(this.file, old); movedOld = true; } catch { /* */ }
+      }
       renameSync(tmp, this.file);
-      try { if (existsSync(this.file + '.old')) renameSync(this.file + '.old', this.file + '.discard'); } catch { /* */ }
+      if (movedOld && existsSync(old)) {
+        try {
+          const { unlinkSync } = require('node:fs') as typeof import('node:fs');
+          unlinkSync(old);
+        } catch { /* */ }
+      }
     } catch (e) {
+      /* 若替换失败且原文件已移至 .old，立刻还原防止丢失配置 */
+      if (movedOld && !existsSync(this.file) && existsSync(old)) {
+        try { renameSync(old, this.file); } catch { /* */ }
+      }
       this.log('[fx] 保存失败：' + (e as Error).message);
     }
   }

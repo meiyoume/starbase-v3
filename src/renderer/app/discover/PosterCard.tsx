@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { beautifyMediaTitle, type DiscoverItem } from '../../../shared/discover';
 import { formatClock as clock, formatWatchedAt, type HistoryEntry } from '../../../shared/library';
 
@@ -49,7 +49,7 @@ export function ResumeCard(props: ResumeCardProps): JSX.Element {
         {props.poster ? (
           <img src={props.poster} alt="" />
         ) : (
-          <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'linear-gradient(135deg, #e9edf5, #d7deea)', color: '#7b8598' }}>
+          <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'linear-gradient(135deg, var(--bg-soft), var(--bg-sunk))', color: 'var(--text-3)' }}>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2ZM14 2v6h6" />
               <path d="m10 11.5 4.5 2.5-4.5 2.5v-5Z" />
@@ -101,12 +101,12 @@ export function ResumeCard(props: ResumeCardProps): JSX.Element {
           type="button"
           title="不看这条了，删掉记录"
           aria-label="删除这条继续观看记录"
-          className="group-hover:opacity-100"
+          className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
           style={{
             position: 'absolute', right: 6, top: 6, width: 24, height: 24,
             display: 'grid', placeItems: 'center', borderRadius: '50%',
             background: 'var(--bg-sunk)', color: 'var(--text-3)',
-            border: 0, cursor: 'pointer', opacity: 0, transition: 'opacity 150ms',
+            border: 0, cursor: 'pointer', transition: 'opacity 150ms',
           }}
           onClick={(e) => {
             e.stopPropagation();
@@ -144,6 +144,7 @@ export interface PosterCardProps {
 export const PosterCard = memo(function PosterCard(props: PosterCardProps): JSX.Element {
   const { item, src } = props;
   const [broken, setBroken] = useState(false);
+  useEffect(() => { setBroken(false); }, [src]);
   const showFallback = !src || broken;
 
   return (

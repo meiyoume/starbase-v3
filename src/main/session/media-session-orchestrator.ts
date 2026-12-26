@@ -262,20 +262,21 @@ export class MediaSessionOrchestrator {
       }
     }
 
-    /* 2. 同分享同目录 0ms 热切集 */
+    /* 2. 同分享同目录 0ms 热切集（校验 pdirFid 匹配并传入真实 folders，杜绝多季同名目录错播） */
     const hudEps = q.hudEpisodes();
     const curCtx = hudEps?.browseContext;
-    if (hudEps && curCtx && curCtx.shareId === media.shareId && hudEps.episodes.length > 0) {
+    const samePdir = !media.pdirFid || media.pdirFid === '0' || curCtx?.pdirFid === media.pdirFid;
+    if (hudEps && curCtx && curCtx.shareId === media.shareId && samePdir && hudEps.episodes.length > 0) {
       const match = decideSharePageMatch(
         {
           shareId: curCtx.shareId,
           pdirFid: curCtx.pdirFid,
           videos: hudEps.episodes,
-          folders: [],
+          folders: curCtx.folders ?? [],
         } as unknown as ShareBrowsePage,
         media,
       );
-      if (match.canPlay && match.index >= 0 && match.index < hudEps.episodes.length) {
+      if (match.canPlay && match.exact && match.index >= 0 && match.index < hudEps.episodes.length) {
         const sr = await this.runQuarkPlay(
           '一起看同目录热切集',
           () => q.selectEpisode(match.index),

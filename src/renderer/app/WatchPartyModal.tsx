@@ -8,7 +8,7 @@
  *  3. **双向共控**：默认两人都能点暂停、开始、拖进度、换集、切电视台（可选切为「仅房主可操控」）；
  *  4. **实时互动**：快捷表情/短语气泡直达对方屏幕（含全屏 HUD 提示）。
  */
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   formatWatchPartyInvite,
   type WatchPartyProtocol,
@@ -179,6 +179,11 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
     }
   };
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
   const handleCopyInvite = async (): Promise<void> => {
     const invite = formatWatchPartyInvite(
       state.roomCode,
@@ -195,7 +200,11 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
           ? '已复制手机/电脑通用专属口令（安卓星幕影院与电脑版粘贴一次即永久记住）'
           : '已复制专属邀请口令（内含服务器与通行密钥，请仅私发给对方，粘贴一次即永久记住）',
       );
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       uiActions.pushToast(`分享码：${state.roomCode}（请手动复制）`);
     }
@@ -437,7 +446,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                           disabled={busy || connecting}
                           className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition-opacity disabled:opacity-60"
                           style={{ background: '#e11d48' }}
-                          onClick={() => void handleJoin(room.code, room.serverUrl, room.serverToken, room.protocol)}
+                          onClick={() => void handleJoin(room.code, room.serverUrl, room.serverToken ?? '', room.protocol)}
                         >
                           一键重回
                         </button>
@@ -483,7 +492,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                     data-role="watch-party-code-input"
                     className="min-w-0 flex-1 rounded-xl px-3 py-2 text-[13px] outline-none"
                     style={{ background: 'var(--surface)', border: '1px solid var(--line)', color: 'var(--ink)' }}
-                    placeholder="粘贴手机/电脑口令（STARBASE-SYNC://…）或 6 位分享码"
+                    placeholder="粘贴手机/电脑专属口令（STARBASE-SYNC://…）或房间号"
                     value={codeInput}
                     onChange={(e) => setCodeInput(e.currentTarget.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') void handleJoin(codeInput); }}

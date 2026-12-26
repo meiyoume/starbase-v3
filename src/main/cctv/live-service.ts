@@ -59,11 +59,20 @@ export class LiveService {
   private current: { channel: LiveChannel; list: LiveChannel[]; index: number } | null = null;
   /** 央视登录后自动升档代次令牌：切台或停播递增，立即作废旧频道的升档循环 */
   private upgradeSeq = 0;
+  /** 切台竞态代次令牌：快速连续切台时丢弃过期 await 后的写回 */
+  private playSeq = 0;
   /** 最近一次隔离统计（诊断/验收用；由 embed 的 onReady 回调回填） */
   private lastIsolateStats = {
     hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, softKept: 0,
     restricted: false, restrictionText: '',
   };
+
+  private resetIsolateStats(): void {
+    this.lastIsolateStats = {
+      hiddenSiblings: 0, hiddenOverlays: 0, hasVideo: false, softKept: 0,
+      restricted: false, restrictionText: '',
+    };
+  }
 
   constructor(opts: LiveServiceOptions) {
     this.opts = opts;
@@ -179,11 +188,15 @@ export class LiveService {
   private async playCctv(ch: LiveChannel, list: LiveChannel[], index: number): Promise<Result<LivePlayMeta>> {
     const slug = ch.slug;
     if (!slug) return fail(appError('BAD_INPUT', '这个央视频道缺少 slug'));
+    const myPlaySeq = ++this.playSeq;
+    this.upgradeSeq++;
+    this.resetIsolateStats();
     const url = this.opts.liveUrlFor
       ? this.opts.liveUrlFor(slug)
       : cctvLiveUrl(slug, CCTV_LIVE_URL_TEMPLATE);
 
     const r = await this.opts.stage.playEmbed({ url, isLive: true });
+    if (myPlaySeq !== this.playSeq) return fail(appError('BAD_INPUT', '切台已取消'));
     if (!r.ok) return fail(appError('ENGINE', r.error ?? '央视页面打不开'));
 
     this.current = { channel: ch, list, index };
@@ -192,19 +205,11 @@ export class LiveService {
     return ok(await this.buildMeta(ch, list, index));
   }
 
-  /** 卫视 / 自定义源：走 mpv */
+  /** 卫视 / 自定义源：走 mpv（支持逐台请求头 headers） */
   private async playByMpv(ch: LiveChannel, list: LiveChannel[], index: number): Promise<Result<LivePlayMeta>> {
     const url = String(ch.url || '').trim();
     if (!url) return fail(appError('BAD_INPUT', '这个频道没有可播放地址'));
 
-    /**
-     * **离线硬闸也必须管住 mpv 这条路**（真 bug，验收抓到的）。
-     *
-     * `RateLimitedHttpClient` 只在 HTTP 客户端内部拦非回环地址；
-     * 而卫视/自定义源是**直接交给 mpv 拉**的 —— 完全绕过了那个客户端。
-     * 结果就是：`STARBASE_OFFLINE=1` 下播精选卫视居然真的去连了外网。
-     * 这里补一道，判据与 HTTP 客户端保持一致（isLoopback）。
-     */
     if (process.env[OFFLINE_ENV_KEY] === '1') {
       let host = '';
       try { host = new URL(url).hostname; } catch { host = ''; }
@@ -215,21 +220,24 @@ export class LiveService {
       }
     }
 
+    const myPlaySeq = ++this.playSeq;
     this.upgradeSeq++;
-    const r = await this.opts.stage.play({ url, isLive: true });
+    this.resetIsolateStats();
+    const r = await this.opts.stage.play({
+      url,
+      isLive: true,
+      ...(ch.headers ? { headers: ch.headers } : {}),
+    });
+    if (myPlaySeq !== this.playSeq) return fail(appError('BAD_INPUT', '切台已取消'));
     if (!r.ok) return fail(appError('ENGINE', r.error ?? '播放器起不来'));
     this.current = { channel: ch, list, index };
     return ok(await this.buildMeta(ch, list, index));
   }
 
-  /**
-   * 停播：按「静音 → stop → 移除视图 → destroy」释放内嵌。
-   *
-   * 内嵌必须真的 `dispose()`（= webContents.close()）：
-   * 只 stop 的话央视页面还在后台解码，CPU 烧一个核、还有声音（实测）。
-   */
   async stop(): Promise<Result<void>> {
+    this.playSeq++;
     this.upgradeSeq++;
+    this.resetIsolateStats();
     const cur = this.current;
     this.current = null;
     // 两种引擎都清一遍（幂等）
@@ -261,6 +269,7 @@ export class LiveService {
     let muted = false;
     let vol = 100;
     let qualityId = '';
+    let paused = false;
     if (isCctv) {
       /** v4.2.7：清晰度 + 分辨率 + 音量合并为一次 executeJavaScript（snapshot） */
       const snap = await this.opts.embed.snapshot();
@@ -268,12 +277,14 @@ export class LiveService {
         qualities = Array.isArray(snap.qualities) ? snap.qualities : [];
         realW = snap.videoWidth ?? 0; realH = snap.videoHeight ?? 0;
         muted = !!snap.muted; vol = snap.volume ?? 100; qualityId = snap.qualityId || '';
+        paused = !!snap.paused;
       }
     } else {
       const s = this.opts.mpv.getState();
       realW = s.width; realH = s.height;
       vol = s.volume;
       muted = s.muted;
+      paused = !!s.paused;
     }
     return {
       channelId: ch.id,
@@ -288,6 +299,7 @@ export class LiveService {
       videoHeight: realH,
       muted,
       volume: vol,
+      paused,
     };
   }
 

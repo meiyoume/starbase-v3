@@ -81,6 +81,9 @@ interface HostState {
   /** 熔断截止时间戳；0 表示没熔断 */
   blockedUntil: number;
   queue: Array<() => void>;
+  /** 单一去重推进定时器，防止并发满载产生 0ms 忙等风暴 */
+  pumpTimer: ReturnType<typeof setTimeout> | null;
+  pumpAt: number;
 }
 
 export class RateLimitedHttpClient {
@@ -120,8 +123,17 @@ export class RateLimitedHttpClient {
 
   /** 测试/换源时清掉某域（或全部）的熔断与排队状态 */
   reset(host?: string): void {
-    if (host) this.hosts.delete(normalizeHost(host));
-    else this.hosts.clear();
+    if (host) {
+      const k = normalizeHost(host);
+      const st = this.hosts.get(k);
+      if (st?.pumpTimer) { clearTimeout(st.pumpTimer); st.pumpTimer = null; st.pumpAt = 0; }
+      this.hosts.delete(k);
+    } else {
+      for (const st of this.hosts.values()) {
+        if (st.pumpTimer) { clearTimeout(st.pumpTimer); st.pumpTimer = null; st.pumpAt = 0; }
+      }
+      this.hosts.clear();
+    }
   }
 
   async request(url: string, opts: HttpRequestOptions = {}): Promise<Result<HttpResponse>> {
@@ -159,7 +171,7 @@ export class RateLimitedHttpClient {
     }
 
     // ---- ④ 进队（按域限并发 + 同域间隔）----
-    const slot = await this.acquire(host);
+    const slot = await this.acquire(host, opts.gapMs);
     if (!slot.ok) {
       // 排队期间被熔断（tripBreaker 会把排队的放掉），这里再次明确拒绝
       return fail(appError(
@@ -252,56 +264,50 @@ export class RateLimitedHttpClient {
   private stateOf(host: string): HostState {
     let st = this.hosts.get(host);
     if (!st) {
-      st = { active: 0, nextAllowedAt: 0, blockedUntil: 0, queue: [] };
+      st = { active: 0, nextAllowedAt: 0, blockedUntil: 0, queue: [], pumpTimer: null, pumpAt: 0 };
       this.hosts.set(host, st);
     }
     return st;
   }
 
+  private clearPumpTimer(st: HostState): void {
+    if (st.pumpTimer) {
+      clearTimeout(st.pumpTimer);
+      st.pumpTimer = null;
+      st.pumpAt = 0;
+    }
+  }
+
   /**
    * 拿一个执行槽：**同时**满足「并发未满」与「同域间隔已到」。
-   * 不满足就进队，由 `release()` / 定时器把队列往前推。
+   * 不满足就进队，由 `release()` / 单一去重定时器把队列往前推（杜绝 0ms 忙等与定时器裂变）。
    */
-  private acquire(host: string): Promise<{ ok: boolean }> {
+  private acquire(host: string, gapOverrideMs?: number): Promise<{ ok: boolean }> {
     const st = this.stateOf(host);
     if (st.blockedUntil > this.now()) return Promise.resolve({ ok: false });
     if (st.active < this.maxConcurrencyPerHost && this.intervalReady(st)) {
       st.active++;
+      this.scheduleNext(host, gapOverrideMs);
       return Promise.resolve({ ok: true });
     }
     return new Promise((resolve) => {
       st.queue.push(() => {
         if (st.blockedUntil > this.now()) { resolve({ ok: false }); return; }
         st.active++;
+        this.scheduleNext(host, gapOverrideMs);
         resolve({ ok: true });
       });
-      /**
-       * **必须无条件挂一次定时器推进队列。**
-       *
-       * 这里曾经有一个真实的死锁：
-       *   · 旧写法只在「并发没满、只是间隔没到」时才 `setTimeout(pump)`；
-       *   · 而「并发已满」时完全靠 `release()` 来唤醒；
-       *   · 但 `release()` 只有在某个请求**真正结束**时才跑 ——
-       *     如果此刻并没有在飞的请求（例如前面几次请求都因为
-       *     熔断/超时提前返回、`active` 计数与真实在飞数已经不一致），
-       *     队列就**永远没人来推**。
-       *
-       * 实测表现：`cleanCloud` 发删除请求后一直不返回，
-       * 直到 cloud-cleaner 的 45 秒硬超时把它掐掉（日志停在上一条）。
-       *
-       * 现在无条件挂（取「间隔到点」与「并发可能空出」的较小者），
-       * 最坏情况下每 `gapSameHostMs` 再试一次 —— 有界、不会永久卡住。
-       * `pump()` 自身每次都重新检查并发与间隔，重复唤醒是无害的。
-       */
-      const gapWait = Math.max(0, st.nextAllowedAt - this.now());
-      const wait = Math.min(gapWait, this.gapSameHostMs);
-      /**
-       * **不能 `unref()`**：排队的请求还没发出去，此时若没有别的句柄，
-       * 事件循环会被判定为空并直接退出（实测：连着搜第二部片，
-       * 进程报 `unsettled top-level await` 后静默结束）。
-       * 队列里有人 = 有活没干完，必须撑住事件循环。
-       */
-      setTimeout(() => this.pump(host), wait);
+      const now = this.now();
+      const gapWait = Math.max(0, st.nextAllowedAt - now);
+      const wait = st.active >= this.maxConcurrencyPerHost
+        ? Math.max(50, this.gapSameHostMs)
+        : Math.max(1, Math.min(gapWait, this.gapSameHostMs || gapWait || 1));
+      const targetAt = now + wait;
+      if (!st.pumpTimer || st.pumpAt <= 0 || targetAt < st.pumpAt) {
+        this.clearPumpTimer(st);
+        st.pumpAt = targetAt;
+        st.pumpTimer = setTimeout(() => this.pump(host), wait);
+      }
     });
   }
 
@@ -311,27 +317,22 @@ export class RateLimitedHttpClient {
 
   /**
    * 把队首往前推（并发空出 / 间隔到点）。
-   *
-   * ⚠ **队列非空就必须保证"还有人会再来推一次"**。
-   * 旧实现在"并发已满"时直接返回、且不重挂定时器，只能等 `release()`；
-   * 一旦没有在飞的请求（超时/熔断提前返回后计数错位），队列就永久卡住
-   * ——表现为 `cleanCloud` 的删除请求 45 秒硬超时（实测）。
-   * 现在无论能不能放行，只要队列里还有人，就挂一次有界重试。
    */
   private pump(host: string): void {
     const st = this.stateOf(host);
+    this.clearPumpTimer(st);
+    const now = this.now();
+    if (!st.queue.length || st.blockedUntil > now) return;
     while (st.queue.length && st.active < this.maxConcurrencyPerHost && this.intervalReady(st) && st.blockedUntil <= this.now()) {
       const fn = st.queue.shift();
       if (fn) fn();
       else break;
-      // 每放一个就推到下一个间隔窗口，避免同一 tick 放一串
-      if (st.queue.length) setTimeout(() => this.pump(host), this.gapSameHostMs);
       break;
     }
-    /** 断点续推：队列里还有人就再挂一次（有界，不会自旋）；同样不能 unref */
     if (st.queue.length && st.blockedUntil <= this.now()) {
-      const wait = Math.max(0, Math.min(st.nextAllowedAt - this.now(), this.gapSameHostMs));
-      setTimeout(() => this.pump(host), wait);
+      const wait = st.active >= this.maxConcurrencyPerHost ? Math.max(50, this.gapSameHostMs) : Math.max(1, Math.min(Math.max(1, st.nextAllowedAt - this.now()), this.gapSameHostMs || 1));
+      st.pumpAt = this.now() + wait;
+      st.pumpTimer = setTimeout(() => this.pump(host), wait);
     }
   }
 
@@ -347,12 +348,14 @@ export class RateLimitedHttpClient {
     const gap = typeof gapOverrideMs === 'number' && Number.isFinite(gapOverrideMs) && gapOverrideMs >= 0
       ? Math.min(gapOverrideMs, this.gapSameHostMs)
       : this.gapSameHostMs;
-    st.nextAllowedAt = this.now() + gap;
+    const next = this.now() + gap;
+    if (next > st.nextAllowedAt) st.nextAllowedAt = next;
   }
 
   private tripBreaker(host: string): void {
     const st = this.stateOf(host);
     st.blockedUntil = this.now() + this.cooldownMs;
+    this.clearPumpTimer(st);
     // 熔断时把排队的全放掉：调用方会拿到"正在冷却"的明确错误，
     // 而不是在这里无限等待（旧项目就是卡住不返回，界面一直转圈）。
     const q = st.queue.splice(0, st.queue.length);

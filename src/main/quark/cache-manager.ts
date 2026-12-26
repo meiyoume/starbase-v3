@@ -83,6 +83,12 @@ export class RollingCache {
 
   /** index → 状态 */
   private readonly chunks = new Map<number, ChunkState>();
+  /** 块级活跃读计数：读进行中绝不淘汰，杜绝并发读 ENOENT 与 Windows 句柄锁孤儿文件 */
+  private readonly activeReaders = new Map<number, number>();
+  /** 块级串行写队列：避免同块并发写互踩 */
+  private readonly chunkWriteLocks = new Map<number, Promise<void>>();
+  /** 在途尚未落盘的写块字节数（纳入淘汰预算，防 4 路并发突破 maxBytes） */
+  private inflightWriteBytes = 0;
   /** 当前"读取/播放点"的字节偏移（决定淘汰方向与预读窗口） */
   private playhead = 0;
   private hitBytes = 0;
@@ -119,8 +125,8 @@ export class RollingCache {
   setTotalBytes(n: number): void {
     if (Number.isFinite(n) && n > 0) {
       this.total = Math.trunc(n);
-      // 总长度变了 → 尾部块的界定要重算：清掉索引，让 ensure 重新按新长度分块
-      this.reindexFromDisk();
+      // 就地重算已有块的 end 与 pinned 标志，不清空 chunks 也不覆盖 LRU lastUsedAt
+      this.updateChunkBoundsInPlace();
     }
   }
 
@@ -173,7 +179,40 @@ export class RollingCache {
     return join(this.dir, `chunk-${String(index).padStart(6, '0')}.bin`);
   }
 
-  /** 从磁盘现状重建索引（进程重启 / 学到 total 之后） */
+  /** 就地更新总长变化后的块边界与 pinned 标志，保持并发读安全与 LRU 顺序；若内存为空再从磁盘补全 */
+  private updateChunkBoundsInPlace(): void {
+    if (this.chunks.size === 0) {
+      this.reindexFromDisk();
+      return;
+    }
+    for (const [index, prev] of this.chunks.entries()) {
+      const { start, end } = this.chunkRange(index);
+      const expect = Math.max(0, end - start);
+      const pinned = this.isPinnedIndex(index);
+      this.chunks.set(index, {
+        index,
+        start,
+        end,
+        bytes: expect > 0 ? Math.min(prev.bytes, expect) : prev.bytes,
+        refs: pinned ? Math.max(1, prev.refs) : prev.refs,
+        pinned,
+        lastUsedAt: prev.lastUsedAt,
+      });
+    }
+    this.refreshReadaheadLocks();
+  }
+
+  private addReader(index: number): void {
+    this.activeReaders.set(index, (this.activeReaders.get(index) ?? 0) + 1);
+  }
+
+  private removeReader(index: number): void {
+    const n = (this.activeReaders.get(index) ?? 0) - 1;
+    if (n <= 0) this.activeReaders.delete(index);
+    else this.activeReaders.set(index, n);
+  }
+
+  /** 从磁盘现状重建索引（进程重启 / 首次空索引时） */
   private reindexFromDisk(): void {
     this.chunks.clear();
     let files: string[];
@@ -251,6 +290,7 @@ export class RollingCache {
       if (rel >= c.bytes) break;
       const canRead = Math.min(c.bytes - rel, remain);
       const p = this.chunkPath(idx);
+      this.addReader(idx);
       try {
         const fd = openSync(p, 'r');
         try {
@@ -266,6 +306,7 @@ export class RollingCache {
           if (n < canRead) break;
         } finally { closeSync(fd); }
       } catch { break; }
+      finally { this.removeReader(idx); }
     }
     const buf = Buffer.concat(out);
     this.servedBytes += buf.length;
@@ -290,6 +331,7 @@ export class RollingCache {
       const canRead = Math.min(c.bytes - rel, remain);
       const p = this.chunkPath(idx);
       let fh: Awaited<ReturnType<typeof openAsync>> | null = null;
+      this.addReader(idx);
       try {
         fh = await openAsync(p, 'r');
         const buf = Buffer.allocUnsafe(canRead);
@@ -305,6 +347,7 @@ export class RollingCache {
         break;
       } finally {
         if (fh) { try { await fh.close(); } catch { /* */ } }
+        this.removeReader(idx);
       }
     }
     const buf = Buffer.concat(out);
@@ -354,20 +397,35 @@ export class RollingCache {
 
   /**
    * 异步写入缓存块（主进程零同步磁盘 I/O / 零 fsyncSync 阻塞）。
-   * 唯一临时文件名 + Windows EPERM/EBUSY 退避重试，避免杀软扫描或并发读引起写块失败。
+   * 块级串行 + 直接原子 rename 替换（不先 rm 制造 ENOENT 空窗）+ 在途字节纳入淘汰预算。
    */
   async writeChunkAsync(index: number, data: Buffer): Promise<void> {
     if (this.closed || !data.length) return;
+    const prevLock = this.chunkWriteLocks.get(index) ?? Promise.resolve();
+    const run = prevLock.catch(() => { /* */ }).then(() => this.writeChunkAsyncInner(index, data));
+    this.chunkWriteLocks.set(index, run);
+    try {
+      await run;
+    } finally {
+      if (this.chunkWriteLocks.get(index) === run) this.chunkWriteLocks.delete(index);
+    }
+  }
+
+  private async writeChunkAsyncInner(index: number, data: Buffer): Promise<void> {
+    if (this.closed || !data.length) return;
     const { start, end } = this.chunkRange(index);
     const expect = end - start;
+    const existingBytes = this.chunks.get(index)?.bytes ?? 0;
+    const deltaBytes = Math.max(0, data.length - existingBytes);
 
-    await this.evictIfNeededAsync(data.length);
-    if (this.closed) return;
-
+    this.inflightWriteBytes += deltaBytes;
     const p = this.chunkPath(index);
     const tmp = `${p}.${process.pid}.${++this.tmpSeq}.tmp`;
-    let unlinkedTarget = false;
+    let written = false;
     try {
+      await this.evictIfNeededAsync(0);
+      if (this.closed) return;
+
       await writeFileAsync(tmp, data);
       if (this.closed) {
         try { await rmAsync(tmp, { force: true }); } catch { /* */ }
@@ -376,17 +434,14 @@ export class RollingCache {
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 5; attempt++) {
         try {
-          if (existsSync(p)) {
-            await rmAsync(p, { force: true });
-            unlinkedTarget = true;
-          }
+          /* 直接原子替换（Windows MoveFileExW MOVEFILE_REPLACE_EXISTING），避免先 rm 再 rename 留出 ENOENT 空窗 */
           await renameAsync(tmp, p);
           lastErr = null;
           break;
         } catch (err) {
           lastErr = err;
           const code = (err as NodeJS.ErrnoException | undefined)?.code;
-          if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+          if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES' || code === 'EEXIST') && attempt < 4) {
             await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
             continue;
           }
@@ -394,17 +449,21 @@ export class RollingCache {
         }
       }
       if (lastErr) throw lastErr;
+      written = true;
     } catch (e) {
       if (!this.closed) {
         this.log('[cache] 写块失败 ' + index + ': ' + (e instanceof Error ? e.message : String(e)));
       }
       try { await rmAsync(tmp, { force: true }); } catch { /* */ }
-      if (unlinkedTarget && !existsSync(p)) this.chunks.delete(index);
+      if (!existsSync(p)) this.chunks.delete(index);
       return;
+    } finally {
+      this.inflightWriteBytes = Math.max(0, this.inflightWriteBytes - deltaBytes);
     }
 
-    if (this.closed) return;
-    this.recordChunkWritten(index, start, end, expect, data.length);
+    if (written && !this.closed) {
+      this.recordChunkWritten(index, start, end, expect, data.length);
+    }
   }
 
   private recordChunkWritten(index: number, start: number, end: number, expect: number, len: number): void {
@@ -463,7 +522,7 @@ export class RollingCache {
   private async evictIfNeededAsync(incoming: number): Promise<void> {
     const victims: string[] = [];
     let guard = 0;
-    while (this.sessionBytes() + incoming > this.maxBytes && guard++ < 10000) {
+    while (this.sessionBytes() + this.inflightWriteBytes + incoming > this.maxBytes && guard++ < 10000) {
       const victim = this.pickVictim();
       if (!victim) break;
       this.chunks.delete(victim.index);
@@ -472,7 +531,20 @@ export class RollingCache {
       victims.push(this.chunkPath(victim.index));
     }
     for (const p of victims) {
-      try { await rmAsync(p, { force: true }); } catch { /* */ }
+      let deleted = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await rmAsync(p, { force: true });
+          deleted = true;
+          break;
+        } catch {
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+        }
+      }
+      if (!deleted && existsSync(p)) {
+        const t = setTimeout(() => { try { rmSync(p, { force: true }); } catch { /* */ } }, 1_000);
+        t.unref?.();
+      }
     }
   }
 
@@ -480,6 +552,7 @@ export class RollingCache {
     let best: ChunkState | null = null;
     for (const c of this.chunks.values()) {
       if (c.pinned || c.refs > 0) continue;
+      if ((this.activeReaders.get(c.index) ?? 0) > 0) continue;
       if (c.start >= this.playhead) continue;   // 只淘汰播放点之前的
       if (!best || c.lastUsedAt < best.lastUsedAt) best = c;
     }

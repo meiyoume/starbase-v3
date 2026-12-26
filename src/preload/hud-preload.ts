@@ -15,8 +15,8 @@ const ALLOWED = new Set<string>([
   'mpv:setPaused', 'mpv:togglePause', 'mpv:seek', 'mpv:seekBy',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
   'quark:setQuality',
-  /* ---- 直播（全屏时控制条要能切台/调音量/切画质/登录）---- */
-  'live:playMeta', 'live:stepChannel', 'live:setVolume', 'live:stop',
+  /* ---- 直播（全屏时控制条要能切台/暂停/调音量/切画质/登录）---- */
+  'live:playMeta', 'live:stepChannel', 'live:setVolume', 'live:stop', 'live:togglePause',
   'cctv:login', 'cctv:status', 'cctv:qualities', 'cctv:setQuality',
   /* ---- v3.3.0 画面增强 / 丝滑补帧 ---- */
   'fx:get', 'fx:set', 'fx:reset', 'fx:fps',
@@ -25,8 +25,8 @@ const ALLOWED = new Set<string>([
   'subtitle:setDelay', 'subtitle:getDelay', 'subtitle:state', 'subtitle:hudFocus',
   /* ---- v4.5.0 一起看（全屏顶栏展示房间在线人数）---- */
   'party:state', 'party:leave', 'party:skipBarrier',
-  /* ---- v4.6.6 全屏选集 / 切目录 ---- */
-  'hud:selectEpisode', 'hud:playBrowsedEpisode', 'quark:browseShare',
+  /* ---- v4.6.6 全屏选集 / 切目录 / 上下集 ---- */
+  'hud:selectEpisode', 'hud:playBrowsedEpisode', 'quark:browseShare', 'quark:stepEpisode',
 ]);
 
 const call = <T>(channel: string, ...args: unknown[]): Promise<T> => {
@@ -60,6 +60,7 @@ const bridge = {
   /** 直播态：频道名 / 上下台 / 音量 / 画质 / 登录态 */
   live: () => call<import('../shared/ipc-contract').LivePlayMeta | null>('live:playMeta'),
   stepLive: (delta: number) => call<Result<import('../shared/ipc-contract').LivePlayMeta>>('live:stepChannel', delta),
+  liveTogglePause: () => call<boolean | null>('live:togglePause'),
   liveVolume: (v: number) => call<number>('live:setVolume', v),
   liveStop: () => call<Result<void>>('live:stop'),
   cctvLogin: () => call<Result<import('../shared/ipc-contract').CctvAccountStatus>>('cctv:login'),
@@ -152,7 +153,9 @@ const bridge = {
   skipBarrier: () => call<boolean>('party:skipBarrier'),
   /** v4.6.6 全屏选集 / 切子目录 */
   selectEpisode: (index: number) => call<Result<unknown>>('hud:selectEpisode', index),
+  stepEpisode: (delta: number) => call<Result<unknown>>('quark:stepEpisode', delta),
   playBrowsedEpisode: (index: number) => call<Result<unknown>>('hud:playBrowsedEpisode', index),
+  setInteracting: (on: boolean) => { ipcRenderer.send('hud:interacting', !!on); },
   browseShare: (req: import('../shared/ipc-contract').ShareBrowseRequest) =>
     call<Result<import('../shared/ipc-contract').ShareBrowsePage>>('quark:browseShare', req),
   onWatchParty: (cb: (s: import('../shared/watch-party').WatchPartyState) => void) => {

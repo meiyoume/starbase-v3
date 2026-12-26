@@ -34,7 +34,10 @@ async function invokeJoinRemembered(): Promise<void> {
   }
 }
 
+let leaveInFlight = false;
 async function invokeLeaveParty(): Promise<void> {
+  if (leaveInFlight) return;
+  leaveInFlight = true;
   try {
     const next = await appBridge().invoke('party:leave');
     watchPartyActions.setState(next);
@@ -42,6 +45,8 @@ async function invokeLeaveParty(): Promise<void> {
     uiActions.pushToast('已退出一起看，当前可单独观看');
   } catch (e) {
     uiActions.pushToast(e instanceof Error ? e.message : '退出一起看失败', 'error');
+  } finally {
+    leaveInFlight = false;
   }
 }
 
@@ -112,12 +117,12 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
         className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[12px] font-medium leading-none transition-colors"
         style={connected ? {
           background: 'rgba(244, 63, 94, 0.14)',
-          color: '#e11d48',
-          border: '1px solid rgba(244, 63, 94, 0.36)',
+          color: '#f43f5e',
+          border: '1px solid rgba(244, 63, 94, 0.38)',
         } : {
           background: lastRoomCode ? 'rgba(244, 63, 94, 0.12)' : 'var(--surface-2)',
-          color: lastRoomCode ? '#e11d48' : 'var(--ink)',
-          border: '1px solid ' + (lastRoomCode ? 'rgba(244, 63, 94, 0.32)' : 'var(--line)'),
+          color: lastRoomCode ? '#f43f5e' : 'var(--ink)',
+          border: '1px solid ' + (lastRoomCode ? 'rgba(244, 63, 94, 0.34)' : 'var(--line)'),
         }}
         disabled={busy || connecting}
         title={connected

@@ -168,6 +168,7 @@ export function makeBypassLookup(
        * 拿 IPv6 地址去连会一直挂着，不如直接用 v4。
        */
       resolve4Impl(hostname)
+        .catch(() => [] as string[])
         .then((v4) => {
           const ok4 = clean(v4);
           if (ok4.length) {
@@ -175,7 +176,7 @@ export function makeBypassLookup(
             finish(ok4);
             return null;
           }
-          /** ③ 系统 DNS 也没给出有效地址 → 公共 DNS 兜底 */
+          /** ③ 系统 DNS 失败或没给出有效地址 → 公共 DNS 兜底 */
           return resolvePublicImpl(hostname).then((pub) => {
             const okPub = clean(pub);
             if (!okPub.length) throw Object.assign(new Error(`解析不到 ${hostname}`), { code: 'ENOTFOUND' });

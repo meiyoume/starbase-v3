@@ -650,10 +650,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           const sub = files.find((f) => /\.(srt|ass|ssa|vtt|zip)$/i.test(f.name));
           if (!sub) return;
           e.stopPropagation();
-          /** 抽屉没开就先开：用户拖进来就是想让字幕生效 */
-          if (panel !== 'subtitle') props.onSetRightPanel('subtitle');
-          /** 交给抽屉自己处理（它在挂载后要刷新轨道列表与延迟读数） */
-          window.dispatchEvent(new CustomEvent('sbx:drop-subtitle', { detail: { files } }));
+          /** 抽屉没开就先开：挂起待消费文件列表，避免抽屉未挂载就吞掉首次拖放 */
+          if (panel !== 'subtitle') {
+            (window as unknown as { __sbxPendingDropSubtitle?: File[] }).__sbxPendingDropSubtitle = files;
+            props.onSetRightPanel('subtitle');
+          } else {
+            window.dispatchEvent(new CustomEvent('sbx:drop-subtitle', { detail: { files } }));
+          }
         }}
       >
         <div className="stage-pad flex min-w-0 flex-1 flex-col">
@@ -1015,6 +1018,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           >
             <SubtitlePanel
               title={props.title}
+              epIndex={props.epIndex ?? 0}
               onToast={props.onToast}
               onClose={() => props.onSetRightPanel('none')}
             />
@@ -1043,6 +1047,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           speed={state?.speed ?? 1}
           previewSec={previewSec}
           onPreviewSec={setPreviewSec}
+          resetKey={`${props.title}:${props.epIndex ?? 0}`}
         />
 
         {/* ② 控件行 */}
@@ -1084,6 +1089,38 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             </svg>
             <span style={{ fontSize: 10 }}>10</span>
           </button>
+          {episodes.length > 1 && props.onSelectEpisode ? (
+            <>
+              <button
+                className="pbtn"
+                title="上一集"
+                data-role="prev-episode-btn"
+                disabled={(props.epIndex ?? 0) <= 0 || props.epPending !== null}
+                onClick={() => {
+                  const idx = (props.epIndex ?? 0) - 1;
+                  if (idx >= 0) props.onSelectEpisode?.(idx);
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
+                </svg>
+              </button>
+              <button
+                className="pbtn"
+                title="下一集"
+                data-role="next-episode-btn"
+                disabled={(props.epIndex ?? 0) >= episodes.length - 1 || props.epPending !== null}
+                onClick={() => {
+                  const idx = (props.epIndex ?? 0) + 1;
+                  if (idx < episodes.length) props.onSelectEpisode?.(idx);
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
+                </svg>
+              </button>
+            </>
+          ) : null}
 
           {/*
             时间读数已由 `<LiveProgressStrip>` 在进度条那一行渲染（v4.2.0）：
@@ -1101,18 +1138,22 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           <button
             className="pbtn"
             data-role="mute-btn"
-            data-muted={mutedNow}
-            title={mutedNow ? '取消静音 (M)' : '静音 (M)'}
+            data-muted={mutedNow || volumeUI === 0}
+            title={mutedNow || volumeUI === 0 ? '取消静音 (M)' : '静音 (M)'}
             onClick={() => {
-              /** 0ms 翻转图标 */
-              const next = !mutedNow;
+              /** 0ms 翻转图标；音量为 0 时点击取消静音自动恢复至 50 */
+              const currentlySilent = mutedNow || volumeUI === 0;
+              const next = !currentlySilent;
               mutedUI.set(next);
               void bridge().invoke('mpv:setMuted', next);
+              if (!next && volumeUI === 0) {
+                void bridge().invoke('mpv:setVolume', 50 as never);
+              }
             }}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M11 5L6.5 9H3v6h3.5L11 19z" />
-              {mutedNow ? (
+              {mutedNow || volumeUI === 0 ? (
                 <path d="M16 9.5l5 5M21 9.5l-5 5" />
               ) : (
                 <>
@@ -1124,7 +1165,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           </button>
           <VolumeSlider
             value={volumeUI}
-            onChange={(v) => void bridge().invoke('mpv:setVolume', v as never)}
+            onChange={(v) => {
+              if (v > 0 && mutedNow) {
+                mutedUI.set(false);
+                void bridge().invoke('mpv:setMuted', false);
+              }
+              void bridge().invoke('mpv:setVolume', v as never);
+            }}
           />
 
           <div className="pbar-sep" />

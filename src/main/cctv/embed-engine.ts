@@ -146,6 +146,7 @@ export class EmbedEngine implements MediaEngine {
   private volume100 = 100;
   /** 静音盯防定时器 */
   private guardTimer: NodeJS.Timeout | null = null;
+  private resizeNotifyTimer: NodeJS.Timeout | null = null;
   private guardUntil = 0;
   /** 隔离脚本源码（只读一次盘） */
   private isolatorSource: string | null = null;
@@ -725,11 +726,14 @@ export class EmbedEngine implements MediaEngine {
     void v.webContents.executeJavaScript(
       'requestAnimationFrame(()=>requestAnimationFrame(()=>{try{window.dispatchEvent(new Event("resize"))}catch(e){}}))', true,
     ).catch(() => { /* */ });
-    setTimeout(() => {
+    if (this.resizeNotifyTimer) clearTimeout(this.resizeNotifyTimer);
+    this.resizeNotifyTimer = setTimeout(() => {
+      this.resizeNotifyTimer = null;
       const vv = this.view;
       if (!vv || vv.webContents.isDestroyed()) return;
       void vv.webContents.executeJavaScript(js, true).catch(() => { /* */ });
     }, 250);
+    this.resizeNotifyTimer.unref?.();
   }
 
   /* ============================================================
@@ -844,6 +848,9 @@ export class EmbedEngine implements MediaEngine {
                 this.recoverTried++;
                 this.blackStreak = 0;
                 this.log(`[embed] 画面异常（${zeroStuck ? '8s 进度停在 0' : '连续纯黑帧'}）→ 拉黑当前档并回退 ≤720P 安全画质重播`);
+                const st = await this.pageStatus().catch(() => null);
+                const curQ = st?.qualityId || '';
+                if (curQ) await this.markQualityFailed(curQ).catch(() => { /* */ });
                 await this.fallbackSafeQuality(720).catch(() => null);
                 if (seq !== this.docSeq) return;
                 await this.callIsolator<boolean>('playActive');
@@ -1032,13 +1039,15 @@ export class EmbedEngine implements MediaEngine {
   private startBlackoutFuse(): void {
     this.stopBlackoutFuse();
     const started = Date.now();
+    const mySeq = this.docSeq;
     const FUSE_MS = 15000;
     const tick = (): void => {
       this.blackoutFuse = null;
-      if (this.disposed || !this.view || this.blackoutRemoved) return;
+      if (this.disposed || !this.view || this.blackoutRemoved || mySeq !== this.docSeq) return;
       const v = this.view;
       if (v.webContents.isDestroyed()) return;
       void this.hasDecodedFrame().then((hit) => {
+        if (mySeq !== this.docSeq || this.disposed) return;
         if (hit === true) {
           void this.liftBlackout('保险丝：检测到视频已出画面');
           return;
@@ -1049,6 +1058,7 @@ export class EmbedEngine implements MediaEngine {
           this.blackoutFuse = t;
         }
       }).catch(() => {
+        if (mySeq !== this.docSeq || this.disposed) return;
         if (Date.now() - started < FUSE_MS) {
           const t = setTimeout(tick, 400);
           t.unref?.();
@@ -1063,6 +1073,7 @@ export class EmbedEngine implements MediaEngine {
 
   private stopBlackoutFuse(): void {
     if (this.blackoutFuse) { clearTimeout(this.blackoutFuse); this.blackoutFuse = null; }
+    if (this.resizeNotifyTimer) { clearTimeout(this.resizeNotifyTimer); this.resizeNotifyTimer = null; }
   }
 
   private loadIsolatorSource(): string {

@@ -49,7 +49,7 @@ export function HeroBanner(props: HeroBannerProps): JSX.Element {
       style={{
         ['--hero-t1' as string]: tint(c2, 0.82),
         ['--hero-glow' as string]: c2,
-        background: `linear-gradient(110deg, var(--bg) 28%, ${tint(c2, 0.82)} 100%)`,
+        background: `linear-gradient(110deg, var(--bg) 28%, color-mix(in srgb, var(--bg) 82%, ${c2}) 100%)`,
       }}
       onMouseEnter={() => props.onPause(true)}
       onMouseLeave={() => props.onPause(false)}

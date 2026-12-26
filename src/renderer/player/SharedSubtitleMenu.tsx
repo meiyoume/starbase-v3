@@ -28,6 +28,7 @@ export function SharedSubtitleMenu(props: SharedSubtitleMenuProps): JSX.Element 
   const [subLastLabel, setSubLastLabel] = useState('');
   const [subFallback, setSubFallback] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const searchSeqRef = useRef(0);
 
   /** 换片时立刻清空旧片搜索词与结果，防止在片 2 里残存片 1 的关键词 */
   useEffect(() => {
@@ -62,10 +63,12 @@ export function SharedSubtitleMenu(props: SharedSubtitleMenuProps): JSX.Element 
     }
     if (!kw) { setSubSearchMsg('先填一个片名'); return; }
     if (!subKeyword.trim()) setSubKeyword(kw);
+    const seq = ++searchSeqRef.current;
     setSubSearching(true);
     setSubSearchMsg('');
     try {
       const r = await window.hud.subtitleSearch(kw);
+      if (seq !== searchSeqRef.current) return;
       setSubResults(r.items);
       setSubFallback(String(r.fallbackNote || ''));
       if (r.offlineBlocked) {
@@ -78,9 +81,9 @@ export function SharedSubtitleMenu(props: SharedSubtitleMenuProps): JSX.Element 
         setSubSearchMsg(`「${r.query}」命中 ${r.items.length} 条${note}`);
       }
     } catch (e) {
-      setSubSearchMsg(e instanceof Error ? e.message : '搜索失败');
+      if (seq === searchSeqRef.current) setSubSearchMsg(e instanceof Error ? e.message : '搜索失败');
     } finally {
-      setSubSearching(false);
+      if (seq === searchSeqRef.current) setSubSearching(false);
     }
   };
 

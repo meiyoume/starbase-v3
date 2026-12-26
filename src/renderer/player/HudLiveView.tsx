@@ -25,11 +25,16 @@ export interface HudLiveViewProps {
 export function HudLiveView(props: HudLiveViewProps): JSX.Element {
   const { live, menu, isFullscreen, menuStyle, menuAnchor, menuEl, qualityError } = props;
   const [localVol, setLocalVol] = useState(live.volume);
+  const localVolRef = useRef(live.volume);
+  const lastNonZeroRef = useRef(live.volume > 0 ? live.volume : 70);
+  const volInputRef = useRef<HTMLInputElement | null>(null);
   const lastSendAt = useRef(0);
   const pendingVolTimer = useRef<number | null>(null);
 
   useEffect(() => {
     setLocalVol(live.volume);
+    localVolRef.current = live.volume;
+    if (live.volume > 0) lastNonZeroRef.current = live.volume;
   }, [live.volume]);
 
   useEffect(() => () => {
@@ -39,6 +44,8 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
   const changeVolume = (v: number): void => {
     const clamped = Math.max(0, Math.min(100, Math.round(v)));
     setLocalVol(clamped);
+    localVolRef.current = clamped;
+    if (clamped > 0) lastNonZeroRef.current = clamped;
     const now = Date.now();
     if (now - lastSendAt.current >= 30) {
       lastSendAt.current = now;
@@ -52,6 +59,19 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
       }, 30);
     }
   };
+  const changeVolumeRef = useRef(changeVolume);
+  changeVolumeRef.current = changeVolume;
+
+  useEffect(() => {
+    const el = volInputRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent): void => {
+      e.preventDefault();
+      changeVolumeRef.current(localVolRef.current + (e.deltaY < 0 ? 5 : -5));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => { el.removeEventListener('wheel', onWheel); };
+  }, []);
 
   const liveQuality = live.qualities.find((q) => q.id === live.qualityId)
     ?? live.qualities.find((q) => q.selected);
@@ -96,6 +116,16 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
         onDoubleClick={(e) => e.stopPropagation()}
       >
         <div className="hud-bar" ref={menuAnchor} data-menu-keep="1">
+          <button
+            className="hud-btn hud-btn--icon"
+            data-role="hud-live-pause"
+            onClick={() => void window.hud.liveTogglePause()}
+            title={live.paused ? '继续播放 (Space)' : '暂停 (Space)'}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+              {live.paused ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
+            </svg>
+          </button>
           <button className="hud-btn" onClick={() => props.onStepLive(-1)} title="上一台">◀ 上一台</button>
           <button className="hud-btn" onClick={() => props.onStepLive(1)} title="下一台">下一台 ▶</button>
           <span className="hud-time">
@@ -107,7 +137,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
           <button
             className="hud-btn hud-btn--icon"
             data-role="hud-live-mute"
-            onClick={() => changeVolume(localVol === 0 ? 70 : 0)}
+            onClick={() => changeVolume(localVol === 0 ? (lastNonZeroRef.current || 70) : 0)}
             title={localVol === 0 ? '恢复音量' : '静音'}
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
@@ -124,11 +154,11 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
             </svg>
           </button>
           <input
+            ref={volInputRef}
             className="hud-vol"
             type="range" min={0} max={100} step={1}
             value={localVol}
             onChange={(e) => changeVolume(Number(e.target.value))}
-            onWheel={(e) => { e.preventDefault(); changeVolume(localVol + (e.deltaY < 0 ? 5 : -5)); }}
             aria-label="音量"
           />
 

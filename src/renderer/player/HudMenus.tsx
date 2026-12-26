@@ -55,8 +55,13 @@ export function HudQualityMenu(props: {
             onClick={() => {
               props.onClose();
               void window.hud.setQuality(q.id).then((r) => {
-                if (r && r.ok === false) props.onQualityError(r.error?.message ?? '这一档暂时切不了');
-                else props.onQualityError('');
+                if (r && r.ok === false) {
+                  const errMsg = r.error?.message ?? '这一档暂时切不了';
+                  props.onQualityError(errMsg);
+                  window.dispatchEvent(new CustomEvent('sbx-hud-party-toast', { detail: { message: `⚠ ${errMsg}`, kind: 'error' } }));
+                } else {
+                  props.onQualityError('');
+                }
               });
             }}
           >

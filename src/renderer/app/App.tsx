@@ -352,10 +352,11 @@ export function App(): JSX.Element {
         try {
           const text = await navigator.clipboard.readText();
           if (!text || !/pan\.quark\.cn\/s\//.test(text)) return;
-          const m = text.match(/https?:\/\/pan\.quark\.cn\/s\/[^\s"'，。<>()【】]+/);
+          const m = text.match(/(?:https?:\/\/)?pan\.quark\.cn\/s\/[^\s"'，。<>()【】]+/i);
           if (!m) return;
+          const link = /^https?:\/\//i.test(m[0]) ? m[0] : `https://${m[0]}`;
           const pwdM = text.match(/(?:提取码|提取碼|密码|密碼|访问码|口令)\s*[:：=]?\s*([0-9a-zA-Z]{4})(?![0-9a-zA-Z])/);
-          const payload = pwdM ? `${m[0]} 提取码：${pwdM[1]}` : m[0];
+          const payload = pwdM ? `${link} 提取码：${pwdM[1]}` : link;
           if (payload === lastClipboardRef.current) return;
           lastClipboardRef.current = payload;
           uiActions.pushToast('检测到夸克分享链接', 'info', {

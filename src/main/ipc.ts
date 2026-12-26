@@ -81,9 +81,22 @@ export function evtName(
 }
 
 let activePlaybackCtrl: PlaybackController | null = null;
+let resetOpenMenuHook: (() => void) | null = null;
 
 export function syncCenterOverlayNow(): void {
   try { activePlaybackCtrl?.syncCenterOverlay(); } catch { /* */ }
+}
+
+export function resetOpenMenuKind(): void {
+  try { resetOpenMenuHook?.(); } catch { /* */ }
+}
+
+export function pushActiveHudSnapshot(): void {
+  try { activePlaybackCtrl?.pushHudSnapshot(); } catch { /* */ }
+}
+
+export function toggleActiveLivePause(): Promise<boolean | null> {
+  return activePlaybackCtrl ? activePlaybackCtrl.toggleLivePause() : Promise.resolve(null);
 }
 
 const registered = new Set<IpcChannel>();
@@ -135,6 +148,15 @@ export function registerIpc(ctx: IpcContext): void {
   activePlaybackCtrl = playback;
   ctx.onBindWatchPartyControl?.((opts) => playback.applyWatchPartyControl(opts));
   watchParty?.setReportPositionProvider(() => playback.sampleReportPosition());
+  watchParty?.setBarrierActivatedHandler(() => {
+    try { playback.onMpvStateTick(mpv.getState()); } catch { /* */ }
+  });
+
+  /** HUD 拖拽进度条/交互保活（单向通知，不改变契约表） */
+  ipcMain.removeAllListeners('hud:interacting');
+  ipcMain.on('hud:interacting', (_evt, on: unknown) => {
+    try { stage.setHudInteracting(!!on); } catch { /* */ }
+  });
 
   /** 央视画面双击（单向 preload 通道，只注册一次） */
   ipcMain.on('cctv:dblclick', (evt) => {
@@ -289,7 +311,7 @@ export function registerIpc(ctx: IpcContext): void {
   });
 
   handle('mpv:load', (opts) => playback.loadMpv(opts));
-  handle('mpv:stop', () => playback.stopMpv());
+  handle('mpv:stop', (opts) => playback.stopMpv(opts));
   handle('mpv:setPaused', async (p: boolean) => { await mpv.setPaused(!!p); playback.notifyWatchPartyPause(!!p); });
   handle('mpv:togglePause', async () => { const n = await mpv.togglePause(); playback.notifyWatchPartyPause(n); return n; });
   handle('mpv:seek', async (s: number) => {
@@ -437,9 +459,16 @@ export function registerIpc(ctx: IpcContext): void {
   });
 
   let openMenuKind: HudMenuKind | null = null;
+  let menuReqSeq = 0;
+  resetOpenMenuHook = () => {
+    openMenuKind = null;
+    menuReqSeq++;
+  };
 
   handle('ui:openHudMenu', async (req) => {
+    const seq = ++menuReqSeq;
     await ctx.ensureHud?.().catch(() => false);
+    if (seq !== menuReqSeq) return;
     const same = openMenuKind === req.kind;
     if (req.toggleOff || same) {
       openMenuKind = null;
@@ -462,17 +491,20 @@ export function registerIpc(ctx: IpcContext): void {
       ),
     };
     const paint = (snap: HudSnapshot): void => {
+      if (seq !== menuReqSeq || openMenuKind !== req.kind) return;
       ctx.hud.send(evtName('snapshot'), snap);
       ctx.hud.send(evtName('state'), mpv.getState());
       ctx.hud.send(evtName('openMenu'), hudReq);
     };
     void playback.snapshotHud().then(paint).catch(() => {
+      if (seq !== menuReqSeq || openMenuKind !== req.kind) return;
       ctx.hud.send(evtName('openMenu'), hudReq);
     });
   });
 
   handle('ui:closeMenus', () => {
     openMenuKind = null;
+    menuReqSeq++;
     stage.setMenuOpen(false);
     ctx.hud.send(evtName('closeMenu'), null);
   });
@@ -485,7 +517,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('hud:attach', () => playback.snapshotHud());
   handle('hud:state', () => playback.snapshotHud());
   handle('hud:menuChanged', (open: boolean) => {
-    if (!open) openMenuKind = null;
+    if (!open) { openMenuKind = null; menuReqSeq++; }
     stage.setMenuOpen(!!open);
     if (!open) {
       try { ctx.mainWindow.webContents.send(evtName('closeMenu'), null); } catch { /* */ }
@@ -576,10 +608,10 @@ export function registerIpc(ctx: IpcContext): void {
   handle('live:hideNow', () => {
     try { stage.embedEngine()?.hideView?.(); } catch { /* */ }
   });
-  handle('live:setVolume', (v: number) => {
+  handle('live:setVolume', async (v: number) => {
     const n = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
     if (live) return live.setVolume(n);
-    return Number(mpv.setVolume(mkVolume(n)));
+    return Number(await mpv.setVolume(mkVolume(n)));
   });
   handle('live:togglePause', () => playback.toggleLivePause());
   handle('cctv:login', async () => {
@@ -772,7 +804,7 @@ function currentKey(ctx: IpcContext): string {
     const s = ctx.mpv.getState();
     return [
       s.playing ? 1 : 0, s.paused ? 1 : 0,
-      s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0,
+      s.fileLoaded ? 1 : 0, s.pausedForCache ? 1 : 0, s.seeking ? 1 : 0,
       Math.round((s.positionSec ?? 0) * 10),
       Math.round((s.bufferedSec ?? 0) * 2),
       s.durationSec ?? 0, s.volume ?? 0, s.muted ? 1 : 0,

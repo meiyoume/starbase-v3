@@ -182,7 +182,7 @@ export interface IpcMap {
   /* ---- mpv 引擎 ---- */
   'mpv:available': { args: []; ret: MpvAvailability };
   'mpv:load': { args: [LoadOptions]; ret: LoadResult };
-  'mpv:stop': { args: []; ret: void };
+  'mpv:stop': { args: [opts?: { readonly silentWatchParty?: boolean }]; ret: void };
   'mpv:setPaused': { args: [boolean]; ret: void };
   'mpv:togglePause': { args: []; ret: boolean };
   'mpv:seek': { args: [number]; ret: void };
@@ -999,6 +999,10 @@ export interface LiveChannel {
   readonly slug?: string;
   /** mpv 要播的地址（卫视/自定义）；央视留空（走内嵌页） */
   readonly url?: string;
+  /** 多线路备用地址（自定义源同名合并时保留） */
+  readonly urls?: readonly string[];
+  /** 频道专属 HTTP 请求头（来自 #EXTVLCOPT 等） */
+  readonly headers?: Readonly<Record<string, string>>;
   /** 分组（`#genre#` 里的名字 / 「央视」「卫视」/ 自定义源名） */
   readonly group: string;
   /** 台标文字（界面画圆形占位用，取名字前 2 字） */
@@ -1055,6 +1059,8 @@ export interface LivePlayMeta {
   readonly muted: boolean;
   /** 音量（0~100，全工程统一单位） */
   readonly volume: number;
+  /** 实时暂停状态（央视内嵌 / mpv 统一权威值） */
+  readonly paused?: boolean;
 }
 
 /** 央视账号状态 */
@@ -1283,12 +1289,15 @@ export interface OwnFilePlayRequest {
   readonly fid: string;
   readonly pdirFid?: string;
   readonly dirName?: string;
+  /** 完整目录面包屑栈，用于穿透 `Season 1`/`001-176` 等弱目录名提取真实剧名 */
+  readonly crumbs?: readonly { readonly fid: string; readonly name: string }[];
   readonly fileName?: string;
   readonly siblings?: readonly QuarkEntry[];
   readonly syncShareMeta?: {
     readonly shareId: string;
     readonly passcode: string;
     readonly ownerTag?: string;
+    readonly batchIndex?: number;
   };
 }
 
@@ -1302,6 +1311,8 @@ export interface OwnDrivePlayContext {
   readonly ownerTag?: string;
   readonly syncShareId?: string;
   readonly syncPasscode?: string;
+  /** >50 集分批临时分享中的批内下标（避免广播全目录下标 >=50 导致收端越界） */
+  readonly syncBatchIndex?: number;
 }
 
 export interface SharePlayResult {

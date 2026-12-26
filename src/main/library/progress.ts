@@ -108,9 +108,19 @@ export class ProgressTracker {
     if (this.lastSample && this.lastSample.durationSec > 0 && this.lastSample.positionSec > 0) {
       return this.write(this.lastSample, reason);
     }
-    /** 没有新的状态就用库里现有的进度（避免把 0 写回去冲掉记录） */
+    /** 没有新的状态时，仅当仍在同一集才继承旧进度，防止同剧切集未起播前把上一集进度写到新集 */
     const existing = this.store.getHistory(this.current.id);
     if (!existing) return false;
+    const curFid = String(this.current.episodeFid || '').trim();
+    const oldFid = String(existing.episodeFid || '').trim();
+    if (curFid && oldFid && curFid !== oldFid) return false;
+    if (
+      typeof this.current.episodeIndex === 'number'
+      && typeof existing.episodeIndex === 'number'
+      && this.current.episodeIndex !== existing.episodeIndex
+    ) {
+      return false;
+    }
     return this.write({ positionSec: existing.currentTime, durationSec: existing.duration }, reason);
   }
 

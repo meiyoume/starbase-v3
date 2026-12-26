@@ -89,7 +89,8 @@ export function HudCenterStatus(props: { readonly state: PlaybackState | null })
     return () => window.clearInterval(t);
   }, [barrierActive]);
   const st = props.state;
-  if (!st || !st.ready) return null;
+  const switchingOrLate = connected && !!(party?.awaitingBarrierMedia || party?.lateJoining);
+  if ((!st || !st.ready) && !switchingOrLate) return null;
 
   const waiting = connected && !!(party?.lateJoining || party?.barrier || party?.awaitingBarrierMedia);
   let mode: 'buffer' | 'wait' | 'pause' | null = null;
@@ -109,14 +110,17 @@ export function HudCenterStatus(props: { readonly state: PlaybackState | null })
     if (b.ready >= b.total) label = '对方已就绪，即将同步开播…';
     else if (b.selfReady) label = `等待对方就绪（${b.ready}/${b.total}）· 剩余 ${remainSec}s…`;
     else label = `正在缓冲并等待其他设备（${b.ready}/${b.total}）· 剩余 ${remainSec}s…`;
-  } else if (st.pausedForCache || st.fileLoaded === false) {
+  } else if (st && (st.pausedForCache || st.fileLoaded === false)) {
     mode = 'buffer';
     label = '正在缓冲…';
-  } else if (st.paused && !waiting) {
+  } else if (st && st.paused && !waiting) {
     mode = 'pause';
-    label = connected && party?.playback && party.playback.paused && party.playback.updatedBy && party.playback.updatedBy !== party.nick
-      ? '对方已暂停'
-      : '已暂停';
+    const pausedByOther = connected && party?.playback && party.playback.paused && (
+      party.playback.updatedById
+        ? party.playback.updatedById !== party.clientId
+        : (!!party.playback.updatedBy && party.playback.updatedBy !== party.nick)
+    );
+    label = pausedByOther ? '对方已暂停' : '已暂停';
   }
 
   const visible = mode !== null;
