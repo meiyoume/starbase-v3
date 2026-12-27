@@ -78,12 +78,13 @@ interface Session {
   servedBytes: number;
   hitBytes: number;
   /**
-   * **当前预读组的起点**（v3.3.0）。
+   * **当前预读组的起点与推进游标**（v3.3.0 / v5.0.5）。
    *
-   * 用来判断"新 Range 是不是真的跳了位置"：在一个预读窗口内的
-   * 位移属于顺播的正常 Range，不能 abort 重排（否则 4 路刚铺开就被掐）。
+   * 用来判断"新 Range 是不是真的跳了位置"：在一个预读窗口内（128 MiB）的
+   * 顺播 Range 绝不 abort 重排，同时动态前移 `prefetchFrom` 避免超过起始点 8 MiB 后被误掐。
    */
   prefetchFrom: number;
+  prefetchCursor: number;
   /**
    * **失败过的预读分片**（起点字节 → 失败时间戳）。
    *
@@ -227,6 +228,7 @@ export class StreamProxy {
       servedBytes: 0,
       hitBytes: 0,
       prefetchFrom: 0,
+      prefetchCursor: 0,
       prefetchFailed: new Map(),
       inflightFetches: new Map(),
       inflightRefs: new Map(),
@@ -788,17 +790,21 @@ export class StreamProxy {
    */
   private restartPrefetch(s: Session, fromByte: number): void {
     const prev = this.prefetchers.get(s.token);
-    /* v5.0.3：顺播容忍紧邻播放头（≤8 MiB 且不超过预读总窗），真实前向/后向 Seek 立刻改道防饿死 pump */
-    const maxForwardWindow = Math.min(CACHE_CHUNK_BYTES * 2, STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES);
-    const forwardInWindow = fromByte >= s.prefetchFrom - CACHE_CHUNK_BYTES
-      && (fromByte - s.prefetchFrom) <= maxForwardWindow;
-    if (prev && !prev.signal.aborted && forwardInWindow) {
+    /* v5.0.5 根治掉速到 <5MB/s：恢复完整 128 MiB 顺播预读窗口并追踪动态游标，顺播新 Range 绝不误掐正在飞的 4 路下载 */
+    const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+    const upperBound = Math.max(s.prefetchFrom, s.prefetchCursor) + windowBytes;
+    const inActiveWindow = fromByte >= s.prefetchFrom - CACHE_CHUNK_BYTES && fromByte < upperBound;
+    if (prev && !prev.signal.aborted && (inActiveWindow || s.cache.availableFrom(fromByte) > 0)) {
+      const aligned = Math.floor(Math.max(0, fromByte) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+      if (aligned > s.prefetchFrom) s.prefetchFrom = aligned;
       return;
     }
     if (prev) { try { prev.abort(); } catch { /* */ } }
     if (s.cache.totalBytes > 0 && fromByte >= s.cache.totalBytes) return;
 
-    s.prefetchFrom = fromByte;
+    const alignedStart = Math.floor(Math.max(0, fromByte) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
+    s.prefetchFrom = alignedStart;
+    s.prefetchCursor = alignedStart;
     const ctl = new AbortController();
     this.prefetchers.set(s.token, ctl);
     void this.runPrefetch(s, fromByte, ctl.signal).finally(() => {
@@ -808,97 +814,89 @@ export class StreamProxy {
 
   private async runPrefetch(s: Session, fromByte: number, signal: AbortSignal): Promise<void> {
     /**
-     * **滚动着预读**（v3.3.0 真机修正）。
-     *
-     * 上一版只铺一轮就退出。4K 原盘上几十 MiB 五秒被吃光，之后回到
-     * `pump()` 的"按需一片一片取" —— 上游又只剩 1 路在飞。
-     * 真机采样 10 次 `inflight` 峰值只有 2、带宽 5 MB/s，就是这么来的。
-     *
-     * 现在循环铺：每铺完一批就从**当前播放头**重新起算，永远领先播放
-     * `STREAM_PREFETCH_CHUNKS × 8 MiB`；退出条件只有三个 ——
-     * 到片尾、缓存快满、被 abort（seek / 切集 / 停播）。
+     * **真正连续的 4 路并发流水线预读**（v5.0.5）：
+     *  - 消除旧版每 32 块 `Promise.allSettled` 批次尾拖与 60ms 空窗；
+     *  - 任一车道下完一块 4 MiB 立刻无缝领取下一块，始终吃满 `effectiveMax` 并发；
+     *  - 实时跟随 `playhead` 前移 `prefetchFrom` / `prefetchCursor`，既不倒回重下也不被顺播 Range 误掐。
      */
     let cursor = Math.floor(Math.max(0, fromByte) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
-    for (;;) {
-      if (signal.aborted) return;
+    const claimed = new Set<number>();
+
+    const pickNextChunk = (): { start: number; end: number } | null => {
+      if (signal.aborted) return null;
       const total = s.cache.totalBytes;
-      if (total > 0 && cursor >= total) {
-        await sleepAbortable(600, signal);
-        if (signal.aborted) return;
-        const ph = s.cache.currentPlayhead();
-        cursor = Math.floor(Math.max(0, ph) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
-        if (total > 0 && cursor >= total) return;
-      }
       const cap = s.cache.maxCacheBytes || this.maxCacheBytes;
       const ph = s.cache.currentPlayhead();
       const phAligned = Math.floor(Math.max(0, ph) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
-      /**
-       * 若播放头已推进到 cursor 之后，或 cursor 远超播放头前方安全预读视距，
-       * 先回拉到播放头附近，防止把整个缓存都填满未来的不可淘汰块。
-       */
-      const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
-      const maxAheadBytes = Math.max(windowBytes, Math.min(Math.floor(cap * 0.75), windowBytes * 2));
-      if (cursor < phAligned) {
-        cursor = phAligned;
-      } else if (cursor - phAligned >= maxAheadBytes) {
-        await sleepAbortable(250, signal);
-        continue;
-      }
-      /**
-       * 缓存逼近上限且**没有可淘汰旧块**（全被首尾/未来块锁定）时，短暂等待播放头前进
-       * 再重检，而不是永久退出导致 4K 电影播到第 2 分钟后 4 路预读彻底停机。
-       */
+      if (phAligned > s.prefetchFrom) s.prefetchFrom = phAligned;
+      if (cursor < phAligned) cursor = phAligned;
+
       if (s.cache.sessionBytes() >= cap * 0.92 && !s.cache.hasEvictableBeforePlayhead()) {
-        await sleepAbortable(300, signal);
-        continue;
+        return null;
       }
 
-      const queue: Array<{ start: number; end: number }> = [];
-      for (let i = 0; i < STREAM_PREFETCH_CHUNKS; i++) {
-        const start = cursor + i * STREAM_PREFETCH_CHUNK_BYTES;
-        if (total > 0 && start >= total) break;
-        if (start - phAligned >= maxAheadBytes) break;
-        const end = total > 0
-          ? Math.min(start + STREAM_PREFETCH_CHUNK_BYTES, total)
-          : start + STREAM_PREFETCH_CHUNK_BYTES;
-        if (s.cache.availableFrom(start) >= end - start) continue;   // 已完整命中
-        /**
-         * **失败过的分片不再重打**（v3.3.0）。
-         */
-        const failedAt = s.prefetchFailed.get(start);
-        if (failedAt !== undefined && Date.now() - failedAt < STREAM_THROTTLE_COOLDOWN_MS) continue;
-        queue.push({ start, end });
-      }
-      if (queue.length > 0) {
-        /** 受控并发池：最多与 effectiveMax 等宽，不再一口气灌 32 个 waiter 堵死信号量 */
-        let qi = 0;
-        const lanes = Math.min(queue.length, Math.max(1, this.effectiveMax));
-        const workers: Promise<void>[] = [];
-        for (let w = 0; w < lanes; w++) {
-          workers.push((async () => {
-            while (!signal.aborted) {
-              const item = queue[qi++];
-              if (!item) break;
-              /* v5.0.3：消费前复查最新 playhead，已落到播放头后面的旧块立刻跳过不浪费并发槽 */
-              if (item.end <= s.cache.currentPlayhead()) continue;
-              await this.prefetchOne(s, item.start, item.end, signal);
-            }
-          })());
+      const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+      const maxAheadBytes = Math.max(windowBytes, Math.min(Math.floor(cap * 0.75), windowBytes * 2));
+      const limitEnd = Math.min(
+        total > 0 ? total : Number.MAX_SAFE_INTEGER,
+        phAligned + maxAheadBytes,
+      );
+
+      /* 优先从 cursor 往前找；扫到视距边界后再从 phAligned 补扫一次可能刚过冷却/淘汰的空洞 */
+      const tryScanFrom = (startFrom: number): { start: number; end: number } | null => {
+        const now = Date.now();
+        for (let start = startFrom; start < limitEnd; start += STREAM_PREFETCH_CHUNK_BYTES) {
+          if (claimed.has(start)) continue;
+          const end = total > 0
+            ? Math.min(start + STREAM_PREFETCH_CHUNK_BYTES, total)
+            : start + STREAM_PREFETCH_CHUNK_BYTES;
+          if (end <= start) break;
+          if (end <= ph) continue;
+          if (s.cache.availableFrom(start) >= end - start) continue;
+          const failedAt = s.prefetchFailed.get(start);
+          if (failedAt !== undefined && now - failedAt < STREAM_THROTTLE_COOLDOWN_MS) continue;
+          claimed.add(start);
+          const next = end;
+          cursor = next;
+          if (end > s.prefetchCursor) s.prefetchCursor = end;
+          return { start, end };
         }
-        await Promise.allSettled(workers);
+        return null;
+      };
+
+      const hit = tryScanFrom(cursor);
+      if (hit) return hit;
+      if (cursor > phAligned) {
+        cursor = phAligned;
+        return tryScanFrom(phAligned);
       }
-      if (signal.aborted) return;
-      const next = cursor + STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
-      if (total > 0 && next >= total) {
-        await sleepAbortable(800, signal);
+      return null;
+    };
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
         if (signal.aborted) return;
-        const ph2 = s.cache.currentPlayhead();
-        cursor = Math.floor(Math.max(0, ph2) / STREAM_PREFETCH_CHUNK_BYTES) * STREAM_PREFETCH_CHUNK_BYTES;
-        continue;
+        const item = pickNextChunk();
+        if (!item) {
+          await sleepAbortable(180, signal);
+          continue;
+        }
+        try {
+          if (item.end > s.cache.currentPlayhead()) {
+            await this.prefetchOne(s, item.start, item.end, signal);
+          }
+        } finally {
+          claimed.delete(item.start);
+        }
       }
-      cursor = next;
-      await sleepAbortable(queue.length > 0 ? 60 : 250, signal);
+    };
+
+    /* 固定开 QUARK_MAX_CONCURRENCY 条常驻流水线协程；实际并发严格由 acquire() 按 effectiveMax（4 / 2）统一闸控 */
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < QUARK_MAX_CONCURRENCY; i++) {
+      workers.push(worker());
     }
+    await Promise.allSettled(workers);
   }
 
   private async prefetchOne(s: Session, start: number, end: number, signal: AbortSignal): Promise<void> {

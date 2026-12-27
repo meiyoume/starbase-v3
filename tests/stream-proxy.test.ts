@@ -236,6 +236,51 @@ describe('流代理：并发上限（v3.3.0 为 4 路）', () => {
     await proxy.destroySession(token);
     await proxy.stop();
   });
+
+  it('v5.0.5 顺播推进超过 8 MiB 不误掐 4 路预读（保持满速并发、零无效中止）', async () => {
+    let abortedPrefetch = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const proxy = new StreamProxy({
+      fetchUpstream: async ({ start, end, signal }) => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, 60);
+            signal.addEventListener('abort', () => {
+              clearTimeout(t);
+              abortedPrefetch++;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+          const s = Math.max(0, Math.min(start, TOTAL));
+          const e = Math.max(s, Math.min(end, TOTAL));
+          return { body: CONTENT.subarray(s, e), status: 206, totalBytes: TOTAL, start: s, end: e };
+        } finally {
+          inFlight--;
+        }
+      },
+      refreshUrl: async () => 'http://127.0.0.1/mock',
+      cacheRoot,
+      maxCacheBytes: 32 * 1024 * 1024,
+    });
+    await proxy.start();
+    const { url, token } = proxy.createSession({
+      fid: 'c3', fileName: 'seq.mkv', totalBytes: TOTAL, cacheDir: cacheRoot, maxCacheBytes: 32 * 1024 * 1024,
+    });
+
+    /* 模拟 mpv 顺播推进：0 -> 4 MiB -> 12 MiB -> 16 MiB（跨越旧版 8 MiB 误掐阈值） */
+    await getRange(url, `bytes=0-${1024 * 1024 - 1}`);
+    await getRange(url, `bytes=${12 * 1024 * 1024}-${13 * 1024 * 1024 - 1}`);
+    await getRange(url, `bytes=${16 * 1024 * 1024}-${17 * 1024 * 1024 - 1}`);
+
+    expect(abortedPrefetch, '顺播 12~16 MiB 绝不应掐断正在飞的 4 路预读').toBe(0);
+    expect(maxInFlight).toBe(QUARK_MAX_CONCURRENCY);
+
+    await proxy.destroySession(token);
+    await proxy.stop();
+  });
 });
 
 describe('流代理：签名过期与风控熔断', () => {
