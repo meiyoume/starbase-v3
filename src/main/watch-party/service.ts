@@ -42,7 +42,7 @@ import {
 } from '../../shared/watch-party';
 import { rlog } from '../log/runtime-log';
 import { SyncSessionFsm } from './sync-fsm';
-import { NodeWebSocket, type WsCtor, type WsLike } from './ws-client';
+import { clearProxyCache, NodeWebSocket, type WsCtor, type WsLike } from './ws-client';
 
 export interface WatchPartyServiceOptions {
   readonly userDataDir: string;
@@ -115,6 +115,7 @@ export class WatchPartyService {
   private onReportPosition?: WatchPartyServiceOptions['onReportPosition'];
   private resolveMediaForBroadcast?: WatchPartyServiceOptions['resolveMediaForBroadcast'];
   private onBarrierActivated?: () => void;
+  private onDisconnected?: () => void;
   private readonly wsImpl: WsCtor;
   /** v4.6.14：网盘视频异步建临时分享的代次号（切集/停播/离房后作废旧回调） */
   private broadcastResolveSeq = 0;
@@ -185,8 +186,9 @@ export class WatchPartyService {
   private barrierTargetPosSec = -1;
   /** 直播跨台屏障暂未切到目标台时记住 ID，切台成功或失败后回报 ready / idle 放行 25s 屏障 */
   private pendingLiveBarrierId = '';
-  /** 上次收到 pong 的单调时钟，用于 20s 假活连接探测 */
+  /** 上次收到任意下行消息/协议心跳的单调时钟，用于 28s 假活连接探测 */
   private lastPongAtMs = 0;
+  private wakeProbeTimer: NodeJS.Timeout | null = null;
   /** 服务端自动发起 report_pos 的预期时刻，1600ms 内避开 1.5s 节流不重发 sync_pull */
   private lastAutoPullExpectedAtMs = 0;
   private deferredSyncPullTimer: NodeJS.Timeout | null = null;
@@ -394,6 +396,61 @@ export class WatchPartyService {
     this.onBarrierActivated = fn;
   }
 
+  /** v5.0.6：注入断线/退出房间回调，及时清除软追帧并复位 mpv 标称倍速 */
+  setDisconnectedHandler(fn: (() => void) | undefined): void {
+    this.onDisconnected = fn;
+  }
+
+  /**
+   * v5.0.6：系统休眠唤醒/锁屏恢复时立即探活或跳过退避重连，
+   * 避免睡眠期间断掉的半开 TCP 在恢复后干等 28s 甚至卡死。
+   */
+  probeOrReconnectOnWake(): void {
+    if (!this.wantConnected || !this.roomCode || !this.config.serverUrl) return;
+    if (this.status === 'reconnecting') {
+      if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+      this.reconnectAttempt = 0;
+      clearProxyCache();
+      this.wpLog('系统唤醒：跳过退避，立即重连房间');
+      void this.openSocket(
+        this.config.serverUrl,
+        this.config.serverToken,
+        this.activeProtocol,
+        'join',
+        this.roomCode,
+        this.config.nick,
+        undefined,
+        true,
+      ).catch(() => { /* */ });
+      return;
+    }
+    if (this.status === 'connected' && this.ws && this.ws.readyState === 1) {
+      const ws = this.ws;
+      const prevRx = this.lastPongAtMs;
+      const curSeq = this.connSeq;
+      if (this.activeProtocol === 'starbase-sync') {
+        const curRtt = this.effectiveRttMs();
+        this.sendJson({
+          type: 'ping',
+          clientTime: localNowMs(),
+          ...(curRtt > 0 ? { rttMs: Math.round(curRtt) } : {}),
+        });
+      } else {
+        this.sendJson({ type: 'ping', t0: localNowMs() });
+      }
+      if (this.wakeProbeTimer) clearTimeout(this.wakeProbeTimer);
+      this.wakeProbeTimer = setTimeout(() => {
+        this.wakeProbeTimer = null;
+        if (curSeq === this.connSeq && this.ws === ws && this.lastPongAtMs === prevRx) {
+          this.wpLog('系统唤醒后 3.5s 探活无响应，主动重连');
+          clearProxyCache();
+          try { ws.close(4000, 'wake probe timeout'); } catch { /* */ }
+        }
+      }, 3_500);
+      this.wakeProbeTimer.unref?.();
+    }
+  }
+
   /** 远端同步拉片进入/结束标记：防止慢网 >20s 抑制窗过期误反向广播 media_change */
   beginRemoteMediaApply(): void {
     this.remoteMediaApplyDepth++;
@@ -470,7 +527,7 @@ export class WatchPartyService {
   }
 
   private clampSpeed(v: unknown): number {
-    return Math.max(0.25, Math.min(4, Number(v) || 1));
+    return Math.round(Math.max(0.25, Math.min(4, Number(v) || 1)) * 100) / 100;
   }
 
   private noteLocalPlayback(state: { readonly positionSec: number; readonly paused: boolean; readonly speed?: number }): void {
@@ -897,7 +954,7 @@ export class WatchPartyService {
       } else if (this.activeProtocol === 'starbase-sync' && this.roomCode && this.config.serverUrl) {
         /* starbase-sync 服务端仅在 enter 时读 nickname，静默重连一次使新昵称即时生效 */
         const curRoom = this.roomCode;
-        void this.openSocket(this.config.serverUrl, this.config.serverToken, 'starbase-sync', 'join', curRoom, nextNick).catch(() => { /* */ });
+        void this.openSocket(this.config.serverUrl, this.config.serverToken, 'starbase-sync', 'join', curRoom, nextNick, undefined, true).catch(() => { /* */ });
       }
     }
     this.emitState();
@@ -1123,6 +1180,7 @@ export class WatchPartyService {
     if (this.postReleaseAnchorTimer) { clearTimeout(this.postReleaseAnchorTimer); this.postReleaseAnchorTimer = null; }
     if (this.deferredSyncPullTimer) { clearTimeout(this.deferredSyncPullTimer); this.deferredSyncPullTimer = null; }
     if (this.peerBufferAnchorTimer) { clearTimeout(this.peerBufferAnchorTimer); this.peerBufferAnchorTimer = null; }
+    if (this.wakeProbeTimer) { clearTimeout(this.wakeProbeTimer); this.wakeProbeTimer = null; }
     for (const t of this.burstTimers) clearTimeout(t);
     this.burstTimers = [];
   }
@@ -1148,6 +1206,7 @@ export class WatchPartyService {
       try { this.ws.close(); } catch { /* */ }
       this.ws = null;
     }
+    try { this.onDisconnected?.(); } catch { /* */ }
     this.status = 'disconnected';
     if (resetRoom) {
       this.roomCode = '';
@@ -1169,6 +1228,7 @@ export class WatchPartyService {
     wantCode: string,
     nick: string,
     label?: string,
+    isReconnect = false,
   ): Promise<Result<WatchPartyState>> {
     const seq = ++this.connSeq;
     const wsUrl = proto === 'starbase-sync'
@@ -1188,6 +1248,17 @@ export class WatchPartyService {
 
       const timeout = setTimeout(() => {
         if (seq !== this.connSeq) return;
+        clearProxyCache();
+        if (isReconnect && this.wantConnected && this.roomCode) {
+          /* v5.0.6：后台自动重连单次超时绝不把 wantConnected 清零，关闭旧 socket 后继续指数退避重试 */
+          this.wpLog('自动重连单次超时（10s），继续退避重试');
+          try { ws.close(); } catch { /* */ }
+          finish(fail(appError('TIMEOUT', '重连超时')));
+          if (seq === this.connSeq && this.wantConnected && this.roomCode && !this.reconnectTimer) {
+            this.scheduleReconnect();
+          }
+          return;
+        }
         this.wantConnected = false;
         this.error = '连接同步服务器超时（10 秒），请检查网络后重试';
         this.status = 'disconnected';
@@ -1202,6 +1273,11 @@ export class WatchPartyService {
         ws = new this.wsImpl(wsUrl);
       } catch (e) {
         const msg = `无法建立同步连接：${e instanceof Error ? e.message : String(e)}`;
+        if (isReconnect && this.wantConnected && this.roomCode) {
+          finish(fail(appError('NETWORK', msg)));
+          this.scheduleReconnect();
+          return;
+        }
         this.wantConnected = false;
         this.error = msg;
         this.status = 'disconnected';
@@ -1272,8 +1348,15 @@ export class WatchPartyService {
         this.startPingLoop(seq, proto);
       });
 
+      ws.addEventListener('activity', () => {
+        if (seq !== this.connSeq) return;
+        this.lastPongAtMs = localNowMs();
+      });
+
       ws.addEventListener('message', (ev) => {
         if (seq !== this.connSeq) return;
+        /* v5.0.6：任意合法下行包都证明 TCP+TLS 链路活跃，刷新保活时间戳避免误杀 */
+        this.lastPongAtMs = localNowMs();
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; }
         catch { return; }
@@ -1286,8 +1369,14 @@ export class WatchPartyService {
 
       ws.addEventListener('error', () => {
         if (seq !== this.connSeq) return;
+        clearProxyCache();
         this.wpLog(`WebSocket 连接错误 host=${this.hostOf(srvUrl)}`);
         if (!settled) {
+          if (isReconnect && this.wantConnected && this.roomCode) {
+            /* v5.0.6：自动重连期间出错绝不杀 wantConnected，交给 close → scheduleReconnect 继续退避 */
+            finish(fail(appError('NETWORK', '重连失败，等待下次重试')));
+            return;
+          }
           this.wantConnected = false;
           this.error = '连不上一起看同步服务器，请检查服务器地址、访问密钥或网络连接';
           this.status = 'disconnected';
@@ -1306,6 +1395,7 @@ export class WatchPartyService {
         this.awaitingBarrierMedia = false;
         this.authorityClientId = '';
         this.ws = null;
+        try { this.onDisconnected?.(); } catch { /* */ }
         const closeCode = Number(ev?.code || 0);
         this.wpLog(`连接关闭 host=${this.hostOf(srvUrl)}${closeCode ? ` code=${closeCode}` : ''}${this.roomCode ? ` room=${this.roomTag(this.roomCode)}` : ''}`);
         if (closeCode === 4004) {
@@ -1318,11 +1408,15 @@ export class WatchPartyService {
           return;
         }
         if (!settled) {
-          this.wantConnected = false;
-          this.error = this.error || '同步连接已断开';
-          this.status = 'disconnected';
-          this.emitState();
-          finish(fail(appError('NETWORK', this.error)));
+          if (isReconnect && this.wantConnected && this.roomCode) {
+            finish(fail(appError('NETWORK', '重连连接已关闭')));
+          } else {
+            this.wantConnected = false;
+            this.error = this.error || '同步连接已断开';
+            this.status = 'disconnected';
+            this.emitState();
+            finish(fail(appError('NETWORK', this.error)));
+          }
         }
         if (this.wantConnected && this.roomCode) {
           this.scheduleReconnect();
@@ -1344,8 +1438,9 @@ export class WatchPartyService {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = setInterval(() => {
       if (seq !== this.connSeq || !this.ws || this.ws.readyState !== 1) return;
-      if (proto === 'starbase-sync' && this.lastPongAtMs > 0 && localNowMs() - this.lastPongAtMs > 20_000) {
-        this.wpLog('连续 20s 未收到心跳 Pong，判定连接假活并触发重连');
+      if (proto === 'starbase-sync' && this.lastPongAtMs > 0 && localNowMs() - this.lastPongAtMs > 28_000) {
+        this.wpLog('连续 28s 未收到服务端任何消息/心跳，判定连接假活并触发重连');
+        clearProxyCache();
         try { this.ws.close(4000, 'pong timeout'); } catch { /* */ }
         return;
       }
@@ -1516,10 +1611,10 @@ export class WatchPartyService {
   private scheduleReconnect(): void {
     if (!this.wantConnected || !this.roomCode) return;
     if (process.env[OFFLINE_ENV_KEY] === '1' && !isLoopbackUrl(this.config.serverUrl)) return;
-    /* v5.0.3：断线重连重置版本号与权威节点，防止房间重建 seq=1 被旧 lastAppliedRev 丢弃永久假死 */
+    /* v5.0.3 / v5.0.6：断线重连重置版本号与权威节点，失败不自杀并持续指数退避直到恢复 */
     this.lastAppliedRev = 0;
     this.authorityClientId = '';
-    const delays = [2000, 4000, 8000, 15000];
+    const delays = [1500, 3000, 6000, 10000, 15000];
     const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)]!;
     this.reconnectAttempt++;
     this.status = 'reconnecting';
@@ -1535,6 +1630,8 @@ export class WatchPartyService {
         'join',
         this.roomCode,
         this.config.nick,
+        undefined,
+        true,
       ).catch(() => { /* */ });
     }, delay);
     this.reconnectTimer.unref?.();
@@ -1605,7 +1702,7 @@ export class WatchPartyService {
     return {
       paused: msg['playing'] !== true,
       positionSec: Math.max(0, Number(msg['basePosMs'] || 0)) / 1000,
-      speed: Math.max(0.25, Math.min(4, Number(msg['speed'] || 1))),
+      speed: this.clampSpeed(msg['speed'] || 1),
       serverTime: Number(msg['serverTime'] || Date.now()),
       updatedBy: actorNick,
       ...(actorId ? { updatedById: actorId } : {}),

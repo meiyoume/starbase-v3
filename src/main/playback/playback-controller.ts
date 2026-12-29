@@ -770,7 +770,7 @@ export class PlaybackController {
         this.watchParty?.notifyLocalControl(paused ? 'pause' : 'play', {
           positionSec: Math.max(0, Number(st.positionSec) || 0),
           paused,
-          speed: Number(st.speed) || 1,
+          speed: this.wpNominalSpeed,
         }, { force: true });
       } catch { /* */ }
       return paused;
@@ -794,26 +794,38 @@ export class PlaybackController {
     this.wpRateNudging = false;
     if (restoreSpeed) {
       this.lastWpSpeed = this.wpNominalSpeed;
-      this.wpSpeedSuppressUntil = Date.now() + 700;
+      this.wpSpeedSuppressUntil = Date.now() + 1_500;
       if (wasNudging && this.mpv.getState().ready) {
-        void this.mpv.setSpeed(this.wpNominalSpeed).catch(() => { /* */ });
+        const restore = typeof this.mpv.restoreNominalSpeed === 'function'
+          ? this.mpv.restoreNominalSpeed()
+          : this.mpv.setSpeed(this.wpNominalSpeed);
+        void restore.catch(() => { /* */ });
       }
     }
   }
 
+  /** v5.0.6：退出一起看或连接断开时立即清除软追帧并复位 mpv 到标称倍速 */
+  onWatchPartyDisconnected(): void {
+    this.clearWpRateNudge(true);
+  }
+
   /**
-   * **设置一次速率微调**（v4.6.7 从 heartbeat 分支抽出来，去掉三处重复）。
+   * **设置一次速率微调**（v4.6.7 / v5.0.6：走瞬时追帧通道，绝不污染 UI/HUD 与房间标称倍速）。
    *
    * @param baseSpeed 房间标称速率（1.0 或用户设的倍速）
-   * @param factor    1.04 / 0.96 / 1.12 / 0.85 之类的倍率
+   * @param factor    1.05 / 0.95 / 1.12 / 0.85 之类的倍率
    */
   private nudgeWpRate(baseSpeed: number, factor: number): void {
     const nudged = Number(Math.max(0.5, Math.min(2.5, baseSpeed * factor)).toFixed(3));
     this.wpRateNudging = true;
+    this.wpSpeedSuppressUntil = Date.now() + 4_500;
     if (this.wpRateResetTimer) clearTimeout(this.wpRateResetTimer);
     this.wpRateResetTimer = setTimeout(() => { this.clearWpRateNudge(true); }, 3600);
     this.wpRateResetTimer.unref?.();
-    void this.mpv.setSpeed(nudged).catch(() => { /* */ });
+    const apply = typeof this.mpv.setTransientSpeed === 'function'
+      ? this.mpv.setTransientSpeed(nudged)
+      : this.mpv.setSpeed(nudged);
+    void apply.catch(() => { /* */ });
   }
 
   /**
@@ -832,7 +844,9 @@ export class PlaybackController {
 
   private resetWatchPartyTrack(): void {
     this.wpControlSeq++;
-    this.clearWpRateNudge(false);
+    const wasNudging = this.wpRateNudging;
+    /* v5.0.6：切集/重载必须先恢复软追帧并保留标称倍速，绝不把 1.05x 写进 wpNominalSpeed */
+    this.clearWpRateNudge(true);
     if (this.wpRecheckTimer) { clearTimeout(this.wpRecheckTimer); this.wpRecheckTimer = null; }
     if (this.wpRecheckTimer2) { clearTimeout(this.wpRecheckTimer2); this.wpRecheckTimer2 = null; }
     if (this.wpBarrierSettleTimer) { clearTimeout(this.wpBarrierSettleTimer); this.wpBarrierSettleTimer = null; }
@@ -840,7 +854,8 @@ export class PlaybackController {
     this.wpBarrierSettleUntil = 0;
     this.pendingWpAlign = false;
     this.lastWpPaused = null;
-    const curSpeed = Math.max(0.25, Math.min(4, Number(this.mpv.getState().speed) || 1));
+    const rawStateSpeed = Math.round(Math.max(0.25, Math.min(4, Number(this.mpv.getState().speed) || 1)) * 100) / 100;
+    const curSpeed = wasNudging ? this.wpNominalSpeed : rawStateSpeed;
     this.lastWpSpeed = curSpeed;
     this.wpNominalSpeed = curSpeed;
     this.lastWpPos = 0;
@@ -898,7 +913,8 @@ export class PlaybackController {
     if (!this.watchParty) return;
     const ctx = prep.browseContext;
     const ep = prep.episodes[prep.index];
-    const curSpeed = Math.max(0.25, Math.min(4, Number(this.mpv.getState().speed) || 1));
+    /* v5.0.6：广播新片源一律带标称倍速，杜绝软追帧临时速度外泄污染房间 */
+    const curSpeed = Math.round(Math.max(0.25, Math.min(4, this.wpNominalSpeed || 1)) * 100) / 100;
     if (ctx?.shareId) {
       this.watchParty.notifyLocalMedia({
         kind: 'quark-share',
@@ -995,7 +1011,7 @@ export class PlaybackController {
 
   /** 0ms 立即上报本地倍速变更 */
   notifyWatchPartySpeed(rate: number): void {
-    const r = Math.max(0.25, Math.min(4, Number(rate) || 1));
+    const r = Math.round(Math.max(0.25, Math.min(4, Number(rate) || 1)) * 100) / 100;
     this.wpNominalSpeed = r;
     this.lastWpSpeed = r;
     this.clearWpRateNudge(false);
@@ -1029,7 +1045,8 @@ export class PlaybackController {
     const paused = !!s.paused;
     if (!this.watchParty.isConnected()) {
       /** 未入房也持续刷新本机进度，供“先播片再入房 / 手动推送”带出真实秒数 */
-      this.watchParty.noteLocalPlaybackFromTick({ positionSec: pos, paused, speed });
+      if (this.wpRateNudging) this.clearWpRateNudge(true);
+      this.watchParty.noteLocalPlaybackFromTick({ positionSec: pos, paused, speed: this.wpNominalSpeed });
       return;
     }
     const partyNow = this.watchParty.getState();
@@ -1202,7 +1219,8 @@ export class PlaybackController {
     const st = this.mpv.getState();
     if (!st.ready) return;
     const curPos = Number(st.positionSec) || 0;
-    const baseSpeed = Math.max(0.25, Math.min(4, Number(opts.playback.speed) || 1));
+    const baseSpeed = Math.round(Math.max(0.25, Math.min(4, Number(opts.playback.speed) || 1)) * 100) / 100;
+    const actualSpeed = typeof this.mpv.getActualSpeed === 'function' ? this.mpv.getActualSpeed() : (st.speed || 1);
     const signedErr = opts.targetPositionSec - curPos;
     const driftMs = Math.abs(signedErr) * 1000;
     this.wpNominalSpeed = baseSpeed;
@@ -1226,12 +1244,12 @@ export class PlaybackController {
         if (ctrlSeq !== this.wpControlSeq) return;
         if (opts.action === 'pause') {
           this.clearWpRateNudge(false);
-          if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
+          if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           await this.mpv.setPaused(true);
           if (driftMs > 200) await this.mpv.seek(opts.targetPositionSec, { exact: true });
         } else if (opts.action === 'play') {
           this.clearWpRateNudge(false);
-          if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
+          if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           /* 双端对齐：起播免重 seek 容差放宽至 1000ms，交由快速收敛窗微调拉齐，减少开播二次缓冲 */
           if (driftMs > 1_000) await this.mpv.seek(opts.targetPositionSec + this.mpvSeekLeadSec(baseSpeed), { exact: true });
           await this.mpv.setPaused(false);
@@ -1240,7 +1258,7 @@ export class PlaybackController {
           this.scheduleWpRecheck2(1_200);
         } else if (opts.action === 'seek') {
           this.clearWpRateNudge(false);
-          if (Math.abs((st.speed || 1) - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
+          if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           const lead = opts.playback.paused ? 0 : this.mpvSeekLeadSec(baseSpeed);
           if (driftMs > 250) await this.mpv.seek(opts.targetPositionSec + lead, { exact: true });
           if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
@@ -1257,7 +1275,7 @@ export class PlaybackController {
             nowMs: Date.now(),
             localPosSec: curPos,
             localPaused: !!st.paused,
-            localSpeed: st.speed || 1,
+            localSpeed: actualSpeed,
             targetPosSec: opts.targetPositionSec,
             roomPaused: !!opts.playback.paused,
             roomSpeed: baseSpeed,

@@ -671,7 +671,10 @@ function fmt(sec: number): string {
   const pad = (n: number): string => String(n).padStart(2, '0');
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
-function fmtSpeed(r: number): string { return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`; }
+function fmtSpeed(r: number): string {
+  const clean = Math.round((Number(r) || 1) * 100) / 100;
+  return Math.abs(clean - 1) < 0.01 ? '倍速' : `${clean}×`;
+}
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0 B';
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];

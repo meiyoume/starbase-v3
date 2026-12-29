@@ -313,6 +313,10 @@ export class MpvEngine {
   /** 优先采纳 demuxer-cache-time；缺失时用 positionSec + demuxer-cache-duration 兜底 */
   private hasCacheTime = false;
   private rawCacheDuration = 0;
+  /** v5.0.6：标称倍速与一起看瞬时软追帧倍速隔离，防止 ±5%~20% 追帧污染 UI/HUD 与房间广播 */
+  private nominalSpeed = 1;
+  private actualSpeed = 1;
+  private transientSpeedActive = false;
 
   private tracksCache: MediaTrack[] = [];
   private titleCache = '';
@@ -848,7 +852,16 @@ export class MpvEngine {
       }
       case 'volume': this.state = { ...this.state, volume: mkVolume(num(value)) }; break;
       case 'mute': this.state = { ...this.state, muted: value === true }; break;
-      case 'speed': this.state = { ...this.state, speed: num(value) || 1 }; break;
+      case 'speed': {
+        const raw = num(value) || 1;
+        this.actualSpeed = raw;
+        if (!this.transientSpeedActive) {
+          const clean = Math.round(raw * 100) / 100;
+          this.nominalSpeed = clean;
+          this.state = { ...this.state, speed: clean };
+        }
+        break;
+      }
       case 'width': this.state = { ...this.state, width: num(value) }; break;
       case 'height': this.state = { ...this.state, height: num(value) }; break;
       case 'idle-active': {
@@ -1368,6 +1381,11 @@ export class MpvEngine {
     this.loadSeq++;
     this.hasCacheTime = false;
     this.rawCacheDuration = 0;
+    if (this.transientSpeedActive) {
+      this.transientSpeedActive = false;
+      this.actualSpeed = this.nominalSpeed;
+      try { await this.setProp('speed', this.nominalSpeed); } catch { /* */ }
+    }
     this.tracksCache = [];
     this.titleCache = '';
     this.titleExplicit = false;
@@ -1444,10 +1462,37 @@ export class MpvEngine {
   }
 
   async setSpeed(rate: number): Promise<number> {
-    const r = Math.max(0.1, Math.min(5, Number(rate) || 1));
+    const r = Math.round(Math.max(0.1, Math.min(5, Number(rate) || 1)) * 100) / 100;
+    this.transientSpeedActive = false;
+    this.nominalSpeed = r;
+    this.actualSpeed = r;
     await this.setProp('speed', r);
     this.state = { ...this.state, speed: r };
     return r;
+  }
+
+  /** v5.0.6：仅改 mpv 瞬时追帧速度，不动标称倍速与对外 state.speed（HUD/底栏/广播零污染） */
+  async setTransientSpeed(rate: number): Promise<void> {
+    const r = Number(Math.max(0.5, Math.min(2.5, Number(rate) || 1)).toFixed(3));
+    this.transientSpeedActive = true;
+    this.actualSpeed = r;
+    await this.setProp('speed', r);
+  }
+
+  /** v5.0.6：结束瞬时软追帧并把 mpv 恢复到标称倍速 */
+  async restoreNominalSpeed(): Promise<void> {
+    const needReset = this.transientSpeedActive || Math.abs(this.actualSpeed - this.nominalSpeed) > 0.005;
+    this.transientSpeedActive = false;
+    this.actualSpeed = this.nominalSpeed;
+    this.state = { ...this.state, speed: this.nominalSpeed };
+    if (needReset) {
+      await this.setProp('speed', this.nominalSpeed);
+    }
+  }
+
+  /** 返回 mpv 当前实际播放速度（含软追帧微调），供追帧引擎判断是否需要复位 */
+  getActualSpeed(): number {
+    return this.actualSpeed;
   }
 
   /* ---------------- 轨道 ---------------- */

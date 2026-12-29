@@ -151,6 +151,9 @@ export function registerIpc(ctx: IpcContext): void {
   watchParty?.setBarrierActivatedHandler(() => {
     try { playback.onMpvStateTick(mpv.getState()); } catch { /* */ }
   });
+  watchParty?.setDisconnectedHandler(() => {
+    try { playback.onWatchPartyDisconnected(); } catch { /* */ }
+  });
 
   /** HUD 拖拽进度条/交互保活（单向通知，不改变契约表） */
   ipcMain.removeAllListeners('hud:interacting');

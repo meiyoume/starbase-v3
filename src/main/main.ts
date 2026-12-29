@@ -7,7 +7,7 @@
  *   3. `app.whenReady()` → 建主窗口 → 建 HUD（隐藏）
  *   4. `registerIpc()` + `assertHandlers()` —— 契约不完整就当场炸
  */
-import { app, BrowserWindow, protocol, net, shell } from 'electron';
+import { app, BrowserWindow, powerMonitor, protocol, net, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -962,6 +962,10 @@ app.whenReady().then(async () => {
   ctx = ipcCtx;
 
   registerIpc(ipcCtx);
+  try {
+    powerMonitor.on('resume', () => { watchPartyForExit?.probeOrReconnectOnWake(); });
+    powerMonitor.on('unlock-screen', () => { watchPartyForExit?.probeOrReconnectOnWake(); });
+  } catch { /* 测试/无电源事件环境 */ }
   try {
     assertHandlers();
     logLine(`[main] IPC 契约完整（${nativeOk ? '原生模块 OK' : '原生模块降级'}）`);

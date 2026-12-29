@@ -66,6 +66,11 @@ function parseEnvProxy(raw: string | undefined): ProxyEndpoint | null {
 const PROXY_CACHE_TTL_MS = 60_000;
 const proxyCache = new Map<string, { at: number; endpoint: ProxyEndpoint | null }>();
 
+/** v5.0.6：重连或建连出错时清理代理缓存，防止代理软件重启/切端口后 60s 内反复撞死 */
+export function clearProxyCache(): void {
+  proxyCache.clear();
+}
+
 async function resolveHttpProxy(wsUrl: URL): Promise<ProxyEndpoint | null> {
   if (isLoopbackHost(wsUrl.hostname)) return null;
   const cacheKey = `${wsUrl.protocol}//${wsUrl.host}`;
@@ -115,7 +120,7 @@ export interface WsLike {
   readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
-  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (ev: WsEvent) => void): void;
+  addEventListener(type: 'open' | 'message' | 'error' | 'close' | 'activity', listener: (ev: WsEvent) => void): void;
 }
 
 export type WsCtor = new (url: string) => WsLike;
@@ -157,6 +162,7 @@ export class NodeWebSocket implements WsLike {
     message: [],
     error: [],
     close: [],
+    activity: [],
   };
   private req: http.ClientRequest | null = null;
   private socket: Duplex | null = null;
@@ -203,8 +209,15 @@ export class NodeWebSocket implements WsLike {
       return;
     }
     this.socket = socket;
-    const tcp = socket as unknown as { setNoDelay?: (v: boolean) => void };
+    const tcp = socket as unknown as {
+      setNoDelay?: (v: boolean) => void;
+      setTimeout?: (ms: number) => void;
+      setKeepAlive?: (enable: boolean, initialDelay?: number) => void;
+    };
+    /* v5.0.6：清除空闲超时并开启 15s TCP KeepAlive，防止家用路由器/NAT/代理 10~15 分钟静默掐断长连接 */
+    try { tcp.setTimeout?.(0); } catch { /* */ }
     try { tcp.setNoDelay?.(true); } catch { /* */ }
+    try { tcp.setKeepAlive?.(true, 15_000); } catch { /* */ }
     this.readyState = 1;
     this.emit('open', {});
 
@@ -235,12 +248,16 @@ export class NodeWebSocket implements WsLike {
       port,
       path,
       method: 'GET',
+      agent: false,
       headers: {
         Connection: 'Upgrade',
         Upgrade: 'websocket',
         'Sec-WebSocket-Key': key,
         'Sec-WebSocket-Version': '13',
       },
+    });
+    req.on('socket', (s) => {
+      try { s.setTimeout(0); } catch { /* */ }
     });
     this.req = req;
 
@@ -287,6 +304,7 @@ export class NodeWebSocket implements WsLike {
     const fallbackDirect = (): void => {
       if (fellBack || this.abortedBeforeOpen || this.readyState !== 0) return;
       fellBack = true;
+      clearProxyCache();
       this.connectDirect(hostname, port, path, secure, key, expectedAccept);
     };
 
@@ -413,7 +431,7 @@ export class NodeWebSocket implements WsLike {
   }
 
   addEventListener(
-    type: 'open' | 'message' | 'error' | 'close',
+    type: 'open' | 'message' | 'error' | 'close' | 'activity',
     listener: (ev: { readonly data?: unknown }) => void,
   ): void {
     this.listeners[type]?.push(listener);
@@ -517,12 +535,16 @@ export class NodeWebSocket implements WsLike {
         return;
       }
       if (opcode === 0x9) {
+        this.emit('activity', {});
         if (this.readyState === 1 && this.socket && !this.socket.destroyed) {
           try { this.socket.write(buildMaskedFrame(0xA, payload)); } catch { /* */ }
         }
         continue;
       }
-      if (opcode === 0xA) continue;
+      if (opcode === 0xA) {
+        this.emit('activity', {});
+        continue;
+      }
 
       if (opcode === 0x1 || opcode === 0x2) {
         if (fin) {

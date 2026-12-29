@@ -1286,7 +1286,8 @@ function fmt(sec: number): string {
 }
 
 function fmtSpeed(r: number): string {
-  return Math.abs(r - 1) < 0.01 ? '倍速' : `${r}×`;
+  const clean = Math.round((Number(r) || 1) * 100) / 100;
+  return Math.abs(clean - 1) < 0.01 ? '倍速' : `${clean}×`;
 }
 
 function shortTitle(p: string): string {
