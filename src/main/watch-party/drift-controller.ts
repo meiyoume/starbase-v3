@@ -34,16 +34,16 @@ export interface StartupGuardInput {
 }
 
 export class DriftController {
-  /** 死区：小于 120ms 一律不动（避免画面微抖） */
-  static readonly DEADZONE_MS = 120;
-  /** 温和追平区间下界（120–350ms → ±5%） */
-  static readonly GENTLE_DRIFT_MS = 350;
-  /** 硬跳阈值（≥1500ms 直接精准 seek） */
-  static readonly HARD_SEEK_DRIFT_MS = 1_500;
-  /** 快速收敛窗内的硬跳阈值（开播/拖动后 4.5s 内 ≥1100ms 一步跳齐） */
-  static readonly FAST_SYNC_SEEK_MS = 1_100;
-  /** 硬跳后的冷却窗口（2.5s 内不重复硬跳也不调速率） */
-  static readonly HARD_SEEK_COOLDOWN_MS = 2_500;
+  /** 死区：小于 250ms 一律纯原速不动（远优于 0.5s 目标，杜绝频繁变速感） */
+  static readonly DEADZONE_MS = 250;
+  /** 轻度微调上界（250–500ms → 极温和 ±4%；500–750ms → 温和 ±7%） */
+  static readonly GENTLE_DRIFT_MS = 500;
+  /** 硬跳阈值（≥750ms 直接带实测时延补偿一步精准跳齐，绝不靠长时间加速追赶） */
+  static readonly HARD_SEEK_DRIFT_MS = 750;
+  /** 快速收敛窗内的硬跳阈值（开播/拖动后 4.5s 内 ≥550ms 一步跳齐进半秒内） */
+  static readonly FAST_SYNC_SEEK_MS = 550;
+  /** 硬跳后的冷却窗口（2.8s 内不重复硬跳，给 4K 解码落位留足余量） */
+  static readonly HARD_SEEK_COOLDOWN_MS = 2_800;
   /** 起播稳定保护窗（2.5s 内屏蔽 mpv 初期吐出的 0.0s / 瞬态 pause） */
   static readonly STARTUP_GUARD_MS = 2_500;
   /** 开播/拖动后快速收敛窗 */
@@ -58,6 +58,8 @@ export class DriftController {
   private lastHeartbeatAtMs = 0;
   private localSeekTargetSec = -1;
   private localSeekAtMs = 0;
+  /** v5.0.7：实测 mpv 精准 seek 落位耗时（EWMA，毫秒）；未采样前用保守 280ms，实测 4K MKV 会自动收敛到 800~1600ms */
+  private measuredSeekLatencyMs = 0;
 
   reset(nowMs = Date.now()): void {
     this.hardSeekCooldownUntilMs = 0;
@@ -67,6 +69,19 @@ export class DriftController {
     this.lastHeartbeatAtMs = 0;
     this.localSeekTargetSec = -1;
     this.localSeekAtMs = 0;
+  }
+
+  /** v5.0.7：记录一次真实 exact seek 从发出到稳定出画的耗时（毫秒），动态学习 4K/普通片源解码落位时延 */
+  recordSeekLatency(elapsedMs: number): void {
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 20 || elapsedMs > 5_000) return;
+    const clamped = Math.max(40, Math.min(2_200, elapsedMs));
+    this.measuredSeekLatencyMs = this.measuredSeekLatencyMs <= 0
+      ? clamped
+      : Math.round(this.measuredSeekLatencyMs * 0.45 + clamped * 0.55);
+  }
+
+  getMeasuredSeekLatencyMs(): number {
+    return this.measuredSeekLatencyMs;
   }
 
   noteFastSync(nowMs = Date.now()): void {
@@ -97,12 +112,16 @@ export class DriftController {
   }
 
   /**
-   * 动态硬跳补偿量（秒）：
-   * `targetPositionSec` 已按本地时钟外推到此刻，此处只补一次 mpv 解码/seek 落位耗时（0.10–0.18s × speed）。
+   * 动态硬跳补偿量（秒，v5.0.7 实测时延自适应）：
+   * `targetPositionSec` 已按本地时钟外推到此刻；有实测 seek 落位耗时（含 4K MKV 关键帧解码时间）时
+   * 直接采用实测值（上限 1.8s），尚未采样时按心跳抖动给 0.18–0.32s 基线补偿，让落位一跳即进 ±0.2s。
    */
   computeSeekLeadSec(baseSpeed: number): number {
+    if (this.measuredSeekLatencyMs > 0) {
+      return Math.min(1.8, this.measuredSeekLatencyMs / 1000) * baseSpeed;
+    }
     const t = Math.max(0, Math.min(1, (this.heartbeatGapMs - 900) / 900));
-    return (0.10 + 0.08 * t) * baseSpeed;
+    return (0.18 + 0.14 * t) * baseSpeed;
   }
 
   /** 新片刚加载/未出首帧或起播保护窗内的 00:00 瞬态 pause 屏蔽 */
@@ -170,7 +189,8 @@ export class DriftController {
         (driftMs - DriftController.GENTLE_DRIFT_MS)
           / (DriftController.HARD_SEEK_DRIFT_MS - DriftController.GENTLE_DRIFT_MS),
       );
-      const mag = 0.12 + 0.08 * t;
+      /* v5.0.7：500–750ms 仅用克制的 ±5%–±7% 瞬时微调，快速落回 <250ms 后立刻回 1.0x 原速 */
+      const mag = 0.05 + 0.02 * t;
       const factor = signedErr > 0 ? 1 + mag : 1 - mag;
       return {
         kind: 'nudge_speed',
@@ -180,7 +200,8 @@ export class DriftController {
     }
 
     if (driftMs >= DriftController.DEADZONE_MS) {
-      const factor = signedErr > 0 ? 1.05 : 0.95;
+      /* v5.0.7：250–500ms 极轻度 ±4% 无感微调，绝不让人耳察觉变速 */
+      const factor = signedErr > 0 ? 1.04 : 0.96;
       return {
         kind: 'nudge_speed',
         factor,

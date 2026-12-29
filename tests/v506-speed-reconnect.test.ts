@@ -91,14 +91,14 @@ describe('v5.0.6 标称倍速隔离与一起看防掉线重连', () => {
       log: () => { /* */ },
     });
 
-    /* 触发 180ms 偏差 → 进入 1.05x 软追帧 */
+    /* 触发 320ms 偏差 → 进入 1.04x 极轻度无感微调（且房间传来旧版残留 1.05 会被自动归正为 1.0） */
     ctrl.applyWatchPartyControl({
       action: 'heartbeat',
-      playback: { paused: false, positionSec: 120.18, speed: 1, serverTime: Date.now(), updatedBy: '对方' },
-      targetPositionSec: 120.18,
+      playback: { paused: false, positionSec: 120.32, speed: 1.05, serverTime: Date.now(), updatedBy: '对方' },
+      targetPositionSec: 120.32,
     });
     await new Promise((r) => setTimeout(r, 20));
-    expect(transientCalls).toEqual([1.05]);
+    expect(transientCalls).toEqual([1.04]);
     expect(mpvMock.setSpeed).not.toHaveBeenCalled();
 
     /* 此时断线/退出一起看必须立刻复位 mpv 实际倍速，且标称采样仍为 1 */
@@ -106,6 +106,18 @@ describe('v5.0.6 标称倍速隔离与一起看防掉线重连', () => {
     expect(restored).toBeGreaterThanOrEqual(1);
     expect(actualSpeed).toBe(1);
     expect(ctrl.sampleReportPosition()?.speed).toBe(1);
+  });
+
+  it('MpvEngine.getLivePositionSec 按单调时钟外推当前播放毫秒，消除 IPC 采样滞后', async () => {
+    const eng = new MpvEngine({ mpvExePath: 'mpv.exe' });
+    (eng as unknown as { applyProperty: (name: string, value: unknown) => void }).applyProperty('idle-active', false);
+    (eng as unknown as { applyProperty: (name: string, value: unknown) => void }).applyProperty('pause', false);
+    (eng as unknown as { applyProperty: (name: string, value: unknown) => void }).applyProperty('duration', 1200);
+    (eng as unknown as { applyProperty: (name: string, value: unknown) => void }).applyProperty('time-pos', 100.0);
+    await new Promise((r) => setTimeout(r, 120));
+    const live = eng.getLivePositionSec();
+    expect(live).toBeGreaterThan(100.08);
+    expect(live).toBeLessThan(100.5);
   });
 
   it('WatchPartyService 自动重连遇单次失败/断开不自杀，继续退避重试并最终恢复在线', async () => {
@@ -201,6 +213,7 @@ describe('v5.0.6 标称倍速隔离与一起看防掉线重连', () => {
       const joined = await joinPromise;
       expect(joined.ok).toBe(true);
       expect(svc.getState().status).toBe('connected');
+      expect(svc.getState().playback?.speed ?? 1).toBe(1);
       expect(attempt).toBe(1);
 
       /* 模拟路由器 NAT 静默断线 */

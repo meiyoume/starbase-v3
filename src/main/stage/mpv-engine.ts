@@ -317,6 +317,8 @@ export class MpvEngine {
   private nominalSpeed = 1;
   private actualSpeed = 1;
   private transientSpeedActive = false;
+  /** v5.0.7：记录 time-pos 最近一次到达的单调时钟，用于毫秒级实时位置外推（消除 100~400ms IPC 采样陈旧误差） */
+  private posUpdatedAtMs = 0;
 
   private tracksCache: MediaTrack[] = [];
   private titleCache = '';
@@ -822,6 +824,7 @@ export class MpvEngine {
       case 'pause': this.state = { ...this.state, paused: value === true }; break;
       case 'time-pos': {
         const pos = num(value);
+        this.posUpdatedAtMs = performance.now();
         if (!this.hasCacheTime && this.rawCacheDuration > 0) {
           const cap = this.state.durationSec > 0 ? this.state.durationSec : Number.POSITIVE_INFINITY;
           this.state = { ...this.state, positionSec: pos, bufferedSec: Math.min(cap, Math.max(pos, pos + this.rawCacheDuration)) };
@@ -868,6 +871,7 @@ export class MpvEngine {
         if (value === true) {
           this.hasCacheTime = false;
           this.rawCacheDuration = 0;
+          this.posUpdatedAtMs = 0;
         }
         this.state = {
           ...this.state,
@@ -1381,6 +1385,7 @@ export class MpvEngine {
     this.loadSeq++;
     this.hasCacheTime = false;
     this.rawCacheDuration = 0;
+    this.posUpdatedAtMs = 0;
     if (this.transientSpeedActive) {
       this.transientSpeedActive = false;
       this.actualSpeed = this.nominalSpeed;
@@ -1493,6 +1498,21 @@ export class MpvEngine {
   /** 返回 mpv 当前实际播放速度（含软追帧微调），供追帧引擎判断是否需要复位 */
   getActualSpeed(): number {
     return this.actualSpeed;
+  }
+
+  /**
+   * v5.0.7：毫秒级实时播放位置外推。
+   * mpv 的 time-pos IPC 事件存在 50~350ms 采样间隔；播放中按单调时钟外推到当前毫秒，
+   * 消除发送端与接收端累计 200~500ms 的采样滞后误差。
+   */
+  getLivePositionSec(): number {
+    const base = Math.max(0, Number(this.state.positionSec) || 0);
+    if (!this.state.ready || this.state.paused || this.state.seeking || this.state.pausedForCache || this.posUpdatedAtMs <= 0) {
+      return base;
+    }
+    const dtSec = Math.max(0, Math.min(1.0, (performance.now() - this.posUpdatedAtMs) / 1000));
+    const live = base + dtSec * this.actualSpeed;
+    return this.state.durationSec > 0 ? Math.min(this.state.durationSec, live) : live;
   }
 
   /* ---------------- 轨道 ---------------- */

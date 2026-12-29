@@ -189,6 +189,10 @@ export class WatchPartyService {
   /** 上次收到任意下行消息/协议心跳的单调时钟，用于 28s 假活连接探测 */
   private lastPongAtMs = 0;
   private wakeProbeTimer: NodeJS.Timeout | null = null;
+  /** v5.0.7：记录建连握手估算的初始 RTT，消除首包 state_snapshot 漏算单程 RTT 误差 */
+  private handshakeRttMs = 0;
+  /** v5.0.7：记录刚完成一次后入切入的时刻，防止 2.5s 内重复 liveAnchor 连续打断 4K 解码 seek */
+  private lastLateJoinDoneAtMs = 0;
   /** 服务端自动发起 report_pos 的预期时刻，1600ms 内避开 1.5s 节流不重发 sync_pull */
   private lastAutoPullExpectedAtMs = 0;
   private deferredSyncPullTimer: NodeJS.Timeout | null = null;
@@ -527,7 +531,10 @@ export class WatchPartyService {
   }
 
   private clampSpeed(v: unknown): number {
-    return Math.round(Math.max(0.25, Math.min(4, Number(v) || 1)) * 100) / 100;
+    const clean = Math.round(Math.max(0.25, Math.min(4, Number(v) || 1)) * 100) / 100;
+    /* v5.0.7：拒绝接受旧版本或房间残留的追帧微调倍速（0.85~1.18 非 1.0），自动归正为 1.0 原速 */
+    if (clean > 0.85 && clean < 1.18 && clean !== 1) return 1;
+    return clean;
   }
 
   private noteLocalPlayback(state: { readonly positionSec: number; readonly paused: boolean; readonly speed?: number }): void {
@@ -766,10 +773,11 @@ export class WatchPartyService {
       return;
     }
     this.clearLateJoin();
+    this.lastLateJoinDoneAtMs = localNowMs();
     const speed = this.clampSpeed(pb.speed);
     const now = localNowMs();
     const baseTarget = predictPlaybackPosition(pb, now, this.clockOffsetMs);
-    const target = Math.max(0, baseTarget + (pb.paused ? 0 : 0.2 * speed));
+    const target = Math.max(0, baseTarget);
     const playPb: WatchPartyPlayback = {
       ...pb,
       paused: !!pb.paused,
@@ -1268,6 +1276,7 @@ export class WatchPartyService {
       }, 10_000);
       timeout.unref?.();
 
+      const openStartedAt = localNowMs();
       let ws: WsLike;
       try {
         ws = new this.wsImpl(wsUrl);
@@ -1291,6 +1300,7 @@ export class WatchPartyService {
         if (seq !== this.connSeq) { try { ws.close(); } catch { /* */ } return; }
         this.reconnectAttempt = 0;
         this.lastPongAtMs = localNowMs();
+        this.handshakeRttMs = Math.min(2_000, Math.max(0, this.lastPongAtMs - openStartedAt));
         this.bestRttMs = Number.POSITIVE_INFINITY;
         this.clockWindow = [];
         this.clockSamples = 0;
@@ -1478,9 +1488,9 @@ export class WatchPartyService {
       const drift = this.watchPartyDriftSec(targetSec);
       if (drift === null) return;
       const driftMs = Math.abs(drift) * 1000;
-      if (driftMs < 120) return;
-      /* 只有硬跳才占长抑制窗；变速追平只占 400ms（一次微调的量级） */
-      this.markDriftCorrection(driftMs >= 1_500 ? 700 : 400);
+      if (driftMs < 250) return;
+      /* 只有硬跳才占长抑制窗；微调追平只占 400ms */
+      this.markDriftCorrection(driftMs >= 750 ? 700 : 400);
       try {
         this.onRemoteControl?.({
           action: 'heartbeat',
@@ -1675,6 +1685,9 @@ export class WatchPartyService {
     this.bestRttMs = lowest[0]!.rtt;
     this.clockOffsetMs = medianOffset;
     this.clockSamples++;
+    if (this.clockSamples === 3 || this.clockSamples === 5) {
+      this.wpLog(`时钟校准 rtt=${Math.round(this.bestRttMs)}ms offset=${Math.round(this.clockOffsetMs)}ms（采样=${this.clockSamples}）`);
+    }
     this.emitState();
   }
 
@@ -1816,8 +1829,8 @@ export class WatchPartyService {
       if (Date.now() < this.driftSuspendUntil || Date.now() < this.suppressControlUntil) return;
       const targetSec = predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs);
       const drift = this.watchPartyDriftSec(targetSec);
-      if (drift !== null && Math.abs(drift) * 1000 >= 120) {
-        this.markDriftCorrection(Math.abs(drift) * 1000 >= 1_500 ? 700 : 400);
+      if (drift !== null && Math.abs(drift) * 1000 >= 250) {
+        this.markDriftCorrection(Math.abs(drift) * 1000 >= 750 ? 700 : 400);
         try {
           this.onRemoteControl?.({
             action: 'heartbeat',
@@ -1846,10 +1859,11 @@ export class WatchPartyService {
       this.members = this.parseStarbaseSyncMembers(msg['members']);
       this.hostId = this.members[0]?.id ?? '';
       const partner = this.members.find((m) => m.id !== this.clientId);
-      /* v4.6.6：快照只带服务端此刻时刻，时钟偏移交给 pong 采样；绝不拿陈旧 serverTime 冒充 */
+      /* v4.6.6 / v5.0.7：快照带服务端此刻时刻；尚无 pong 样本时加上半个握手 RTT 消除冷启 150ms 偏差 */
       const snapServerNow = Number(msg['serverNow'] || 0);
       if (snapServerNow > 0 && this.clockSamples === 0) {
-        this.clockOffsetMs = snapServerNow - localNowMs();
+        const estHalfRtt = this.handshakeRttMs > 0 ? Math.min(400, this.handshakeRttMs / 2) : 0;
+        this.clockOffsetMs = snapServerNow + estHalfRtt - localNowMs();
         this.clockSamples = 1;
       }
       const snapMedia = fromStarbaseSyncMedia(msg['media']);
@@ -1911,10 +1925,20 @@ export class WatchPartyService {
             this.pendingSyncMedia = null;
             this.markSelfPresence('watching');
             if (liveAnchor) {
+              const justLateJoined = this.lastLateJoinDoneAtMs > 0
+                && localNowMs() - this.lastLateJoinDoneAtMs < 2_500;
+              const liveDrift = this.playback
+                ? Math.abs(predictPlaybackPosition(this.playback, localNowMs(), this.clockOffsetMs) - this.localPositionNowSec())
+                : 0;
               this.clearLateJoin();
               this.suppressMediaUntil = Date.now() + 1500;
-              this.syncAfterRemoteMediaReady();
-              this.wpLog(`重进对齐（liveAnchor）：${fmtClockShort(this.playback?.positionSec ?? 0)}`);
+              if (justLateJoined && liveDrift < 0.8) {
+                /* v5.0.7：刚完成后入切入 2.5s 内重复到达的 liveAnchor 不再二次打断 4K 解码 seek */
+                this.wpLog(`后入刚切入，忽略重复 liveAnchor 二次重跳（差 ${Math.round(liveDrift * 1000)}ms）`);
+              } else {
+                this.syncAfterRemoteMediaReady();
+                this.wpLog(`重进对齐（liveAnchor）：${fmtClockShort(this.playback?.positionSec ?? 0)}`);
+              }
             } else {
               /* 快照进度可能是服务端陈旧外推：保留现有 lateJoining 态，等待自动 liveAnchor 或 1.6s 后补发 sync_pull */
               this.requestLiveAnchor();
@@ -2469,8 +2493,8 @@ export class WatchPartyService {
   ): void {
     const nowLocal = localNowMs();
     const targetSec = predictPlaybackPosition(pb, nowLocal, this.clockOffsetMs);
-    /* 预留 PC mpv 60ms 管线唤醒提前量，与安卓 120ms 管线对齐，消除开播初始滞后 */
-    const PC_PIPELINE_LEAD_MS = 60;
+    /* v5.0.7：预留 PC mpv 90ms 管线唤醒提前量（覆盖 DWM 合成与补帧管线起帧），消除开播滞后 */
+    const PC_PIPELINE_LEAD_MS = 90;
     const releaseDelay = action === 'play' && pb.startAtServerTime
       ? Math.max(0, pb.startAtServerTime - (nowLocal + this.clockOffsetMs) - PC_PIPELINE_LEAD_MS)
       : 0;
