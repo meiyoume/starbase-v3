@@ -1581,7 +1581,7 @@ export class QuarkService {
    * （否则两处限流会互相干扰，实际并发数变得不可预测）。
    */
   private async fetchUpstream(a: {
-    fid: string; start: number; end: number; signal: AbortSignal; refreshAttempt: number;
+    fid: string; start: number; end: number; signal: AbortSignal; refreshAttempt: number; onBytes?: (bytes: number) => void;
   }): Promise<{ body: Buffer; status: number; totalBytes: number; start: number; end: number }> {
     const cur = this.current;
     /**
@@ -1637,10 +1637,29 @@ export class QuarkService {
      * 超时后按 502 返回，`fetchWithConcurrency` 会走续签/熔断，
      * 名额立刻释放，不会拖死整个会话。
      */
+    /**
+     * **流式空闲看门狗超时**（v5.0.8 根治晚高峰慢网 15s 误杀熔断）：
+     *  · 响应头首字节超时 15s（连头都不回立刻判定假死续签）；
+     *  · 收到响应头后切流式读取，每收到数据块重置 12s 空闲看门狗，总兜底上限 90s；
+     *  · 哪怕晚高峰单路降到 150 KB/s，只要数据一直在传就稳稳下完，绝不半路扔掉已下 3.5 MiB！
+     */
+    const HEADER_TIMEOUT_MS = 15_000;
+    const IDLE_TIMEOUT_MS = 12_000;
+    const HARD_CAP_MS = 90_000;
     const ctl = new AbortController();
-    const onAbort = (): void => { try { ctl.abort(); } catch { /* */ } };
-    a.signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(onAbort, 15_000);
+    let abortReason = '';
+    const abortWith = (why: string): void => {
+      if (!abortReason) abortReason = why;
+      try { ctl.abort(); } catch { /* */ }
+    };
+    const onClientAbort = (): void => { abortWith('client'); };
+    a.signal.addEventListener('abort', onClientAbort, { once: true });
+    let idleTimer: NodeJS.Timeout | null = setTimeout(() => abortWith('响应头 15s 超时'), HEADER_TIMEOUT_MS);
+    const hardTimer = setTimeout(() => abortWith('单块 90s 兜底超时'), HARD_CAP_MS);
+    const resetIdleTimer = (): void => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => abortWith('数据流 12s 无新字节'), IDLE_TIMEOUT_MS);
+    };
     try {
       const res = await fetch(url, {
         method: 'GET',
@@ -1664,6 +1683,7 @@ export class QuarkService {
         },
         signal: ctl.signal,
       });
+      resetIdleTimer();
       // v5.0.3：严格拒绝 CDN 忽略 Range 返回 200 OK（start>0）——无论文件大小绝不把偏移 0 写入非 0 块导致花屏/解码错误
       const maxReadBytes = Math.max(CACHE_CHUNK_BYTES * 2, (a.end - a.start) + 65536);
       const cl = parseInt(res.headers.get('content-length') ?? '0', 10);
@@ -1673,25 +1693,31 @@ export class QuarkService {
         return { body: Buffer.alloc(0), status: 502, totalBytes: Number.isFinite(cl) && cl > 0 ? cl : 0, start: a.start, end: a.start };
       }
       let buf: Buffer;
-      if (res.body && res.status === 200 && (a.end - a.start) > 0) {
+      if (res.body && typeof res.body.getReader === 'function') {
         const reader = res.body.getReader();
         const chunks: Uint8Array[] = [];
         let gotBytes = 0;
-        const cap = Math.min(maxReadBytes, Math.max(1, a.end - a.start));
+        const cap = res.status === 200 && (a.end - a.start) > 0
+          ? Math.min(maxReadBytes, Math.max(1, a.end - a.start))
+          : maxReadBytes;
         try {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
+              resetIdleTimer();
               const remain = cap - gotBytes;
               if (value.byteLength >= remain) {
-                chunks.push(value.subarray(0, remain));
-                gotBytes += remain;
+                const slice = value.subarray(0, remain);
+                chunks.push(slice);
+                gotBytes += slice.byteLength;
+                a.onBytes?.(slice.byteLength);
                 try { await reader.cancel(); } catch { /* */ }
                 break;
               }
               chunks.push(value);
               gotBytes += value.byteLength;
+              a.onBytes?.(value.byteLength);
             }
           }
         } finally {
@@ -1700,6 +1726,7 @@ export class QuarkService {
         buf = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
       } else {
         buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 0) a.onBytes?.(buf.length);
       }
       let total = 0;
       let actualStart = a.start;
@@ -1723,7 +1750,8 @@ export class QuarkService {
       return { body: buf, status: res.status, totalBytes: total, start: actualStart, end: actualStart + buf.length };
     } catch (e) {
       if (a.signal.aborted) throw e;
-      this.log('[quark] 上游拉取失败: ' + (e instanceof Error ? e.message : String(e)));
+      const detail = abortReason || (e instanceof Error ? e.message : String(e));
+      this.log('[quark] 上游拉取失败: ' + detail);
       /**
        * **超时也要能被上层识别成"可以重试"**：返回 502 + 空 body，
        * `fetchWithConcurrency` 会续签一次再试（真机复现的那次确实是
@@ -1731,8 +1759,9 @@ export class QuarkService {
        */
       return { body: Buffer.alloc(0), status: 502, totalBytes: 0, start: a.start, end: a.start };
     } finally {
-      clearTimeout(timer);
-      a.signal.removeEventListener('abort', onAbort);
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
+      a.signal.removeEventListener('abort', onClientAbort);
     }
   }
 
@@ -2289,6 +2318,9 @@ export class QuarkService {
       this.speedSample = null;
       const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
       this.log(`[quark] 画质切到 ${next}（HLS 直出）`);
+      try {
+        this.opts.onTranscodeReady?.({ qualities: this.current.qualities, selectedQuality: next });
+      } catch { /* */ }
       return ok({ streamUrl: url, quality: next, streamHeaders: headers });
     }
     const baseName = next === 'original' ? c.title : `${c.title.replace(/\.[^.]+$/, '')}.mp4`;
@@ -2303,6 +2335,9 @@ export class QuarkService {
     this.current = { ...c, streamToken: s.token, directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
     this.speedSample = null;
     this.log(`[quark] 画质切到 ${next}`);
+    try {
+      this.opts.onTranscodeReady?.({ qualities: this.current.qualities, selectedQuality: next });
+    } catch { /* */ }
     return ok({ streamUrl: s.url, quality: next });
   }
 

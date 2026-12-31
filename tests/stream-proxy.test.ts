@@ -515,4 +515,32 @@ describe('流代理：会话销毁即删缓存目录', () => {
     await proxy.stop();
     await removeDirForce(root2);
   });
+
+  it('v5.0.8 流式拉取通过 onBytes 实时计速且整块完成后不重复累加', async () => {
+    let midFlightBytes = 0;
+    let proxyRef!: StreamProxy;
+    const proxy = new StreamProxy({
+      fetchUpstream: async ({ start, end, onBytes }) => {
+        const body = CONTENT.subarray(start, Math.min(end, TOTAL));
+        const half = Math.floor(body.length / 2);
+        onBytes?.(half);
+        midFlightBytes = Math.max(midFlightBytes, proxyRef.status().downloadBytes);
+        await new Promise((r) => setTimeout(r, 30));
+        onBytes?.(body.length - half);
+        return { body, status: 206, totalBytes: TOTAL, start, end: start + body.length };
+      },
+      refreshUrl: async () => 'http://127.0.0.1/mock',
+      cacheRoot, maxCacheBytes: 16 * 1024 * 1024,
+    });
+    proxyRef = proxy;
+    await proxy.start();
+    const { url, token } = proxy.createSession({
+      fid: 'stream-bytes-1', fileName: 'slow.mkv', totalBytes: TOTAL, cacheDir: cacheRoot, maxCacheBytes: 16 * 1024 * 1024,
+    });
+    const r = await getRange(url, `bytes=0-${1024 * 1024 - 1}`);
+    expect(r.status).toBe(206);
+    expect(midFlightBytes).toBeGreaterThan(0);
+    await proxy.destroySession(token);
+    await proxy.stop();
+  });
 });

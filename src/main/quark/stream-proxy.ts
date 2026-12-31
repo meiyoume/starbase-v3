@@ -53,6 +53,8 @@ export type UpstreamFetcher = (args: {
   readonly signal: AbortSignal;
   /** 第几次续签尝试（0=首次；1=续签后重试） */
   readonly refreshAttempt: number;
+  /** v5.0.8：流式读取期间实时上报已收到的字节数，慢网时也能秒级显示实时网速 */
+  readonly onBytes?: (bytes: number) => void;
 }) => Promise<UpstreamFetchResult>;
 
 /** 直链续签回调：返回新的可下载 URL（或 null 表示续不了） */
@@ -730,9 +732,22 @@ export class StreamProxy {
       const release = await this.acquire(signal, isPrefetch);
       if (!release) return null;
       let r: UpstreamFetchResult;
+      let streamedBytes = 0;
       try {
         this.upstreamRequests++;
-        r = await this.opts.fetchUpstream({ fid: s.fid, start, end, signal, refreshAttempt: attempt });
+        r = await this.opts.fetchUpstream({
+          fid: s.fid,
+          start,
+          end,
+          signal,
+          refreshAttempt: attempt,
+          onBytes: (n) => {
+            if (n > 0) {
+              streamedBytes += n;
+              this.downloadBytes += n;
+            }
+          },
+        });
       } catch (e) {
         release();
         if (signal.aborted) return null;
@@ -740,7 +755,8 @@ export class StreamProxy {
         return null;
       }
       release();
-      if (r.body.length > 0) this.downloadBytes += r.body.length;
+      if (streamedBytes === 0 && r.body.length > 0) this.downloadBytes += r.body.length;
+      else if (r.body.length > streamedBytes) this.downloadBytes += (r.body.length - streamedBytes);
 
       if (r.status >= 200 && r.status < 300) return r;
 
@@ -854,7 +870,8 @@ export class StreamProxy {
           if (end <= ph) continue;
           if (s.cache.availableFrom(start) >= end - start) continue;
           const failedAt = s.prefetchFailed.get(start);
-          if (failedAt !== undefined && now - failedAt < STREAM_THROTTLE_COOLDOWN_MS) continue;
+          const cooldownMs = this.effectiveMax < QUARK_MAX_CONCURRENCY ? STREAM_THROTTLE_COOLDOWN_MS : 5_000;
+          if (failedAt !== undefined && now - failedAt < cooldownMs) continue;
           claimed.add(start);
           const next = end;
           cursor = next;

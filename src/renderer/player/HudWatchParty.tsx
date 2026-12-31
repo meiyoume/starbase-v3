@@ -226,8 +226,9 @@ export function HudWatchPartyToast(): JSX.Element | null {
       show(ev.kind === 'chat' ? `💬 ${ev.message}` : ev.message);
     }) ?? (() => { /* */ });
     const onLocal = (e: Event): void => {
-      const msg = (e as CustomEvent<string>).detail;
-      if (typeof msg === 'string') show(msg);
+      const detail = (e as CustomEvent<string | { readonly message?: string }>).detail;
+      const msg = typeof detail === 'string' ? detail : (detail?.message ?? '');
+      if (msg) show(msg);
     };
     window.addEventListener('sbx-hud-party-toast', onLocal);
     return () => {

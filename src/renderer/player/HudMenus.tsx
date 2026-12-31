@@ -54,14 +54,21 @@ export function HudQualityMenu(props: {
             data-checked={q.id === selected}
             onClick={() => {
               props.onClose();
+              if (q.id === selected) return;
+              window.dispatchEvent(new CustomEvent('sbx-hud-party-toast', { detail: `正在切换至 ${q.label}…` }));
               void window.hud.setQuality(q.id).then((r) => {
                 if (r && r.ok === false) {
                   const errMsg = r.error?.message ?? '这一档暂时切不了';
                   props.onQualityError(errMsg);
-                  window.dispatchEvent(new CustomEvent('sbx-hud-party-toast', { detail: { message: `⚠ ${errMsg}`, kind: 'error' } }));
+                  window.dispatchEvent(new CustomEvent('sbx-hud-party-toast', { detail: `⚠ ${errMsg}` }));
                 } else {
                   props.onQualityError('');
+                  window.dispatchEvent(new CustomEvent('sbx-hud-party-toast', { detail: `已切换至 ${q.label}` }));
                 }
+              }).catch((err: unknown) => {
+                const errMsg = err instanceof Error ? err.message : '切换画质失败';
+                props.onQualityError(errMsg);
+                window.dispatchEvent(new CustomEvent('sbx-hud-party-toast', { detail: `⚠ ${errMsg}` }));
               });
             }}
           >

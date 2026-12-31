@@ -379,15 +379,22 @@ export class PlaybackController {
 
   async setQuarkQuality(id: string): Promise<Result<{ quality: string; positionSec: number }>> {
     if (!this.quark) return fail(appError('UNKNOWN', '夸克模块没启动，请重启软件'));
-    const pos = this.mpv.getState().positionSec;
+    const curState = this.mpv.getState();
+    const pos = Number(curState.positionSec) || 0;
+    rlog('quark', `请求切换画质 → ${id}（当前位置 ${pos.toFixed(1)}s）`);
     const r = this.quark.setQuality(id);
-    if (!r.ok) return r;
+    if (!r.ok) {
+      rlog('quark', `切换画质失败（${id}）：${r.error.message}`);
+      return r;
+    }
     this.cancelMpvIdleRecycle();
     this.mpvStopSeq++;
     this.resetWatchPartyTrack();
     /* v4.6.6：换画质重载期间挂起漂移心跳与本地 seek 上报，避免把房间拽回中途位置 */
     this.watchParty?.suspendDrift(8_000);
     const sessionSeq = ++this.playbackSessionSeq;
+    /* v5.0.8：先立即推一次 HUD 快照，让按钮与勾选状态秒级反馈，不再卡到 15s seek 结束后才变 */
+    this.pushHudSnapshot();
 
     const loaded = await this.stage.play({
       url: r.data.streamUrl,

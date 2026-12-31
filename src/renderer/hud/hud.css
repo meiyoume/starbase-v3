@@ -121,6 +121,7 @@ body {
 .hud-menu {
   position: absolute;
   bottom: var(--hud-menu-bottom, 84px);
+  z-index: 20;
   min-width: 168px;
   /* 增强面板实测 376（含 padding）—— 上限给 400，窄舞台时再让一步 */
   max-width: min(400px, calc(100vw - 24px));
