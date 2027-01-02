@@ -412,8 +412,8 @@ export class PlaybackController {
       this.cleanupIfStopped(sessionSeq);
       return fail(appError('BAD_INPUT', '已取消本次播放'));
     }
-    if (!loaded.ok && id !== 'original') {
-      rlog('quark', `切档 ${id} 首次起播失败（${loaded.error ?? '未知'}），强制续签 v2/play 重试一次`);
+    if (!loaded.ok) {
+      rlog('quark', `切档 ${id} 首次起播失败（${loaded.error ?? '未知'}），强制续签重试一次`);
       const retryQ = await this.quark.setQuality(id, { forceRefresh: true });
       if (!this.isSessionCurrent(sessionSeq)) {
         this.cleanupIfStopped(sessionSeq);

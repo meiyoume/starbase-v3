@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.css';
+import { ErrorBoundary } from '../common/ErrorBoundary';
 import { App } from './App';
 
 /**
@@ -19,7 +20,9 @@ const el = document.getElementById('root');
 if (!el) throw new Error('找不到 #root');
 createRoot(el).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary scope="app">
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );
 

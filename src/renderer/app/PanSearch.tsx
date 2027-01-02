@@ -428,12 +428,13 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         props.onClose();
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       void bridge().invoke('stage:setModalOpen', false).catch(() => { /* */ });
     };
   }, [props.open, props.onClose]);

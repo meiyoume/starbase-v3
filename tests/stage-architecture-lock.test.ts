@@ -364,8 +364,8 @@ describe('③ 全屏状态机：单一真源 + 幂等退出 + 补刷', () => {
     const at = stage.indexOf('actEscape(): void {');
     expect(at).toBeGreaterThan(-1);
     const body = stage.slice(at, at + 1800);
-    // ① 菜单开着先关菜单
-    expect(body).toMatch(/if \(this\.menuOpen\) \{ this\.setMenuOpen\(false\); return; \}/);
+    // ① 菜单开着先关菜单（并同步通知渲染层清高亮）
+    expect(body).toMatch(/if \(this\.menuOpen\) \{[\s\S]{0,120}this\.setMenuOpen\(false\);[\s\S]{0,120}return;/);
     // ② 全屏（缓存 or 实际）无条件退全屏
     expect(body).toContain('const actual = this.main.isFullScreen()');
     expect(body).toMatch(/if \(this\.fullscreen \|\| actual\) \{[\s\S]{0,120}this\.setFullscreen\(false\)/);

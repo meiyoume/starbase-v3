@@ -142,8 +142,9 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const dur = state?.durationSec ?? 0;
   const ready = !!state?.ready;
   const episodes = props.episodes ?? [];
-  /** 多集或含文件夹（如 001-176）时显示选集抽屉；v4.6.6：单集但存在分享目录时也要能切子文件夹 */
-  const canEpisodes = episodes.length > 1 || !!props.shareBrowse;
+  /** 多集或含可切目录（子文件夹/多级面包屑）时显示选集抽屉，与 App.tsx 的 railOccupies 严格同源 */
+  const canEpisodes = episodes.length > 1
+    || Boolean(props.shareBrowse && (props.shareBrowse.folders.length > 0 || props.shareBrowse.crumbs.length > 1));
   /** 当前右侧栏；选集态在无选集且无文件夹时自动落回 none */
   const panel: PlayerRightPanel = props.rightPanel === 'episodes' && !canEpisodes
     ? 'none'
@@ -691,18 +692,21 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
     if (!activeMenu && !sideOpen) return;
     const onDown = (e: PointerEvent): void => {
       const t = e.target as HTMLElement | null;
-      if (t && t.closest('[data-menu-btn]')) return;
+      if (t && (t.closest('[data-role="watch-party-modal"]') || t.closest('[data-role="share-browser-modal"]') || t.closest('[data-role="pan-sources-dialog"]') || t.closest('[data-role="toast"]'))) return;
+      if (activeMenu && !(t && t.closest('[data-menu-btn]'))) {
+        setActiveMenu(null);
+        void bridge().invoke('ui:closeMenus');
+      }
       if (sideOpen) {
         if (t && (t.closest('[data-role="right-panel"]')
           || t.closest('[data-role="enhance-btn"]')
           || t.closest('[data-role="subtitle-btn"]')
           || t.closest('[data-role="settings-btn"]')
           || t.closest('[data-role="player-bottombar"]')
-          || t.closest('[data-role="stage-topbar"]'))) return;
+          || t.closest('[data-role="stage-topbar"]')
+          || t.closest('[data-menu-btn]'))) return;
         props.onSetRightPanel('none');
       }
-      setActiveMenu(null);
-      void bridge().invoke('ui:closeMenus');
     };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);

@@ -625,6 +625,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
     playbackActions.setPlayOrigin(from);
     const want = decideResume(h.currentTime, h.duration);
     const at = want.action === 'resume' ? want.atSec : 0;
+    let seq = playbackActions.currentPlaySession();
     try {
       if (h.sourceType === 'local' && h.filePath) {
         await playLocal(h.filePath, h.title, at);
@@ -638,7 +639,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
         return;
       }
       uiActions.setNav('quark');
-      const seq = playbackActions.enterPending(h.title, from);
+      seq = playbackActions.enterPending(h.title, from);
       scheduleRectSync(seq, [120]);
       const parsedKey = h.shareKey ? splitShareKeyEpisode(h.shareKey) : { cleanKey: '', episodeIndex: undefined };
       const shareKey = parsedKey.cleanKey ? normalizeShareKey(parsedKey.cleanKey) : '';
@@ -702,6 +703,7 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       });
       playbackActions.setPlayOrigin(from);
     } catch (e) {
+      if (seq !== playbackActions.currentPlaySession()) return;
       playbackActions.leavePending();
       void bridge().invoke('mpv:stop').catch(() => { /* */ });
       uiActions.setNav(from === 'discover' ? 'discover' : from === 'quark' ? 'quark' : 'library');

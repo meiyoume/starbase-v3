@@ -792,7 +792,7 @@ export class StageCoordinator {
 
   /** 起播（同时保证引擎就绪 + 层级正确） */
   async play(opts: import('../../shared/types').LoadOptions): Promise<import('../../shared/types').LoadResult> {
-    this.modalHidden = false;
+    if (this.modalCount === 0) this.modalHidden = false;
     if (!this.active || this.active.kind !== 'mpv') {
       const k = await this.setEngine('mpv');
       if (k !== 'mpv') return { ok: false, error: '播放内核启动失败' };
@@ -960,8 +960,9 @@ export class StageCoordinator {
       } catch { ownerOk = false; }
     }
 
-    /** ④ 摆到目标舞台，并核对误差 ≤ 2px（模态弹窗打开或最小化期间绝不把隐藏窗弹回屏幕） */
+    /** ④ 摆到目标舞台，并核对误差 ≤ 2px（模态弹窗打开或最小化期间绝不把隐藏窗弹回屏幕；晚到新生窗立即 SW_HIDE 防遮挡） */
     if (this.modalHidden || this.mpvHiddenByMinimize || (typeof this.main.isMinimized === 'function' && this.main.isMinimized())) {
+      try { setWindowVisible(h, false); } catch { /* */ }
       return false;
     }
     const want = this.targetStagePhysical();
@@ -1534,6 +1535,11 @@ export class StageCoordinator {
     if (next) {
       this.modalHidden = true;
       this.lastPlacedMpv = null;
+      if (this.menuOpen) {
+        this.menuOpen = false;
+        this.disarmMenuZGuard();
+        try { this.onMenuClosedByClick?.(); } catch { /* */ }
+      }
       try { this.hud.hideHard(); } catch { /* */ }
       if (this.mpvHwnd && this.active?.kind === 'mpv') {
         try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ }
@@ -2139,7 +2145,11 @@ export class StageCoordinator {
       return;
     }
     this.lastEscapeAt = now;
-    if (this.menuOpen) { this.setMenuOpen(false); return; }
+    if (this.menuOpen) {
+      this.setMenuOpen(false);
+      try { this.onMenuClosedByClick?.(); } catch { /* */ }
+      return;
+    }
     if (this.sidePanelOpen) {
       this.sidePanelOpen = false;
       try { this.onMenuClosedByClick?.(); } catch { /* */ }

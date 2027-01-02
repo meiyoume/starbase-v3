@@ -330,7 +330,7 @@ export class MediaSessionOrchestrator {
     const fallback = await this.runQuarkPlay(
       '一起看分享兜底',
       () => q.playShare(rawText, {
-        fast: true,
+        fast: false,
         ...(typeof media.episodeIndex === 'number' ? { episodeIndex: media.episodeIndex } : {}),
         ...(media.episodeFid ? { episodeFid: media.episodeFid } : {}),
         ...(media.episodeName ? { episodeName: media.episodeName } : {}),

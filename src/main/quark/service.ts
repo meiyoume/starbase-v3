@@ -126,6 +126,8 @@ export interface MyPlayState {
   readonly transcodeUrls: ReadonlyMap<string, string>;
   /** v5.1.6：转码档拉取时间戳（超过 8 分钟切档自动续签，防过期直链 403） */
   readonly transcodeFetchedAt?: number;
+  /** v5.1.7：原画直链拉取时间戳（切走超过 8 分钟再切回原画时自动续签，防过期直链 403） */
+  readonly originalFetchedAt?: number;
   /** 随正片一起转存到 `/星幕缓存/` 的伴随字幕等附带云端 fid，停播/切集一并清理 */
   readonly extraCloudFids?: readonly string[];
 }
@@ -1050,6 +1052,7 @@ export class QuarkService {
       qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
       transcodeFetchedAt: Date.now(),
+      ...(!dl.viaPlayApi ? { originalFetchedAt: Date.now() } : {}),
     };
     return ok({
       ok: true, index: built.index, total: built.episodes.length, title: built.title,
@@ -1520,6 +1523,7 @@ export class QuarkService {
       qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.data.link.transcode.map((t) => [t.id, t.url])),
       transcodeFetchedAt: Date.now(),
+      ...(!dl.data.viaPlayApi ? { originalFetchedAt: Date.now() } : {}),
       ...(extraCloudFids.length ? { extraCloudFids } : {}),
     };
 
@@ -2360,11 +2364,15 @@ export class QuarkService {
       : (c.transcodeUrls.get(next) ?? this.transcodeUrlsByFidMap.get(c.cloudFid)?.get(next));
     let originalUrl = c.originalDirectUrl;
     let originalSizeBytes = 0;
+    let freshOriginalFetchedAt = c.originalFetchedAt ?? 0;
     let freshTranscodeMap: Map<string, string> | null = null;
     let freshFetchedAt = c.transcodeFetchedAt ?? 0;
 
-    if (next === 'original' && (!url || opts.forceRefresh)) {
-      this.log('[quark] 用户切换到「原画（会员直链）」，按需拉取 file/download 直链…');
+    if (
+      next === 'original'
+      && (!url || opts.forceRefresh || (freshOriginalFetchedAt > 0 && Date.now() - freshOriginalFetchedAt > TRANSCODE_URL_STALE_MS))
+    ) {
+      this.log(`[quark] 用户切换到「原画（会员直链）」，${!url ? '按需拉取' : '续签'} file/download 直链…`);
       const dl = await this.api.getDownloadUrl(c.cloudFid);
       if (!this.current || this.current.cloudFid !== c.cloudFid) {
         return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
@@ -2373,11 +2381,13 @@ export class QuarkService {
         if (/23018|file size limit|下载.*大小|size limit/i.test(dl.error.message)) {
           return fail(appError('NETWORK', '该文件超过夸克下载通道大小限制，暂无法切原画（请使用 4K 官方播放流）'));
         }
-        return dl;
+        if (!url) return dl;
+      } else {
+        url = dl.data.url;
+        originalUrl = dl.data.url;
+        originalSizeBytes = dl.data.sizeBytes;
+        freshOriginalFetchedAt = Date.now();
       }
-      url = dl.data.url;
-      originalUrl = dl.data.url;
-      originalSizeBytes = dl.data.sizeBytes;
     } else if (
       next !== 'original'
       && (!url || opts.forceRefresh || (freshFetchedAt > 0 && Date.now() - freshFetchedAt > TRANSCODE_URL_STALE_MS))
@@ -2456,6 +2466,7 @@ export class QuarkService {
       selectedQuality: next,
       transcodeUrls: nextTranscodeUrls,
       ...(nextFetchedAt ? { transcodeFetchedAt: nextFetchedAt } : {}),
+      ...(freshOriginalFetchedAt ? { originalFetchedAt: freshOriginalFetchedAt } : {}),
     };
     this.speedSample = null;
     this.log(`[quark] 画质切到 ${next}`);

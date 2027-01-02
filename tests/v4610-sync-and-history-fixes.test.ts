@@ -15,7 +15,7 @@ describe('v4.6.10 跨端一起看、历史续播、补帧与全屏选集回归�
     expect(body.indexOf('r.pinned')).toBeLessThan(body.indexOf('this.config.lastRoomCode'));
 
     const pill = read('src/renderer/app/WatchPartyPill.tsx');
-    expect(pill).toContain('s.savedRooms.find((r) => r.pinned)?.code || s.lastRoomCode');
+    expect(pill).toContain("rooms.find((r) => r.pinned)?.code || s?.lastRoomCode");
   });
 
   it('② state_snapshot 暂停态且本机播另一部片时仍发 sync-media 拉片', () => {

@@ -47,9 +47,22 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
   const [chatInput, setChatInput] = useState('');
   const [editingRoom, setEditingRoom] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState('');
+  const editingRoomRef = useRef<string | null>(null);
+  editingRoomRef.current = editingRoom;
+  /* v5.1.7：所有 Hook 必须声明在早退 return 之前，根治点击「管理」打开弹窗触发 React Error #310 白屏 */
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setEditingRoom(null);
+      setCopied(false);
+      setCodeInput('');
+      return;
+    }
     setNickInput(state.nick);
     setServerInput(state.serverUrl);
     setTokenInput(state.serverToken);
@@ -63,6 +76,10 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if (editingRoomRef.current !== null) {
+          setEditingRoom(null);
+          return;
+        }
         watchPartyActions.close();
       }
     };
@@ -75,9 +92,11 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
 
   if (!open) return null;
 
+  const savedRooms = state.savedRooms ?? [];
+  const members = state.members ?? [];
   const connected = state.status === 'connected' && !!state.roomCode;
   const connecting = state.status === 'connecting' || state.status === 'reconnecting';
-  const currentSaved = state.savedRooms.find((r) => r.code === state.roomCode) ?? null;
+  const currentSaved = savedRooms.find((r) => r.code === state.roomCode) ?? null;
 
   const saveNickIfChanged = async (): Promise<void> => {
     const clean = nickInput.trim();
@@ -178,11 +197,6 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
       uiActions.pushToast(formatErrorMessage(e), 'error');
     }
   };
-
-  const copyTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-  }, []);
 
   const handleCopyInvite = async (): Promise<void> => {
     const invite = formatWatchPartyInvite(
@@ -368,7 +382,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
               </div>
 
               {/* 记忆房间列表（无需重复复制分享码） */}
-              {state.savedRooms.length > 0 ? (
+              {savedRooms.length > 0 ? (
                 <div className="space-y-2" data-role="watch-party-saved-list">
                   <div className="flex items-center justify-between">
                     <span className="text-[12.5px] font-semibold">已记住的专属房间（点一下直接重回）</span>
@@ -377,7 +391,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                     </span>
                   </div>
                   <div className="space-y-2">
-                    {state.savedRooms.map((room) => (
+                    {savedRooms.map((room) => (
                       <div
                         key={room.code}
                         data-role="watch-party-saved-room"
@@ -446,7 +460,8 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                           disabled={busy || connecting}
                           className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition-opacity disabled:opacity-60"
                           style={{ background: '#e11d48' }}
-                          onClick={() => void handleJoin(room.code, room.serverUrl, room.serverToken ?? '', room.protocol)}
+                          /* v5.1.7：保留 undefined 让未单独存密钥的历史房回退全局密钥，不覆写清空 */
+                          onClick={() => void handleJoin(room.code, room.serverUrl, room.serverToken, room.protocol)}
                         >
                           一键重回
                         </button>
@@ -560,6 +575,8 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
                           }).then((next) => {
                             watchPartyActions.setState(next);
                             uiActions.pushToast('已保存同步服务器配置');
+                          }).catch((e: unknown) => {
+                            uiActions.pushToast(formatErrorMessage(e), 'error');
                           });
                         }}
                       >
@@ -643,15 +660,15 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
               {/* 在线成员 */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[12.5px] font-semibold">
-                  <span>房间成员（{state.members.length} 台设备在线）</span>
+                  <span>房间成员（{members.length} 台设备在线）</span>
                   <span className="text-[11px] font-normal" style={{ color: 'var(--ink-mute)' }}>
-                    {state.members.length >= 2
+                    {members.length >= 2
                       ? '🎉 多设备已连线，点播/直播操作实时同步'
                       : '等待其他设备输入上方口令加入…'}
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {state.members.map((m) => (
+                  {members.map((m) => (
                     <span
                       key={m.id}
                       data-role="watch-party-member"

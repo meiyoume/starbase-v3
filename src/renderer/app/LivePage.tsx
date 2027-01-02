@@ -870,7 +870,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
             ) : null}
 
             {active?.kind === 'cctv' ? (
-              <div className="relative">
+              <div className="relative" data-live-menu>
                 <button
                   className="btn btn-ghost flex h-8 shrink-0 items-center gap-1 whitespace-nowrap px-2 text-[12px] font-medium"
                   onClick={() => setQualityOpen((v) => !v)}
@@ -983,6 +983,7 @@ export function LivePage(props: LivePageProps): JSX.Element {
               </svg>
             </div>
             <button
+              data-live-menu
               className="btn h-8 w-8 shrink-0 px-0"
               title="添加自定义直播源 (M3U / TXT)"
               style={{ background: 'var(--bg)', borderColor: 'var(--line)' }}

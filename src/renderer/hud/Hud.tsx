@@ -366,6 +366,7 @@ export function Hud(): JSX.Element {
       if (k === 'Escape') { e.preventDefault(); void window.hud.escape(); return; }
       if (k === 'f' || k === 'F') { e.preventDefault(); window.sbxToggleFullscreen?.(); return; }
       if (inLive) {
+        if (k === ' ') { e.preventDefault(); void window.hud.liveTogglePause(); return; }
         if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.liveVolume((live?.volume ?? 70) === 0 ? 70 : 0); return; }
         if (k === 'ArrowUp') { e.preventDefault(); void window.hud.liveVolume(Math.min(100, (live?.volume ?? 70) + 5)); return; }
         if (k === 'ArrowDown') { e.preventDefault(); void window.hud.liveVolume(Math.max(0, (live?.volume ?? 70) - 5)); return; }
@@ -639,7 +640,7 @@ export function Hud(): JSX.Element {
               补帧{fxActive ? <span className="hud-btn-dot" data-role="hud-enhance-dot" /> : null}
             </button>
             <button className="hud-btn" data-role="hud-audio-btn" data-on={menu === 'audio'} onClick={(e) => openMenu('audio', e.currentTarget)} title="音轨">音轨</button>
-            {episodeRows.length > 1 || (snap?.shareBrowse?.folders.length ?? 0) > 0 ? (
+            {episodeRows.length > 1 || (snap?.shareBrowse?.folders.length ?? 0) > 0 || (snap?.shareBrowse?.crumbs.length ?? 0) > 1 ? (
               <button className="hud-btn" data-role="hud-episodes-btn" data-on={menu === 'episodes'} onClick={(e) => openMenu('episodes', e.currentTarget)} title="选集 / 切目录">选集</button>
             ) : null}
             <button className="hud-btn" data-role="hud-subtitle-btn" data-on={menu === 'subtitle'} onClick={(e) => openMenu('subtitle', e.currentTarget)} title="字幕">字幕</button>

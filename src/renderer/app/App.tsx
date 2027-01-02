@@ -23,6 +23,8 @@ import { useStore } from '../store/create-store';
 import { uiActions, uiStore } from '../store/ui-store';
 import { playbackActions, playbackStore } from '../store/playback-store';
 import { libraryActions, libraryStore } from '../store/library-store';
+import { watchPartyStore } from '../store/watch-party-store';
+import { shareBrowserStore } from '../store/share-browser-store';
 import { usePlaybackActions } from './use-playback-actions';
 
 export type Toast = ToastItem;
@@ -262,6 +264,7 @@ export function App(): JSX.Element {
         if (target) { e.preventDefault(); goto(target); return; }
       }
       if (typing) return;
+      if (watchPartyStore.getState().open || shareBrowserStore.getState().open || document.querySelector('[data-role="pan-sources-dialog"]')) return;
       const inPlayback = playing || fullscreen || nav === 'live';
       if (!inPlayback) return;
 

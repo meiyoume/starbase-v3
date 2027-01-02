@@ -17,7 +17,8 @@ export interface WatchPartyPillProps {
 }
 
 function rememberedRoomCode(s: WatchPartyState): string {
-  return s.savedRooms.find((r) => r.pinned)?.code || s.lastRoomCode || s.savedRooms[0]?.code || '';
+  const rooms = s?.savedRooms ?? [];
+  return rooms.find((r) => r.pinned)?.code || s?.lastRoomCode || rooms[0]?.code || '';
 }
 
 async function invokeJoinRemembered(): Promise<void> {
@@ -53,7 +54,7 @@ async function invokeLeaveParty(): Promise<void> {
 export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPillProps): JSX.Element {
   const status = useStore(watchPartyStore, (s) => s.state.status);
   const roomCode = useStore(watchPartyStore, (s) => s.state.roomCode);
-  const memberCount = useStore(watchPartyStore, (s) => s.state.members.length);
+  const memberCount = useStore(watchPartyStore, (s) => (s.state?.members ?? []).length);
   const lastRoomCode = useStore(watchPartyStore, (s) => rememberedRoomCode(s.state));
   const [busy, setBusy] = useState(false);
 
@@ -166,7 +167,7 @@ export const WatchPartyPill = memo(function WatchPartyPill(props: WatchPartyPill
 export const WatchPartyHomeBanner = memo(function WatchPartyHomeBanner(): JSX.Element {
   const status = useStore(watchPartyStore, (s) => s.state.status);
   const roomCode = useStore(watchPartyStore, (s) => s.state.roomCode);
-  const memberCount = useStore(watchPartyStore, (s) => s.state.members.length);
+  const memberCount = useStore(watchPartyStore, (s) => (s.state?.members ?? []).length);
   const lastRoomCode = useStore(watchPartyStore, (s) => rememberedRoomCode(s.state));
   const [busy, setBusy] = useState(false);
   const connected = status === 'connected' && !!roomCode;
