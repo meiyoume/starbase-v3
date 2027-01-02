@@ -369,7 +369,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
             pointerEvents: 'none',
           }}
         />
-        {/* 已播放 */}
+        {/* 已播放（1:1 夸克极简纯白进度条） */}
         <div
           className="absolute left-0 rounded-full transition-[height] duration-150"
           data-role="progress-played"
@@ -378,10 +378,10 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
             width: '100%',
             transform: `scaleX(${ratio})`,
             transformOrigin: 'left center',
-            background: '#5b9cff',
-            boxShadow: '0 0 8px rgba(91,156,255,.55)',
-            height: thick ? 6 : trackH,
-            top: thick ? (trackH - 6) / 2 : 0,
+            background: '#ffffff',
+            boxShadow: '0 0 6px rgba(255,255,255,.35)',
+            height: thick ? 5 : 3,
+            top: thick ? (trackH - 5) / 2 : (trackH - 3) / 2,
           }}
         />
         {/* 圆形拖块（悬停/拖动时显现，12px 白色圆点） */}

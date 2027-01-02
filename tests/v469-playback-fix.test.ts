@@ -188,13 +188,13 @@ describe('③ 请求头：转码流直出时带夸克身份', () => {
   });
 });
 
-describe('④ getPlayUrl：同清晰度 fMP4 优先于 m3u8，且不互相覆盖', () => {
-  it('同一清晰度两种封装都返回时选 fMP4', () => {
+describe('④ getPlayUrl：同清晰度 HLS (.m3u8) 优先于 fMP4（v5.1.1 对齐夸克官方轻快播放）', () => {
+  it('同一清晰度两种封装都返回时选 HLS (.m3u8)', () => {
     const picked = pickPlayStream([
-      { id: 'play:4k', label: '4K', width: 3840, height: 2160, url: M3U8_URL },
       { id: 'play:4k', label: '4K', width: 3840, height: 2160, url: FMP4_URL },
+      { id: 'play:4k', label: '4K', width: 3840, height: 2160, url: M3U8_URL },
     ]);
-    expect(picked?.url).toBe(FMP4_URL);
+    expect(picked?.url).toBe(M3U8_URL);
   });
 
   it('只有 m3u8 时照用 m3u8', () => {

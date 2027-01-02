@@ -179,9 +179,26 @@ describe('v5.1.0 纯黑沉浸影院几何与片头片尾跳过逻辑', () => {
   it('mpv-engine 实现 setAspect / setAudioPreset 与 --hls-bitrate=max', () => {
     const src = readFileSync(join(ROOT, 'src/main/stage/mpv-engine.ts'), 'utf8');
     expect(src).toContain('--hls-bitrate=max');
+    expect(src).toContain('--cache-pause-wait=0.4');
     expect(src).toContain('async setAspect(');
     expect(src).toContain('async setAudioPreset(');
     expect(src).toContain("'video-aspect-override'");
     expect(src).toContain("setProp('af', af)");
+  });
+
+  it('v5.1.1：顶栏拖拽区所有按钮强制 no-drag 100% 可点，且具备夸克 1:1 沉浸结构', () => {
+    const css = readFileSync(join(ROOT, 'src/renderer/styles.css'), 'utf8');
+    expect(css).toContain('.app-drag button');
+    expect(css).toContain('-webkit-app-region: no-drag');
+    expect(css).toContain('.qk-tabs');
+    expect(css).toContain('.qk-ep-card');
+    expect(css).toContain('.qk-quality-stack');
+    const stage = readFileSync(join(ROOT, 'src/renderer/app/PlayerStage.tsx'), 'utf8');
+    expect(stage).toContain('className="app-no-drag flex shrink-0 items-center gap-1"');
+    expect(stage).toContain('data-role="stage-back-prev"');
+    expect(stage).toContain('data-role="stage-back-home"');
+    expect(stage).toContain('data-role="audio-preset-btn"');
+    expect(stage).toContain('className="qk-tabs"');
+    expect(stage).toContain('className="ch-card qk-ep-card"');
   });
 });

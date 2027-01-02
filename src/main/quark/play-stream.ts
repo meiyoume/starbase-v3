@@ -23,14 +23,16 @@ export function isHlsUrl(url: string): boolean {
 }
 
 /**
- * 每个清晰度只留一条流：**fMP4 优先于 m3u8**（能走本地代理的滚动缓存与并发预读）。
+ * 每个清晰度只留一条流：**HLS (.m3u8) 优先于 fMP4**（v5.1.1 对齐夸克官方播放器：
+ * 4~6 秒微切片直通 mpv 原生 HLS 解复用，零本地大块磁盘代理开销，0.3s 秒开 + 拖动瞬响；
+ * 需要无损原盘时在画质菜单一键切「原画（会员直链）」走 4 路本地代理）。
  */
 export function dedupePlayStreams(streams: readonly PlayStreamLike[]): PlayStreamLike[] {
   const byId = new Map<string, PlayStreamLike>();
   for (const s of streams) {
     if (!s.url) continue;
     const cur = byId.get(s.id);
-    if (!cur || (isHlsUrl(cur.url) && !isHlsUrl(s.url))) byId.set(s.id, s);
+    if (!cur || (!isHlsUrl(cur.url) && isHlsUrl(s.url))) byId.set(s.id, s);
   }
   return [...byId.values()];
 }

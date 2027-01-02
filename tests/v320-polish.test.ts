@@ -278,7 +278,7 @@ describe('4K 解码：gpu-next + d3d11va + 大缓冲', () => {
     expect(mpv).toContain("'--demuxer-max-back-bytes=64MiB'");
     expect(mpv).toContain("'--demuxer-readahead-secs=30'");
     expect(mpv).toContain("'--cache-pause=yes'");
-    expect(mpv).toContain("'--cache-pause-wait=1.5'");
+    expect(mpv).toContain("'--cache-pause-wait=0.4'");
   });
 });
 

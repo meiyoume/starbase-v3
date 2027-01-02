@@ -192,6 +192,12 @@ body {
    ============================================================ */
 .app-drag { -webkit-app-region: drag; }
 .app-no-drag { -webkit-app-region: no-drag; }
+.app-drag button,
+.app-drag a,
+.app-drag input,
+.app-drag select,
+.app-drag textarea,
+.app-drag [role='button'] { -webkit-app-region: no-drag; }
 
 /* 滚动条：细、悬停才明显 */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -1507,131 +1513,214 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
      ② 左组主控 + 右组功能区
    ============================================================ */
 
-/* 底栏容器：深邃影院暗色（靠 1px 细线分界，不用渐变白条） */
+/* 底栏容器：1:1 夸克官方极简哑光纯黑影院底栏 */
 .pbar {
   position: relative;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 2px;
+  gap: 1px;
   height: var(--bottombar-h);
-  padding: 0 14px 4px;
+  padding: 2px 16px 5px;
   background: #111318;
-  border-top: 1px solid rgba(255, 255, 255, .07);
-  color: #e8ecf3;
+  border-top: 1px solid rgba(255, 255, 255, .06);
+  color: #edf0f5;
   -webkit-user-select: none;
   user-select: none;
 }
 
-/* 播放页顶部操作栏：同一套暗色材质 */
-.pbar-top {
+/* 夸克式单行进度栏：[ 03:46 ] ─────── [ 20:50 ] */
+.pbar-prog-row {
   display: flex;
   align-items: center;
   gap: 10px;
+  width: 100%;
+  height: 22px;
+}
+.pbar-prog-row .pbar-time {
+  margin-left: 0;
+  min-width: 40px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: #9ba3b2;
+  white-space: nowrap;
+}
+.pbar-prog-row .pbar-time--end {
+  text-align: right;
+  color: #7c8494;
+}
+
+/* 播放页顶部操作栏：1:1 夸克纯黑极简顶栏 */
+.pbar-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   height: 44px;
   padding: 0 12px;
   background: #111318;
-  border-bottom: 1px solid rgba(255, 255, 255, .07);
-  color: #e8ecf3;
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  color: #edf0f5;
 }
 
 .pbar-top .pt-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
   flex: none;
-  padding: 0 10px;
+  padding: 0 9px;
   border: 1px solid rgba(255, 255, 255, .1);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, .04);
-  color: #dbe2ec;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, .03);
+  color: #c7ceda;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.pbar-top .pt-btn--icon {
+  width: 30px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
 }
 .pbar-top .pt-btn:hover {
   background: rgba(255, 255, 255, .1);
-  border-color: rgba(255, 255, 255, .16);
   color: #fff;
 }
 .pbar-top .pt-btn[data-active='true'] {
-  background: rgba(59, 130, 246, .24);
-  border-color: rgba(91, 156, 255, .52);
-  color: #dbeafe;
+  background: rgba(78, 139, 255, .18);
+  color: #78aaff;
 }
 .pbar-top .pt-btn:disabled {
-  opacity: .42;
+  opacity: .38;
   cursor: not-allowed;
 }
 .pbar-top .pt-btn--danger:hover {
   background: rgba(255, 92, 92, .14);
-  border-color: rgba(255, 92, 92, .34);
   color: #ff8b8b;
 }
+.pbar-top .pt-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, .12);
+  margin: 0 2px;
+  flex: none;
+}
 
-/* 底栏图标/胶囊键：无边框，悬停浮一层柔白 */
+/* 底栏图标/文字键：1:1 夸克轻盈无框风格 */
 .pbtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   height: 34px;
-  min-width: 34px;
+  min-width: 32px;
   padding: 0 9px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 8px;
   background: transparent;
-  color: #c9d2df;
-  font-size: 11.5px;
+  color: #cfd5df;
+  font-size: 12.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: background 130ms ease, color 130ms ease;
+  transition: background 120ms ease, color 120ms ease;
 }
 .pbtn:hover { background: rgba(255, 255, 255, .08); color: #fff; }
 .pbtn:active { transform: scale(.96); }
-/* 打开菜单时的高亮胶囊底（与 HUD 的 data-on 同一语义） */
+.pbtn:disabled { opacity: .35; cursor: not-allowed; }
 .pbtn[data-on='true'] {
-  background: rgba(255, 255, 255, .14);
+  background: rgba(255, 255, 255, .12);
   color: #fff;
 }
 
-/* 主控「播放/暂停」：大号圆角，比其它键更醒目 */
+/* 主控「播放/暂停」：纯白干练图标（去掉厚重灰框） */
 .pbtn--main {
-  width: 38px;
+  width: 36px;
   height: 34px;
-  min-width: 38px;
-  background: rgba(255, 255, 255, .1);
+  min-width: 36px;
+  background: transparent;
   color: #fff;
 }
-.pbtn--main:hover { background: rgba(255, 255, 255, .18); }
+.pbtn--main:hover { background: rgba(255, 255, 255, .1); }
 
-/* 时间读数：等宽，悬停进度条时原地变成预览时间（宽度锁定不跳动） */
+/* 夸克式双行堆叠「4K / 标准音效」按钮组 */
+.qk-quality-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.1;
+  padding: 1px 4px;
+  gap: 2px;
+}
+.qk-quality-main {
+  height: 17px;
+  min-width: 0;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #edf1f7;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+.qk-quality-main:hover,
+.qk-quality-main[data-on='true'] {
+  color: #fff;
+  background: rgba(255, 255, 255, .1);
+}
+.qk-sound-pill {
+  height: 14px;
+  padding: 0 5px;
+  border: 1px solid rgba(255, 255, 255, .24);
+  border-radius: 3px;
+  background: transparent;
+  color: #b7c0ce;
+  font-size: 9.5px;
+  line-height: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+.qk-sound-pill:hover {
+  border-color: rgba(255, 255, 255, .5);
+  color: #fff;
+  background: rgba(255, 255, 255, .07);
+}
+.qk-sound-pill[data-active='true'] {
+  border-color: rgba(78, 139, 255, .65);
+  color: #78aaff;
+}
+
+/* 时间读数：等宽，悬停进度条时原地变成预览时间 */
 .pbar-time {
   margin-left: 6px;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  color: #9aa5b4;
+  color: #9ba3b2;
   white-space: nowrap;
   min-width: 92px;
 }
-.pbar-time[data-preview='true'] { color: #dfe6f0; }
+.pbar-time[data-preview='true'] { color: #ffffff; }
 
 /* 竖分割线 */
 .pbar-sep {
   width: 1px;
-  height: 16px;
+  height: 14px;
   flex: none;
-  margin: 0 4px;
-  background: rgba(255, 255, 255, .1);
+  margin: 0 3px;
+  background: rgba(255, 255, 255, .09);
 }
 
-/* 音量滑块：84px 细轨，滚轮可微调 */
+/* 音量滑块：纯白极简细轨（84px） */
 .pbar-vol {
   width: 84px;
   flex: none;
-  accent-color: #5b9cff;
+  accent-color: #ffffff;
   cursor: pointer;
 }
 
@@ -1664,6 +1753,147 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   background: #14171e;
   border-left: 1px solid rgba(255, 255, 255, .08);
   color: #eef2f8;
+}
+/* 夸克式右侧栏顶部分栏：播放列表 | 字幕 | 补帧 | 设置 */
+.qk-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 44px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  flex: none;
+}
+.qk-tab {
+  position: relative;
+  height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 0 !important;
+  background: transparent;
+  color: #8b93a2 !important;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 130ms ease;
+}
+.qk-tab:hover { color: #e2e7f0 !important; }
+.qk-tab[data-active='true'] {
+  color: #ffffff !important;
+  font-weight: 600;
+}
+.qk-tab[data-active='true']::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 99px;
+  background: #4e8bff;
+}
+
+/* 1:1 夸克选集卡片（左侧 16:9 暗影封面框 + 右侧标题/蓝色播放态/已观看百分比） */
+.cinema-drawer .qk-ep-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  height: auto;
+  min-height: 60px;
+  padding: 7px 10px;
+  margin: 0;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background 120ms ease;
+}
+.cinema-drawer .qk-ep-card:hover {
+  background: rgba(255, 255, 255, .055);
+}
+.cinema-drawer .qk-ep-card[data-active='true'] {
+  background: #1d2028;
+}
+.cinema-drawer .qk-ep-card[data-active='true']::before {
+  display: none;
+}
+.qk-ep-thumb {
+  position: relative;
+  width: 82px;
+  height: 46px;
+  flex: none;
+  border-radius: 6px;
+  background: linear-gradient(145deg, #212530 0%, #15171e 100%);
+  border: 1px solid rgba(255, 255, 255, .07);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.cinema-drawer .qk-ep-card[data-active='true'] .qk-ep-thumb {
+  border-color: rgba(78, 139, 255, .45);
+  background: linear-gradient(145deg, #1d2a42 0%, #141925 100%);
+}
+.qk-ep-thumb__num {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: rgba(235, 240, 248, .82);
+  font-variant-numeric: tabular-nums;
+}
+.cinema-drawer .qk-ep-card[data-active='true'] .qk-ep-thumb__num {
+  color: #78aaff;
+}
+.qk-ep-thumb__dur {
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, .68);
+  color: rgba(255, 255, 255, .88);
+  font-size: 9.5px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.qk-ep-thumb__prog {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(255, 255, 255, .1);
+}
+.qk-ep-thumb__prog i {
+  display: block;
+  height: 100%;
+  background: #ffffff;
+}
+.cinema-drawer .qk-ep-card[data-active='true'] .qk-ep-thumb__prog i {
+  background: #4e8bff;
+}
+.qk-ep-title {
+  color: #e2e6ef;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.cinema-drawer .qk-ep-card[data-active='true'] .qk-ep-title {
+  color: #4e8bff;
+  font-weight: 600;
+}
+.qk-ep-meta {
+  color: #7a8291;
+  font-size: 11px;
+  line-height: 1.3;
+  margin-top: 4px;
+}
+.qk-ep-eq i {
+  background: #4e8bff !important;
 }
 .cinema-drawer * { box-sizing: border-box; }
 

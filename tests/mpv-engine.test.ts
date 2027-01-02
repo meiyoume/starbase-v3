@@ -137,7 +137,7 @@ describe('引擎启动参数与 dispose（源码级守卫）', () => {
       '--osc=no', '--hwdec=d3d11va-copy', '--cache=yes', '--demuxer-max-bytes=256MiB', '--keep-open=yes',
       // v3.2.0 4K / HDR
       '--vo=gpu-next', '--gpu-api=d3d11', '--tone-mapping=bt.2446a',
-      '--cache-pause-wait=1.5', '--demuxer-max-back-bytes=64MiB', '--demuxer-readahead-secs=30',
+      '--cache-pause-wait=0.4', '--demuxer-max-back-bytes=64MiB', '--demuxer-readahead-secs=30',
       // v3.3.1 轻载默认
       '--video-sync=audio', '--interpolation=no',
       '--hdr-compute-peak=no', '--target-colorspace-hint=no',

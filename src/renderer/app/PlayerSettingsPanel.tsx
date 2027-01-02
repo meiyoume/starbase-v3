@@ -76,22 +76,6 @@ export function PlayerSettingsPanel(props: PlayerSettingsPanelProps): JSX.Elemen
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center justify-between gap-2 border-b px-3.5 py-3"
-        style={{ borderColor: 'rgba(255,255,255,.08)' }}>
-        <div className="text-[13px] font-semibold">播放设置</div>
-        <button
-          type="button"
-          className="btn btn-ghost h-6 w-6 px-0"
-          title="收起设置"
-          onClick={props.onClose}
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
-            stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-            <path d="M9 6l6 6-6 6" />
-          </svg>
-        </button>
-      </div>
-
       <div className="cinema-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-3.5 py-3.5 text-[12px]">
         {/* 默认画质流策略 */}
         <section className="flex flex-col gap-2">

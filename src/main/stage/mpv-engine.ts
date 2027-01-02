@@ -580,7 +580,7 @@ export class MpvEngine {
        */
       '--cache=yes',
       '--cache-pause=yes',
-      '--cache-pause-wait=1.5',
+      '--cache-pause-wait=0.4',
       '--demuxer-max-bytes=256MiB',
       '--demuxer-max-back-bytes=64MiB',
       '--demuxer-readahead-secs=30',
@@ -1159,14 +1159,24 @@ export class MpvEngine {
     try { await this.command(['show-text', String(text), '0']); } catch { /* 停止播放时忽略 */ }
   }
 
-  /** 让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 的输出，不是 DOM 截图） */
+  /** 让 mpv 把当前渲染帧写到文件（真实 `--vo=gpu` 的输出；video 失败自动回落 window，确保硬解零失败） */
   async diagScreenshotToFile(filePath: string): Promise<{ ok: boolean; reason?: string }> {
+    const safePath = String(filePath || '').replace(/\\/g, '/');
     try {
-      const r = await this.command(['screenshot-to-file', filePath, 'video']);
-      return r === undefined || r === null || String(r) === 'success'
+      const r = await this.command(['screenshot-to-file', safePath, 'video']);
+      const okFirst = r === undefined || r === null || String(r) === 'success';
+      if (okFirst && existsSync(filePath)) return { ok: true };
+      const r2 = await this.command(['screenshot-to-file', safePath, 'window']);
+      const okSecond = r2 === undefined || r2 === null || String(r2) === 'success';
+      return okSecond && existsSync(filePath)
         ? { ok: true }
-        : { ok: false, reason: String(r) };
+        : { ok: false, reason: String(r2 ?? r ?? '截图文件未生成') };
     } catch (e) {
+      try {
+        const r2 = await this.command(['screenshot-to-file', safePath, 'window']);
+        const okSecond = r2 === undefined || r2 === null || String(r2) === 'success';
+        if (okSecond && existsSync(filePath)) return { ok: true };
+      } catch { /* */ }
       return { ok: false, reason: (e as Error).message };
     }
   }

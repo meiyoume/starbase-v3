@@ -25,6 +25,8 @@ export interface LiveProgressStripProps {
   readonly onPreviewSec?: (sec: number | null) => void;
   /** 是否渲染进度条本体（直播页不需要） */
   readonly withBar?: boolean;
+  /** v5.1.1：夸克式单行内联进度条 [03:46] ─── [20:50] */
+  readonly inline?: boolean;
   /** 切集/换片时变化的标识，变化立即清零残留的上一集缓冲条与锚点 */
   readonly resetKey?: string;
 }
@@ -45,8 +47,8 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
   /** 拖动/悬停期间父级给的预览值优先，完全不外推 */
   const preview = props.previewSec ?? null;
   const dur = props.durationSec > 0 ? props.durationSec : 0;
-  const cfg = useRef({ paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview });
-  cfg.current = { paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview };
+  const cfg = useRef({ paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview, inline: props.inline === true });
+  cfg.current = { paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview, inline: props.inline === true };
 
   const paint = (next: number, forceText = false): void => {
     const c = cfg.current;
@@ -58,7 +60,9 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     /** 悬停/拖动预览期间由 React 预览值接管时间文本，paint 绝不覆写 DOM（治 4Hz 闪烁） */
     if (c.preview === null && timeRef.current && (forceText || sec !== lastSec.current)) {
       lastSec.current = sec;
-      timeRef.current.textContent = `${fmtClock(clamped)} / ${c.dur > 0 ? fmtClock(c.dur) : '--:--'}`;
+      timeRef.current.textContent = c.inline
+        ? fmtClock(clamped)
+        : `${fmtClock(clamped)} / ${c.dur > 0 ? fmtClock(c.dur) : '--:--'}`;
     }
   };
 
@@ -140,6 +144,34 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
    */
   const shown = shownRef.current;
   const pos = preview !== null ? preview : shown;
+
+  if (props.inline && props.withBar !== false) {
+    return (
+      <div className="pbar-prog-row">
+        <span
+          ref={timeRef}
+          className="pbar-time"
+          data-role="player-time"
+          data-preview={preview !== null}
+          title={preview !== null ? '松开后跳到这个位置' : '当前播放进度'}
+        >
+          {fmtClock(pos)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <ProgressBar
+            positionSec={shown}
+            durationSec={dur}
+            apiRef={barApi}
+            onSeek={(sec) => void bridge().invoke('mpv:seek', sec)}
+            onPreviewSec={props.onPreviewSec}
+          />
+        </div>
+        <span className="pbar-time pbar-time--end" data-role="player-duration" title="总时长">
+          {dur > 0 ? fmtClock(dur) : '--:--'}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <>
