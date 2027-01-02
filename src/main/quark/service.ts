@@ -128,6 +128,8 @@ export interface MyPlayState {
   readonly transcodeFetchedAt?: number;
   /** v5.1.7：原画直链拉取时间戳（切走超过 8 分钟再切回原画时自动续签，防过期直链 403） */
   readonly originalFetchedAt?: number;
+  /** v5.2.0：原画文件总字节数（切回原画复用未过期直链时保留 totalBytes） */
+  readonly originalSizeBytes?: number;
   /** 随正片一起转存到 `/星幕缓存/` 的伴随字幕等附带云端 fid，停播/切集一并清理 */
   readonly extraCloudFids?: readonly string[];
 }
@@ -415,19 +417,21 @@ export class QuarkService {
     const s = this.auth.current();
     if (s) this.api.setSession({ cookie: s.cookie, userAgent: s.userAgent });
 
-    // 本地残留清扫（兜底断电/强杀）
+    await this.proxy.start();
+
+    /* v5.2.0：流代理就绪后把孤儿会话目录清扫放进后台异步执行，不再阻塞冷启首播 */
     if (!this.sweepDone) {
       this.sweepDone = true;
-      try {
-        mkdirSync(this.cacheRoot, { recursive: true });
-        const n = await sweepOrphanSessions(this.cacheRoot, this.log);
-        if (n > 0) this.log(`[quark] 启动清扫删掉 ${n} 个历史会话目录`);
-      } catch (e) {
-        this.log('[quark] 清扫失败: ' + (e instanceof Error ? e.message : String(e)));
-      }
+      void (async () => {
+        try {
+          mkdirSync(this.cacheRoot, { recursive: true });
+          const n = await sweepOrphanSessions(this.cacheRoot, this.log);
+          if (n > 0) this.log(`[quark] 启动清扫删掉 ${n} 个历史会话目录`);
+        } catch (e) {
+          this.log('[quark] 清扫失败: ' + (e instanceof Error ? e.message : String(e)));
+        }
+      })();
     }
-
-    await this.proxy.start();
 
     // 云端残留：只在已登录时静默清一次（不阻塞启动）
     if (this.auth.current()) {
@@ -2364,48 +2368,41 @@ export class QuarkService {
       ? c.originalDirectUrl
       : (c.transcodeUrls.get(next) ?? this.transcodeUrlsByFidMap.get(c.cloudFid)?.get(next));
     let originalUrl = c.originalDirectUrl;
-    let originalSizeBytes = 0;
+    let originalSizeBytes = c.originalSizeBytes ?? 0;
     let freshOriginalFetchedAt = c.originalFetchedAt ?? 0;
     let freshTranscodeMap: Map<string, string> | null = null;
     let freshFetchedAt = c.transcodeFetchedAt ?? 0;
 
-    if (
-      next === 'original'
-      && (!url || opts.forceRefresh || (freshOriginalFetchedAt > 0 && Date.now() - freshOriginalFetchedAt > TRANSCODE_URL_STALE_MS))
-    ) {
-      this.log(`[quark] 用户切换到「原画（会员直链）」，${!url ? '按需拉取' : '续签'} file/download 直链…`);
+    const originalStale = freshOriginalFetchedAt > 0 && Date.now() - freshOriginalFetchedAt > TRANSCODE_URL_STALE_MS;
+    const transcodeStale = freshFetchedAt > 0 && Date.now() - freshFetchedAt > TRANSCODE_URL_STALE_MS;
+
+    if (next === 'original' && (!url || opts.forceRefresh || originalStale)) {
+      this.log(`[quark] 切原画：${!url ? '拉取' : '续签'}直链`);
       const dl = await this.api.getDownloadUrl(c.cloudFid);
-      if (!this.current || this.current.cloudFid !== c.cloudFid) {
-        return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
-      }
+      if (!this.current || this.current.cloudFid !== c.cloudFid) return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
       if (!dl.ok) {
         if (/23018|file size limit|下载.*大小|size limit/i.test(dl.error.message)) {
           return fail(appError('NETWORK', '该文件超过夸克下载通道大小限制，暂无法切原画（请使用 4K 官方播放流）'));
         }
-        if (!url) return dl;
+        if (!url || opts.forceRefresh || originalStale) return dl;
       } else {
         url = dl.data.url;
         originalUrl = dl.data.url;
         originalSizeBytes = dl.data.sizeBytes;
         freshOriginalFetchedAt = Date.now();
       }
-    } else if (
-      next !== 'original'
-      && (!url || opts.forceRefresh || (freshFetchedAt > 0 && Date.now() - freshFetchedAt > TRANSCODE_URL_STALE_MS))
-    ) {
-      this.log(`[quark] ${opts.forceRefresh ? '强制刷新' : (!url ? '按需补拉' : '续签过期')}转码档 ${next}…`);
+    } else if (next !== 'original' && (!url || opts.forceRefresh || transcodeStale)) {
+      this.log(`[quark] 刷新转码档 ${next}`);
       this.playUrlCache.delete(c.cloudFid);
       const pl = await this.api.getPlayUrl(c.cloudFid);
-      if (!this.current || this.current.cloudFid !== c.cloudFid) {
-        return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
-      }
-      if (pl.ok) {
+      if (!this.current || this.current.cloudFid !== c.cloudFid) return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
+      if (!pl.ok) {
+        if (!url || opts.forceRefresh || transcodeStale) return pl;
+      } else {
         const nowAt = Date.now();
         this.playUrlCache.set(c.cloudFid, { at: nowAt, data: pl.data });
         const map = this.transcodeUrlsByFid(c.cloudFid);
-        for (const s of pl.data.transcode ?? []) {
-          if (s.url) map.set(s.id, s.url);
-        }
+        for (const s of pl.data.transcode ?? []) { if (s.url) map.set(s.id, s.url); }
         freshTranscodeMap = new Map(map);
         freshFetchedAt = nowAt;
         url = map.get(next) ?? url;
@@ -2450,7 +2447,8 @@ export class QuarkService {
       } catch { /* */ }
       return ok({ streamUrl: url, quality: next, streamHeaders: headers });
     }
-    const baseName = next === 'original' ? latest.title : `${latest.title.replace(/\.[^.]+$/, '')}.mp4`;
+    const epName = latest.episodes[latest.index]?.name || latest.title;
+    const baseName = next === 'original' ? epName : `${epName.replace(/\.[^.]+$/, '')}.mp4`;
     const s = this.proxy.createSession({
       fid: latest.cloudFid,
       fileName: baseName,
@@ -2468,6 +2466,8 @@ export class QuarkService {
       selectedQuality: next,
       transcodeUrls: nextTranscodeUrls,
       ...(nextFetchedAt ? { transcodeFetchedAt: nextFetchedAt } : {}),
+      ...(freshOriginalFetchedAt ? { originalFetchedAt: freshOriginalFetchedAt } : {}),
+      ...(originalSizeBytes > 0 ? { originalSizeBytes } : {}),
       ...(freshOriginalFetchedAt ? { originalFetchedAt: freshOriginalFetchedAt } : {}),
     };
     this.speedSample = null;

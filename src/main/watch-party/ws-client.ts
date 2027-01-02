@@ -301,22 +301,28 @@ export class NodeWebSocket implements WsLike {
     expectedAccept: string,
   ): void {
     let fellBack = false;
+    let proxyReq: http.ClientRequest | null = null;
     const fallbackDirect = (): void => {
       if (fellBack || this.abortedBeforeOpen || this.readyState !== 0) return;
       fellBack = true;
+      if (proxyReq) {
+        if (this.req === proxyReq) this.req = null;
+        try { proxyReq.destroy(); } catch { /* */ }
+      }
       clearProxyCache();
       this.connectDirect(hostname, port, path, secure, key, expectedAccept);
     };
 
     const authority = hostname.includes(':') ? `[${hostname}]:${port}` : `${hostname}:${port}`;
-    const proxyReq = http.request({
+    proxyReq = http.request({
       hostname: proxy.host,
       port: proxy.port,
       method: 'CONNECT',
       path: authority,
       headers: { Host: authority },
     });
-    this.req = proxyReq;
+    const myProxyReq = proxyReq;
+    this.req = myProxyReq;
     /*
       v4.6.7：**代理不可达要快速回落直连**。
       代理软件退出/端口变了时，CONNECT 会一直挂到系统 TCP 超时（默认 30s+），
@@ -328,8 +334,8 @@ export class NodeWebSocket implements WsLike {
 
     proxyReq.on('connect', (res, tunnelSocket, head) => {
       clearTimeout(tunnelTimer);
-      this.req = null;
-      if (this.abortedBeforeOpen || this.readyState !== 0) {
+      if (this.req === myProxyReq) this.req = null;
+      if (fellBack || this.abortedBeforeOpen || this.readyState !== 0) {
         try { tunnelSocket.destroy(); } catch { /* */ }
         return;
       }
@@ -414,14 +420,16 @@ export class NodeWebSocket implements WsLike {
 
     proxyReq.on('error', () => {
       clearTimeout(tunnelTimer);
-      this.req = null;
+      if (this.req === myProxyReq) this.req = null;
+      if (fellBack) return;
       fallbackDirect();
     });
 
     proxyReq.on('response', (res) => {
       clearTimeout(tunnelTimer);
       res.resume();
-      this.req = null;
+      if (this.req === myProxyReq) this.req = null;
+      if (fellBack) return;
       fallbackDirect();
     });
 

@@ -2741,7 +2741,7 @@ export class StageCoordinator {
     if (!this.fullscreen) return false;
     const cur = getCursorPos();
     const d = this.currentDisplay();
-    const whole = displayPhysical({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor });
+    const whole = this.displayPhysicalRect(d);
     const inside = cur.x >= whole.x && cur.x < whole.x + whole.width
       && cur.y >= whole.y && cur.y < whole.y + whole.height;
     if (!inside) return false;

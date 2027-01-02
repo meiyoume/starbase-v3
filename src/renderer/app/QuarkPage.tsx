@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState, type JSX } from 'react'
 import type { QuarkAccountStatus, QuarkEntry, QuarkListing, ShareEpisode, SharePlayResult } from '../../shared/ipc-contract';
 import { formatErrorMessage } from '../../shared/format-error';
 import { playbackActions } from '../store/playback-store';
+import { uiActions } from '../store/ui-store';
 import { bridge } from './bridge';
 
 /** v4.2.7 Keep-Alive：稳定 props 时父级重渲染不牵动本页 */
@@ -229,6 +230,7 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
       setCrumbStack([{ fid: '0', name: '我的网盘' }]);
       setSearchHits(null);
       setDirLoaded(false);
+      uiActions.bumpQuarkReload();
       props.onToast('已退出夸克登录');
     } finally {
       setBusy('');
@@ -624,11 +626,13 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
                   <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
                 </svg>
               </div>
-              <b>{searchHits ? '没搜到匹配的文件' : '这个目录是空的'}</b>
+              <b>{busy && !searchHits ? '正在加载目录…' : searchHits ? '没搜到匹配的文件' : '这个目录是空的'}</b>
               <div style={{ fontSize: 12.5 }}>
-                {searchHits
-                  ? '换个关键词试试'
-                  : '把影片放进夸克网盘就会出现在这里，或者用顶栏粘贴分享链接直接开播'}
+                {busy && !searchHits
+                  ? '请稍候，正在拉取最新文件列表'
+                  : searchHits
+                    ? '换个关键词试试'
+                    : '把影片放进夸克网盘就会出现在这里，或者用顶栏粘贴分享链接直接开播'}
               </div>
             </div>
           </div>

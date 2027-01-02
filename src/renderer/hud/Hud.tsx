@@ -34,6 +34,7 @@ interface HudBridge {
   setVolume(v: number): Promise<number>;
   setMuted(m: boolean): Promise<boolean>;
   setSpeed(r: number): Promise<number>;
+  screenshot?(titleHint?: string): Promise<unknown>;
   setTrack(type: 'video' | 'audio' | 'sub', id: number): Promise<{ ok: boolean }>;
   setQuality(id: string): Promise<{ ok: boolean; error?: { message: string } }>;
   live(): Promise<LivePlayMeta | null>;
@@ -167,10 +168,12 @@ export function Hud(): JSX.Element {
   const lastNonZeroVolRef = useRef(100);
   const hudVolRef = useRef<HTMLInputElement | null>(null);
   const lastVolSend = useRef(0);
+  const volLockUntil = useRef(0);
   const volTimer = useRef<number | null>(null);
   const mutedRef = useRef(false);
   mutedRef.current = !!state?.muted;
   useEffect(() => {
+    if (Date.now() < volLockUntil.current) return;
     if (typeof state?.volume === 'number') {
       setLocalVol(state.volume);
       localVolRef.current = state.volume;
@@ -183,6 +186,7 @@ export function Hud(): JSX.Element {
 
   const changeVodVolume = useCallback((v: number): void => {
     const clamped = Math.max(0, Math.min(100, Math.round(v)));
+    volLockUntil.current = Date.now() + 350;
     setLocalVol(clamped);
     localVolRef.current = clamped;
     if (clamped > 0) {
@@ -212,7 +216,7 @@ export function Hud(): JSX.Element {
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => { el.removeEventListener('wheel', onWheel); };
-  }, [changeVodVolume, fsState?.fullscreen]);
+  }, [changeVodVolume, fsState?.fullscreen, visible, live !== null]);
 
   const fxApi = useMemo(() => createHudFxBridge(), []);
 
@@ -366,18 +370,24 @@ export function Hud(): JSX.Element {
       if (k === 'Escape') { e.preventDefault(); void window.hud.escape(); return; }
       if (k === 'f' || k === 'F') { e.preventDefault(); window.sbxToggleFullscreen?.(); return; }
       if (inLive) {
-        if (k === ' ') { e.preventDefault(); void window.hud.liveTogglePause(); return; }
-        if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.liveVolume((live?.volume ?? 70) === 0 ? 70 : 0); return; }
-        if (k === 'ArrowUp') { e.preventDefault(); void window.hud.liveVolume(Math.min(100, (live?.volume ?? 70) + 5)); return; }
-        if (k === 'ArrowDown') { e.preventDefault(); void window.hud.liveVolume(Math.max(0, (live?.volume ?? 70) - 5)); return; }
+        const setLiveVol = (v: number): void => {
+          void window.hud.liveVolume(v).then((r) => {
+            const vol = typeof r === 'number' ? r : v;
+            setLive((old) => (old ? { ...old, volume: vol, muted: vol === 0 } : old));
+          }).catch(() => {});
+        };
+        if (k === ' ') { e.preventDefault(); void window.hud.liveTogglePause().then((p) => { if (typeof p === 'boolean') setLive((o) => (o ? { ...o, paused: p } : o)); }).catch(() => {}); return; }
+        if (k === 'm' || k === 'M') { e.preventDefault(); setLiveVol((live?.volume ?? 70) === 0 ? 70 : 0); return; }
+        if (k === 'ArrowUp' || k === 'ArrowDown') { e.preventDefault(); setLiveVol(Math.max(0, Math.min(100, (live?.volume ?? 70) + (k === 'ArrowUp' ? 5 : -5)))); return; }
         return;
       }
       if (k === ' ') { e.preventDefault(); void window.hud.togglePause(); return; }
       if (k === 'm' || k === 'M') { e.preventDefault(); void window.hud.setMuted(!(state?.muted ?? false)); return; }
       if (k === 'ArrowLeft') { e.preventDefault(); void window.hud.seekBy(-10); return; }
       if (k === 'ArrowRight') { e.preventDefault(); void window.hud.seekBy(10); return; }
-      if (k === 'ArrowUp') { e.preventDefault(); changeVodVolume((state?.volume ?? 100) + 5); return; }
-      if (k === 'ArrowDown') { e.preventDefault(); changeVodVolume((state?.volume ?? 100) - 5); return; }
+      if (k === 'ArrowUp') { e.preventDefault(); changeVodVolume(localVolRef.current + 5); return; }
+      if (k === 'ArrowDown') { e.preventDefault(); changeVodVolume(localVolRef.current - 5); return; }
+      if ((k === 's' || k === 'S') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); void window.hud.screenshot?.(snapRef.current?.title || ''); return; }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -652,7 +662,7 @@ export function Hud(): JSX.Element {
       {menu ? (
         <div
           ref={menuEl} className="hud-menu" data-fs={isFullscreen} data-role="hud-menu" data-menu-keep="1"
-          style={menu === 'subtitle' ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' } : menu === 'episodes' ? { ...menuStyle, width: 392, minWidth: 340, maxWidth: 'calc(100vw - 24px)' } : menuStyle}
+          style={menu === 'subtitle' ? { ...menuStyle, width: 360, minWidth: 360, maxWidth: 'calc(100vw - 24px)' } : menu === 'episodes' ? { ...menuStyle, width: 392, minWidth: 340, maxWidth: 'calc(100vw - 24px)' } : menu === 'enhance' ? { ...menuStyle, width: 376, minWidth: 340, maxWidth: 'calc(100vw - 24px)' } : menuStyle}
           onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
         >
           {menu === 'enhance' ? (

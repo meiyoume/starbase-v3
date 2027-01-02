@@ -174,15 +174,19 @@ export const SharedEnhancePanel = memo(function SharedEnhancePanel(props: Shared
     return () => { alive = false; window.clearInterval(t); };
   }, [active, api, isHud, onFxChange, refreshFps]);
 
-  /** 0ms 乐观更新 + 异步下发；失败时按后端真实 settings 回滚 UI，且不在 setState updater 内调父回调 */
+  const fxRef = useRef<FxSettings | null>(fx);
+  fxRef.current = fx;
+
+  /** 0ms 乐观更新 + 异步下发；失败时按后端真实 settings 回滚 UI（使用 fxRef 防 StrictMode 批处理跳过 onFxChange） */
   const apply = useCallback((patch: Partial<FxSettings>, label: string): void => {
-    let optimisticNext: FxSettings | null = null;
-    setFx((old) => {
-      const next = old ? { ...old, ...patch } : old;
-      optimisticNext = next;
-      return next;
-    });
-    if (optimisticNext) onFxChange?.(optimisticNext);
+    const optimisticNext = fxRef.current ? { ...fxRef.current, ...patch } : null;
+    if (optimisticNext) {
+      fxRef.current = optimisticNext;
+      setFx(optimisticNext);
+      onFxChange?.(optimisticNext);
+    } else {
+      setFx((old) => (old ? { ...old, ...patch } : old));
+    }
     optimisticUntil.current = Date.now() + 3000;
     inflightFxRef.current += 1;
     setBusy(label);

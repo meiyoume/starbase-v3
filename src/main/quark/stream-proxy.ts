@@ -433,6 +433,18 @@ export class StreamProxy {
 
       if (req.method === 'GET') {
         s.cache.setPlayhead(start);
+        /* v5.2.0：若 Seek 跳出当前预读窗口，先立刻 abort 旧预读再探测首块，杜绝 gentleOnDemand 单槽死等旧分片 */
+        const prevPre = this.prefetchers.get(s.token);
+        if (prevPre && !prevPre.signal.aborted) {
+          const preWin = s.gentleOnDemand
+            ? 4 * STREAM_PREFETCH_CHUNK_BYTES
+            : STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+          const upper = Math.max(s.prefetchFrom, s.prefetchCursor) + preWin;
+          const inWin = start >= s.prefetchFrom - CACHE_CHUNK_BYTES && start < upper;
+          if (!inWin && s.cache.availableFrom(start) <= 0) {
+            try { prevPre.abort(); } catch { /* */ }
+          }
+        }
       }
 
       /* v5.0.2 / v5.0.3：先完成首块探测/直吐再启动后台预读，避免预读同步抢光全部 4 路并发槽稀释首帧带宽 */
@@ -552,6 +564,7 @@ export class StreamProxy {
           s.cache.setPlayhead(pos);
         }
       }
+      let shortReadChunk = -1;
       while (pos < end) {
         if (aborted || ctl.signal.aborted || res.writableEnded || res.destroyed) return;
 
@@ -578,8 +591,8 @@ export class StreamProxy {
           ? Math.min(chunkStart + CACHE_CHUNK_BYTES, s.cache.totalBytes)
           : chunkStart + CACHE_CHUNK_BYTES;
 
-        /* 若块内已消费一部分后发生上游短读，只补拉剩余区间 [pos, chunkEnd)，避免重拉整块或提前 res.end() 断流 */
-        const reqStart = pos > chunkStart ? pos : chunkStart;
+        /* v5.2.0：常规缺块按 chunkStart 对齐拉整块以 100% 命中 inflightFetches 去重并写盘缓存；仅同块已发生上游短读时才从 pos 补拉残段 */
+        const reqStart = (pos > chunkStart && shortReadChunk === chunkIndex) ? pos : chunkStart;
         const got = await this.fetchWithConcurrency(s, reqStart, chunkEnd, ctl.signal, false);
         if (!got) {
           if (!res.writableEnded && !ctl.signal.aborted) this.failAfterHeaders(res);
@@ -596,6 +609,7 @@ export class StreamProxy {
         }
         /* 仅当拿到完整对齐块（或到达文件尾）时写盘缓存，避免残缺短读块污染磁盘索引 */
         const isComplete = this.isCompleteChunk(s, chunkIndex, got.start, got.body.length);
+        shortReadChunk = isComplete ? -1 : chunkIndex;
         const writeP = isComplete
           ? s.cache.writeChunkAsync(chunkIndex, got.body).catch(() => { /* 缓存写盘失败不影响直吐 */ })
           : Promise.resolve();
@@ -746,7 +760,8 @@ export class StreamProxy {
         this.log('[stream] 直链已续签，续传中');
       }
 
-      const release = await this.acquire(signal, isPrefetch, s.gentleOnDemand ? 1 : undefined);
+      /* v5.2.0：gentleOnDemand 仅限制后台预读在单路以内，前台消费（pump/seek）可立即抢占而不被旧预读死等 */
+      const release = await this.acquire(signal, isPrefetch, isPrefetch && s.gentleOnDemand ? 1 : undefined);
       if (!release) return null;
       let r: UpstreamFetchResult;
       let streamedBytes = 0;
@@ -823,8 +838,10 @@ export class StreamProxy {
    */
   private restartPrefetch(s: Session, fromByte: number): void {
     const prev = this.prefetchers.get(s.token);
-    /* v5.0.5 根治掉速到 <5MB/s：恢复完整 128 MiB 顺播预读窗口并追踪动态游标，顺播新 Range 绝不误掐正在飞的 4 路下载 */
-    const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
+    /* v5.0.5 / v5.2.0：区分 gentleOnDemand（16 MiB）与原画（48 MiB）窗口，中距 Seek 立刻中止旧预读 */
+    const windowBytes = s.gentleOnDemand
+      ? 4 * STREAM_PREFETCH_CHUNK_BYTES
+      : STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
     const upperBound = Math.max(s.prefetchFrom, s.prefetchCursor) + windowBytes;
     const inActiveWindow = fromByte >= s.prefetchFrom - CACHE_CHUNK_BYTES && fromByte < upperBound;
     if (prev && !prev.signal.aborted && (inActiveWindow || s.cache.availableFrom(fromByte) > 0)) {
@@ -870,7 +887,7 @@ export class StreamProxy {
 
       const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
       const maxAheadBytes = s.gentleOnDemand
-        ? 2 * STREAM_PREFETCH_CHUNK_BYTES
+        ? 4 * STREAM_PREFETCH_CHUNK_BYTES
         : Math.max(windowBytes, Math.min(Math.floor(cap * 0.75), windowBytes * 2));
       const limitEnd = Math.min(
         total > 0 ? total : Number.MAX_SAFE_INTEGER,
@@ -920,8 +937,9 @@ export class StreamProxy {
         try {
           if (item.end > s.cache.currentPlayhead()) {
             await this.prefetchOne(s, item.start, item.end, signal);
-            if (s.gentleOnDemand && !signal.aborted) {
-              await sleepAbortable(320, signal);
+            /* v5.2.0：仅当播放头前方已有 ≥ 8 MiB 安全余量时做 200ms 温和节流，缺缓冲时全速补齐防高码率 4K 卡顿 */
+            if (s.gentleOnDemand && !signal.aborted && s.cache.availableFrom(s.cache.currentPlayhead()) >= 2 * STREAM_PREFETCH_CHUNK_BYTES) {
+              await sleepAbortable(200, signal);
             }
           }
         } finally {

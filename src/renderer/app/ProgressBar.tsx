@@ -47,9 +47,9 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
   const dur = props.durationSec > 0 ? props.durationSec : 0;
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
-  /** 拖动/悬停时的比例（null = 不在交互，显示真实进度） */
+  /** 拖动/悬停时的比例（null = 不在交互，显示真实进度）；悬停仅用布尔态，0 像素级重渲染 */
   const [localRatio, setLocalRatio] = useState<number | null>(null);
-  const [hoverRatio, setHoverRatio] = useState<number | null>(null);
+  const [hovering, setHovering] = useState(false);
   /** 拖动中累积的最新目标秒数（松手时用它提交） */
   const pendingSec = useRef(0);
   /**
@@ -202,7 +202,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
 
   const onPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
     const r = ratioFromEvent(e.clientX);
-    setHoverRatio(r);
+    if (!hovering) setHovering(true);
     /**
      * **物理级防自动拖**（v4.2.5）：拖动态下左键必须真的按着。
      * 原生 mpv 窗口吞掉 `pointerup` 时 buttons 会变 0 但 draggingRef 还挂着，
@@ -227,7 +227,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
      * 旧实现每 80ms 提交一次预览，4 路并发代理每秒被中断重连十几次。
      */
     reportPreview(pendingSec.current);
-  }, [dur, ratioFromEvent, reportPreview]);
+  }, [dur, hovering, ratioFromEvent, reportPreview]);
 
   /**
    * **提交拖动**（唯一出口）。不依赖 PointerEvent —— 真机上用户常把光标
@@ -314,13 +314,14 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       e.stopPropagation();
-      const curSec = liveRatioRef.current ? ratioRef.current * dur : props.positionSec;
+      /* v5.2.0：始终使用实时命令式 ratioRef.current * dur，避免 props.positionSec 陈旧导致把进度拉回几分钟前 */
+      const curSec = ratioRef.current * dur;
       const delta = e.key === 'ArrowLeft' ? -5 : 5;
       props.onSeek(Math.max(0, Math.min(dur, curSec + delta)));
     }
   }, [dur, props]);
 
-  const thick = dragging || hoverRatio !== null;
+  const thick = dragging || hovering;
   const trackH = props.compact ? 4 : 4;
 
   return (
@@ -344,7 +345,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
         reportPreview(null);
       }}
       onPointerLeave={() => {
-        setHoverRatio(null);
+        setHovering(false);
         if (!draggingRef.current) reportPreview(null);
       }}
       onClick={onClick}

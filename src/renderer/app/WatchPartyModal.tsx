@@ -75,7 +75,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
         if (editingRoomRef.current !== null) {
           setEditingRoom(null);
           return;
@@ -277,7 +277,7 @@ export const WatchPartyModal = memo(function WatchPartyModal(): JSX.Element | nu
     <div
       data-role="watch-party-modal"
       className="fixed inset-0 z-[65] flex items-center justify-center p-4"
-      style={{ background: 'rgba(6, 8, 14, 0.56)', backdropFilter: 'blur(3px)' }}
+      style={{ background: 'rgba(6, 8, 14, 0.64)' }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) watchPartyActions.close();
       }}

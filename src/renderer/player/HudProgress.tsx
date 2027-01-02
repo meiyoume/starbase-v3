@@ -170,9 +170,12 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
     else if (dragRef.current === null) applyDom(ratioRef.current);
   }, [drag, applyDom]);
 
+  const onSeekRef = useRef(props.onSeek);
+  onSeekRef.current = props.onSeek;
+
   const commitSeek = useCallback((): void => {
     setInteracting(false);
-    if (dur > 0) props.onSeek(pending.current);
+    if (dur > 0) onSeekRef.current(pending.current);
     if (dragResetTimer.current) window.clearTimeout(dragResetTimer.current);
     dragResetTimer.current = window.setTimeout(() => { setDrag(null); dragResetTimer.current = 0; }, 400);
     suppressClick.current = true;
@@ -181,7 +184,7 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
       suppressClick.current = false;
       suppressTimer.current = 0;
     }, 500);
-  }, [dur, props, setInteracting]);
+  }, [dur, setInteracting]);
 
   useEffect(() => {
     const up = (): void => {
@@ -224,11 +227,13 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
         if (dur <= 0) return;
         if (e.button !== 0) return;
         e.preventDefault();
+        if (dragResetTimer.current) { window.clearTimeout(dragResetTimer.current); dragResetTimer.current = 0; }
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* */ }
         const r = ratioAt(e.clientX);
         dragging.current = true;
         setInteracting(true);
         setDrag(r);
+        applyDom(r);
         pending.current = r * dur;
         updateHoverTipDom(r);
       }}
@@ -244,7 +249,8 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
           return;
         }
         if (!dragging.current) return;
-        setDrag(r);
+        dragRef.current = r;
+        applyDom(r);
         pending.current = r * dur;
       }}
       onPointerUp={(e) => {

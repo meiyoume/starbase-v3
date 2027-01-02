@@ -61,7 +61,7 @@ export const ShareBrowserModal = memo(function ShareBrowserModal(props: ShareBro
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
         shareBrowserActions.close();
       }
     };
@@ -193,7 +193,7 @@ export const ShareBrowserModal = memo(function ShareBrowserModal(props: ShareBro
     <div
       data-role="share-browser-modal"
       className="fixed inset-0 z-[60] flex items-center justify-center p-4"
-      style={{ background: 'rgba(6, 8, 14, 0.56)', backdropFilter: 'blur(3px)' }}
+      style={{ background: 'rgba(6, 8, 14, 0.64)' }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) shareBrowserActions.close();
       }}

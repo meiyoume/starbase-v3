@@ -130,8 +130,13 @@ export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
   const reqSeq = useRef(0);
 
   const q = props.value.trim();
-  const isLink = /^https?:\/\//i.test(q);
   const quarkLink = QUARK_SHARE_RE.test(q);
+  /* v5.2.0：含中文前缀的夸克分享文案也算链接，避免误打豆瓣搜索 */
+  const isLink = /^https?:\/\//i.test(q) || quarkLink;
+  const blurTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
+  }, []);
 
   /**
    * 关键词 → 豆瓣联想。
@@ -230,8 +235,14 @@ export const CmdBar = memo(function CmdBar(props: CmdBarProps): JSX.Element {
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => { props.onChange(e.target.value); setHl(-1); setPasteHint(''); }}
-          onFocus={() => setFocus(true)}
-          onBlur={() => { window.setTimeout(() => setFocus(false), 140); }}
+          onFocus={() => {
+            if (blurTimerRef.current !== null) { window.clearTimeout(blurTimerRef.current); blurTimerRef.current = null; }
+            setFocus(true);
+          }}
+          onBlur={() => {
+            if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
+            blurTimerRef.current = window.setTimeout(() => { blurTimerRef.current = null; setFocus(false); }, 140);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               /** **只有明确选了联想项才用联想项**，否则一律提交用户自己打的字 */

@@ -397,7 +397,7 @@ export class QuarkApi {
     this.session = s;
     try {
       const url = `${this.endpoint.accountBase}/account/info?fr=pc&platform=pc`;
-      const r = await this.getJson(url);
+      const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
       if (!r.ok) {
         this.log('[quark-api] 账号信息拿不到: ' + r.error.message
           + (r.error.detail ? `（${r.error.detail}）` : ''));
@@ -461,7 +461,7 @@ export class QuarkApi {
     if (!this.session) return null;
     const url = `${this.endpoint.memberBase}${QUARK_API_PREFIX}/member`
       + `?${QUARK_COMMON_PARAMS}&fetch_subscribe=true&_ch=home`;
-    const r = await this.getJson(url);
+    const r = await this.getJson(url, { gapMs: QUARK_READ_GAP_MS });
     if (!r.ok) {
       this.log('[quark-api] 会员信息拿不到: ' + r.error.message
         + (r.error.detail ? `（${r.error.detail}）` : ''));

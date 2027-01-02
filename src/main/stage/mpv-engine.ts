@@ -1474,6 +1474,7 @@ export class MpvEngine {
       ...this.state,
       positionSec: this.state.durationSec > 0 ? Math.min(this.state.durationSec, nextPos) : nextPos,
     };
+    this.posUpdatedAtMs = performance.now();
   }
 
   /** 音量：入参/出参都是 0~100 整数（品牌类型 Volume） */

@@ -2,6 +2,8 @@
 import type { JSX } from 'react';
 import type { QuarkAccountStatus } from '../../shared/ipc-contract';
 import type { ThemeMode } from '../../shared/types';
+import { uiStore } from '../store/ui-store';
+import { useStore } from '../store/create-store';
 import { bridge } from './bridge';
 
 export type NavKey = 'discover' | 'quark' | 'live' | 'library' | 'settings';
@@ -130,7 +132,9 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps): JSX.Element {
     };
   }, [props.onWidthChange]);
 
-  /** 账号卡：真实读 `quark:status`（未登录时 30s 轮询以捕捉扫码完成；已登录降低到 3 分钟防频繁打接口） */
+  const quarkReloadSeed = useStore(uiStore, (s) => s.quarkReloadSeed);
+
+  /** 账号卡：真实读 `quark:status`（未登录时 30s 轮询以捕捉扫码完成；已登录降低到 3 分钟；登录/退出变更秒级刷新） */
   useEffect(() => {
     let alive = true;
     let timer: number | null = null;
@@ -147,7 +151,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps): JSX.Element {
     };
     pull();
     return () => { alive = false; if (timer !== null) window.clearTimeout(timer); };
-  }, []);
+  }, [quarkReloadSeed]);
 
   const logged = !!acct?.loggedIn;
   const used = acct?.usedBytes ?? -1;

@@ -442,14 +442,7 @@ export class PlaybackController {
     }
 
     if (pos > 0.5) {
-      try {
-        const st = Number(this.mpv.getState().positionSec);
-        if (Number.isFinite(st) && Math.abs(st - pos) > 5) {
-          rlog('quark', `换档后位置落在 ${st.toFixed(1)}s（目标 ${pos.toFixed(1)}s），补一次 seek`);
-          await this.mpv.seek(pos);
-        }
-      } catch { /* */ }
-
+      /* v5.2.0：移除紧跟 stage.play() 的抢跑立即 seek（此时 fileLoaded 尚未就绪、positionSec=0，会与 start=+pos / seekAfterLoaded 打架） */
       const guard = setTimeout(() => {
         if (this.playbackSessionSeq !== sessionSeq) return;
         void (async () => {
@@ -1056,13 +1049,18 @@ export class PlaybackController {
     this.watchParty.notifyLocalMedia({ kind: 'local', title: prep.title }, { positionSec: startSec, paused: false, speed: curSpeed });
   }
 
-  /** v4.6.4 / v5.0.7：一起看权威进度采样（用单调时钟实时外推值，消除 100~400ms IPC 采样滞后） */
-  sampleReportPosition(): { positionSec: number; paused: boolean; speed: number } | null {
+  /** v4.6.4 / v5.0.7 / v5.2.0：一起看权威进度采样（含 nudging 标志，供漂移循环进入死区后立刻收敛回原速） */
+  sampleReportPosition(): { positionSec: number; paused: boolean; speed: number; nudging?: boolean } | null {
     try {
       const s = this.mpv.getState();
       /* v4.6.6：上报名义倍速，绝不把微变速追帧污染成房间倍速 */
       return s.ready
-        ? { positionSec: this.liveMpvPosSec(s), paused: !!s.paused, speed: this.sanitizeNominalSpeed(this.wpNominalSpeed) }
+        ? {
+            positionSec: this.liveMpvPosSec(s),
+            paused: !!s.paused,
+            speed: this.sanitizeNominalSpeed(this.wpNominalSpeed),
+            nudging: this.wpRateNudging,
+          }
         : null;
     } catch { return null; }
   }

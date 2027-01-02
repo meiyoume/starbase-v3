@@ -62,39 +62,36 @@ export function HistoryPage(props: HistoryPageProps): JSX.Element {
     try {
       const n = await bridge().invoke('library:clearHistory');
       setConfirmClear(false);
+      setHistory([]);
       props.onToast(n > 0 ? `已清空 ${n} 条观看记录` : '本来就没有记录');
-      await reload();
-      void libraryActions.refreshHistory();
       libraryActions.bumpLibrary();
     } catch (e) {
       props.onToast(formatErrorMessage(e), 'error');
     }
-  }, [props, reload]);
+  }, [props]);
 
   const removeOne = useCallback(async (id: string, ev: React.MouseEvent) => {
     ev.stopPropagation();
     try {
       await bridge().invoke('library:removeHistory', id);
-      await reload();
-      void libraryActions.refreshHistory();
+      setHistory((prev) => prev.filter((item) => item.id !== id));
       libraryActions.bumpLibrary();
     } catch (e) {
       props.onToast(formatErrorMessage(e), 'error');
     }
-  }, [props, reload]);
+  }, [props]);
 
   const unfav = useCallback(async (id: string, title: string, ev: React.MouseEvent) => {
     ev.stopPropagation();
     try {
       await bridge().invoke('library:removeFavorite', id);
+      setFavorites((prev) => prev.filter((item) => item.id !== id));
       props.onToast(`已取消收藏《${title}》`);
-      await reload();
-      void libraryActions.refreshFavorites();
       libraryActions.bumpLibrary();
     } catch (e) {
       props.onToast(formatErrorMessage(e), 'error');
     }
-  }, [props, reload]);
+  }, [props]);
 
   const empty = tab === 'history' ? history.length === 0 : favorites.length === 0;
 

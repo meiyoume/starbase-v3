@@ -239,10 +239,28 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const onToastRef = useRef(props.onToast);
   onToastRef.current = props.onToast;
   useEffect(() => {
-    if (skipCfg.introSec <= 0 && (!skipCfg.autoNext || skipCfg.outroSec <= 0)) return;
+    if (skipCfg.introSec <= 0 && !skipCfg.autoNext) return;
     const hasNext = episodes.length > 1 && (props.epIndex ?? 0) < episodes.length - 1 && !!onSelectEpisodeRef.current;
     const off = bridge().on('evt:state', (s) => {
-      if (!s.ready || !s.playing || s.paused) return;
+      if (!s.ready) return;
+      /* v5.2.0：支持 outroSec === 0 时自然播完 EOF 自动连播下一集（mpv 开启 --keep-open=yes，播完会停在片尾） */
+      if (
+        skipCfg.autoNext
+        && skipCfg.outroSec <= 0
+        && hasNext
+        && !wpConnected
+        && !skipStateRef.current.outroDone
+        && s.durationSec > 10
+        && s.positionSec >= s.durationSec - 0.8
+        && (!s.playing || s.paused)
+      ) {
+        skipStateRef.current.outroDone = true;
+        const nextIdx = (props.epIndex ?? 0) + 1;
+        onToastRef.current('本集已播完，自动连播下一集…');
+        onSelectEpisodeRef.current?.(nextIdx);
+        return;
+      }
+      if (!s.playing || s.paused) return;
       const decision = decideAutoSkip({
         posSec: s.positionSec,
         durSec: s.durationSec,
@@ -589,8 +607,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
   /** 当前打开着的菜单；`null` = 没有菜单 */
   const [activeMenu, setActiveMenu] = useState<HudMenuKind | null>(null);
-  /** 进度条悬停/拖动时的预览秒数（显示在左下时间区，不越出底栏） */
-  const [previewSec, setPreviewSec] = useState<number | null>(null);
+  /** v5.2.0：预览时间由 LiveProgressStrip DOM ref 直写（0 React 重渲染），保持回调签名稳定 */
+  const setPreviewSec = useCallback((_sec: number | null): void => {}, []);
   /** 音量按钮徽标用的乐观值 */
   const volumeUI = state?.volume ?? 100;
   const mutedNow = mutedUI.value || volumeUI === 0;
@@ -1359,7 +1377,6 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           paused={!!state?.paused}
           playing={!!state?.playing}
           speed={state?.speed ?? 1}
-          previewSec={previewSec}
           onPreviewSec={setPreviewSec}
           resetKey={`${props.title}:${props.epIndex ?? 0}`}
         />

@@ -666,7 +666,7 @@ export function DiscoverPage(props: DiscoverPageProps): JSX.Element {
               data-role="pan-back"
               className="rounded-lg px-2.5 py-1.5 text-[12px]"
               style={{ background: 'var(--surface-2)', color: 'var(--ink-soft)', border: '1px solid var(--line)' }}
-              onClick={() => { setPanResult(null); setPanError(''); setResultTab('douban'); }}
+              onClick={backToHotWall}
             >‹ 返回热门海报墙</button>
             <span className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
               搜「{panResult?.query || panKw}」· {panResult ? panResult.items.length : 0} 条

@@ -755,7 +755,7 @@ app.whenReady().then(async () => {
     progress = new ProgressTracker({ store: library, log: logLine });
     progressForExit = progress;
     fx = new FxStore({ userDataDir: app.getPath('userData'), log: logLine });
-    logLine(`[main] 观影记录目录：${library.stats().dir}`);
+    logLine(`[main] 观影记录目录：${library.directory}`);
     logLine(`[main] 画面增强配置：${fx.path}`);
     /**
      * **更新引擎**（v3.5.0）。

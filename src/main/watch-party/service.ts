@@ -56,7 +56,7 @@ export interface WatchPartyServiceOptions {
     readonly actorNick: string;
   }) => void;
   /** 本机真实播放进度采样（5s anchor 保鲜与 report_pos 回包） */
-  readonly onReportPosition?: () => { readonly positionSec: number; readonly paused: boolean; readonly speed: number } | null;
+  readonly onReportPosition?: () => { readonly positionSec: number; readonly paused: boolean; readonly speed: number; readonly nudging?: boolean } | null;
   /** v4.6.14：广播本机「我的网盘」片源前按需升级为夸克临时分享（不阻塞本地起播） */
   readonly resolveMediaForBroadcast?: (media: WatchPartyMedia) => Promise<WatchPartyMedia | null>;
   /** 屏障新建或二次 seek 刷新 ready 时通知播放器立刻复查就绪，防止 paused 停泵漏发 ready */
@@ -654,6 +654,8 @@ export class WatchPartyService {
     this.pendingMediaPlayAck = false;
     /* v4.6.6：屏障结束/取消必须一并解掉"等待新片"，否则 4 条路径任一遗漏就永久锁死 */
     this.awaitingBarrierMedia = false;
+    /* v5.2.0：屏障取消/结束后收缩 25s 长抑制窗到 600ms 防回声尾窗，避免后续 24s 控制与追帧静默失效 */
+    this.suppressControlUntil = Math.min(this.suppressControlUntil, Date.now() + 600);
   }
 
   private beginLateJoin(): void {
@@ -1485,12 +1487,18 @@ export class WatchPartyService {
         旧值 100/650 会让"350–650ms 的可见偏差"走硬跳路径判定（打出 700ms 抑制窗），
         而播放器实际只会微调 —— 抑制窗白占，用户这期间的点击被吞掉。
       */
-      const drift = this.watchPartyDriftSec(targetSec);
-      if (drift === null) return;
-      const driftMs = Math.abs(drift) * 1000;
-      if (driftMs < 220) return;
-      /* 只有硬跳才占长抑制窗；微调追平只占 400ms */
-      this.markDriftCorrection(driftMs >= 1_250 ? 700 : 400);
+      const pos = this.sampleLocalPosition();
+      if (!pos) return;
+      const needsPauseRecover = pos.paused && !this.playback.paused;
+      const driftMs = Math.abs(Number(pos.positionSec) - targetSec) * 1000;
+      /* v5.2.0：处于软追帧（nudging）或本机意外暂停失步时不按 <220ms 短路，让 DriftController 即时收敛回 1x 或恢复播放 */
+      if (!pos.nudging && !needsPauseRecover) {
+        if (driftMs < 220) return;
+      }
+      /* 只有硬跳才占长抑制窗；微调/收敛回原速仅占短窗 */
+      if (driftMs >= 220 || needsPauseRecover) {
+        this.markDriftCorrection(driftMs >= 1_250 ? 700 : 400);
+      }
       try {
         this.onRemoteControl?.({
           action: 'heartbeat',
@@ -1572,7 +1580,7 @@ export class WatchPartyService {
     return true;
   }
 
-  private sampleLocalPosition(): { positionSec: number; paused: boolean; speed: number } | null {
+  private sampleLocalPosition(): { positionSec: number; paused: boolean; speed: number; nudging?: boolean } | null {
     try {
       const r = this.onReportPosition?.();
       if (r && Number.isFinite(r.positionSec)) {

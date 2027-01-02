@@ -513,6 +513,11 @@ export class LibraryStore {
     return { favorited: true, entry: this.addFavorite({ ...input, id }) };
   }
 
+  /** 目录路径（不触发磁盘懒加载，供冷启动日志直接读取） */
+  get directory(): string {
+    return this.dir;
+  }
+
   /** 诊断（真机验收/排障） */
   stats(): { history: number; favorites: number; dir: string } {
     this.ensure();

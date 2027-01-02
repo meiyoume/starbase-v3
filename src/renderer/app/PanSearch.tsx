@@ -401,10 +401,15 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
   const [name, setName] = useState('');
   const [endpoint, setEndpoint] = useState('https://');
 
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
+  const onToastRef = useRef(props.onToast);
+  onToastRef.current = props.onToast;
+
   const reload = useCallback(async () => {
     try { setList(await bridge().invoke('discover:panSources')); }
-    catch (e) { props.onToast(formatErrorMessage(e), 'error'); }
-  }, [props]);
+    catch (e) { onToastRef.current(formatErrorMessage(e), 'error'); }
+  }, []);
 
   useEffect(() => {
     if (props.open) void reload();
@@ -414,22 +419,22 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
     setBusy(true);
     try {
       const r = await bridge().invoke('discover:savePanSources', next);
-      if (r.ok) { setList(r.data); props.onToast(tip); }
-      else props.onToast(r.error.message, 'error');
+      if (r.ok) { setList(r.data); onToastRef.current(tip); }
+      else onToastRef.current(r.error.message, 'error');
     } catch (e) {
-      props.onToast(formatErrorMessage(e), 'error');
+      onToastRef.current(formatErrorMessage(e), 'error');
     } finally { setBusy(false); }
-  }, [props]);
+  }, []);
 
-  /** v5.0.1：声明模态锁（对齐 ShareBrowserModal / WatchPartyModal，避免 Airspace 导致原生视频层盖住搜盘源弹窗） */
+  /** v5.0.1 / v5.2.0：声明模态锁（仅依赖 props.open，彻底杜绝 DiscoverPage 8s 轮播触发重复请求与模态锁抖动） */
   useEffect(() => {
     if (!props.open) return;
     void bridge().invoke('stage:setModalOpen', true).catch(() => { /* */ });
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        e.stopPropagation();
-        props.onClose();
+        e.stopImmediatePropagation();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey, true);
@@ -437,7 +442,7 @@ export function PanSourcesDialog(props: PanSourcesDialogProps): JSX.Element | nu
       window.removeEventListener('keydown', onKey, true);
       void bridge().invoke('stage:setModalOpen', false).catch(() => { /* */ });
     };
-  }, [props.open, props.onClose]);
+  }, [props.open]);
 
   if (!props.open) return null;
 

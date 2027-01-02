@@ -24,6 +24,7 @@
  * **绝不把 Cookie 写进任何日志或错误消息**（`redact()` 兜底）。
  */
 import { BrowserWindow, safeStorage, session, type Session } from 'electron';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { QuarkAccountStatus } from '../../shared/ipc-contract';
@@ -358,8 +359,8 @@ export class QuarkAuth {
         try { cookie = await this.collectCookies(ses); } catch { continue; }
         if (!cookie) continue;
 
-        // 只在 Cookie 集合"有实质变化"时才去验证（避免狂调接口）
-        const sig = cookie.length + ':' + cookie.slice(0, 40) + cookie.slice(-40);
+        // v5.2.0：用 SHA-1 完整哈希检测 Cookie 变化，避免中段核心字段等长刷新被首尾切片漏检
+        const sig = createHash('sha1').update(cookie).digest('hex');
         if (sig === lastSig) continue;
         lastSig = sig;
 

@@ -784,7 +784,6 @@ export class PanSearchService {
           if (seen.has(it.shareId)) continue;
           seen.add(it.shareId);
           items.push(it);
-          if (items.length >= MAX_TOTAL) break;
         }
         if (items.length && firstMs === undefined) {
           firstMs = Date.now() - t0;
@@ -830,7 +829,7 @@ export class PanSearchService {
     const ranked = rankPanResources(items, [], q);
     const value: PanSearchResult = {
       query: q,
-      items: ranked.items,
+      items: ranked.items.slice(0, MAX_TOTAL),
       sources: stats,
       cached: false,
       ...(ranked.weak ? { weak: true } : {}),
@@ -1103,9 +1102,7 @@ export class PanSearchService {
           if (res.status === 400) {
             this.log(`[pan] 上游 HTTP 400（瞬时拒绝，第 ${attempt}/${MAX_TRIES} 次）→ 将退避重试`);
             lastErr = `HTTP 400（源站瞬时拒绝，已重试）`;
-            continue;
-          }
-          if (!retriable) {
+          } else if (!retriable) {
             return {
               items: [],
               stat: { id: src.id, name: src.name, ok: false, count: 0, error: lastErr, ms: Date.now() - t0 },

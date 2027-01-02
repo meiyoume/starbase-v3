@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { useEffect, useState } from 'react';
 import type { AudioPresetMode, VideoAspectMode } from '../../shared/ipc-contract';
 import { bridge } from './bridge';
+import { playbackActions } from '../store/playback-store';
 import type { SeriesSkipConfig } from './player-prefs';
 
 export interface PlayerSettingsPanelProps {
@@ -45,6 +46,17 @@ function fmtSec(sec: number): string {
 export function PlayerSettingsPanel(props: PlayerSettingsPanelProps): JSX.Element {
   const [preferOriginal, setPreferOriginal] = useState(false);
   const [savingPref, setSavingPref] = useState(false);
+  /** v5.2.0：实时拉取最新播放位置（1Hz），修复 PlayerStage 离散过滤导致「设为当前/设为距尾」按钮停在 0s 不出现 */
+  const [livePosSec, setLivePosSec] = useState<number>(() => Math.max(props.positionSec, playbackActions.getLatestPositionSec()));
+
+  useEffect(() => {
+    setLivePosSec(Math.max(0, playbackActions.getLatestPositionSec() || props.positionSec));
+    const t = window.setInterval(() => {
+      const latest = playbackActions.getLatestPositionSec();
+      if (Number.isFinite(latest) && latest >= 0) setLivePosSec(latest);
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [props.positionSec]);
 
   useEffect(() => {
     let alive = true;
@@ -70,8 +82,9 @@ export function PlayerSettingsPanel(props: PlayerSettingsPanelProps): JSX.Elemen
     }
   };
 
+  const currentPos = livePosSec > 0 ? livePosSec : props.positionSec;
   const remToEnd = props.durationSec > 0
-    ? Math.max(0, Math.round(props.durationSec - props.positionSec))
+    ? Math.max(0, Math.round(props.durationSec - currentPos))
     : 0;
 
   return (
@@ -166,18 +179,18 @@ export function PlayerSettingsPanel(props: PlayerSettingsPanelProps): JSX.Elemen
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between text-[11px] text-[#9aa4b5]">
               <span>跳过片头：<b className="text-[#eef2f8]">{fmtSec(props.skipConfig.introSec)}</b></span>
-              {props.positionSec > 5 && props.positionSec <= 600 ? (
+              {currentPos > 5 && currentPos <= 600 ? (
                 <button
                   type="button"
                   className="px-2 py-0.5 text-[10.5px]"
                   style={{ background: 'rgba(91,156,255,.16)', color: '#93c5fd' }}
                   onClick={() => {
-                    const sec = Math.round(props.positionSec);
+                    const sec = Math.round(currentPos);
                     props.onChangeSkip({ introSec: sec });
                     props.onToast(`已将本剧片头设为 ${fmtSec(sec)}`);
                   }}
                 >
-                  设为当前 ({fmtSec(props.positionSec)})
+                  设为当前 ({fmtSec(currentPos)})
                 </button>
               ) : null}
             </div>

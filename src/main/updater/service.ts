@@ -665,40 +665,56 @@ export class UpdateService {
     let winBytes = 0;
 
     try {
-      const token = this.opts.token !== undefined ? this.opts.token : readGithubToken();
       /**
-       * **CNB 直连优先**（v4.6.5）：国内下载快且免 token。
-       * CNB 来源直接用确定性直链；GitHub 来源若带有 CNB 同 tag 也可并行兜底，
-       * 主链路失败（HTTP 非 2xx / 网络异常）时自动换下一个源，不打断进度。
+       * **CNB 直连优先**（v4.6.5 / v5.2.0）：国内下载快且免 token；
+       * 仅当实际请求 GitHub 域时才读取 GitHub token，纯 CNB 下载零同步 `gh` 阻塞。
        */
       const cnbUrl = info.source === 'cnb'
         ? info.setupUrl
         : (info.cnbTag ? cnbAssetUrl(info.cnbTag, `Starbase-v${info.version}-Win-x64-Setup.exe`) : '');
-      const ghUrl = info.source === 'github' ? (info.setupApiUrl || info.setupUrl) : '';
+      const ghUrl = info.source === 'github'
+        ? (info.setupApiUrl || info.setupUrl)
+        : `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v${info.version}/Starbase-v${info.version}-Win-x64-Setup.exe`;
       const sources: Array<{ readonly name: string; readonly url: string; readonly auth: boolean }> = [];
       if (cnbUrl) sources.push({ name: 'CNB', url: cnbUrl, auth: false });
       if (ghUrl && ghUrl !== cnbUrl) sources.push({ name: 'GitHub', url: ghUrl, auth: this.isGithubHost(ghUrl) });
       if (!sources.length) throw new Error('下载失败：发布信息里没有可用地址。');
 
+      let lazyGhToken: string | null = null;
+      const getGhToken = (): string => {
+        if (lazyGhToken === null) {
+          lazyGhToken = this.opts.token !== undefined ? this.opts.token : readGithubToken();
+        }
+        return lazyGhToken;
+      };
+
       let res: Response | null = null;
       let lastErr = '';
       for (const src of sources) {
+        const hdrCtrl = new AbortController();
+        const onOuterAbort = (): void => { try { hdrCtrl.abort(ctrl.signal.reason); } catch { /* */ } };
+        ctrl.signal.addEventListener('abort', onOuterAbort, { once: true });
+        const hdrTimer = setTimeout(() => { try { hdrCtrl.abort(new Error('header timeout')); } catch { /* */ } }, 15_000);
         try {
           const r = await fetchImpl(src.url, {
             headers: {
               'User-Agent': 'Starbase-Updater/1.0',
               /** 资产端点必须明确要二进制，否则 GitHub 返回 JSON 元数据 */
               Accept: 'application/octet-stream',
-              ...(src.auth ? authHeaders(token) : {}),
+              ...(src.auth ? authHeaders(getGhToken()) : {}),
             },
-            signal: ctrl.signal,
+            signal: hdrCtrl.signal,
             redirect: 'follow',
           });
+          clearTimeout(hdrTimer);
+          ctrl.signal.removeEventListener('abort', onOuterAbort);
           if (!r.ok) { lastErr = `${src.name} HTTP ${r.status}`; this.log(`[updater] ${lastErr}，尝试下一个下载源`); continue; }
           res = r;
           this.log(`[updater] 下载源：${src.name}`);
           break;
         } catch (e) {
+          clearTimeout(hdrTimer);
+          ctrl.signal.removeEventListener('abort', onOuterAbort);
           if (this.cancelled) throw e;
           lastErr = `${src.name} ${e instanceof Error ? e.message : String(e)}`;
           this.log(`[updater] ${lastErr}，尝试下一个下载源`);
@@ -772,18 +788,25 @@ export class UpdateService {
       const cnbSums = info.source === 'cnb'
         ? (info.sumsUrl || (info.cnbTag ? cnbAssetUrl(info.cnbTag, SUMS_NAME) : ''))
         : (info.cnbTag ? cnbAssetUrl(info.cnbTag, SUMS_NAME) : '');
-      const ghSums = info.source === 'github' ? (info.sumsApiUrl || info.sumsUrl) : '';
+      const ghSums = info.source === 'github'
+        ? (info.sumsApiUrl || info.sumsUrl)
+        : `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v${info.version}/${SUMS_NAME}`;
       pushSums(cnbSums, false);
       pushSums(ghSums, true);
       for (const cand of sumsCandidates) {
-        if (!cand.url) continue;
+        if (!cand.url || this.cancelled) continue;
+        const sumCtrl = new AbortController();
+        const onOuter = (): void => { try { sumCtrl.abort(ctrl.signal.reason); } catch { /* */ } };
+        ctrl.signal.addEventListener('abort', onOuter, { once: true });
+        const sumTimer = setTimeout(() => { try { sumCtrl.abort(new Error('sums timeout')); } catch { /* */ } }, 10_000);
         try {
           const sr = await fetchImpl(cand.url, {
             headers: {
               'User-Agent': 'Starbase-Updater/1.0',
               Accept: 'application/octet-stream',
-              ...(cand.auth ? authHeaders(token) : {}),
+              ...(cand.auth ? authHeaders(getGhToken()) : {}),
             },
+            signal: sumCtrl.signal,
             redirect: 'follow',
           });
           if (!sr.ok) continue;
@@ -791,6 +814,10 @@ export class UpdateService {
           wantHash = parseSums(txt, `Starbase-v${info.version}-Win-x64-Setup.exe`) ?? '';
           if (wantHash) break;
         } catch { /* 换下一个源 */ }
+        finally {
+          clearTimeout(sumTimer);
+          ctrl.signal.removeEventListener('abort', onOuter);
+        }
       }
       if (!wantHash) {
         /**
@@ -827,14 +854,10 @@ export class UpdateService {
         } catch (e) { reject(e); }
       });
 
-      this.downloading = false;
-      this.abortCtrl = null;
       this.set({ phase: 'downloaded', percent: 100, message: '' });
       this.log('[updater] 下载完成，可以安装：' + finalPath);
       return ok(this.state);
     } catch (e) {
-      this.downloading = false;
-      this.abortCtrl = null;
       try { unlinkSync(part); } catch { /* */ }
       if (this.cancelled || (e instanceof Error && e.message === '__CANCELLED__')) {
         this.set({ phase: 'available', message: '', downloadedBytes: 0, percent: 0 });
@@ -844,6 +867,10 @@ export class UpdateService {
         ? '下载超时，请检查网络后重试。'
         : `下载失败：${e instanceof Error ? e.message : String(e)}`;
       return this.failDownload(msg);
+    } finally {
+      /* v5.2.0：无论体积/SHA256 校验早退还是成功/失败，一律复位下载锁，防止重试永久被拒 */
+      this.downloading = false;
+      this.abortCtrl = null;
     }
   }
 

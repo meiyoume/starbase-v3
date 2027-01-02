@@ -44,7 +44,8 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
   const lastSec = useRef(-1);
   const barApi = useRef<ProgressBarApi | null>(null);
   const timeRef = useRef<HTMLSpanElement | null>(null);
-  /** 拖动/悬停期间父级给的预览值优先，完全不外推 */
+  /** v5.2.0：悬停/拖动预览全部 DOM ref 直写 timeRef，彻底消除鼠标滑过进度条引发的 60~165Hz PlayerStage 全量重渲染 */
+  const localPreviewRef = useRef<number | null>(null);
   const preview = props.previewSec ?? null;
   const dur = props.durationSec > 0 ? props.durationSec : 0;
   const cfg = useRef({ paused: props.paused, playing: props.playing, speed: props.speed ?? 1, dur, preview, inline: props.inline === true });
@@ -57,12 +58,29 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     const r = c.dur > 0 ? Math.min(1, Math.max(0, clamped / c.dur)) : 0;
     barApi.current?.setRatio(r);
     const sec = Math.floor(clamped);
-    /** 悬停/拖动预览期间由 React 预览值接管时间文本，paint 绝不覆写 DOM（治 4Hz 闪烁） */
-    if (c.preview === null && timeRef.current && (forceText || sec !== lastSec.current)) {
+    /** 悬停/拖动预览期间由预览文本接管，paint 绝不覆写 DOM（治 4Hz 闪烁） */
+    if (c.preview === null && timeRef.current && localPreviewRef.current === null && (forceText || sec !== lastSec.current)) {
       lastSec.current = sec;
       timeRef.current.textContent = c.inline
         ? fmtClock(clamped)
         : `${fmtClock(clamped)} / ${c.dur > 0 ? fmtClock(c.dur) : '--:--'}`;
+    }
+  };
+
+  const handlePreviewSec = (sec: number | null): void => {
+    localPreviewRef.current = sec;
+    props.onPreviewSec?.(sec);
+    const c = cfg.current;
+    if (!timeRef.current) return;
+    if (sec === null) {
+      timeRef.current.setAttribute('data-preview', 'false');
+      lastSec.current = -1;
+      paint(shownRef.current, true);
+    } else {
+      timeRef.current.setAttribute('data-preview', 'true');
+      timeRef.current.textContent = c.inline
+        ? fmtClock(sec)
+        : `${fmtClock(sec)} / ${c.dur > 0 ? fmtClock(c.dur) : '--:--'}`;
     }
   };
 
@@ -159,7 +177,7 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
             durationSec={dur}
             apiRef={barApi}
             onSeek={(sec) => void bridge().invoke('mpv:seek', sec)}
-            onPreviewSec={props.onPreviewSec}
+            onPreviewSec={handlePreviewSec}
           />
         </div>
         <span className="pbar-time pbar-time--end" data-role="player-duration" title="总时长">

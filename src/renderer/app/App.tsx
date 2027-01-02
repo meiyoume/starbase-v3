@@ -278,19 +278,16 @@ export function App(): JSX.Element {
       }
       if (k === 'f' || k === 'F') { e.preventDefault(); void b.invoke('stage:setFullscreen', !fullscreen); return; }
       if (nav === 'live' && !playing) {
-        if (k === ' ') { e.preventDefault(); void b.invoke('live:togglePause'); return; }
-        if (k === 'm' || k === 'M') {
-          e.preventDefault();
-          const lm = playbackStore.getState().liveMeta;
-          void b.invoke('live:setVolume', (lm?.muted || (lm?.volume ?? 100) === 0) ? 100 : 0);
-          return;
-        }
-        if (k === 'ArrowUp' || k === 'ArrowDown') {
-          e.preventDefault();
-          const cur = playbackStore.getState().liveMeta?.volume ?? 100;
-          void b.invoke('live:setVolume', Math.max(0, Math.min(100, cur + (k === 'ArrowUp' ? 5 : -5))));
-          return;
-        }
+        const setLiveVol = (v: number): void => {
+          void b.invoke('live:setVolume', v).then((r) => {
+            const cur = playbackStore.getState().liveMeta;
+            const vol = typeof r === 'number' ? r : v;
+            if (cur) playbackActions.setLiveMeta({ ...cur, volume: vol, muted: vol === 0 });
+          }).catch(() => {});
+        };
+        if (k === ' ') { e.preventDefault(); void b.invoke('live:togglePause').then((p) => { const lm = playbackStore.getState().liveMeta; if (lm && typeof p === 'boolean') playbackActions.setLiveMeta({ ...lm, paused: p }); }).catch(() => {}); return; }
+        if (k === 'm' || k === 'M') { e.preventDefault(); const lm = playbackStore.getState().liveMeta; setLiveVol((lm?.muted || (lm?.volume ?? 100) === 0) ? 100 : 0); return; }
+        if (k === 'ArrowUp' || k === 'ArrowDown') { e.preventDefault(); setLiveVol(Math.max(0, Math.min(100, (playbackStore.getState().liveMeta?.volume ?? 100) + (k === 'ArrowUp' ? 5 : -5)))); return; }
         return;
       }
       if (k === ' ') { e.preventDefault(); void b.invoke('mpv:togglePause'); return; }
@@ -453,7 +450,7 @@ export function App(): JSX.Element {
                   fullscreen={fullscreen}
                   onState={cbLiveState}
                   liveMeta={liveMeta}
-                  playback={mpvState}
+                  playback={nav === 'live' ? mpvState : null}
                   visible={nav === 'live'}
                 />
               </div>
@@ -564,9 +561,9 @@ export function App(): JSX.Element {
       {/* 异地双人一起看房间弹窗（v4.5.0） */}
       <WatchPartyModal />
       {/* Toast：顶部居中，同时最多一条，3.5 秒淡出 */}
-      <div className="toast-wrap">
+      <div className="toast-wrap" data-role="toast">
         {toasts.items.map((t) => (
-          <div key={t.id} className="toast-item" data-kind={t.kind}>
+          <div key={t.id} className="toast-item" data-role="toast" data-kind={t.kind}>
             <span>{t.text}</span>
             {t.count > 1 ? (
               <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--ink-mute)' }}>

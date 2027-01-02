@@ -29,9 +29,11 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
   const lastNonZeroRef = useRef(live.volume > 0 ? live.volume : 70);
   const volInputRef = useRef<HTMLInputElement | null>(null);
   const lastSendAt = useRef(0);
+  const volLockUntil = useRef(0);
   const pendingVolTimer = useRef<number | null>(null);
 
   useEffect(() => {
+    if (Date.now() < volLockUntil.current) return;
     setLocalVol(live.volume);
     localVolRef.current = live.volume;
     if (live.volume > 0) lastNonZeroRef.current = live.volume;
@@ -43,6 +45,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
 
   const changeVolume = (v: number): void => {
     const clamped = Math.max(0, Math.min(100, Math.round(v)));
+    volLockUntil.current = Date.now() + 350;
     setLocalVol(clamped);
     localVolRef.current = clamped;
     if (clamped > 0) lastNonZeroRef.current = clamped;
@@ -156,6 +159,7 @@ export function HudLiveView(props: HudLiveViewProps): JSX.Element {
           <input
             ref={volInputRef}
             className="hud-vol"
+            style={{ '--vol-p': `${localVol}%` } as CSSProperties}
             type="range" min={0} max={100} step={1}
             value={localVol}
             onChange={(e) => changeVolume(Number(e.target.value))}
