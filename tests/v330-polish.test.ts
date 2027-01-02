@@ -37,15 +37,11 @@ describe('4 路并发预读：常量与实现', () => {
   const c = read('src/shared/constants.ts');
   const proxy = read('src/main/quark/stream-proxy.ts');
 
-  it('并发上限是 4（不再是 2），且有降级到 2 的常量', () => {
-    expect(c).toMatch(/QUARK_MAX_CONCURRENCY = 4/);
-    expect(c).toMatch(/QUARK_THROTTLED_CONCURRENCY = 2/);
-    /**
-     * 预读窗口 32 × 4 MiB = 128 MiB（v3.3.0 真机调优）。
-     * 5 片时 4K 原盘五秒就吃光，之后回落成单路按需取数 ——
-     * 真机采样 inflight 峰值只有 2。32 片让 4 路能持续跑在播放前面。
-     */
-    expect(c).toMatch(/STREAM_PREFETCH_CHUNKS = 32/);
+  it('并发上限是 2（温和稳妥），且有降级到 1 的常量', () => {
+    expect(c).toMatch(/QUARK_MAX_CONCURRENCY = 2/);
+    expect(c).toMatch(/QUARK_THROTTLED_CONCURRENCY = 1/);
+    /** v5.1.8：2 路温和并发搭配 12 × 4 MiB = 48 MiB 前向预读窗口 */
+    expect(c).toMatch(/STREAM_PREFETCH_CHUNKS = 12/);
     /**
      * 分片必须与缓存块（4 MiB）**同尺寸**：8 MiB 时一个预读任务要串行
      * 两次 acquire（`fetchWithConcurrency` 一次只取一个 chunk），
