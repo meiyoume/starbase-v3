@@ -330,6 +330,28 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
         {autoSaved ? <span style={{ fontSize: 11.5, color: 'var(--accent)', fontWeight: 500 }}>{autoSaved}</span> : null}
       </div>
       <div className="set-card">
+        {/* 默认画质策略（v5.1.0） */}
+        <div className="set-row">
+          <div className="lbl">
+            <b>夸克默认播放画质</b>
+            <span>默认走夸克官方 4K 流畅流（低网速秒开、拖动零卡顿）；播放时随时可一键切原画</span>
+          </div>
+          <div className="seg">
+            <button
+              type="button"
+              data-on={!(cfg?.preferOriginal === true)}
+              disabled={!!busy}
+              onClick={() => void applyCfg({ preferOriginal: false })}
+            >官方 4K 流畅流</button>
+            <button
+              type="button"
+              data-on={cfg?.preferOriginal === true}
+              disabled={!!busy}
+              onClick={() => void applyCfg({ preferOriginal: true })}
+            >原画（会员直链）</button>
+          </div>
+        </div>
+
         {/* 缓存目录 */}
         <div className="set-row">
           <div className="lbl">

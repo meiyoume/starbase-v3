@@ -674,6 +674,19 @@ body[data-fullscreen='1'] .stage-pad { padding: 0 !important; gap: 0 !important;
   .app-shell { grid-template-columns: var(--sidebar-w-collapsed) 1fr; }
 }
 
+/* v5.1.0：纯黑沉浸播放壳（点播期间自动收起左侧浅色侧栏与顶部全局白顶栏，对齐夸克官方播放器） */
+.app-shell[data-cinema='1'] {
+  grid-template-columns: 1fr;
+  background: #0b0d12;
+}
+.app-shell[data-cinema='1'] > .side,
+.app-shell[data-cinema='1'] > main > header.top {
+  display: none !important;
+}
+.app-shell[data-cinema='1'] .toast-wrap {
+  top: 56px;
+}
+
 /* ---- 侧栏 ---- */
 .side {
   background: var(--side);
@@ -1543,6 +1556,15 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   border-color: rgba(255, 255, 255, .16);
   color: #fff;
 }
+.pbar-top .pt-btn[data-active='true'] {
+  background: rgba(59, 130, 246, .24);
+  border-color: rgba(91, 156, 255, .52);
+  color: #dbeafe;
+}
+.pbar-top .pt-btn:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
 .pbar-top .pt-btn--danger:hover {
   background: rgba(255, 92, 92, .14);
   border-color: rgba(255, 92, 92, .34);
@@ -1845,8 +1867,19 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   background: #60a5fa;
 }
 .cinema-drawer .rail-ep-tile[data-active='true'] .rail-sub-dot { background: #fff; }
+.rail-ep-tile__prog {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 0 2px 0 10px;
+  background: #5b9cff;
+  pointer-events: none;
+}
 
 .cinema-drawer .rail-ep-row {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1857,6 +1890,28 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   border-radius: 9px;
   border: 1px solid transparent;
   background: rgba(255, 255, 255, .035);
+}
+.cinema-drawer .rail-ep-row--rich {
+  min-height: 46px;
+  padding: 7px 10px 9px;
+}
+.rail-ep-row__bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(255, 255, 255, .06);
+  pointer-events: none;
+}
+.rail-ep-row__bar i {
+  display: block;
+  height: 100%;
+  background: #5b9cff;
+  border-radius: 99px;
+}
+.cinema-drawer .rail-ep-row[data-active='true'] .rail-ep-row__bar i {
+  background: rgba(255, 255, 255, .78);
 }
 .cinema-drawer .rail-ep-row[data-active='true'] {
   background: linear-gradient(135deg, rgba(59, 130, 246, .92), rgba(37, 99, 235, .92));

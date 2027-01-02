@@ -179,6 +179,13 @@ export class StageCoordinator {
    * 常规态下又会盖住侧栏右半边。渲染层每次布局变化都会报上来。
    */
   private sidebarDip: number = CHROME_DIP.sidebarW;
+  /** v5.1.0：纯黑沉浸播放壳开关（隐藏全局白顶栏与左侧栏时允许舞台顶到 top=0 / left=0） */
+  private cinemaChrome = false;
+  /** v5.1.0：画中画置顶小窗态 */
+  private pipActive = false;
+  private prePipBounds: Electron.Rectangle | null = null;
+  private prePipMaximized = false;
+  private prePipMinSize: [number, number] | null = null;
 
   /**
    * **mpv 首帧建窗时用的目标矩形**（v3.4.0）。
@@ -467,8 +474,10 @@ export class StageCoordinator {
     const size = this.main.getContentSize();
     const cw = Number(size[0]) || 0;
     const ch = Number(size[1]) || 0;
-    const left = this.sidebarDip > 0 ? this.sidebarDip : CHROME_DIP.sidebarW;
-    const top = CHROME_DIP.topbarH;
+    const left = this.cinemaChrome
+      ? Math.max(0, this.sidebarDip)
+      : (this.sidebarDip > 0 ? this.sidebarDip : CHROME_DIP.sidebarW);
+    const top = this.cinemaChrome ? 0 : CHROME_DIP.topbarH;
     const w = Math.max(1, cw - left - (this.railOpen ? CHROME_DIP.railW : 0));
     const h = Math.max(1, ch - top - CHROME_DIP.bottomBarH);
     return dipRect(left, top, w, h);
@@ -521,6 +530,92 @@ export class StageCoordinator {
     if (v === this.sidebarDip) return;
     this.sidebarDip = v;
     this.log(`[stage] 侧栏宽度上报 → ${v}px`);
+  }
+
+  /** v5.1.0：切换纯黑沉浸播放壳几何模式（同时同步系统窗口标题栏覆盖色） */
+  setCinemaChrome(on: boolean): void {
+    const next = !!on;
+    if (next === this.cinemaChrome) return;
+    this.cinemaChrome = next;
+    if (!next && this.pipActive) {
+      try { this.setPip(false); } catch { /* */ }
+    }
+    this.log(`[stage] 沉浸播放壳 → ${next ? '开' : '关'}`);
+    if (this.active?.kind === 'mpv' && !this.fullscreen) {
+      try { this.syncMpvBounds('cinema-chrome'); } catch { /* */ }
+    }
+  }
+
+  /** v5.1.0：画中画置顶小窗（可恢复原窗口尺寸与最大化态；静默模式不触碰原生窗口置顶） */
+  setPip(on: boolean): { readonly pip: boolean } {
+    const next = !!on;
+    if (next === this.pipActive) return { pip: this.pipActive };
+    if (next) {
+      if (this.fullscreen) {
+        try { void this.setFullscreen(false); } catch { /* */ }
+      }
+      try {
+        this.prePipMaximized = typeof this.main.isMaximized === 'function' ? this.main.isMaximized() : false;
+        const normal = typeof this.main.getNormalBounds === 'function' ? this.main.getNormalBounds() : this.main.getBounds();
+        this.prePipBounds = { x: normal.x, y: normal.y, width: normal.width, height: normal.height };
+        if (typeof this.main.getMinimumSize === 'function') {
+          const min = this.main.getMinimumSize();
+          if (Array.isArray(min) && min.length >= 2) this.prePipMinSize = [min[0]!, min[1]!];
+        }
+        if (!HIDE_WINDOWS) {
+          if (this.prePipMaximized && typeof this.main.unmaximize === 'function') this.main.unmaximize();
+          this.main.setMinimumSize?.(360, 220);
+          const disp = this.currentDisplay();
+          const wa = disp.workArea ?? disp.bounds;
+          const pipW = Math.min(560, Math.max(380, Math.round(wa.width * 0.36)));
+          const pipH = Math.min(340, Math.max(240, Math.round(pipW * 9 / 16) + 56));
+          const x = Math.round(wa.x + wa.width - pipW - 24);
+          const y = Math.round(wa.y + wa.height - pipH - 24);
+          this.main.setBounds?.({ x, y, width: pipW, height: pipH });
+          this.main.setAlwaysOnTop?.(true, 'floating');
+        }
+      } catch (e) {
+        this.log('[stage] 进入画中画异常：' + (e instanceof Error ? e.message : String(e)));
+      }
+      this.pipActive = true;
+      this.log('[stage] 画中画小窗 → 开');
+    } else {
+      try {
+        if (!HIDE_WINDOWS) {
+          this.main.setAlwaysOnTop?.(false);
+          const [mw, mh] = this.prePipMinSize ?? [960, 620];
+          this.main.setMinimumSize?.(mw, mh);
+          if (this.prePipBounds) {
+            this.main.setBounds?.(this.prePipBounds);
+          }
+          if (this.prePipMaximized) {
+            this.main.maximize?.();
+          }
+        }
+      } catch (e) {
+        this.log('[stage] 退出画中画异常：' + (e instanceof Error ? e.message : String(e)));
+      }
+      this.pipActive = false;
+      this.prePipBounds = null;
+      this.prePipMaximized = false;
+      this.prePipMinSize = null;
+      this.log('[stage] 画中画小窗 → 关');
+    }
+    if (this.active?.kind === 'mpv' && !this.fullscreen) {
+      const epoch = this.transitionEpoch;
+      for (const delay of [30, 140]) {
+        this.scheduleLayoutTimer(delay, epoch, () => {
+          if (this.active?.kind === 'mpv' && !this.fullscreen) {
+            this.syncMpvBounds(next ? 'pip-enter' : 'pip-exit');
+          }
+        });
+      }
+    }
+    return { pip: this.pipActive };
+  }
+
+  isPipActive(): boolean {
+    return this.pipActive;
   }
 
   listDisplays(): DisplayInfo[] {
@@ -1273,6 +1368,7 @@ export class StageCoordinator {
       railOpen: this.railOpen,
       fullscreen: false,
       sidebarWidth: this.sidebarDip,
+      topbarHeight: this.cinemaChrome ? 0 : CHROME_DIP.topbarH,
     });
     if (!r.rect) {
       this.log('[stage] mpv 目标矩形被裁成空（空间不足）：' + r.reason);
@@ -1869,6 +1965,7 @@ export class StageCoordinator {
        * 既不会把原本最大化的主窗缩成小窗，也不会拿全屏 2560x1440 去裁成 360x1236 窄条。
        */
       if (this.videoRectValid) this.windowedVideoDip = this.videoDip;
+      if (this.pipActive) this.setPip(false);
       try { this.wasMaximized = this.main.isMaximized(); } catch { this.wasMaximized = false; }
       this.log(`[stage] 全屏 → 开（进入前${this.wasMaximized ? '已最大化' : '普通窗口'}）`);
     } else {
@@ -2808,6 +2905,10 @@ export class StageCoordinator {
   disposeForExitSync(reason: string): void {
     const t0 = Date.now();
     this.disposed = true;
+    if (this.pipActive) {
+      try { this.main.setAlwaysOnTop?.(false); } catch { /* */ }
+      this.pipActive = false;
+    }
     this.fsEpoch++;
     this.bumpEpoch();
     if (this.syncTimer) { clearTimeout(this.syncTimer); this.syncTimer = null; }
@@ -2901,6 +3002,7 @@ export class StageCoordinator {
     this.bumpEpoch();
     this.stopClaimGuard();
     this.disarmMenuZGuard();
+    if (this.pipActive) { try { this.main.setAlwaysOnTop?.(false); } catch { /* */ } this.pipActive = false; }
     this.stopAutoHide();
     if (this.syncTimer) { clearTimeout(this.syncTimer); this.syncTimer = null; }
     if (this.centerOverlayTimer) { clearTimeout(this.centerOverlayTimer); this.centerOverlayTimer = null; }

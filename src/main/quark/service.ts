@@ -98,6 +98,8 @@ export interface QuarkPersistedConfig {
   readonly maxCacheBytes?: number;
   /** 退播后是否自动清理云端 `/星幕缓存/`（默认开） */
   readonly autoCleanCloud?: boolean;
+  /** v5.1.0：默认优先原画直链（false=夸克官方 4K 流畅流优先，随时可一键切原画） */
+  readonly preferOriginal?: boolean;
 }
 
 export interface MyPlayState {
@@ -138,6 +140,8 @@ export class QuarkService {
   private maxCacheBytes: number;
   /** 退播自动清理云端 `/星幕缓存/`（默认开） */
   private autoCleanCloud = true;
+  /** v5.1.0：默认走夸克官方播放器 4K 转码流（低带宽秒开）；为 true 时默认走原画直链 */
+  private preferOriginal = false;
   private current: MyPlayState | null = null;
   /**
    * **分享包内自带外挂字幕**（v4.2.0）。
@@ -272,6 +276,7 @@ export class QuarkService {
     this.cacheRoot = opts.cacheRoot ?? (saved.cacheDir && saved.cacheDir.trim() ? saved.dirAbs : join(opts.userDataDir, 'cache'));
     this.maxCacheBytes = clampCache(opts.maxCacheBytes ?? saved.maxCacheBytes ?? LOCAL_CACHE_DEFAULT_MAX_BYTES);
     this.autoCleanCloud = saved.autoCleanCloud ?? true;
+    this.preferOriginal = saved.preferOriginal === true;
 
     this.auth = new QuarkAuth({
       credPath: join(opts.userDataDir, 'quark-credentials.enc'),
@@ -1013,88 +1018,66 @@ export class QuarkService {
 
 
   /**
-   * **取可播放直链：`file/download` 优先，失败则无感降级到 `file/v2/play`。**
+   * **取可播放直链（v5.1.0 夸克官方播放器流策略 + 按需原画双模式）**：
    *
-   * 真机根因：`file/download` 对部分文件回
-   * `{"code":23018,"message":"download file size limit"}` —— 那是**下载通道**
-   * 的大小限制（桌面下载器口径），跟"播放"无关。夸克网页播放器自己走
-   * `file/v2/play`，没有这条限制，并直接回一组带签名的多档直播放流。
-   *
-   * 降级条件严格限定（绝不把频控也当成"可以降级"）：
-   *   · `RATE_LIMIT`（429/418/50003）→ **原样返回，不降级**，守住防风控红线；
-   *   · `AUTH` → 原样返回，降级也过不了鉴权；
-   *   · 其它（业务码 23018 之类的 NETWORK，或拿到了空地址）→ 试 `v2/play`。
+   *  · **默认模式（`preferOriginal = false`，对齐夸克官方客户端）**：
+   *    优先调用 `file/v2/play` 获取官方 4K/2K/超清/高清/流畅 HLS 转码流（仅需 0.6~1.2 MB/s 即可秒开 4K，
+   *    拖动即响、一起看亚秒对齐）；画质菜单中仍常驻「原画（会员直链）」，点击即按需拉取 `file/download`；
+   *    若视频尚未转码导致 `v2/play` 无流（非 AUTH/RATE_LIMIT），自动回落 `file/download` 原画直链。
+   *  · **默认原画模式（`preferOriginal = true`）**：
+   *    优先调用 `file/download` 会员原画直链，同时后台静默补拉 `file/v2/play` 档位；
+   *    若遇 23018 大小限制等非鉴权/非频控错误则自动降级 `file/v2/play`。
    */
   private async resolveStreamFor(
     fid: string,
     knownSize = 0,
   ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {
-    /**
-     * **命中过 23018 就直接走播放接口，不再白等一次必败请求**。
-     *
-     * 真机账单：点 `02.mp4`（964MB）→ `06:02:13.764` 点击 → `06:02:14.625`
-     * 会话就绪，**861ms** 全花在「`file/download` 撞 23018 → 降级 `v2/play`」上。
-     *
-     * v4.6.9：**只在真实撞过一次之后才记忆**。v4.6.7 曾按「体积 > 100MB」提前预判并
-     * 把记忆钉死 —— 没试过 `file/download` 就把能走原画直链的账号也踢进了转码流
-     * （真机日志：`文件 1217MB > 100MB，直接走 v2/play（省一次必败）` → 15 秒无首帧）。
-     */
+    void knownSize;
+    if (!this.preferOriginal) {
+      const playFirst = await this.api.getPlayUrl(fid);
+      if (playFirst.ok) {
+        const map = this.transcodeUrlsByFid(fid);
+        for (const s of playFirst.data.transcode ?? []) {
+          if (s.url) map.set(s.id, s.url);
+        }
+        this.log('[quark] 已启用夸克官方播放流（4K/多档低带宽秒开，随时可切原画）：' + playFirst.data.url.slice(0, 80));
+        return ok({ link: playFirst.data, viaPlayApi: true });
+      }
+      if (playFirst.error.code === 'RATE_LIMIT' || playFirst.error.code === 'AUTH') return playFirst;
+      this.log('[quark] 官方播放流暂不可用，自动回落原画直链：' + playFirst.error.message);
+      const dlFallback = await this.api.getDownloadUrl(fid);
+      if (dlFallback.ok) {
+        return ok({ link: dlFallback.data, viaPlayApi: false });
+      }
+      this.log(`[quark] 两路都失败 · file/v2/play=${playFirst.error.message} · file/download=${dlFallback.error.message}`);
+      return fail(appError('NETWORK', `这条视频打不开：${playFirst.error.message}`, playFirst.error.detail));
+    }
+
     if (this.downloadSizeLimitHit) {
       this.log('[quark] 本会话已确认大文件走不了 file/download，直接请求 v2/play（省一次必败）');
       const direct = await this.api.getPlayUrl(fid);
       if (direct.ok) {
         return ok({ link: direct.data, viaPlayApi: true });
       }
-      /** 记忆不等于必然成功：v2/play 也失败时回退完整链路再试一次 */
       this.log('[quark] 直连 v2/play 失败，回退完整链路：' + direct.error.message);
     }
     const dl = await this.api.getDownloadUrl(fid);
     if (dl.ok) {
-      /**
-       * **`file/download` 成功时也必须去拿转码档**（v3.3.0 核心修复）。
-       *
-       * 真机症状：画质菜单里只有「原画（会员直链）」一项，点「切流畅档」
-       * 毫无变化 —— 因为 `file/download` 的响应里 `video_list` 通常是空的，
-       * 而**真正带 4K/2K/1080P/720P/流畅 档位的是 `file/v2/play`**，
-       * 旧实现只在 `file/download` **失败**时才调它。
-       *
-       * 这里做**异步补充**：不 await（原画起播一秒都不能等），
-       * 拿到后写进 `pendingTranscode`，`current` 建好时立刻合并进去，
-       * 并通过 `onTranscodeReady` 回调推送界面更新。
-       */
       void this.supplementTranscode(fid);
       return ok({ link: dl.data, viaPlayApi: false });
     }
-    /**
-     * **记住「23018 = 下载通道大小限制」这一次**（业务码在 message 里）。
-     * 只记这一种：频控（RATE_LIMIT）与登录（AUTH）不能靠换接口绕过，
-     * 也不该被当成"以后都跳过下载接口"的理由。
-     */
     if (/23018|file size limit|下载.*大小|size limit/i.test(dl.error.message)) {
       if (!this.downloadSizeLimitHit) {
         this.downloadSizeLimitHit = true;
         this.log('[quark] 记住：23018（下载通道大小限制）→ 本会话后续大文件直接走 v2/play');
       }
     }
-    /** 频控/登录问题不能靠换接口绕过（换了也是同样的风控口径） */
     if (dl.error.code === 'RATE_LIMIT' || dl.error.code === 'AUTH') return dl;
 
     this.log('[quark] file/download 不可用，自动降级到官方播放接口 file/v2/play：'
       + dl.error.message);
     const pl = await this.api.getPlayUrl(fid);
     if (!pl.ok) {
-      /**
-       * **两条路都失败：两条原因都要进日志、也都要说给用户。**
-       *
-       * 旧实现直接 `return dl`，于是界面上永远只看到 `file/download` 那句
-       * 400 —— 真正的拦路石（`v2/play` 解析不出流）被彻底掩盖，
-       * 用户和我都只能对着同一条旧错误猜。
-       *
-       * 提示口径：
-       *  · `v2/play` 拿到 200 但没有流 → 「播放接口没有返回可用的视频流」，
-       *    这才是可执行的线索（该文件可能被转码中 / 受限）；
-       *  · `v2/play` 明确失败（HTTP/业务码）→ 把它的 message 给出来。
-       */
       this.log(`[quark] 两路都失败 · file/download=${dl.error.message}`
         + ` · file/v2/play=${pl.error.message}`
         + (pl.error.detail ? `（${pl.error.detail}）` : ''));
@@ -1867,6 +1850,7 @@ export class QuarkService {
       dir: this.cacheRoot,
       maxBytes: this.maxCacheBytes,
       autoCleanCloud: this.autoCleanCloud,
+      preferOriginal: this.preferOriginal,
     };
   }
 
@@ -1885,6 +1869,7 @@ export class QuarkService {
       this.proxy.setMaxCacheBytes(this.maxCacheBytes);
     }
     if (patch.autoCleanCloud !== undefined) this.autoCleanCloud = !!patch.autoCleanCloud;
+    if (patch.preferOriginal !== undefined) this.preferOriginal = !!patch.preferOriginal;
 
     const nextDir = typeof patch.dir === 'string' ? patch.dir.trim() : '';
     if (nextDir && nextDir !== this.cacheRoot) {
@@ -1916,6 +1901,7 @@ export class QuarkService {
       cacheDir: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
       autoCleanCloud: this.autoCleanCloud,
+      preferOriginal: this.preferOriginal,
     }, this.log);
     return this.cacheConfig();
   }
@@ -2269,15 +2255,14 @@ export class QuarkService {
   }
 
   /**
-   * 切换画质（原画 / 官方转码档）。
+   * 切换画质（原画 / 官方转码档，v5.1.0 升级为按需异步拉取）。
    *
-   * 转码档是***另一条直链***，所以必须换流会话 —— 但**不重新转存**
-   * （同一个云端 fid，只是换源 URL）。这样切画质不会多一次云盘写操作，
-   * 也不会在 `/星幕缓存/` 里多出一个文件，旧档的待删项不会被误触发。
-   *
-   * 返回新的本地流地址（上层拿去 `mpv:load`），不需要重启播放器进程。
+   *  · 当以官方 4K 转码流起播后，用户点击「原画（会员直链）」→ 按需调用 `file/download` 获取无损原画直链，
+   *    无缝切换至 4 路并发本地滚动缓存；
+   *  · 当以原画起播后，用户点击「4K / 超清 / 高清 / 流畅」→ 命中缓存或按需调用 `file/v2/play`；
+   *  · 不重新转存（同一个云端 fid，只换源 URL），零额外云盘写操作。
    */
-  setQuality(id: string): Result<{ streamUrl: string; quality: string; streamHeaders?: Record<string, string> }> {
+  async setQuality(id: string): Promise<Result<{ streamUrl: string; quality: string; streamHeaders?: Record<string, string> }>> {
     const c = this.current;
     if (!c) return fail(appError('BAD_INPUT', '当前没有正在播放的夸克视频'));
     const next = String(id || 'original');
@@ -2292,29 +2277,61 @@ export class QuarkService {
       return ok({ streamUrl: this.streamUrlOf(c.streamToken, c.title), quality: next });
     }
 
-    /**
-     * 地址来源三处兜底：当前会话的内存表 → 按 fid 缓存的补拉结果 → 无。
-     *
-     * 加入第二处是为了「补拉先到、会话后建」这个顺序：`supplementTranscode`
-     * 可能在 `current` 还是旧值时就把 URL 写进了 fid 表，建会话时那条
-     * `transcodeUrls` 是快照，不会自动包含后到的档位。
-     */
-    const url = next === 'original'
+    let url = next === 'original'
       ? c.originalDirectUrl
       : (c.transcodeUrls.get(next) ?? this.transcodeUrlsByFidMap.get(c.cloudFid)?.get(next));
+    let originalUrl = c.originalDirectUrl;
+    let originalSizeBytes = 0;
+
+    if (next === 'original' && !url) {
+      this.log('[quark] 用户切换到「原画（会员直链）」，按需拉取 file/download 直链…');
+      const dl = await this.api.getDownloadUrl(c.cloudFid);
+      if (!this.current || this.current.cloudFid !== c.cloudFid) {
+        return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
+      }
+      if (!dl.ok) {
+        if (/23018|file size limit|下载.*大小|size limit/i.test(dl.error.message)) {
+          return fail(appError('NETWORK', '该文件超过夸克下载通道大小限制，暂无法切原画（请使用 4K 官方播放流）'));
+        }
+        return dl;
+      }
+      url = dl.data.url;
+      originalUrl = dl.data.url;
+      originalSizeBytes = dl.data.sizeBytes;
+    } else if (next !== 'original' && !url) {
+      this.log(`[quark] 按需补拉转码档 ${next}…`);
+      const pl = await this.api.getPlayUrl(c.cloudFid);
+      if (!this.current || this.current.cloudFid !== c.cloudFid) {
+        return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
+      }
+      if (pl.ok) {
+        const map = this.transcodeUrlsByFid(c.cloudFid);
+        for (const s of pl.data.transcode ?? []) {
+          if (s.url) map.set(s.id, s.url);
+        }
+        url = map.get(next);
+      }
+    }
+
+    const latest = this.current;
+    if (!latest || latest.cloudFid !== c.cloudFid) {
+      return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
+    }
     if (!url) {
       return fail(appError('BAD_INPUT',
         '这一档画质没有可用地址（该影片夸克暂未提供此档，或转码档还在准备中）'));
     }
 
     // 换会话（旧会话立刻销毁：abort 上游 + 删本地块），令牌换新
-    void this.proxy.destroySession(c.streamToken).catch(() => { /* */ });
+    if (latest.streamToken) {
+      void this.proxy.destroySession(latest.streamToken).catch(() => { /* */ });
+    }
 
-    /** 转码档多为 fmp4，扩展名用 .mp4 避免把 fmp4 标成 video/x-matroska；HLS .m3u8 则直接交给 mpv */
-    const isHls = /\.m3u8(\?|$)/i.test(url);
+    /** 转码档多为 HLS .m3u8 或 fmp4；HLS 直接交给 mpv，fmp4/原画走本地滚动代理 */
+    const isHls = next !== 'original' && /\.m3u8(\?|$)/i.test(url);
     if (isHls) {
-      this.directUrls.set(c.cloudFid, url);
-      this.current = { ...c, streamToken: '', directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
+      this.directUrls.set(latest.cloudFid, url);
+      this.current = { ...latest, streamToken: '', directUrl: url, originalDirectUrl: originalUrl, selectedQuality: next };
       this.speedSample = null;
       const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
       this.log(`[quark] 画质切到 ${next}（HLS 直出）`);
@@ -2323,16 +2340,16 @@ export class QuarkService {
       } catch { /* */ }
       return ok({ streamUrl: url, quality: next, streamHeaders: headers });
     }
-    const baseName = next === 'original' ? c.title : `${c.title.replace(/\.[^.]+$/, '')}.mp4`;
+    const baseName = next === 'original' ? latest.title : `${latest.title.replace(/\.[^.]+$/, '')}.mp4`;
     const s = this.proxy.createSession({
-      fid: c.cloudFid,
+      fid: latest.cloudFid,
       fileName: baseName,
-      totalBytes: 0,     // 让上游 Content-Range 告诉我们，openEnd 自动扩展到真实总长
+      totalBytes: next === 'original' ? originalSizeBytes : 0,
       cacheDir: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
     });
-    this.directUrls.set(c.cloudFid, url);
-    this.current = { ...c, streamToken: s.token, directUrl: url, originalDirectUrl: c.originalDirectUrl, selectedQuality: next };
+    this.directUrls.set(latest.cloudFid, url);
+    this.current = { ...latest, streamToken: s.token, directUrl: url, originalDirectUrl: originalUrl, selectedQuality: next };
     this.speedSample = null;
     this.log(`[quark] 画质切到 ${next}`);
     try {
@@ -2523,6 +2540,7 @@ export function loadCacheConfig(userDataDir: string, log?: (m: string) => void):
       ...(dir ? { cacheDir: dir } : {}),
       ...(typeof j.maxCacheBytes === 'number' ? { maxCacheBytes: clampCache(j.maxCacheBytes) } : {}),
       ...(typeof j.autoCleanCloud === 'boolean' ? { autoCleanCloud: j.autoCleanCloud } : {}),
+      ...(typeof j.preferOriginal === 'boolean' ? { preferOriginal: j.preferOriginal } : {}),
     };
     return out;
   } catch (e) {

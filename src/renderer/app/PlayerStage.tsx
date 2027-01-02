@@ -4,12 +4,18 @@ import type { PlaybackState } from '../../shared/types';
 import { dipRect } from '../../shared/types';
 import { decodeHtmlEntities } from '../../shared/html-entities';
 import type {
-  HudMenuKind, LivePlayMeta, LiveQuality, ShareBrowseContext, ShareBrowsePage, ShareEpisode,
+  AudioPresetMode, HudMenuKind, LivePlayMeta, LiveQuality, ShareBrowseContext, ShareBrowsePage, ShareEpisode, VideoAspectMode,
 } from '../../shared/ipc-contract';
+import type { HistoryEntry } from '../../shared/library';
 import { bridge } from './bridge';
 import { bumpRender } from './perf-probe';
 import { EnhancePanel } from './EnhancePanel';
 import { SubtitlePanel } from './SubtitlePanel';
+import { PlayerSettingsPanel } from './PlayerSettingsPanel';
+import {
+  decideAutoSkip, readPlayerPrefs, readSeriesSkip, savePlayerPrefs, saveSeriesSkip, seriesSkipKey,
+  type SeriesSkipConfig,
+} from './player-prefs';
 import { ProgressBar, VolumeSlider } from './ProgressBar';
 import { LiveProgressStrip } from './LiveProgressStrip';
 import { WatchPartyPill } from './WatchPartyPill';
@@ -33,7 +39,7 @@ import {
  * 鼠标点得进、键盘打不了字 —— 在线搜字幕的输入框在 HUD 上等于废的
  * （中文输入法完全不能用）。主窗口天然可聚焦，输入框在这里才真正好用。
  */
-export type PlayerRightPanel = 'none' | 'episodes' | 'enhance' | 'subtitle';
+export type PlayerRightPanel = 'none' | 'episodes' | 'enhance' | 'subtitle' | 'settings';
 
 export interface PlayerStageProps {
   readonly stageRef: React.RefObject<HTMLDivElement>;
@@ -152,6 +158,165 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   const [railViewMode, setRailViewMode] = useState<EpisodeViewMode>(() => readEpisodeViewMode(episodes.length));
   const railSeqRef = useRef(0);
   const railListRef = useRef<HTMLDivElement | null>(null);
+
+  /* ---- v5.1.0：画中画、截图、比例、音效、按剧片头片尾跳过、本地观影进度 ---- */
+  const [pipOn, setPipOn] = useState(false);
+  const [shotBusy, setShotBusy] = useState(false);
+  const [playerPrefs, setPlayerPrefs] = useState(() => readPlayerPrefs());
+  const skipKey = useMemo(
+    () => seriesSkipKey(props.title, props.shareBrowse?.shareId),
+    [props.title, props.shareBrowse?.shareId],
+  );
+  const [skipCfg, setSkipCfg] = useState<SeriesSkipConfig>(() => readSeriesSkip(skipKey));
+  useEffect(() => { setSkipCfg(readSeriesSkip(skipKey)); }, [skipKey]);
+
+  const [wpConnected, setWpConnected] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void bridge().invoke('party:state')
+      .then((s) => { if (alive) setWpConnected(s.status === 'connected'); })
+      .catch(() => { /* */ });
+    const off = bridge().on('evt:watchParty', (s) => {
+      if (alive) setWpConnected(s.status === 'connected');
+    });
+    return () => { alive = false; try { off(); } catch { /* */ } };
+  }, []);
+
+  /** 本地观看历史进度映射（零网盘额外请求，严守防封号红线） */
+  const [watchedMap, setWatchedMap] = useState<ReadonlyMap<string, { percent: number; duration: number }>>(() => new Map());
+  useEffect(() => {
+    let alive = true;
+    void bridge().invoke('library:history')
+      .then((list: readonly HistoryEntry[]) => {
+        if (!alive || !Array.isArray(list)) return;
+        const m = new Map<string, { percent: number; duration: number }>();
+        for (const h of list) {
+          const rec = { percent: Math.max(0, Math.min(100, Math.round(h.percent || 0))), duration: Number(h.duration) || 0 };
+          if (h.episodeFid) m.set(`fid:${h.episodeFid}`, rec);
+          if (h.fid) m.set(`fid:${h.fid}`, rec);
+          if (h.episodeName) m.set(`name:${h.episodeName.trim().toLowerCase()}`, rec);
+        }
+        setWatchedMap(m);
+      })
+      .catch(() => { /* */ });
+    return () => { alive = false; };
+  }, [props.title, props.epIndex]);
+
+  const watchedOf = useCallback((ep: { readonly fid: string; readonly name: string }): { percent: number; duration: number } | null => {
+    return watchedMap.get(`fid:${ep.fid}`)
+      ?? watchedMap.get(`name:${ep.name.trim().toLowerCase()}`)
+      ?? null;
+  }, [watchedMap]);
+
+  /** 应用已保存的画面比例与音效模式（新集就绪时自动同步一次） */
+  useEffect(() => {
+    if (!ready) return;
+    if (playerPrefs.aspect !== 'auto') {
+      void bridge().invoke('mpv:setAspect', playerPrefs.aspect).catch(() => { /* */ });
+    }
+    if (playerPrefs.audioPreset !== 'standard') {
+      void bridge().invoke('mpv:setAudioPreset', playerPrefs.audioPreset).catch(() => { /* */ });
+    }
+  }, [ready, props.title, props.epIndex, playerPrefs.aspect, playerPrefs.audioPreset]);
+
+  /** 退播或进全屏时自动关闭画中画小窗 */
+  useEffect(() => {
+    if (props.fullscreen && pipOn) setPipOn(false);
+  }, [props.fullscreen, pipOn]);
+  useEffect(() => () => {
+    void bridge().invoke('stage:setPip', false).catch(() => { /* */ });
+  }, []);
+
+  /** 自动跳过片头 / 片尾连播（一起看连接期间强制静音不介入） */
+  const skipStateRef = useRef({ key: '', introDone: false, outroDone: false });
+  const curEpKey = `${props.title}:${props.epIndex ?? 0}`;
+  if (skipStateRef.current.key !== curEpKey) {
+    skipStateRef.current = { key: curEpKey, introDone: false, outroDone: false };
+  }
+  const onSelectEpisodeRef = useRef(props.onSelectEpisode);
+  onSelectEpisodeRef.current = props.onSelectEpisode;
+  const onToastRef = useRef(props.onToast);
+  onToastRef.current = props.onToast;
+  useEffect(() => {
+    if (skipCfg.introSec <= 0 && (!skipCfg.autoNext || skipCfg.outroSec <= 0)) return;
+    const hasNext = episodes.length > 1 && (props.epIndex ?? 0) < episodes.length - 1 && !!onSelectEpisodeRef.current;
+    const off = bridge().on('evt:state', (s) => {
+      if (!s.ready || !s.playing || s.paused) return;
+      const decision = decideAutoSkip({
+        posSec: s.positionSec,
+        durSec: s.durationSec,
+        introSec: skipCfg.introSec,
+        outroSec: skipCfg.outroSec,
+        autoNext: skipCfg.autoNext,
+        hasNextEpisode: hasNext,
+        watchPartyConnected: wpConnected,
+        introHandled: skipStateRef.current.introDone,
+        outroHandled: skipStateRef.current.outroDone,
+      });
+      if (decision === 'skip-intro') {
+        skipStateRef.current.introDone = true;
+        void bridge().invoke('mpv:seek', skipCfg.introSec);
+        onToastRef.current(`已自动跳过片头（${fmt(skipCfg.introSec)}）`);
+      } else if (decision === 'next-episode') {
+        skipStateRef.current.outroDone = true;
+        const nextIdx = (props.epIndex ?? 0) + 1;
+        onToastRef.current('到达片尾，自动连播下一集…');
+        onSelectEpisodeRef.current?.(nextIdx);
+      }
+    });
+    return () => { try { off(); } catch { /* */ } };
+  }, [skipCfg, wpConnected, episodes.length, props.epIndex]);
+
+  const handleScreenshot = useCallback(async () => {
+    if (shotBusy) return;
+    setShotBusy(true);
+    try {
+      const r = await bridge().invoke('mpv:screenshot', props.title);
+      if (!r.ok) {
+        props.onToast(r.error.message, 'error');
+        return;
+      }
+      props.onToast(r.data.copied ? '截图已保存到「图片/星幕截图」并复制到剪贴板' : `截图已保存：${r.data.path}`);
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setShotBusy(false);
+    }
+  }, [shotBusy, props]);
+
+  const handleTogglePip = useCallback(async () => {
+    const next = !pipOn;
+    try {
+      const r = await bridge().invoke('stage:setPip', next);
+      if (!r.ok) {
+        props.onToast(r.error.message, 'error');
+        return;
+      }
+      setPipOn(r.data.pip);
+      if (r.data.pip && panel !== 'none') props.onSetRightPanel('none');
+      props.onToast(r.data.pip ? '已开启画中画置顶小窗' : '已退出画中画小窗');
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), 'error');
+    }
+  }, [pipOn, panel, props]);
+
+  const handleChangeAspect = useCallback(async (mode: VideoAspectMode) => {
+    const next = savePlayerPrefs({ aspect: mode });
+    setPlayerPrefs(next);
+    const r = await bridge().invoke('mpv:setAspect', mode);
+    if (!r.ok) props.onToast(r.error.message, 'error');
+  }, [props]);
+
+  const handleChangeAudioPreset = useCallback(async (preset: AudioPresetMode) => {
+    const next = savePlayerPrefs({ audioPreset: preset });
+    setPlayerPrefs(next);
+    const r = await bridge().invoke('mpv:setAudioPreset', preset);
+    if (!r.ok) props.onToast(r.error.message, 'error');
+  }, [props]);
+
+  const handleChangeSkip = useCallback((patch: Partial<SeriesSkipConfig>) => {
+    setSkipCfg(saveSeriesSkip(skipKey, patch));
+  }, [skipKey]);
 
   const switchRailViewMode = useCallback((next: EpisodeViewMode) => {
     setRailViewMode(next);
@@ -490,8 +655,16 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * v4.0.3：**窗口态的「画面增强」面板同样点外即收** ——
    * 点面板内部或「增强」按钮本身不算"点外"，点视频区/底栏/侧栏都收。
    */
+  const toggleSettings = useCallback((): void => {
+    if (activeMenu) {
+      setActiveMenu(null);
+      void bridge().invoke('ui:closeMenus');
+    }
+    props.onSetRightPanel(panel === 'settings' ? 'none' : 'settings');
+  }, [activeMenu, panel, props]);
+
   useEffect(() => {
-    const sideOpen = panel === 'enhance' || panel === 'subtitle';
+    const sideOpen = panel === 'enhance' || panel === 'subtitle' || panel === 'settings';
     if (!activeMenu && !sideOpen) return;
     const onDown = (e: PointerEvent): void => {
       const t = e.target as HTMLElement | null;
@@ -499,7 +672,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
       if (sideOpen) {
         if (t && (t.closest('[data-role="right-panel"]')
           || t.closest('[data-role="enhance-btn"]')
-          || t.closest('[data-role="subtitle-btn"]'))) return;
+          || t.closest('[data-role="subtitle-btn"]')
+          || t.closest('[data-role="settings-btn"]'))) return;
         props.onSetRightPanel('none');
       }
       setActiveMenu(null);
@@ -511,11 +685,11 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
   const panelRef = useRef(panel);
   panelRef.current = panel;
-  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白 / 点视频画面）→ 窗口态高亮与增强/字幕抽屉一起落下（保留选集栏） */
+  /** HUD 那边自己关了菜单（Esc / 点 HUD 空白 / 点视频画面）→ 窗口态高亮与增强/字幕/设置抽屉一起落下（保留选集栏） */
   useEffect(() => {
     const off = bridge().on('evt:closeMenu', () => {
       setActiveMenu(null);
-      if (panelRef.current === 'enhance' || panelRef.current === 'subtitle') {
+      if (panelRef.current === 'enhance' || panelRef.current === 'subtitle' || panelRef.current === 'settings') {
         props.onSetRightPanel('none');
       }
     });
@@ -523,27 +697,20 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
   }, [props.onSetRightPanel]);
 
   /**
-   * **把「画面增强」面板开合同步给主进程**（v4.0.4）。
-   *
-   * 面板状态原本只在渲染层，主进程两眼一抹黑 → 窗口态点视频区时
-   * `actClick()` 不知道面板还开着，会顺手把 mpv 暂停掉。同步过去之后
-   * 它就能"先收面板、吞掉本次暂停"。
+   * **把右侧功能抽屉开合同步给主进程**（v4.0.4 / v5.1.0）。
    */
   useEffect(() => {
-    void bridge().invoke('stage:sidePanel', panel === 'enhance' || panel === 'subtitle').catch(() => { /* */ });
+    void bridge().invoke('stage:sidePanel', panel === 'enhance' || panel === 'subtitle' || panel === 'settings').catch(() => { /* */ });
   }, [panel]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      {/* ================= 顶部操作栏（44px：与底栏同一套深邃影院暗色材质） ================= */}
-      <div className="pbar-top shrink-0" data-role="stage-topbar">
-        {/*
-          左：两个**语义清晰、各司其职**的小按钮（v4.1.0）。
-          旧版只有一个「← 返回网盘」，用户根本分不出"回上一层"和"回首页"，
-          从详情抽屉起播后想换条源播也无路可走。
-            · 「← 返回上一层」→ 回到起播前那个精确位置（含详情抽屉 + 搜盘列表）
-            · 「⌂ 回到首页」  → 停播 + 清搜索/抽屉，直接落发现大厅主页面
-        */}
+    <div className="flex h-full min-h-0 flex-col" style={{ background: '#0b0d12' }}>
+      {/* ================= 顶部操作栏（44px：纯黑夸克式极简影院顶栏，内置拖拽与实用工具） ================= */}
+      <div
+        className="pbar-top app-drag shrink-0"
+        data-role="stage-topbar"
+        style={props.fullscreen ? undefined : { paddingRight: 152 }}
+      >
         <button
           className="pt-btn"
           data-role="stage-back-prev"
@@ -577,8 +744,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           {shortTitle(displayTitle) || '未命名影片'}
         </div>
 
-        {/* 右：清晰度 + 真实分辨率 → 一起看 → 选集（**不再有「× 关闭」**，v4.2.2） */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        {/* 右：一起看 → 分辨率 → 截图 → 画中画 → 选集（app-no-drag 防止拦截点击） */}
+        <div className="app-no-drag flex shrink-0 items-center gap-1.5">
           <WatchPartyPill compact />
           {!ready ? (
             <span
@@ -590,10 +757,10 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             </span>
           ) : (
             <span
-              className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums sm:inline-flex"
+              className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums md:inline-flex"
               style={{ background: 'rgba(255,255,255,.07)', color: '#a9b4c4' }}
             >
-              <span style={{ color: '#7fb2ff' }}>{localQualityLabel(state)}</span>
+              <span style={{ color: '#7fb2ff' }}>{curQualityLabel}</span>
               {(state?.width ?? 0) > 0 ? (
                 <span>{state!.width}×{state!.height}</span>
               ) : null}
@@ -604,6 +771,36 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
               ) : null}
             </span>
           )}
+
+          {/* 一键截图 */}
+          <button
+            className="pt-btn"
+            data-role="screenshot-btn"
+            disabled={!ready || shotBusy}
+            title="截屏保存并复制到剪贴板 (S)"
+            onClick={() => void handleScreenshot()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 7h3l2-2.5h6L17 7h3a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 7z" />
+              <circle cx="12" cy="13.5" r="3.5" />
+            </svg>
+          </button>
+
+          {/* 画中画置顶小窗 */}
+          <button
+            className="pt-btn"
+            data-role="pip-btn"
+            data-active={pipOn}
+            title={pipOn ? '退出画中画小窗' : '画中画置顶小窗'}
+            onClick={() => void handleTogglePip()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="4.5" width="18" height="15" rx="2.2" />
+              <rect x="11.5" y="11" width="7" height="5.5" rx="1" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
 
           {/* 选集抽屉切换（多集或含子文件夹时显示） */}
           {canEpisodes ? (
@@ -684,10 +881,10 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                   </div>
                   <div className="mb-1.5 text-[13px] font-medium"
                     style={{ color: 'rgba(255,255,255,.86)' }}>
-                    {props.parsing ? '正在解析夸克原画流…' : stageHint(props.title)}
+                    {props.parsing ? '正在加载夸克官方播放流…' : stageHint(props.title)}
                   </div>
                   <div className="text-[11.5px]" style={{ color: 'rgba(255,255,255,.46)' }}>
-                    {props.parsing ? '正在转存并获取直链，随时可点击下方取消或按 Esc 返回' : '原画直链已就绪，等待首帧'}
+                    {props.parsing ? '正在拉取 4K 官方流，随时可点击下方取消或按 Esc 返回' : '视频流已就绪，正在渲染首帧'}
                   </div>
                   {props.onBack ? (
                     <button
@@ -886,16 +1083,18 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                 </div>
               ) : null}
 
-              {/* 视频集数：网格视图 / 列表视图（与全屏 HUD 1:1 统一） */}
+              {/* 视频集数：网格视图 / 列表视图（含本地观看进度百分比，零额外请求） */}
               {filteredRailVideos.length === 0 ? (
                 filteredRailFolders.length === 0 && !railLoading ? (
                   <div className="py-8 text-center text-[12px]" style={{ color: '#8f9bb0' }}>没有匹配的集数</div>
                 ) : null
               ) : railViewMode === 'grid' ? (
                 <div className="rail-ep-grid">
-                  {filteredRailVideos.map(({ v: e, i, fmt }) => {
+                  {filteredRailVideos.map(({ v: e, i, fmt: epFmt }) => {
                     const isCurrent = !viewingOtherFolder && (i === (props.epIndex ?? 0) || props.epPending === i);
                     const isPending = !viewingOtherFolder && props.epPending === i;
+                    const watched = watchedOf(e);
+                    const pct = isCurrent && dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : (watched?.percent ?? 0);
                     return (
                       <button
                         key={e.fid}
@@ -903,7 +1102,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                         className="ch-card rail-ep-tile"
                         data-active={isCurrent}
                         data-pending={isPending ? 'true' : undefined}
-                        title={e.name}
+                        title={pct > 0 ? `${e.name}（已观看 ${pct}%）` : e.name}
                         onClick={() => {
                           if (railBrowse && props.onPlayBrowsedEpisode) {
                             props.onPlayBrowsedEpisode({
@@ -921,29 +1120,35 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                           <span className="ch-spin" aria-hidden />
                         ) : (
                           <>
-                            <span className="rail-ep-tile__num">{fmt.shortBadge}</span>
+                            <span className="rail-ep-tile__num">{epFmt.shortBadge}</span>
                             {isCurrent ? (
                               <span className="rail-eq" aria-hidden><i /><i /><i /></span>
-                            ) : fmt.miniTag ? (
-                              <span className="rail-ep-tile__tag">{fmt.miniTag}</span>
+                            ) : epFmt.miniTag ? (
+                              <span className="rail-ep-tile__tag">{epFmt.miniTag}</span>
                             ) : null}
                           </>
                         )}
                         {e.subtitleName && !isPending ? <span className="rail-sub-dot" title="含外挂字幕" /> : null}
+                        {pct > 0 && !isCurrent ? (
+                          <span className="rail-ep-tile__prog" style={{ width: `${Math.min(100, Math.max(8, pct))}%` }} />
+                        ) : null}
                       </button>
                     );
                   })}
                 </div>
               ) : (
-                <div className="flex flex-col gap-1">
-                  {filteredRailVideos.map(({ v: e, i, fmt }) => {
+                <div className="flex flex-col gap-1.5">
+                  {filteredRailVideos.map(({ v: e, i, fmt: epFmt }) => {
                     const isCurrent = !viewingOtherFolder && (i === (props.epIndex ?? 0) || props.epPending === i);
                     const isPending = !viewingOtherFolder && props.epPending === i;
+                    const watched = watchedOf(e);
+                    const pct = isCurrent && dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : (watched?.percent ?? 0);
+                    const epDur = isCurrent && dur > 0 ? dur : (watched?.duration ?? 0);
                     return (
                       <button
                         key={e.fid}
                         type="button"
-                        className="ch-card rail-ep-row"
+                        className="ch-card rail-ep-row rail-ep-row--rich"
                         data-active={isCurrent}
                         data-pending={isPending ? 'true' : undefined}
                         title={e.name}
@@ -961,12 +1166,28 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                         }}
                       >
                         <span className="ch-index rail-ep-row__idx">
-                          {isPending ? <span className="ch-spin" aria-hidden /> : fmt.shortBadge}
+                          {isPending ? <span className="ch-spin" aria-hidden /> : epFmt.shortBadge}
                         </span>
-                        <span className="min-w-0 flex-1 truncate text-left text-[12.5px]">{fmt.cleanName}</span>
-                        {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
-                        {isCurrent && !isPending ? (
-                          <span className="rail-eq" aria-hidden><i /><i /><i /></span>
+                        <span className="min-w-0 flex-1 text-left">
+                          <span className="flex items-center gap-1.5">
+                            {isCurrent && !isPending ? (
+                              <span className="rail-eq" aria-hidden><i /><i /><i /></span>
+                            ) : null}
+                            <span className="min-w-0 flex-1 truncate text-[12.5px]">{epFmt.cleanName}</span>
+                            {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
+                          </span>
+                          {(pct > 0 || epDur > 0) ? (
+                            <span className="mt-0.5 flex items-center gap-2 text-[10.5px]"
+                              style={{ color: isCurrent ? 'rgba(255,255,255,.78)' : '#7f8ca3' }}>
+                              {pct > 0 ? <span>已观看 {pct}%</span> : null}
+                              {epDur > 0 ? <span className="tabular-nums">{fmt(epDur)}</span> : null}
+                            </span>
+                          ) : null}
+                        </span>
+                        {pct > 0 ? (
+                          <span className="rail-ep-row__bar" aria-hidden>
+                            <i style={{ width: `${Math.min(100, pct)}%` }} />
+                          </span>
                         ) : null}
                       </button>
                     );
@@ -1024,6 +1245,30 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             />
           </aside>
         ) : null}
+
+        {/* v5.1.0：播放设置原生抽屉（默认画质偏好 / 画面比例 / 音效模式 / 跳过片头片尾） */}
+        {!props.fullscreen && panel === 'settings' ? (
+          <aside
+            data-role="right-panel"
+            data-panel="settings"
+            className="app-chrome cinema-drawer flex shrink-0 flex-col"
+            style={{ width: 'var(--rail-w)' }}
+          >
+            <PlayerSettingsPanel
+              aspect={playerPrefs.aspect}
+              audioPreset={playerPrefs.audioPreset}
+              skipConfig={skipCfg}
+              positionSec={pos}
+              durationSec={dur}
+              watchPartyConnected={wpConnected}
+              onChangeAspect={(m) => void handleChangeAspect(m)}
+              onChangeAudioPreset={(p) => void handleChangeAudioPreset(p)}
+              onChangeSkip={handleChangeSkip}
+              onToast={props.onToast}
+              onClose={() => props.onSetRightPanel('none')}
+            />
+          </aside>
+        ) : null}
       </div>
 
       {/*
@@ -1052,7 +1297,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
         {/* ② 控件行 */}
         <div className="flex items-center gap-0.5">
-          {/* ---- 左组：播放/暂停 + ±10s + 时间 ---- */}
+          {/* ---- 左组：播放/暂停 + 下一集（紧邻播放键，对齐夸克官方） + 上一集 + ±10s ---- */}
           <button
             className="pbtn pbtn--main"
             title="播放/暂停 (空格)"
@@ -1067,10 +1312,38 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
               {pausedUI.value ? <path d="M8 5l11 7-11 7z" /> : <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />}
             </svg>
           </button>
-          {/*
-            **一次 IPC 完成相对跳转**：走 `mpv:seekBy`，由 mpv 原生
-            `seek <delta> relative` 算落点（原来是 state + seek 两次往返）。
-          */}
+          {episodes.length > 1 && props.onSelectEpisode ? (
+            <>
+              <button
+                className="pbtn"
+                title="下一集"
+                data-role="next-episode-btn"
+                disabled={(props.epIndex ?? 0) >= episodes.length - 1 || props.epPending !== null}
+                onClick={() => {
+                  const idx = (props.epIndex ?? 0) + 1;
+                  if (idx < episodes.length) props.onSelectEpisode?.(idx);
+                }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
+                </svg>
+              </button>
+              <button
+                className="pbtn"
+                title="上一集"
+                data-role="prev-episode-btn"
+                disabled={(props.epIndex ?? 0) <= 0 || props.epPending !== null}
+                onClick={() => {
+                  const idx = (props.epIndex ?? 0) - 1;
+                  if (idx >= 0) props.onSelectEpisode?.(idx);
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
+                </svg>
+              </button>
+            </>
+          ) : null}
           <button className="pbtn" title="后退 10 秒 (←)" data-role="seek-back"
             onClick={() => void bridge().invoke('mpv:seekBy', -10)}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
@@ -1089,38 +1362,6 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             </svg>
             <span style={{ fontSize: 10 }}>10</span>
           </button>
-          {episodes.length > 1 && props.onSelectEpisode ? (
-            <>
-              <button
-                className="pbtn"
-                title="上一集"
-                data-role="prev-episode-btn"
-                disabled={(props.epIndex ?? 0) <= 0 || props.epPending !== null}
-                onClick={() => {
-                  const idx = (props.epIndex ?? 0) - 1;
-                  if (idx >= 0) props.onSelectEpisode?.(idx);
-                }}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
-                </svg>
-              </button>
-              <button
-                className="pbtn"
-                title="下一集"
-                data-role="next-episode-btn"
-                disabled={(props.epIndex ?? 0) >= episodes.length - 1 || props.epPending !== null}
-                onClick={() => {
-                  const idx = (props.epIndex ?? 0) + 1;
-                  if (idx < episodes.length) props.onSelectEpisode?.(idx);
-                }}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
-                </svg>
-              </button>
-            </>
-          ) : null}
 
           {/*
             时间读数已由 `<LiveProgressStrip>` 在进度条那一行渲染（v4.2.0）：
@@ -1186,10 +1427,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             onClick={(e) => toggleMenu('speed', e.currentTarget)}
           >{fmtSpeed(state?.speed ?? 1)}</button>
 
-          {/*
-            **画质**：直接显示当前档位名（原画 / 超清 …），点开是菜单。
-            「切流畅档」不再作为独立大蓝框挤在底栏，而是**收进画质菜单置顶项**。
-          */}
+          {/* 画质：点击可自由切换 官方 4K / 超清 / 高清 / 流畅 / 原画（会员直链） */}
           <button
             className="pbtn"
             data-menu-btn="quality"
@@ -1197,11 +1435,11 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             data-selected={qc.selected}
             data-on={activeMenu === 'quality'}
             title={qc.qualities.length > 1
-              ? `当前 ${curQualityLabel}（共 ${qc.qualities.length} 档）`
-              : '画质（该影片只有原画一档）'}
+              ? `当前 ${curQualityLabel}（共 ${qc.qualities.length} 档，含原画）`
+              : `画质：${curQualityLabel}`}
             onClick={(e) => toggleMenu('quality', e.currentTarget)}
           >
-            {curQualityLabel}{qc.qualities.length <= 1 ? '·单档' : ''}
+            {curQualityLabel}
           </button>
 
           {/* 增强：窗口态开原生右侧抽屉；全屏态走 HUD 浮层（补帧/锐化开着 → 小蓝点） */}
@@ -1249,6 +1487,22 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
               </svg>
             </button>
           ) : null}
+
+          {/* 播放设置齿轮（默认画质 / 画面比例 / 音效模式 / 跳过片头片尾） */}
+          <button
+            className="pbtn"
+            data-role="settings-btn"
+            data-on={panel === 'settings'}
+            title="播放设置（默认画质 / 画面比例 / 音效 / 跳过片头片尾）"
+            style={{ width: 34, minWidth: 34 }}
+            onClick={() => toggleSettings()}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
 
           {/* 全屏：36×34 图标键 */}
           <button
@@ -1300,7 +1554,7 @@ function stageHint(title: string): string {
   const t = String(title || '');
   if (!t) return '正在准备播放…';
   if (/\.(mp4|mkv|avi|mov|webm|ts|m2ts|flv|wmv|m4v)$/i.test(t)) return '正在打开本地视频…';
-  return '正在解析夸克原画直链…';
+  return '正在加载夸克官方播放流…';
 }
 
 /**

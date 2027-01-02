@@ -174,6 +174,10 @@ export interface IpcMap {
    */
   'stage:escape': { args: []; ret: void };
   'stage:setModalOpen': { args: [boolean]; ret: void };
+  /** v5.1.0：纯黑沉浸播放壳（隐藏全局白顶栏与左侧白栏时允许舞台顶到 top=0 / left=0） */
+  'stage:setCinemaChrome': { args: [boolean]; ret: void };
+  /** v5.1.0：画中画置顶小窗开关 */
+  'stage:setPip': { args: [boolean]; ret: Result<{ readonly pip: boolean }> };
 
   /* ---- 启动就绪（v4.0.2）---- */
   /** 渲染层首帧画完（主进程据此显示主窗口，0ms 纯白屏） */
@@ -198,6 +202,12 @@ export interface IpcMap {
   'mpv:tracks': { args: []; ret: MediaTrack[] };
   'mpv:setTrack': { args: [TrackType, number]; ret: Result<number> };
   'mpv:addSubtitle': { args: [string]; ret: Result<void> };
+  /** v5.1.0：一键截当前渲染帧到 Pictures/星幕截图 并写入系统剪贴板 */
+  'mpv:screenshot': { args: [string?]; ret: Result<{ readonly path: string; readonly copied: boolean }> };
+  /** v5.1.0：画面比例（默认 / 16:9 / 4:3 / 铺满裁剪 / 满屏拉伸） */
+  'mpv:setAspect': { args: [VideoAspectMode]; ret: Result<VideoAspectMode> };
+  /** v5.1.0：音效模式（标准 / 人声清晰 / 影院低音） */
+  'mpv:setAudioPreset': { args: [AudioPresetMode]; ret: Result<AudioPresetMode> };
 
   /* ---- v4.2.0：字幕系统 ---- */
   /**
@@ -605,6 +615,8 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'stage:layoutSnapshot',
   'stage:win32Snapshot',
   'stage:setModalOpen',
+  'stage:setCinemaChrome',
+  'stage:setPip',
   'ui:ready',
   'mpv:available',
   'mpv:load',
@@ -620,6 +632,9 @@ export const IPC_CHANNELS: readonly IpcChannel[] = [
   'mpv:tracks',
   'mpv:setTrack',
   'mpv:addSubtitle',
+  'mpv:screenshot',
+  'mpv:setAspect',
+  'mpv:setAudioPreset',
   'subtitle:search',
   'subtitle:mountOnline',
   'subtitle:pickLocal',
@@ -1376,6 +1391,9 @@ export interface QuarkCacheStats {
   readonly servedBytes: number;
 }
 
+export type VideoAspectMode = 'auto' | '16:9' | '4:3' | 'fill' | 'stretch';
+export type AudioPresetMode = 'standard' | 'vocal' | 'cinema';
+
 export interface QuarkCacheConfig {
   /** 缓存根目录（可改到 D 盘） */
   readonly dir: string;
@@ -1383,6 +1401,8 @@ export interface QuarkCacheConfig {
   readonly maxBytes: number;
   /** 退播后自动清理云端 `/星幕缓存/` */
   readonly autoCleanCloud: boolean;
+  /** v5.1.0：默认优先原画直链（false=默认夸克官方 4K 转码流低带宽秒开，随时可切原画） */
+  readonly preferOriginal?: boolean;
 }
 
 export interface HudMenuRequest {

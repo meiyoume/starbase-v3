@@ -322,7 +322,7 @@ describe('v4.2.1 ⑦：字幕交互链路', () => {
   const panel = codeOnly(read('src/renderer/app/SubtitlePanel.tsx'));
 
   it('PlayerRightPanel 加了 subtitle 档', () => {
-    expect(stage).toContain("export type PlayerRightPanel = 'none' | 'episodes' | 'enhance' | 'subtitle';");
+    expect(stage).toContain("export type PlayerRightPanel = 'none' | 'episodes' | 'enhance' | 'subtitle' | 'settings';");
   });
 
   it('窗口态字幕按钮开原生抽屉（不再走 HUD）', () => {

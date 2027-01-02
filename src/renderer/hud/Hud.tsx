@@ -485,6 +485,9 @@ export function Hud(): JSX.Element {
   const quarkNote = (() => {
     const q = snap?.quark;
     if (!q) return '';
+    if (q.selectedQuality !== 'original' && q.cacheBytes === 0 && q.servedBytes === 0) {
+      return '夸克官方流畅流 · 低网速秒开 · 随时可切「原画（会员直链）」';
+    }
     const cap = q.cacheMaxBytes > 0 ? fmtBytes(q.cacheMaxBytes) : '—';
     const speed = q.speedBps > 0 ? `${fmtBytes(q.speedBps)}/s` : '—';
     const hit = q.servedBytes > 0 ? `${Math.round((q.hitBytes / q.servedBytes) * 100)}%` : '—';

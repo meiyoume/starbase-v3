@@ -83,15 +83,9 @@ export function App(): JSX.Element {
   const [discoverSnap, setDiscoverSnap] = useState<DiscoverPageSnapshot | null>(null);
   const clearDiscoverSnap = useCallback(() => { setDiscoverSnap(null); }, []);
 
-  /** Keep-Alive 已访问 Tab（纯状态更新，不在渲染过程中 mutate ref） */
   const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<NavKey>>(() => new Set([nav]));
   useEffect(() => {
-    setVisitedTabs((prev) => {
-      if (prev.has(nav)) return prev;
-      const next = new Set(prev);
-      next.add(nav);
-      return next;
-    });
+    setVisitedTabs((prev) => (prev.has(nav) ? prev : new Set([...prev, nav])));
   }, [nav]);
   const hasVisited = (tab: NavKey): boolean => tab === nav || visitedTabs.has(tab);
 
@@ -188,13 +182,15 @@ export function App(): JSX.Element {
   }, []);
 
   /* ---------------- 舞台几何上报 ---------------- */
-  const showingStage = nav === 'live' || (nav === 'quark' && playing);
+  const cinemaMode = nav === 'quark' && playing;
+  const showingStage = nav === 'live' || cinemaMode;
   const hasStageFolders = Boolean(shareBrowse && (shareBrowse.folders.length > 0 || shareBrowse.crumbs.length > 1));
-  const railOccupies = nav === 'live'
-    ? false
-    : rightPanel === 'episodes'
-      ? (episodes.length > 1 || hasStageFolders)
-      : rightPanel === 'enhance' || rightPanel === 'subtitle';
+  const railOccupies = nav === 'live' ? false : rightPanel === 'episodes' ? (episodes.length > 1 || hasStageFolders) : rightPanel === 'enhance' || rightPanel === 'subtitle' || rightPanel === 'settings';
+  const lastNormalSidebarRef = useRef<number>(240);
+  useEffect(() => {
+    void bridge().invoke('stage:setCinemaChrome', cinemaMode).catch(() => {});
+    void bridge().invoke('stage:setSidebarWidth', cinemaMode ? 0 : lastNormalSidebarRef.current).catch(() => {});
+  }, [cinemaMode]);
 
   useEffect(() => {
     if (!showingStage) return;
@@ -296,6 +292,13 @@ export function App(): JSX.Element {
       }
       if (k === ' ') { e.preventDefault(); void b.invoke('mpv:togglePause'); return; }
       if (k === 'm' || k === 'M') { e.preventDefault(); void b.invoke('mpv:setMuted', !(playbackStore.getState().mpvState?.muted ?? false)); return; }
+      if (k === 's' || k === 'S') {
+        e.preventDefault();
+        void b.invoke('mpv:screenshot', playbackStore.getState().title).then((r) => {
+          uiActions.pushToast(r.ok ? (r.data.copied ? '截图已保存到「图片/星幕截图」并复制到剪贴板' : `截图已保存：${r.data.path}`) : r.error.message, r.ok ? 'info' : 'error');
+        }).catch(() => {});
+        return;
+      }
       if (k === 'ArrowLeft') { e.preventDefault(); void b.invoke('mpv:seekBy', -10); return; }
       if (k === 'ArrowRight') { e.preventDefault(); void b.invoke('mpv:seekBy', 10); return; }
       if (k === 'ArrowUp') { e.preventDefault(); void nudgeVolume(5); return; }
@@ -381,8 +384,11 @@ export function App(): JSX.Element {
     goto('discover');
     uiActions.bumpOpenSources();
   }, [goto]);
+  const cinemaModeRef = useRef(cinemaMode);
+  cinemaModeRef.current = cinemaMode;
   const cbSidebarWidth = useCallback((w: number) => {
-    void bridge().invoke('stage:setSidebarWidth', w).catch(() => { /* */ });
+    if (w > 0) lastNormalSidebarRef.current = w;
+    if (!cinemaModeRef.current) void bridge().invoke('stage:setSidebarWidth', w).catch(() => {});
   }, []);
   const cbCmdSubmit = useCallback((t: string) => { void runCommand(t); }, [runCommand]);
   const cbCmdSearch = useCallback((q: string) => {
@@ -399,16 +405,10 @@ export function App(): JSX.Element {
   const cbQuarkSeedUsed = useCallback(() => { uiActions.setQuarkSearchSeed(''); }, []);
   const cbOpenQuarkLogin = useCallback(() => { void openQuarkLogin(); }, [openQuarkLogin]);
   const cbSearchSeedUsed = useCallback(() => { uiActions.consumeDiscoverSearch(); }, []);
-  const cbFavoritesChanged = useCallback(() => {
-    libraryActions.bumpLibrary();
-    void libraryActions.refreshFavorites();
-  }, []);
+  const cbFavoritesChanged = useCallback(() => { libraryActions.bumpLibrary(); void libraryActions.refreshFavorites(); }, []);
   const cbResumeEntry = useCallback((h: HistoryEntry) => { void resumeFromHistory(h, 'discover'); }, [resumeFromHistory]);
   const cbRemoveResumeEntry = useCallback((h: HistoryEntry) => { libraryActions.removeResumeEntry(h); }, []);
-  const cbResume = useCallback(() => {
-    const cur = libraryStore.getState().resumeEntry;
-    if (cur) void resumeFromHistory(cur, 'discover');
-  }, [resumeFromHistory]);
+  const cbResume = useCallback(() => { const cur = libraryStore.getState().resumeEntry; if (cur) void resumeFromHistory(cur, 'discover'); }, [resumeFromHistory]);
   const cbResumeDismiss = useCallback(() => { libraryActions.dismissResumeEntry(); }, []);
   const cbPlayPan = useCallback((req: PlayPanRequest) => { void startPanPlayback(req); }, [startPanPlayback]);
   const cbPlayBrowsed = useCallback((opts: Parameters<typeof playBrowsedEpisode>[0]) => { void playBrowsedEpisode(opts); }, [playBrowsedEpisode]);
@@ -416,7 +416,7 @@ export function App(): JSX.Element {
   const cbHistoryResumeFav = useCallback((f: FavoriteEntry) => { void resumeFromFavorite(f); }, [resumeFromFavorite]);
 
   return (
-    <div className="app-shell" style={{ background: 'var(--bg)' }}>
+    <div className="app-shell" data-cinema={cinemaMode ? '1' : '0'} style={{ background: cinemaMode ? '#0b0d12' : 'var(--bg)' }}>
       <Sidebar
         nav={nav} onNav={goto} theme={theme} onTheme={uiActions.setTheme}
         onOpenLocal={cbOpenLocal} onPanManage={cbPanManage}

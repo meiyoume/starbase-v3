@@ -14,6 +14,7 @@ const ALLOWED = new Set<string>([
   'stage:setFullscreen', 'stage:toggleFullscreen', 'stage:click', 'stage:doubleClick', 'stage:escape',
   'mpv:setPaused', 'mpv:togglePause', 'mpv:seek', 'mpv:seekBy',
   'mpv:setVolume', 'mpv:setMuted', 'mpv:setSpeed', 'mpv:setTrack',
+  'mpv:screenshot', 'mpv:setAspect', 'mpv:setAudioPreset',
   'quark:setQuality',
   /* ---- 直播（全屏时控制条要能切台/暂停/调音量/切画质/登录）---- */
   'live:playMeta', 'live:stepChannel', 'live:setVolume', 'live:stop', 'live:togglePause',
@@ -55,6 +56,11 @@ const bridge = {
   setTrack: (type: 'video' | 'audio' | 'sub', id: number) => call<Result<number>>('mpv:setTrack', type, id),
   /** 切夸克画质档（只换源，不重新转存） */
   setQuality: (id: string) => call<Result<{ quality: string; positionSec: number }>>('quark:setQuality', id),
+  screenshot: (titleHint?: string) => call<Result<{ readonly path: string; readonly copied: boolean }>>('mpv:screenshot', titleHint),
+  setAspect: (mode: import('../shared/ipc-contract').VideoAspectMode) =>
+    call<Result<import('../shared/ipc-contract').VideoAspectMode>>('mpv:setAspect', mode),
+  setAudioPreset: (preset: import('../shared/ipc-contract').AudioPresetMode) =>
+    call<Result<import('../shared/ipc-contract').AudioPresetMode>>('mpv:setAudioPreset', preset),
 
   /* ---- 直播（全屏控制条）---- */
   /** 直播态：频道名 / 上下台 / 音量 / 画质 / 登录态 */

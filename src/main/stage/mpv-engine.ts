@@ -584,6 +584,7 @@ export class MpvEngine {
       '--demuxer-max-bytes=256MiB',
       '--demuxer-max-back-bytes=64MiB',
       '--demuxer-readahead-secs=30',
+      '--hls-bitrate=max',
       '--network-timeout=15',
       '--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2',
       '--keep-open=yes',
@@ -1613,6 +1614,41 @@ export class MpvEngine {
     const v = Math.max(-600, Math.min(600, Number.isFinite(n) ? n : 0));
     await this.setProp('sub-delay', v);
     return v;
+  }
+
+  /** v5.1.0：画面比例切换（默认 / 16:9 / 4:3 / 铺满裁剪 / 满屏拉伸） */
+  async setAspect(mode: 'auto' | '16:9' | '4:3' | 'fill' | 'stretch'): Promise<'auto' | '16:9' | '4:3' | 'fill' | 'stretch'> {
+    const m = (mode === '16:9' || mode === '4:3' || mode === 'fill' || mode === 'stretch') ? mode : 'auto';
+    if (m === 'auto') {
+      await this.setProp('video-aspect-override', '-1');
+      await this.setProp('panscan', 0);
+      await this.setProp('keepaspect', true);
+    } else if (m === '16:9' || m === '4:3') {
+      await this.setProp('video-aspect-override', m);
+      await this.setProp('panscan', 0);
+      await this.setProp('keepaspect', true);
+    } else if (m === 'fill') {
+      await this.setProp('video-aspect-override', '-1');
+      await this.setProp('panscan', 1.0);
+      await this.setProp('keepaspect', true);
+    } else {
+      await this.setProp('video-aspect-override', '-1');
+      await this.setProp('panscan', 0);
+      await this.setProp('keepaspect', false);
+    }
+    return m;
+  }
+
+  /** v5.1.0：音效模式（标准音效 / 人声清晰 / 影院低音） */
+  async setAudioPreset(preset: 'standard' | 'vocal' | 'cinema'): Promise<'standard' | 'vocal' | 'cinema'> {
+    const p = (preset === 'vocal' || preset === 'cinema') ? preset : 'standard';
+    const af = p === 'vocal'
+      ? 'lavfi=[equalizer=f=300:width_type=q:w=1:g=-2,equalizer=f=2400:width_type=q:w=1.2:g=4.5,equalizer=f=4500:width_type=q:w=1.5:g=2,dynaudnorm=f=150:g=15]'
+      : p === 'cinema'
+        ? 'lavfi=[equalizer=f=70:width_type=q:w=1.1:g=4.5,equalizer=f=140:width_type=q:w=1.2:g=2.5,equalizer=f=10000:width_type=q:w=1.4:g=2]'
+        : '';
+    await this.setProp('af', af);
+    return p;
   }
 
   /* ---------------- 关闭 ---------------- */

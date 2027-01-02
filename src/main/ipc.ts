@@ -8,9 +8,9 @@
  *  2. 启动期通过 `assertHandlers()` 强校验契约表与已注册通道 100% 完整；
  *  3. 统一 4Hz 状态泵 `startStatePump` 与事件推送 `pushState / pushFullscreen / pushHudVisible / pushError`。
  */
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
-import { existsSync } from 'node:fs';
-import { basename } from 'node:path';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
+import { existsSync, mkdirSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import {
   IPC_CHANNELS, type HudMenuKind, type HudSnapshot, type IpcChannel,
 } from '../shared/ipc-contract';
@@ -189,7 +189,9 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('app:silent', () => process.env['STARBASE_HIDE_WINDOWS'] === '1');
 
+  let lastThemeMode: ThemeMode = 'light';
   handle('app:theme', (mode: ThemeMode) => {
+    lastThemeMode = mode;
     try {
       mainWindow.setTitleBarOverlay(
         mode === 'light'
@@ -298,6 +300,22 @@ export function registerIpc(ctx: IpcContext): void {
     try { stage.actEscape(); } catch { /* */ }
   });
   handle('stage:setModalOpen', (open: boolean) => { stage.setModalOpen(!!open); });
+  handle('stage:setCinemaChrome', (on: boolean) => {
+    stage.setCinemaChrome(!!on);
+    try {
+      mainWindow.setTitleBarOverlay(
+        on
+          ? { color: '#0B0D12', symbolColor: '#D1D5DB', height: 44 }
+          : (lastThemeMode === 'light'
+            ? { color: '#FFFFFF', symbolColor: '#475569', height: 44 }
+            : { color: '#0B0D12', symbolColor: '#9CA3AF', height: 44 }),
+      );
+    } catch { /* */ }
+  });
+  handle('stage:setPip', (on: boolean) => {
+    try { return ok(stage.setPip(!!on)); }
+    catch (e) { return fail(appError('NATIVE', `画中画切换失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
   /* ---------------- 首屏就绪 ---------------- */
   handle('ui:ready', () => {
     try { ctx.onUiReady?.(); } catch { /* */ }
@@ -338,6 +356,42 @@ export function registerIpc(ctx: IpcContext): void {
   handle('mpv:addSubtitle', async (filePath: string) => {
     try { await mpv.addSubtitle(filePath); playback.pushHudSnapshot(); return ok(undefined); }
     catch (e) { return fail(appError('ENGINE', `加载字幕失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
+  handle('mpv:screenshot', async (titleHint?: string) => {
+    try {
+      const picDir = join(app.getPath('pictures'), '星幕截图');
+      mkdirSync(picDir, { recursive: true });
+      const now = new Date();
+      const pad = (n: number): string => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const rawTitle = String(titleHint || '星幕影院')
+        .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+        .trim()
+        .slice(0, 36) || '星幕影院';
+      const outPath = join(picDir, `${rawTitle}_${stamp}.png`);
+      const r = await mpv.diagScreenshotToFile(outPath);
+      if (!r.ok) return fail(appError('ENGINE', `截图失败：${r.reason ?? '请确认视频正在播放'}`));
+      let copied = false;
+      try {
+        const img = nativeImage.createFromPath(outPath);
+        if (!img.isEmpty()) {
+          clipboard.writeImage(img);
+          copied = true;
+        }
+      } catch { /* 写剪贴板失败不影响落盘 */ }
+      rlog('mpv', `截图已保存：${outPath}（剪贴板=${copied ? '已复制' : '未复制'}）`);
+      return ok({ path: outPath, copied });
+    } catch (e) {
+      return fail(appError('ENGINE', `截图失败：${e instanceof Error ? e.message : String(e)}`));
+    }
+  });
+  handle('mpv:setAspect', async (mode) => {
+    try { return ok(await mpv.setAspect(mode)); }
+    catch (e) { return fail(appError('ENGINE', `画面比例设置失败：${e instanceof Error ? e.message : String(e)}`)); }
+  });
+  handle('mpv:setAudioPreset', async (preset) => {
+    try { return ok(await mpv.setAudioPreset(preset)); }
+    catch (e) { return fail(appError('ENGINE', `音效设置失败：${e instanceof Error ? e.message : String(e)}`)); }
   });
   handle('mpv:diagProps', async (names: string[]) => mpv.diagGetProps(Array.isArray(names) ? names : []));
   handle('mpv:diagScreenshot', async (filePath: string) => {

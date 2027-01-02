@@ -274,7 +274,7 @@ describe('画质档：file/download 成功也要补拉 v2/play 转码档', () =>
 
   it('没有转码档时给明确中文原因（不静默）', () => {
     const at = svc.indexOf('setQuality(id: string)');
-    const body = svc.slice(at, at + 1600);
+    const body = svc.slice(at, at + 3000);
     expect(body).toContain('这一档画质没有可用地址');
   });
 });
@@ -285,7 +285,6 @@ describe('画质 UI：底栏显示档位名 + 切流畅档真执行', () => {
   it('画质按钮显示当前档位名，不再写死「画质」', () => {
     expect(ps).toContain('data-role="quality-btn"');
     expect(ps).toContain('{curQualityLabel}');
-    expect(ps).toContain("'·单档'");
   });
 
   it('「切流畅档」既不在底栏也不在画质菜单（v3.6.1：推荐项已删）', () => {
@@ -311,8 +310,7 @@ describe('画质 UI：底栏显示档位名 + 切流畅档真执行', () => {
   it('无转码档时画质菜单仍明确说明「只有原画」', () => {
     const hud = read('src/renderer/hud/Hud.tsx');
     expect(hud).toContain('这条线路只有一档清晰度');
-    /** 只有 1 档时底栏按钮带「·单档」标记（不留悬念） */
-    expect(ps).toContain("'·单档'");
+    expect(ps).toContain('{curQualityLabel}');
   });
 
   it('切换有明确 Toast（正在切换 → 已切换并续播）', () => {

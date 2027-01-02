@@ -265,7 +265,7 @@ describe('宽屏影片档位标签：同时看宽和高', () => {
   });
 
   it('顶部栏同时显示档位与真实分辨率', () => {
-    expect(src).toMatch(/\{localQualityLabel\(state\)\}/);
+    expect(src).toMatch(/\{curQualityLabel\}/);
     expect(src).toMatch(/\{state!\.width\}×\{state!\.height\}/);
   });
 });

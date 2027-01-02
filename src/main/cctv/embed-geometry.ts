@@ -88,6 +88,8 @@ export interface EmbedClampInput {
    * 折叠态（76）必须靠这个传进来，否则视图会压在侧栏上。
    */
   readonly sidebarWidth?: number;
+  /** v5.1.0：可选顶栏高度（默认 `CHROME_DIP.topbarH`；纯黑沉浸播放壳隐藏全局白顶栏时传 `0`） */
+  readonly topbarHeight?: number;
 }
 
 export interface EmbedClampResult {
@@ -121,7 +123,9 @@ export function clampEmbedRect(input: EmbedClampInput): EmbedClampResult {
   }
 
   const minX = sidebarOf(input.sidebarWidth);
-  const minY = CHROME_DIP.topbarH;
+  const minY = typeof input.topbarHeight === 'number' && Number.isFinite(input.topbarHeight) && input.topbarHeight >= 0 && input.topbarHeight <= 200
+    ? Math.round(input.topbarHeight)
+    : CHROME_DIP.topbarH;
   const maxRight = cw - (input.railOpen ? CHROME_DIP.railW : 0);
   const maxBottom = ch - CHROME_DIP.bottomBarH;
 

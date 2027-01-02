@@ -439,7 +439,7 @@ describe('③ 夸克网盘"点什么都顿一下"', () => {
     expect(player).toContain('readonly parsing?: boolean');
     const at = player.indexOf('props.parsing ?');
     expect(at).toBeGreaterThan(-1);
-    expect(player.slice(at, at + 260)).toContain('正在解析夸克原画流');
+    expect(player.slice(at, at + 260)).toContain('正在加载夸克官方播放流');
   });
 
   it('进目录也有即时反馈（清旧列表 + 列目录提示）', () => {

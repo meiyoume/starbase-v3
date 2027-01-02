@@ -37,6 +37,8 @@ const CHANNELS: readonly string[] = [
    */
   'stage:win32Snapshot',
   'stage:setModalOpen',
+  'stage:setCinemaChrome',
+  'stage:setPip',
   'mpv:available',
   'mpv:load',
   'mpv:stop',
@@ -51,6 +53,9 @@ const CHANNELS: readonly string[] = [
   'mpv:tracks',
   'mpv:setTrack',
   'mpv:addSubtitle',
+  'mpv:screenshot',
+  'mpv:setAspect',
+  'mpv:setAudioPreset',
   /* ---- v4.2.0 字幕系统（搜索/挂载/延迟）---- */
   'subtitle:search',
   'subtitle:mountOnline',

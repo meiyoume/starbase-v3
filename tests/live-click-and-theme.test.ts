@@ -283,8 +283,8 @@ describe('夸克播放：统一影院壳子 + 无闪烁过渡 + 返回不断层'
   });
 
   it('加载文案分阶段（解析直链 → 缓冲首帧），不是干等', () => {
-    expect(player).toMatch(/正在解析夸克原画直链/);
-    expect(player).toMatch(/原画直链已就绪，等待首帧/);
+    expect(player).toMatch(/正在加载夸克官方播放流/);
+    expect(player).toMatch(/视频流已就绪，正在渲染首帧/);
   });
 
   it('选集抽屉在壳子内部（与直播右栏同材质），可一键收起', () => {

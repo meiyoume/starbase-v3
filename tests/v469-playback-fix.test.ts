@@ -65,6 +65,7 @@ function make(o: Parameters<typeof makeService>[0]) { const m = makeService(o); 
 describe('① 取链策略：没撞过 23018 就先走 file/download', () => {
   it('大文件也先试 file/download，不凭体积预判跳过', async () => {
     const m = make({ download: async () => ok({ url: MKV_URL, sizeBytes: 1_276_594_352, fileName: '024.mkv', transcode: [] }) });
+    await m.svc.setCacheConfig({ preferOriginal: true });
     const r = await m.svc.playOwnFile('fid-024');
     /** 先请求的是下载直链；播放接口只在后台补拉画质菜单，不参与起播 */
     const order = (m.api['getDownloadUrl'] as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!;
@@ -97,6 +98,7 @@ describe('① 取链策略：没撞过 23018 就先走 file/download', () => {
       download: async () => { downloadCalls++; return fail({ code: 'NETWORK', message: '夸克接口返回 400（download file size limit' }); },
       play: async () => ok({ url: FMP4_URL, sizeBytes: 1_276_594_352, fileName: '024.mkv', transcode: [] }),
     });
+    await m.svc.setCacheConfig({ preferOriginal: true });
     await m.svc.playOwnFile('fid-a');
     expect(downloadCalls).toBe(1);
     await m.svc.playOwnFile('fid-b');
@@ -138,6 +140,7 @@ describe('② 建流封装：HLS 直出，fMP4 才进代理', () => {
 
   it('file/download 的原画直链保持原文件名与真实字节数', async () => {
     const m = make({ download: async () => ok({ url: MKV_URL, sizeBytes: 1_276_594_352, fileName: '024.mkv', transcode: [] }) });
+    await m.svc.setCacheConfig({ preferOriginal: true });
     await m.svc.playOwnFile('fid-raw');
     expect(m.sessions).toHaveLength(1);
     expect(m.sessions[0]?.['fileName']).toBe('024.mkv');

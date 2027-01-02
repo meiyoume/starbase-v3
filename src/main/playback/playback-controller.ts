@@ -382,7 +382,7 @@ export class PlaybackController {
     const curState = this.mpv.getState();
     const pos = Number(curState.positionSec) || 0;
     rlog('quark', `请求切换画质 → ${id}（当前位置 ${pos.toFixed(1)}s）`);
-    const r = this.quark.setQuality(id);
+    const r = await this.quark.setQuality(id);
     if (!r.ok) {
       rlog('quark', `切换画质失败（${id}）：${r.error.message}`);
       return r;
