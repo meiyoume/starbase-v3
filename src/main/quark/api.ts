@@ -1145,7 +1145,8 @@ export class QuarkApi {
 
   private async waitShareTask(taskId: string, maxMs = 18_000): Promise<Result<string>> {
     const deadline = Date.now() + maxMs;
-    await this.sleep(500);
+    /* v5.1.6：只读任务轮询提速（200ms 首查 + 350ms 复查），冷建临时分享平均提速 ~1s */
+    await this.sleep(200);
     let idx = 0;
     while (Date.now() < deadline) {
       const url = `${this.endpoint.apiBase}${QUARK_API_PREFIX}/task?pr=ucpro&fr=pc&uc_param_str=&task_id=${encodeURIComponent(taskId)}&retry_index=${idx++}`;
@@ -1163,7 +1164,7 @@ export class QuarkApi {
         const msg = String(d?.['message'] ?? '').trim();
         return fail(appError('NETWORK', `该网盘文件无法创建分享：${msg || '可能受版权或内容限制'}`));
       }
-      await this.sleep(800);
+      await this.sleep(350);
     }
     return fail(appError('TIMEOUT', '创建临时分享超时'));
   }

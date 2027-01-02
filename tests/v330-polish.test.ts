@@ -267,14 +267,14 @@ describe('画质档：file/download 成功也要补拉 v2/play 转码档', () =>
   });
 
   it('setQuality 能从 fid 缓存里取到后到的档位地址', () => {
-    const at = svc.indexOf('setQuality(id: string)');
-    const body = svc.slice(at, at + 1200);
+    const at = svc.indexOf('async setQuality(');
+    const body = svc.slice(at, at + 1500);
     expect(body).toContain('this.transcodeUrlsByFidMap.get(c.cloudFid)');
   });
 
   it('没有转码档时给明确中文原因（不静默）', () => {
-    const at = svc.indexOf('setQuality(id: string)');
-    const body = svc.slice(at, at + 3000);
+    const at = svc.indexOf('async setQuality(');
+    const body = svc.slice(at, at + 3500);
     expect(body).toContain('这一档画质没有可用地址');
   });
 });

@@ -292,11 +292,67 @@ describe('v5.1.0 纯黑沉浸影院几何与片头片尾跳过逻辑', () => {
     expect(CLICK_SWALLOW_MS).toBeLessThanOrEqual(300);
 
     const { DriftController } = await import('../src/main/watch-party/drift-controller');
-    expect(DriftController.FAST_SYNC_SEEK_MS).toBeLessThanOrEqual(400);
+    expect(DriftController.FAST_SYNC_SEEK_MS).toBeGreaterThanOrEqual(1_000);
+    expect(DriftController.HARD_SEEK_DRIFT_MS).toBeGreaterThanOrEqual(1_200);
     expect(DriftController.FAST_SYNC_WINDOW_MS).toBeGreaterThanOrEqual(5_500);
 
     const stageSrc = readFileSync(join(ROOT, 'src/main/stage/stage-coordinator.ts'), 'utf8');
     expect(stageSrc).toContain('lastGestureClickAt');
+  });
+
+  it('v5.1.6：画质菜单非激活窗可靠触发 + 过期自动续签 + 一起看反 HLS 硬跳抽搐 + 网盘临时分享落盘缓存', async () => {
+    const menusSrc = readFileSync(join(ROOT, 'src/renderer/player/HudMenus.tsx'), 'utf8');
+    const pcSrc = readFileSync(join(ROOT, 'src/main/playback/playback-controller.ts'), 'utf8');
+    const svcSrc = readFileSync(join(ROOT, 'src/main/quark/service.ts'), 'utf8');
+    const apiSrc = readFileSync(join(ROOT, 'src/main/quark/api.ts'), 'utf8');
+
+    // ① HudMenus 绑定 onPointerDown/onPointerUp/onClick 三重可靠触发，且先发 setQuality 再 onClose
+    expect(menusSrc).toContain('onPointerDown');
+    expect(menusSrc).toContain('onPointerUp');
+    const setQIdx = menusSrc.indexOf('window.hud.setQuality(q.id)');
+    const closeAfterSetQ = menusSrc.indexOf('props.onClose()', setQIdx);
+    expect(setQIdx).toBeGreaterThan(-1);
+    expect(closeAfterSetQ).toBeGreaterThan(setQIdx);
+
+    // ② setQuarkQuality 移除阻塞 awaitSeek 并带 forceRefresh 自动重试 + 向主窗推送 evt:error
+    const qFn = pcSrc.slice(pcSrc.indexOf('async setQuarkQuality('), pcSrc.indexOf('private abortIfCancelled('));
+    expect(qFn).not.toContain('awaitSeek: true');
+    expect(qFn).toContain('forceRefresh: true');
+    expect(qFn).toContain("evt:error");
+
+    // ③ 超过 8 分钟切档自动续签 + drive-share-cache.json 落盘 + waitShareTask 提速
+    expect(svcSrc).toContain('TRANSCODE_URL_STALE_MS = 8 * 60 * 1000');
+    expect(svcSrc).toContain('drive-share-cache.json');
+    expect(apiSrc).toContain('await this.sleep(200)');
+    expect(apiSrc).toContain('await this.sleep(350)');
+
+    // ④ DriftController：661ms HLS 偏差只做平滑变速微调，绝不触发硬跳乒乓抽搐
+    const { DriftController } = await import('../src/main/watch-party/drift-controller');
+    const dc = new DriftController();
+    dc.reset(1_000);
+    dc.noteFastSync(2_000);
+    const d661 = dc.evaluateHeartbeat({
+      nowMs: 3_000,
+      localPosSec: 100.0,
+      localPaused: false,
+      localSpeed: 1,
+      targetPosSec: 100.661,
+      roomPaused: false,
+      roomSpeed: 1,
+      isRateNudging: false,
+    });
+    expect(d661.kind).toBe('nudge_speed');
+    const d1300 = dc.evaluateHeartbeat({
+      nowMs: 4_000,
+      localPosSec: 100.0,
+      localPaused: false,
+      localSpeed: 1,
+      targetPosSec: 101.3,
+      roomPaused: false,
+      roomSpeed: 1,
+      isRateNudging: false,
+    });
+    expect(d1300.kind).toBe('hard_seek');
   });
 
   it('v5.1.4：窗口/全屏音量条与进度条 100% 视觉一致、修复选集高亮叠色、全屏 HUD 隐藏零轮询降 CPU', () => {

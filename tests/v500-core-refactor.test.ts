@@ -61,38 +61,38 @@ describe('v5.0.0 · DriftController 确定性追帧状态机', () => {
       isRateNudging: false,
     };
 
-    // <250ms 死区纯原速不动
+    // <220ms 死区纯原速不动
     expect(dc.evaluateHeartbeat({ ...base, localPosSec: 100.0, targetPosSec: 100.20 })).toEqual({ kind: 'none' });
 
-    // 250–500ms 极温和 +4%
+    // 220–500ms 极温和 +4%
     const gentle = dc.evaluateHeartbeat({ ...base, localPosSec: 100.0, targetPosSec: 100.35 });
     expect(gentle.kind).toBe('nudge_speed');
     if (gentle.kind === 'nudge_speed') expect(gentle.factor).toBeCloseTo(1.04, 3);
 
-    // 500–750ms 克制微调（±5~7%）
-    const fast = dc.evaluateHeartbeat({ ...base, localPosSec: 100.0, targetPosSec: 100.62 });
+    // 500–1250ms 平滑追平（±6~11%，不触发 HLS 硬跳抽搐）
+    const fast = dc.evaluateHeartbeat({ ...base, localPosSec: 100.0, targetPosSec: 100.66 });
     expect(fast.kind).toBe('nudge_speed');
     if (fast.kind === 'nudge_speed') {
-      expect(fast.factor).toBeGreaterThanOrEqual(1.05);
-      expect(fast.factor).toBeLessThanOrEqual(1.07);
+      expect(fast.factor).toBeGreaterThanOrEqual(1.06);
+      expect(fast.factor).toBeLessThanOrEqual(1.11);
     }
 
     // 实测 4K seek 耗时 1100ms → 自动补齐 1.1s 落位提前量
     dc.recordSeekLatency(1_100);
     expect(dc.computeSeekLeadSec(1)).toBeCloseTo(1.1, 2);
 
-    // ≥750ms 硬跳并触发 2.8s 冷却
-    const hard = dc.evaluateHeartbeat({ ...base, localPosSec: 100.0, targetPosSec: 101.0 });
+    // ≥1250ms 硬跳并触发 3.5s 冷却
+    const hard = dc.evaluateHeartbeat({ ...base, localPosSec: 100.0, targetPosSec: 101.4 });
     expect(hard.kind).toBe('hard_seek');
-    if (hard.kind === 'hard_seek') expect(hard.targetSec).toBeCloseTo(102.1, 1);
+    if (hard.kind === 'hard_seek') expect(hard.targetSec).toBeCloseTo(102.5, 1);
 
-    // 冷却期内 800ms 不再重复硬跳或改速率
-    const inCool = dc.evaluateHeartbeat({ ...base, nowMs: 11_000, localPosSec: 100.0, targetPosSec: 100.8 });
+    // 冷却期内 1300ms 不再重复硬跳或改速率
+    const inCool = dc.evaluateHeartbeat({ ...base, nowMs: 11_000, localPosSec: 100.0, targetPosSec: 101.3 });
     expect(inCool).toEqual({ kind: 'none' });
 
-    // 冷却结束 + 快速收敛窗内 ≥550ms 一步跳齐进半秒内
-    dc.noteFastSync(13_500);
-    const fastSeek = dc.evaluateHeartbeat({ ...base, nowMs: 14_000, localPosSec: 100.0, targetPosSec: 100.6 });
+    // 冷却结束 + 快速收敛窗内 ≥1050ms 一步跳齐
+    dc.noteFastSync(14_000);
+    const fastSeek = dc.evaluateHeartbeat({ ...base, nowMs: 14_500, localPosSec: 100.0, targetPosSec: 101.1 });
     expect(fastSeek.kind).toBe('hard_seek');
   });
 

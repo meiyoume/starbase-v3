@@ -34,16 +34,16 @@ export interface StartupGuardInput {
 }
 
 export class DriftController {
-  /** 死区：小于 250ms 一律纯原速不动（远优于 0.5s 目标，杜绝频繁变速感） */
-  static readonly DEADZONE_MS = 250;
-  /** 轻度微调上界（250–500ms → 极温和 ±4%；500–750ms → 温和 ±5~7%） */
+  /** 死区：小于 220ms 一律纯原速不动（远优于 0.5s 目标，杜绝频繁变速感） */
+  static readonly DEADZONE_MS = 220;
+  /** 轻度微调上界（220–500ms → 极温和 ±4%；500–1250ms → 平滑 ±6~11% 无感追平） */
   static readonly GENTLE_DRIFT_MS = 500;
-  /** 硬跳阈值（≥750ms 直接带实测时延补偿一步精准跳齐，稳锁 1000ms 以内） */
-  static readonly HARD_SEEK_DRIFT_MS = 750;
-  /** 快速收敛窗内的硬跳阈值（开播/拖动后 5.5s 内 ≥380ms 一步跳齐进半秒内） */
-  static readonly FAST_SYNC_SEEK_MS = 380;
-  /** 硬跳后的冷却窗口（2.8s 内不重复硬跳，给 4K 解码落位留足余量） */
-  static readonly HARD_SEEK_COOLDOWN_MS = 2_800;
+  /** v5.1.6：硬跳阈值提至 1250ms（覆盖 4K HLS 2~4s 关键帧粒度，终结 drift=661ms→-601ms 硬跳乒乓抽搐） */
+  static readonly HARD_SEEK_DRIFT_MS = 1_250;
+  /** v5.1.6：快速收敛窗硬跳阈值 1050ms（<1.05s 交给平滑变速 4~6s 内无感收进 <220ms，零加载卡顿） */
+  static readonly FAST_SYNC_SEEK_MS = 1_050;
+  /** 硬跳后的冷却窗口（3.5s 内不重复硬跳，给 4K HLS 解码落位留足余量） */
+  static readonly HARD_SEEK_COOLDOWN_MS = 3_500;
   /** 起播稳定保护窗（2.5s 内屏蔽 mpv 初期吐出的 0.0s / 瞬态 pause） */
   static readonly STARTUP_GUARD_MS = 2_500;
   /** 开播/拖动后快速收敛窗 */
@@ -189,8 +189,8 @@ export class DriftController {
         (driftMs - DriftController.GENTLE_DRIFT_MS)
           / (DriftController.HARD_SEEK_DRIFT_MS - DriftController.GENTLE_DRIFT_MS),
       );
-      /* v5.0.7/v5.1.3：500–750ms 采用克制的 ±5%–±7% 微调，快速落回 <250ms 后立刻回 1.0x 原速 */
-      const mag = 0.05 + 0.02 * t;
+      /* v5.1.6：500–1250ms 采用平滑 ±6%–±11% 无感追平，不触发 HLS 二次缓冲，落回 <220ms 后立刻回原速 */
+      const mag = 0.06 + 0.05 * t;
       const factor = signedErr > 0 ? 1 + mag : 1 - mag;
       return {
         kind: 'nudge_speed',
@@ -200,7 +200,7 @@ export class DriftController {
     }
 
     if (driftMs >= DriftController.DEADZONE_MS) {
-      /* v5.0.7：250–500ms 极轻度 ±4% 无感微调，绝不让人耳察觉变速 */
+      /* v5.1.6：220–500ms 极轻度 ±4% 无感微调，绝不让人耳察觉变速 */
       const factor = signedErr > 0 ? 1.04 : 0.96;
       return {
         kind: 'nudge_speed',

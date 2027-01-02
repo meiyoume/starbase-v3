@@ -387,9 +387,10 @@ export class PlaybackController {
     const curState = this.mpv.getState();
     const pos = Number(curState.positionSec) || 0;
     rlog('quark', `请求切换画质 → ${id}（当前位置 ${pos.toFixed(1)}s）`);
-    const r = await this.quark.setQuality(id);
+    let r = await this.quark.setQuality(id);
     if (!r.ok) {
       rlog('quark', `切换画质失败（${id}）：${r.error.message}`);
+      try { this.mainWindow.webContents.send('evt:error', `切换画质失败：${r.error.message}`); } catch { /* */ }
       return r;
     }
     this.cancelMpvIdleRecycle();
@@ -398,19 +399,44 @@ export class PlaybackController {
     /* v4.6.6：换画质重载期间挂起漂移心跳与本地 seek 上报，避免把房间拽回中途位置 */
     this.watchParty?.suspendDrift(8_000);
     const sessionSeq = ++this.playbackSessionSeq;
-    /* v5.0.8：先立即推一次 HUD 快照，让按钮与勾选状态秒级反馈，不再卡到 15s seek 结束后才变 */
+    /* v5.0.8：先立即推一次 HUD 快照，让按钮与勾选状态秒级反馈，不再卡到 seek 结束后才变 */
     this.pushHudSnapshot();
 
-    const loaded = await this.stage.play({
+    /* v5.1.6：去掉阻塞式 seek 等待（mpv.load 已设 start=+pos，下方仍有偏移兜底），切档提速至秒级；失败自动强制续签重试一次 */
+    let loaded = await this.stage.play({
       url: r.data.streamUrl,
       ...(r.data.streamHeaders ? { headers: r.data.streamHeaders } : {}),
-      ...(pos > 0.5 ? { startSec: pos, awaitSeek: true } : {}),
+      ...(pos > 0.5 ? { startSec: pos } : {}),
     });
     if (!this.isSessionCurrent(sessionSeq)) {
       this.cleanupIfStopped(sessionSeq);
       return fail(appError('BAD_INPUT', '已取消本次播放'));
     }
-    if (!loaded.ok) return fail(appError('ENGINE', loaded.error ?? '换档后播放器起不来'));
+    if (!loaded.ok && id !== 'original') {
+      rlog('quark', `切档 ${id} 首次起播失败（${loaded.error ?? '未知'}），强制续签 v2/play 重试一次`);
+      const retryQ = await this.quark.setQuality(id, { forceRefresh: true });
+      if (!this.isSessionCurrent(sessionSeq)) {
+        this.cleanupIfStopped(sessionSeq);
+        return fail(appError('BAD_INPUT', '已取消本次播放'));
+      }
+      if (retryQ.ok) {
+        r = retryQ;
+        loaded = await this.stage.play({
+          url: r.data.streamUrl,
+          ...(r.data.streamHeaders ? { headers: r.data.streamHeaders } : {}),
+          ...(pos > 0.5 ? { startSec: pos } : {}),
+        });
+        if (!this.isSessionCurrent(sessionSeq)) {
+          this.cleanupIfStopped(sessionSeq);
+          return fail(appError('BAD_INPUT', '已取消本次播放'));
+        }
+      }
+    }
+    if (!loaded.ok) {
+      const msg = loaded.error ?? '换档后播放器起不来';
+      try { this.mainWindow.webContents.send('evt:error', `切换画质失败：${msg}`); } catch { /* */ }
+      return fail(appError('ENGINE', msg));
+    }
 
     if (pos > 0.5) {
       try {
@@ -1106,8 +1132,8 @@ export class PlaybackController {
         const bKey = `${partyNow.barrier.id}:${Math.round(targetSec * 10)}`;
         if (bKey !== this.wpBarrierKey) {
           this.wpBarrierKey = bKey;
-          /* 给 mpv 350ms 稳定窗：若 seek/换集需要网络拉片，mpv 会在此窗口内切进 seeking/pausedForCache=true */
-          this.wpBarrierSettleUntil = now + 350;
+          /* v5.1.6：屏障稳定窗收紧至 180ms（与安卓对齐），快进/换集同步起播更干脆 */
+          this.wpBarrierSettleUntil = now + 180;
           const justSeekedSame = this.drift.isRecentSameLocalSeek(targetSec, now);
           if (!partyNow.awaitingBarrierMedia && !justSeekedSame && Math.abs(pos - targetSec) > 0.20) {
             void this.mpv.seek(targetSec, { exact: true }).catch(() => { /* */ });
@@ -1296,14 +1322,14 @@ export class PlaybackController {
         } else if (opts.action === 'play') {
           this.clearWpRateNudge(false);
           if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-          /* v5.0.7/v5.1.3：屏障开播 <=450ms 不中断放行，350ms 后由 FAST_SYNC_SEEK_MS(380ms) 与 650ms 锚点迅速锁进半秒内 */
-          if (driftMs > 450) {
+          /* v5.1.6：屏障放行 <=1050ms 绝不重 seek 冲刷 HLS 预缓冲，交由平滑变速无感收进 <220ms，彻底杜绝开播抽搐 */
+          if (driftMs > 1_050) {
             await this.seekExactAndMeasure(opts.targetPositionSec + this.mpvSeekLeadSec(baseSpeed), ctrlSeq);
           }
           await this.mpv.setPaused(false);
           this.drift.noteFastSync(Date.now());
-          this.scheduleWpRecheck(350);
-          this.scheduleWpRecheck2(1_000);
+          this.scheduleWpRecheck(600);
+          this.scheduleWpRecheck2(1_600);
         } else if (opts.action === 'seek') {
           this.clearWpRateNudge(false);
           if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
@@ -1315,8 +1341,8 @@ export class PlaybackController {
           if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
           if (!opts.playback.paused) {
             this.drift.noteFastSync(Date.now());
-            this.scheduleWpRecheck(350);
-            this.scheduleWpRecheck2(1_000);
+            this.scheduleWpRecheck(600);
+            this.scheduleWpRecheck2(1_600);
           }
         } else if (opts.action === 'speed') {
           this.clearWpRateNudge(false);

@@ -15,10 +15,10 @@ describe('① 播放器侧四级纠偏阶梯', () => {
   const dc = read('src/main/watch-party/drift-controller.ts');
 
   it('四条阈值都在', () => {
-    expect(dc).toContain('DEADZONE_MS = 250');
+    expect(dc).toContain('DEADZONE_MS = 220');
     expect(dc).toContain('GENTLE_DRIFT_MS = 500');
-    expect(dc).toContain('HARD_SEEK_DRIFT_MS = 750');
-    expect(dc).toContain('HARD_SEEK_COOLDOWN_MS = 2_800');
+    expect(dc).toContain('HARD_SEEK_DRIFT_MS = 1_250');
+    expect(dc).toContain('HARD_SEEK_COOLDOWN_MS = 3_500');
   });
 
   it('死区内不动速率（避免持续微抖）', () => {
@@ -28,12 +28,12 @@ describe('① 播放器侧四级纠偏阶梯', () => {
     expect(pc).toContain('this.clearWpRateNudge(true)');
   });
 
-  it('250–500ms ±4%，500–750ms ±5–7% 克制微调', () => {
+  it('220–500ms ±4%，500–1250ms ±6–11% 平滑追平（不触发 HLS 硬跳抽搐）', () => {
     expect(dc).toContain('1.04 : 0.96');
-    expect(dc).toContain('0.05 + 0.02 * t');
+    expect(dc).toContain('0.06 + 0.05 * t');
   });
 
-  it('≥750ms 硬跳 + 动态实测时延补偿 + 2.8s 冷却（不再固定 0.20×speed）', () => {
+  it('≥1250ms 硬跳 + 动态实测时延补偿 + 3.5s 冷却（不再固定 0.20×speed）', () => {
     expect(dc).toContain('driftMs >= DriftController.HARD_SEEK_DRIFT_MS');
     expect(dc).toContain('this.computeSeekLeadSec(baseSpeed)');
     expect(dc).toContain('this.hardSeekCooldownUntilMs = nowMs + DriftController.HARD_SEEK_COOLDOWN_MS');
@@ -61,12 +61,12 @@ describe('① 播放器侧四级纠偏阶梯', () => {
 describe('② 服务端时间轴与锚点', () => {
   const svc = read('src/main/watch-party/service.ts');
 
-  it('漂移阈值与播放器阶梯对齐（250ms 死区）', () => {
-    expect(svc).toContain('if (driftMs < 250) return;');
+  it('漂移阈值与播放器阶梯对齐（220ms 死区）', () => {
+    expect(svc).toContain('if (driftMs < 220) return;');
   });
 
   it('只有硬跳才占长抑制窗', () => {
-    expect(svc).toContain('this.markDriftCorrection(driftMs >= 750 ? 700 : 400)');
+    expect(svc).toContain('this.markDriftCorrection(driftMs >= 1_250 ? 700 : 400)');
   });
 
   it('anchor 位置按滤波 halfRtt（上限 600ms）外推（不把 RTT 误差与尖峰算进偏差）', () => {

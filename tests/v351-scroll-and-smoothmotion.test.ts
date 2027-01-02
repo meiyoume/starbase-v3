@@ -333,7 +333,7 @@ describe('⑧ 换档后播放头贴片尾的兜底', () => {
   const ipc = codeOnly(read('src/main/ipc.ts'));
   const setQ = (): string => {
     const at = ipc.indexOf('async setQuarkQuality(');
-    return at < 0 ? '' : ipc.slice(at, at + 3200);
+    return at < 0 ? '' : ipc.slice(at, at + 4400);
   };
 
   it('有一条延后复核（首次核对只能看到 seek 刚落下）', () => {

@@ -124,6 +124,8 @@ export interface MyPlayState {
   readonly selectedQuality: string;
   /** 转码档的直链（id → url），切档时用 */
   readonly transcodeUrls: ReadonlyMap<string, string>;
+  /** v5.1.6：转码档拉取时间戳（超过 8 分钟切档自动续签，防过期直链 403） */
+  readonly transcodeFetchedAt?: number;
   /** 随正片一起转存到 `/星幕缓存/` 的伴随字幕等附带云端 fid，停播/切集一并清理 */
   readonly extraCloudFids?: readonly string[];
 }
@@ -281,6 +283,7 @@ export class QuarkService {
     this.maxCacheBytes = clampCache(opts.maxCacheBytes ?? saved.maxCacheBytes ?? LOCAL_CACHE_DEFAULT_MAX_BYTES);
     this.autoCleanCloud = saved.autoCleanCloud ?? true;
     this.preferOriginal = saved.preferOriginal === true;
+    loadDriveShareCache(opts.userDataDir, this.driveShareCache, this.log);
 
     this.auth = new QuarkAuth({
       credPath: join(opts.userDataDir, 'quark-credentials.enc'),
@@ -502,6 +505,7 @@ export class QuarkService {
     this.currentBrowseContext = null;
     this.ownDriveContext = null;
     this.driveShareCache.clear();
+    clearDriveShareCache(this.opts.userDataDir);
     this.driveShareInflight.clear();
     this.cacheDirFid = null;
     this.directUrls.clear();
@@ -1045,6 +1049,7 @@ export class QuarkService {
       episodes: built.episodes, streamToken: delivery.streamToken, directUrl: dl.link.url, originalDirectUrl: dl.viaPlayApi ? '' : dl.link.url, originKey: 'own:' + fid,
       qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.link.transcode.map((t) => [t.id, t.url])),
+      transcodeFetchedAt: Date.now(),
     };
     return ok({
       ok: true, index: built.index, total: built.episodes.length, title: built.title,
@@ -1514,6 +1519,7 @@ export class QuarkService {
       /** 走的是官方转码流时如实记录档位，续签才不会串回原画 MKV */
       qualities, selectedQuality: selected,
       transcodeUrls: new Map(dl.data.link.transcode.map((t) => [t.id, t.url])),
+      transcodeFetchedAt: Date.now(),
       ...(extraCloudFids.length ? { extraCloudFids } : {}),
     };
 
@@ -1830,7 +1836,7 @@ export class QuarkService {
             this.directUrls.set(fid, matched.url);
             this.lastRefreshedAt.set(fid, Date.now());
             if (this.current && this.current.cloudFid === fid && this.current.selectedQuality === wantId) {
-              this.current = { ...this.current, directUrl: matched.url, transcodeUrls: new Map(map) };
+              this.current = { ...this.current, directUrl: matched.url, transcodeUrls: new Map(map), transcodeFetchedAt: Date.now() };
             }
             this.log(`[quark] 转码档(${wantId})直链已续签`);
             return matched.url;
@@ -2123,6 +2129,7 @@ export class QuarkService {
           createdAt: nowAt,
         });
       }
+      saveDriveShareCache(this.opts.userDataDir, this.driveShareCache, this.log);
       const myBatchIndex = Math.max(0, batchFids.indexOf(fid));
       if (this.ownDriveContext && this.ownDriveContext.episodes.some((e) => e.fid === fid)) {
         const tag = this.ownerTag();
@@ -2329,14 +2336,17 @@ export class QuarkService {
    *  · 当以原画起播后，用户点击「4K / 超清 / 高清 / 流畅」→ 命中缓存或按需调用 `file/v2/play`；
    *  · 不重新转存（同一个云端 fid，只换源 URL），零额外云盘写操作。
    */
-  async setQuality(id: string): Promise<Result<{ streamUrl: string; quality: string; streamHeaders?: Record<string, string> }>> {
+  async setQuality(
+    id: string,
+    opts: { readonly forceRefresh?: boolean } = {},
+  ): Promise<Result<{ streamUrl: string; quality: string; streamHeaders?: Record<string, string> }>> {
     const c = this.current;
     if (!c) return fail(appError('BAD_INPUT', '当前没有正在播放的夸克视频'));
     const next = String(id || 'original');
     if (!c.qualities.some((q) => q.id === next)) {
       return fail(appError('BAD_INPUT', '没有这一档画质'));
     }
-    if (next === c.selectedQuality) {
+    if (next === c.selectedQuality && !opts.forceRefresh) {
       if (!c.streamToken && c.directUrl && isHlsUrl(c.directUrl)) {
         const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
         return ok({ streamUrl: c.directUrl, quality: next, streamHeaders: headers });
@@ -2344,13 +2354,16 @@ export class QuarkService {
       return ok({ streamUrl: this.streamUrlOf(c.streamToken, c.title), quality: next });
     }
 
+    const TRANSCODE_URL_STALE_MS = 8 * 60 * 1000;
     let url = next === 'original'
       ? c.originalDirectUrl
       : (c.transcodeUrls.get(next) ?? this.transcodeUrlsByFidMap.get(c.cloudFid)?.get(next));
     let originalUrl = c.originalDirectUrl;
     let originalSizeBytes = 0;
+    let freshTranscodeMap: Map<string, string> | null = null;
+    let freshFetchedAt = c.transcodeFetchedAt ?? 0;
 
-    if (next === 'original' && !url) {
+    if (next === 'original' && (!url || opts.forceRefresh)) {
       this.log('[quark] 用户切换到「原画（会员直链）」，按需拉取 file/download 直链…');
       const dl = await this.api.getDownloadUrl(c.cloudFid);
       if (!this.current || this.current.cloudFid !== c.cloudFid) {
@@ -2365,18 +2378,26 @@ export class QuarkService {
       url = dl.data.url;
       originalUrl = dl.data.url;
       originalSizeBytes = dl.data.sizeBytes;
-    } else if (next !== 'original' && !url) {
-      this.log(`[quark] 按需补拉转码档 ${next}…`);
+    } else if (
+      next !== 'original'
+      && (!url || opts.forceRefresh || (freshFetchedAt > 0 && Date.now() - freshFetchedAt > TRANSCODE_URL_STALE_MS))
+    ) {
+      this.log(`[quark] ${opts.forceRefresh ? '强制刷新' : (!url ? '按需补拉' : '续签过期')}转码档 ${next}…`);
+      this.playUrlCache.delete(c.cloudFid);
       const pl = await this.api.getPlayUrl(c.cloudFid);
       if (!this.current || this.current.cloudFid !== c.cloudFid) {
         return fail(appError('BAD_INPUT', '已切换到其他视频，取消换画质'));
       }
       if (pl.ok) {
+        const nowAt = Date.now();
+        this.playUrlCache.set(c.cloudFid, { at: nowAt, data: pl.data });
         const map = this.transcodeUrlsByFid(c.cloudFid);
         for (const s of pl.data.transcode ?? []) {
           if (s.url) map.set(s.id, s.url);
         }
-        url = map.get(next);
+        freshTranscodeMap = new Map(map);
+        freshFetchedAt = nowAt;
+        url = map.get(next) ?? url;
       }
     }
 
@@ -2394,11 +2415,22 @@ export class QuarkService {
       void this.proxy.destroySession(latest.streamToken).catch(() => { /* */ });
     }
 
+    const nextTranscodeUrls = freshTranscodeMap ?? latest.transcodeUrls;
+    const nextFetchedAt = freshFetchedAt || latest.transcodeFetchedAt;
+
     /** 转码档多为 HLS .m3u8 或 fmp4；HLS 直接交给 mpv，fmp4/原画走本地滚动代理 */
     const isHls = next !== 'original' && /\.m3u8(\?|$)/i.test(url);
     if (isHls) {
       this.directUrls.set(latest.cloudFid, url);
-      this.current = { ...latest, streamToken: '', directUrl: url, originalDirectUrl: originalUrl, selectedQuality: next };
+      this.current = {
+        ...latest,
+        streamToken: '',
+        directUrl: url,
+        originalDirectUrl: originalUrl,
+        selectedQuality: next,
+        transcodeUrls: nextTranscodeUrls,
+        ...(nextFetchedAt ? { transcodeFetchedAt: nextFetchedAt } : {}),
+      };
       this.speedSample = null;
       const { headers } = buildQuarkStreamHeaders(this.currentCookie(), QUARK_PC_CLIENT_UA);
       this.log(`[quark] 画质切到 ${next}（HLS 直出）`);
@@ -2416,7 +2448,15 @@ export class QuarkService {
       maxCacheBytes: this.maxCacheBytes,
     });
     this.directUrls.set(latest.cloudFid, url);
-    this.current = { ...latest, streamToken: s.token, directUrl: url, originalDirectUrl: originalUrl, selectedQuality: next };
+    this.current = {
+      ...latest,
+      streamToken: s.token,
+      directUrl: url,
+      originalDirectUrl: originalUrl,
+      selectedQuality: next,
+      transcodeUrls: nextTranscodeUrls,
+      ...(nextFetchedAt ? { transcodeFetchedAt: nextFetchedAt } : {}),
+    };
     this.speedSample = null;
     this.log(`[quark] 画质切到 ${next}`);
     try {
@@ -2491,7 +2531,7 @@ export class QuarkService {
       const merged = buildQualities(
         streams.map((s) => ({ id: s.id, label: s.label })),
       );
-      this.current = { ...cur, qualities: merged };
+      this.current = { ...cur, qualities: merged, transcodeUrls: new Map(fidMap), transcodeFetchedAt: Date.now() };
       this.log(`[quark] 转码档已合并：共 ${merged.length} 档（${merged.map((q) => q.label).join(' / ')}）`);
       try {
         this.opts.onTranscodeReady?.({ qualities: merged, selectedQuality: this.current.selectedQuality });
@@ -2651,6 +2691,74 @@ const DRIVE_SHARE_CACHE_MS = 12 * 60 * 60 * 1000;
 const DRIVE_SHARE_MAX_BATCH = 50;
 const EXCLUDED_SHARE_DIR_NAMES = new Set(['星幕缓存', '星幕临时影院', '星幕收藏夹', '我的网盘', '根目录', '当前目录']);
 const GENERIC_DRIVE_DIR_NAMES = new Set(['我的网盘', '根目录', '当前目录', '星幕缓存', '星幕临时影院', '星幕收藏夹']);
+
+interface DriveShareEntry {
+  readonly shareId: string;
+  readonly passcode: string;
+  readonly shareUrl: string;
+  readonly batchIndex: number;
+  readonly createdAt: number;
+}
+
+/** v5.1.6：我的网盘 12h 临时分享缓存落盘路径（不含 Cookie/Token，重开软件 0ms 复用） */
+export function driveShareCachePath(userDataDir: string): string {
+  return join(userDataDir, 'drive-share-cache.json');
+}
+
+function loadDriveShareCache(
+  userDataDir: string,
+  target: Map<string, DriveShareEntry>,
+  log?: (m: string) => void,
+): void {
+  const p = driveShareCachePath(userDataDir);
+  if (!existsSync(p)) return;
+  try {
+    const raw = JSON.parse(readFileSync(p, 'utf8')) as Record<string, DriveShareEntry>;
+    if (!raw || typeof raw !== 'object') return;
+    const now = Date.now();
+    let loaded = 0;
+    for (const [fid, v] of Object.entries(raw)) {
+      if (!fid || !v || typeof v.shareId !== 'string' || !v.shareId) continue;
+      if (typeof v.createdAt !== 'number' || now - v.createdAt > DRIVE_SHARE_CACHE_MS) continue;
+      target.set(fid, {
+        shareId: v.shareId,
+        passcode: String(v.passcode ?? ''),
+        shareUrl: String(v.shareUrl ?? `https://pan.quark.cn/s/${v.shareId}`),
+        batchIndex: Number.isFinite(v.batchIndex) && v.batchIndex >= 0 ? Math.trunc(v.batchIndex) : 0,
+        createdAt: v.createdAt,
+      });
+      loaded++;
+    }
+    if (loaded > 0) log?.(`[quark] 已恢复 ${loaded} 条网盘临时分享缓存（12h 内零创建延迟）`);
+  } catch { /* 损坏忽略 */ }
+}
+
+function saveDriveShareCache(
+  userDataDir: string,
+  source: Map<string, DriveShareEntry>,
+  log?: (m: string) => void,
+): void {
+  try {
+    const now = Date.now();
+    const out: Record<string, DriveShareEntry> = {};
+    const entries = [...source.entries()]
+      .filter(([, v]) => now - v.createdAt <= DRIVE_SHARE_CACHE_MS)
+      .slice(-400);
+    for (const [fid, v] of entries) out[fid] = v;
+    const p = driveShareCachePath(userDataDir);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify(out), 'utf8');
+  } catch (e) {
+    log?.('[quark] 写网盘临时分享缓存失败：' + (e instanceof Error ? e.message : String(e)));
+  }
+}
+
+function clearDriveShareCache(userDataDir: string): void {
+  try {
+    const p = driveShareCachePath(userDataDir);
+    if (existsSync(p)) unlinkSync(p);
+  } catch { /* */ }
+}
 
 /** 与安卓端字节级一致的夸克账号短标签（不可逆 SHA-256 前 12 位 hex，绝不含隐私明文） */
 export function computeQuarkOwnerTag(nickname: string): string {

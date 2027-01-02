@@ -1488,9 +1488,9 @@ export class WatchPartyService {
       const drift = this.watchPartyDriftSec(targetSec);
       if (drift === null) return;
       const driftMs = Math.abs(drift) * 1000;
-      if (driftMs < 250) return;
+      if (driftMs < 220) return;
       /* 只有硬跳才占长抑制窗；微调追平只占 400ms */
-      this.markDriftCorrection(driftMs >= 750 ? 700 : 400);
+      this.markDriftCorrection(driftMs >= 1_250 ? 700 : 400);
       try {
         this.onRemoteControl?.({
           action: 'heartbeat',
