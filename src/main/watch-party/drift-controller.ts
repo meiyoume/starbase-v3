@@ -36,18 +36,18 @@ export interface StartupGuardInput {
 export class DriftController {
   /** 死区：小于 250ms 一律纯原速不动（远优于 0.5s 目标，杜绝频繁变速感） */
   static readonly DEADZONE_MS = 250;
-  /** 轻度微调上界（250–500ms → 极温和 ±4%；500–750ms → 温和 ±7%） */
+  /** 轻度微调上界（250–500ms → 极温和 ±4%；500–750ms → 温和 ±5~7%） */
   static readonly GENTLE_DRIFT_MS = 500;
-  /** 硬跳阈值（≥750ms 直接带实测时延补偿一步精准跳齐，绝不靠长时间加速追赶） */
+  /** 硬跳阈值（≥750ms 直接带实测时延补偿一步精准跳齐，稳锁 1000ms 以内） */
   static readonly HARD_SEEK_DRIFT_MS = 750;
-  /** 快速收敛窗内的硬跳阈值（开播/拖动后 4.5s 内 ≥550ms 一步跳齐进半秒内） */
-  static readonly FAST_SYNC_SEEK_MS = 550;
+  /** 快速收敛窗内的硬跳阈值（开播/拖动后 5.5s 内 ≥380ms 一步跳齐进半秒内） */
+  static readonly FAST_SYNC_SEEK_MS = 380;
   /** 硬跳后的冷却窗口（2.8s 内不重复硬跳，给 4K 解码落位留足余量） */
   static readonly HARD_SEEK_COOLDOWN_MS = 2_800;
   /** 起播稳定保护窗（2.5s 内屏蔽 mpv 初期吐出的 0.0s / 瞬态 pause） */
   static readonly STARTUP_GUARD_MS = 2_500;
   /** 开播/拖动后快速收敛窗 */
-  static readonly FAST_SYNC_WINDOW_MS = 4_500;
+  static readonly FAST_SYNC_WINDOW_MS = 5_500;
   /** 同位置本地 seek 屏蔽屏障重 seek 窗口 */
   static readonly LOCAL_SEEK_MATCH_MS = 3_000;
 
@@ -189,7 +189,7 @@ export class DriftController {
         (driftMs - DriftController.GENTLE_DRIFT_MS)
           / (DriftController.HARD_SEEK_DRIFT_MS - DriftController.GENTLE_DRIFT_MS),
       );
-      /* v5.0.7：500–750ms 仅用克制的 ±5%–±7% 瞬时微调，快速落回 <250ms 后立刻回 1.0x 原速 */
+      /* v5.0.7/v5.1.3：500–750ms 采用克制的 ±5%–±7% 微调，快速落回 <250ms 后立刻回 1.0x 原速 */
       const mag = 0.05 + 0.02 * t;
       const factor = signedErr > 0 ? 1 + mag : 1 - mag;
       return {

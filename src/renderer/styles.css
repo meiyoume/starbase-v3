@@ -1109,30 +1109,17 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
 
 /* ---- 详情抽屉（避开 64px 顶栏与右上系统按钮）---- */
 .scrim {
-  /**
-   * **v4.2.0：去掉 `backdrop-filter: blur(3px)`**。
-   *
-   * 全屏遮罩上的实时模糊要整块离屏纹理 + 逐帧重算，抽屉滑入动画期间
-   * 每一帧都在重模糊整个窗口。改成稍深的半透明纯色，视觉几乎无差，
-   * 但 GPU 开销归零。
-   */
-  position: fixed; inset: 0; background: rgba(13, 17, 32, 0.42);
+  position: fixed; inset: 0; background: rgba(13, 17, 32, 0.36);
   opacity: 0; pointer-events: none;
-  transition: opacity 300ms var(--ease); z-index: 40;
+  transition: opacity 140ms ease; z-index: 40;
 }
 .scrim[data-on='true'] { opacity: 1; pointer-events: auto; }
-/**
- * ⚠ **抽屉顶部必须落在 64px 顶栏之下**，并且右侧避开系统 `— □ ×`。
- * 顶栏高 64 + 顶部留 12 → `top: 76px`；右上系统按钮区由主进程的
- * titleBarOverlay 画在窗口右上角（约 138×44），抽屉 right:12 时
- * 顶边在 76px 处，已经不与之重叠；再加 8px 安全余量更稳。
- */
 .drawer {
   position: fixed; top: calc(var(--topbar-h) + 12px); right: 12px; bottom: 12px;
   width: 580px; max-width: calc(100vw - 24px);
   background: var(--bg); border-radius: 24px; box-shadow: var(--shadow-lg);
-  transform: translateX(calc(100% + 30px));
-  transition: transform 450ms var(--ease-pop); z-index: 41;
+  transform: translateX(calc(100% + 24px));
+  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.3, 1); z-index: 41;
   will-change: transform;
   display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line);
 }
@@ -1232,25 +1219,48 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
   flex: 1; min-width: 0; font-size: 13px; background: none; border: 0; outline: 0;
   color: var(--text); font-family: inherit;
 }
-.ft { border: 1px solid var(--line); border-radius: 18px; overflow: hidden; }
+.ft { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 .ft-row {
   display: grid; grid-template-columns: minmax(0, 1fr) 110px 150px 120px;
-  align-items: center; gap: 16px; padding: 0 18px; height: 58px;
+  align-items: center; gap: 16px; padding: 0 16px; height: 50px;
   border-top: 1px solid var(--line); cursor: pointer;
-  transition: background 120ms var(--ease);
+  transition: background 90ms ease;
 }
 .ft-row:first-child { border-top: 0; }
 .ft-row:hover { background: var(--bg-soft); }
+.ft-row:active { background: var(--hover); }
 .ft-row.head {
-  height: 42px; font-size: 12px; color: var(--text-3); font-weight: 500;
+  height: 38px; font-size: 12px; color: var(--text-3); font-weight: 500;
   cursor: default; background: var(--side);
 }
-.ft-name { display: flex; align-items: center; gap: 13px; min-width: 0; }
+.ft-name { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .ft-name b {
   font-weight: 500; font-size: 13.5px; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.f-ic { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; flex: none; }
+.f-thumb {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  border-radius: 6px;
+  overflow: hidden;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: #171a21;
+  color: rgba(255, 255, 255, .65);
+  border: 1px solid var(--line);
+}
+.f-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  z-index: 1;
+}
+.f-ic { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; flex: none; }
 .f-ic .ic { width: 18px; height: 18px; }
 .f-ic.folder { background: #fff3d6; color: #e09a12; }
 .f-ic.video { background: var(--accent-soft); color: var(--accent); }
@@ -1873,8 +1883,17 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   justify-content: center;
   overflow: hidden;
 }
+.qk-ep-thumb__img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  z-index: 1;
+}
 .cinema-drawer .qk-ep-card[data-active='true'] .qk-ep-thumb {
-  border-color: rgba(78, 139, 255, .4);
+  border-color: rgba(78, 139, 255, .45);
   background: linear-gradient(145deg, #1d2840 0%, #131823 100%);
 }
 .qk-ep-thumb__num {
@@ -1891,10 +1910,11 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   position: absolute;
   right: 4px;
   bottom: 4px;
+  z-index: 2;
   padding: 0 4px;
   border-radius: 3px;
-  background: rgba(0, 0, 0, .72);
-  color: rgba(255, 255, 255, .9);
+  background: rgba(0, 0, 0, .74);
+  color: rgba(255, 255, 255, .92);
   font-size: 10px;
   line-height: 15px;
   font-variant-numeric: tabular-nums;

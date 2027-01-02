@@ -651,9 +651,22 @@ export function QuarkPage(props: QuarkPageProps): JSX.Element {
                   onClick={() => void playEntry(e)}
                 >
                   <div className="ft-name">
-                    <span className={`f-ic ${kind}`}>
-                      {e.isDir ? <IconFolder /> : e.isVideo ? <IconVideo /> : e.isSubtitle ? <IconSubtitle /> : <IconFile />}
-                    </span>
+                    {e.isVideo && e.thumbnail ? (
+                      <span className="f-thumb">
+                        <img
+                          src={e.thumbnail}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          onError={(ev) => { ev.currentTarget.style.display = 'none'; }}
+                        />
+                        <IconVideo />
+                      </span>
+                    ) : (
+                      <span className={`f-ic ${kind}`}>
+                        {e.isDir ? <IconFolder /> : e.isVideo ? <IconVideo /> : e.isSubtitle ? <IconSubtitle /> : <IconFile />}
+                      </span>
+                    )}
                     <b title={e.name}>{e.name}</b>
                   </div>
                   <span className="ft-size">{e.isDir ? `${'' }—` : fmtBytes(e.sizeBytes)}</span>

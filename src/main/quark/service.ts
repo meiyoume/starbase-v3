@@ -340,6 +340,15 @@ export class QuarkService {
     this.proxy = new StreamProxy({
       fetchUpstream: (a) => this.fetchUpstream(a),
       refreshUrl: (fid) => this.refreshDirectUrl(fid),
+      getThumbHeaders: () => {
+        const cookie = this.currentCookie();
+        return {
+          Referer: 'https://pan.quark.cn/',
+          Origin: 'https://pan.quark.cn',
+          'User-Agent': QUARK_PC_CLIENT_UA,
+          ...(cookie ? { Cookie: cookie } : {}),
+        };
+      },
       cacheRoot: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
       log: this.log,
@@ -521,8 +530,33 @@ export class QuarkService {
     }
     const r = await this.api.listDir(fid);
     if (!r.ok) return r;
-    this.dirCache.set(key, { at: Date.now(), entries: r.data });
-    return ok({ fid: key, crumbs: crumbsOf(key), entries: r.data });
+    const entries = this.localizeEntries(r.data);
+    this.dirCache.set(key, { at: Date.now(), entries });
+    return ok({ fid: key, crumbs: crumbsOf(key), entries });
+  }
+
+  /** v5.1.3：把夸克自带缩略图 URL 包装到本地带鉴权+内存缓存的 /thumb 代理，避免前端 403 且零重复拉取 */
+  private localizeThumb(rawUrl?: string): string | undefined {
+    const u = String(rawUrl || '').trim();
+    if (!u || !/^https?:\/\//i.test(u)) return undefined;
+    if (/^http:\/\/127\.0\.0\.1:\d+\/thumb\?/i.test(u)) return u;
+    const port = this.proxy.basePort;
+    if (!port) return u;
+    return `http://127.0.0.1:${port}/thumb?u=${encodeURIComponent(Buffer.from(u, 'utf8').toString('base64url'))}`;
+  }
+
+  private localizeEntries(list: readonly QuarkEntry[]): QuarkEntry[] {
+    return list.map((e) => {
+      const t = this.localizeThumb(e.thumbnail);
+      return t && t !== e.thumbnail ? { ...e, thumbnail: t } : e;
+    });
+  }
+
+  private localizeEpisodes<T extends ShareResolution['episodes'][number]>(list: readonly T[]): T[] {
+    return list.map((ep) => {
+      const t = this.localizeThumb(ep.thumbnail);
+      return t && t !== ep.thumbnail ? { ...ep, thumbnail: t } : ep;
+    });
   }
 
   /** 某个目录的缓存是否还在（诊断/单测用） */
@@ -540,7 +574,9 @@ export class QuarkService {
   async search(kw: string): Promise<Result<QuarkEntry[]>> {
     await this.ensureStarted();
     if (!this.api.hasSession()) return fail(appError('AUTH', '还没登录夸克，请先扫码登录'));
-    return this.api.search(kw);
+    const r = await this.api.search(kw);
+    if (!r.ok) return r;
+    return ok(this.localizeEntries(r.data));
   }
 
   /**
@@ -797,7 +833,7 @@ export class QuarkService {
         if (!e.isDir && e.shareFidToken) tokenByFid.set(e.fid, e.shareFidToken);
       }
       const cleaned = cleanDirectoryEntries(entries);
-      const eps = buildEpisodes(cleaned.videos, cleaned.subtitles);
+      const eps = this.localizeEpisodes(buildEpisodes(cleaned.videos, cleaned.subtitles));
       const videos: ShareBrowseFile[] = eps.map((ep) => ({
         ...ep,
         shareFidToken: tokenByFid.get(ep.fid) ?? '',
@@ -1470,9 +1506,10 @@ export class QuarkService {
 
     const qualities = buildQualities(dl.data.link.transcode);
     const selected = dl.data.viaPlayApi ? (dl.data.link.transcode[0]?.id ?? 'original') : 'original';
+    const localizedEpisodes = this.localizeEpisodes(res.episodes);
     this.current = {
       pwdId: lr.pwdId, index: i, cloudFid,
-      title: res.title, episodes: res.episodes,
+      title: res.title, episodes: localizedEpisodes,
       streamToken: token, directUrl: dl.data.link.url, originalDirectUrl: dl.data.viaPlayApi ? '' : dl.data.link.url, originKey,
       /** 走的是官方转码流时如实记录档位，续签才不会串回原画 MKV */
       qualities, selectedQuality: selected,
@@ -1482,8 +1519,8 @@ export class QuarkService {
 
     // 外挂字幕：下载到会话临时目录（由上层调 mpv.addSubtitle）
     return ok({
-      ok: true, index: i, total: res.episodes.length, title: res.title,
-      episodes: res.episodes,
+      ok: true, index: i, total: localizedEpisodes.length, title: res.title,
+      episodes: localizedEpisodes,
       streamUrl,
       ...(delivery.streamHeaders ? { streamHeaders: delivery.streamHeaders } : {}),
       qualities,
@@ -2136,12 +2173,20 @@ export class QuarkService {
       }
     }
     const cleanEntries = entries.length > 0 ? cleanDirectoryEntries(entries) : { videos: [], subtitles: [], filtered: [] };
-    let episodes = buildEpisodes(cleanEntries.videos, cleanEntries.subtitles);
+    let episodes = this.localizeEpisodes(buildEpisodes(cleanEntries.videos, cleanEntries.subtitles));
     let idx = episodes.findIndex((e) => e.fid === fid);
     if (idx < 0) {
       const matched = entries.find((e) => e.fid === fid);
       const singleName = matched?.name || fallbackName;
-      const single = { fid, name: singleName, sizeBytes: matched?.sizeBytes ?? sizeBytes, episode: 0 };
+      const singleThumb = this.localizeThumb(matched?.thumbnail);
+      const single = {
+        fid,
+        name: singleName,
+        sizeBytes: matched?.sizeBytes ?? sizeBytes,
+        episode: 0,
+        ...(singleThumb ? { thumbnail: singleThumb } : {}),
+        ...(matched?.durationSec && matched.durationSec > 0 ? { durationSec: matched.durationSec } : {}),
+      };
       episodes = episodes.length > 0 ? [single, ...episodes] : [single];
       idx = 0;
     }
@@ -2159,7 +2204,9 @@ export class QuarkService {
     const syncBatchIndex = cachedShare
       ? cachedShare.batchIndex
       : (typeof req.syncShareMeta?.batchIndex === 'number' ? req.syncShareMeta.batchIndex : undefined);
-    const ownerTag = (await this.ensureOwnerTag()) || req.syncShareMeta?.ownerTag || '';
+    /* v5.1.3：绝不在开播关键路径上 await ensureOwnerTag()（真机日志证实它会多打 2 次账号接口白白卡住 953ms）；改同步读缓存 + 后台预热 */
+    const ownerTag = this.ownerTag() || req.syncShareMeta?.ownerTag || '';
+    if (!ownerTag) void this.ensureOwnerTag().catch(() => { /* */ });
     /* v5.0.3：await 回来若请求已被更新的起播覆盖（stale），严禁污染 ownDriveContext 与 pendingSubtitle */
     if (!isStale?.()) {
       if (curEp.subtitleFid && curEp.subtitleName) {

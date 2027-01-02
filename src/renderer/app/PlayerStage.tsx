@@ -1170,7 +1170,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                         const isPending = !viewingOtherFolder && props.epPending === i;
                         const watched = watchedOf(e);
                         const pct = isCurrent && dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : (watched?.percent ?? 0);
-                        const epDur = isCurrent && dur > 0 ? dur : (watched?.duration ?? 0);
+                        const epDur = isCurrent && dur > 0 ? dur : (e.durationSec || watched?.duration || 0);
                         return (
                           <button
                             key={e.fid}
@@ -1192,10 +1192,20 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                               props.onSelectEpisode?.(i);
                             }}
                           >
-                            {/* 1:1 夸克 96×54 16:9 暗影封面框（零网盘额外请求） */}
+                            {/* 1:1 夸克 96×54 16:9 真实视频封面（复用列表接口自带缩略图，零额外 API 请求，失败无缝退回集号暗影槽） */}
                             <span className="qk-ep-thumb">
+                              {e.thumbnail ? (
+                                <img
+                                  src={e.thumbnail}
+                                  alt=""
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="qk-ep-thumb__img"
+                                  onError={(ev) => { ev.currentTarget.style.display = 'none'; }}
+                                />
+                              ) : null}
                               {isPending ? (
-                                <span className="ch-spin" aria-hidden />
+                                <span className="ch-spin relative z-[1]" aria-hidden />
                               ) : (
                                 <span className="qk-ep-thumb__num">{epFmt.shortBadge}</span>
                               )}

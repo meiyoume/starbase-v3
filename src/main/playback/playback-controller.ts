@@ -1292,31 +1292,31 @@ export class PlaybackController {
           this.clearWpRateNudge(false);
           if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           await this.mpv.setPaused(true);
-          if (driftMs > 200) await this.mpv.seek(opts.targetPositionSec, { exact: true });
+          if (driftMs > 150) await this.mpv.seek(opts.targetPositionSec, { exact: true });
         } else if (opts.action === 'play') {
           this.clearWpRateNudge(false);
           if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
-          /* v5.0.7：起播免重 seek 容差收紧到 450ms，并按实测 seek 耗时提前落位，确保开播即锁进半秒内 */
+          /* v5.0.7/v5.1.3：屏障开播 <=450ms 不中断放行，350ms 后由 FAST_SYNC_SEEK_MS(380ms) 与 650ms 锚点迅速锁进半秒内 */
           if (driftMs > 450) {
             await this.seekExactAndMeasure(opts.targetPositionSec + this.mpvSeekLeadSec(baseSpeed), ctrlSeq);
           }
           await this.mpv.setPaused(false);
           this.drift.noteFastSync(Date.now());
-          this.scheduleWpRecheck(450);
-          this.scheduleWpRecheck2(1_400);
+          this.scheduleWpRecheck(350);
+          this.scheduleWpRecheck2(1_000);
         } else if (opts.action === 'seek') {
           this.clearWpRateNudge(false);
           if (Math.abs(actualSpeed - baseSpeed) > 0.01) await this.mpv.setSpeed(baseSpeed);
           const lead = opts.playback.paused ? 0 : this.mpvSeekLeadSec(baseSpeed);
-          if (driftMs > 250) {
+          if (driftMs > 160) {
             if (opts.playback.paused) await this.mpv.seek(opts.targetPositionSec, { exact: true });
             else await this.seekExactAndMeasure(opts.targetPositionSec + lead, ctrlSeq);
           }
           if (st.paused !== opts.playback.paused) await this.mpv.setPaused(opts.playback.paused);
           if (!opts.playback.paused) {
             this.drift.noteFastSync(Date.now());
-            this.scheduleWpRecheck(450);
-            this.scheduleWpRecheck2(1_400);
+            this.scheduleWpRecheck(350);
+            this.scheduleWpRecheck2(1_000);
           }
         } else if (opts.action === 'speed') {
           this.clearWpRateNudge(false);

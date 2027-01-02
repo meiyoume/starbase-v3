@@ -330,6 +330,8 @@ export function buildEpisodes(videos: readonly QuarkEntry[], subs: readonly Quar
       name: v.name,
       sizeBytes: v.sizeBytes,
       episode: parseEpisodeNumber(v.name),
+      ...(v.thumbnail ? { thumbnail: v.thumbnail } : {}),
+      ...(v.durationSec && v.durationSec > 0 ? { durationSec: v.durationSec } : {}),
       ...(s ? { subtitleName: s.name, subtitleFid: s.fid } : {}),
     };
   });

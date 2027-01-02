@@ -159,8 +159,12 @@ export class StageCoordinator {
   /** 当前活跃的媒体引擎（互斥） */
   private active: MediaEngine | null = null;
   private mpvHwnd: bigint | null = null;
-  /** v5.1.2：记录上次成功摆位的 mpv 句柄与物理矩形，完全相同时跳过冗余 SetWindowPos（消灭 5~8 次连环抖动） */
-  private lastPlacedMpv: { hwnd: bigint; x: number; y: number; w: number; h: number } | null = null;
+  /** v5.1.2/v5.1.3：记录上次成功摆位的 mpv 句柄与目标/实际物理矩形，目标相同时跳过冗余 SetWindowPos（含全屏 2561→2560 裁剪去重） */
+  private lastPlacedMpv: {
+    hwnd: bigint;
+    tx: number; ty: number; tw: number; th: number;
+    x: number; y: number; w: number; h: number;
+  } | null = null;
   /**
    * **已经配过视频窗样式的句柄**（v3.4.0）。
    *
@@ -290,6 +294,7 @@ export class StageCoordinator {
    */
   private gestureFlips = 0;
   private gestureStartedAt = 0;
+  private lastGestureClickAt = 0;
   /** 最近一次 toggle 的权威结果（仅在串行链内写入） */
   private lastTogglePaused: boolean | null = null;
   private lastClickAt = 0;
@@ -1611,24 +1616,28 @@ export class StageCoordinator {
     }
   }
 
-  /** v5.1.2：若句柄与目标物理矩形完全一致且窗口已可见，跳过冗余 SetWindowPos，消除开播/切侧栏多轮抖动 */
+  /** v5.1.2/v5.1.3：若句柄与目标物理矩形完全一致（含全屏 +1px FSO 裁剪等价）且窗口已可见，跳过冗余 SetWindowPos */
   private placeMpvIfChanged(hwnd: bigint, target: PhysicalRect, force = false): PhysicalRect | null {
     const prev = this.lastPlacedMpv;
     if (
       !force
       && prev
       && prev.hwnd === hwnd
-      && prev.x === target.x
-      && prev.y === target.y
-      && prev.w === target.width
-      && prev.h === target.height
+      && (
+        (prev.tx === target.x && prev.ty === target.y && prev.tw === target.width && prev.th === target.height)
+        || (prev.x === target.x && prev.y === target.y && prev.w === target.width && prev.h === target.height)
+      )
       && isWindowVisible(hwnd)
     ) {
       return null;
     }
     const got = placeWindow(hwnd, target);
     if (got) {
-      this.lastPlacedMpv = { hwnd, x: got.x, y: got.y, w: got.width, h: got.height };
+      this.lastPlacedMpv = {
+        hwnd,
+        tx: target.x, ty: target.y, tw: target.width, th: target.height,
+        x: got.x, y: got.y, w: got.width, h: got.height,
+      };
     }
     return got;
   }
@@ -2212,20 +2221,22 @@ export class StageCoordinator {
       this.log('[stage] 点视频 → 收起' + (hadSide ? '增强面板' : '菜单') + '并吞掉本次暂停');
       return;
     }
-    const gestureWindowMs = Math.max(700, DOUBLE_CLICK_WINDOW_MS * 2);
+    /* v5.1.3：手势窗从 700ms 收紧为 DOUBLE_CLICK_WINDOW_MS+100 (340ms) 且按相邻两次点击间隔判别，
+       彻底修复「500ms 前单击过、紧接着双击进全屏却被算成偶数翻留在暂停态」的真机顽疾 */
+    const gestureWindowMs = DOUBLE_CLICK_WINDOW_MS + 100;
     this.lastClickAt = nowClick;
-    /**
-     * 在串行 pause 链里执行翻转并累计 `gestureFlips`（Phase 3 根治竞态）：
-     *  - 距上手势超过 700ms 视为新手势（陈年单击不再污染后续双击奇偶）；
-     *  - `actDoubleClick` 也在同一条串行链里读 `gestureFlips`，杜绝在 click #2 尚未落地时读到奇数误暂停。
-     */
     this.queuePause(async () => {
-      if (this.gestureFlips === 0 || nowClick - this.gestureStartedAt > gestureWindowMs) {
+      if (
+        this.gestureFlips === 0
+        || (this.lastGestureClickAt > 0 && nowClick - this.lastGestureClickAt > gestureWindowMs)
+        || nowClick - this.gestureStartedAt > gestureWindowMs * 2
+      ) {
         this.gestureFlips = 0;
         this.gestureStartedAt = nowClick;
       }
       const r = await this.mpv.togglePause();
       this.gestureFlips += 1;
+      this.lastGestureClickAt = nowClick;
       this.lastTogglePaused = r;
       try { this.playbackSyncHooks?.onUserPause?.(r); } catch { /* */ }
       this.log(`[stage] click toggle done → ${r ? 'P' : 'N'}（本手势第 ${this.gestureFlips} 翻）`);
@@ -2238,21 +2249,17 @@ export class StageCoordinator {
   /** 画面双击：在串行链内按真实翻转奇偶抵消单击暂停，再切换全屏 */
   actDoubleClick(at?: number): void {
     const nowDbl = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
-    const gestureWindowMs = Math.max(700, DOUBLE_CLICK_WINDOW_MS * 2);
+    const gestureWindowMs = DOUBLE_CLICK_WINDOW_MS + 100;
     /** 吞掉双击判定窗口内随后补发的尾随单击（见 `actClick` 注释） */
     this.swallowClicksUntil = Math.max(Date.now(), nowDbl) + CLICK_SWALLOW_MS;
     this.lastClickAt = 0;
-    /**
-     * 严格排在所有已入队的 `actClick` 之后再读 `gestureFlips` 判奇偶：
-     *  · 偶数翻（例如 HUD 双击两下 click 都已落位）→ 状态已回到点击前，不补翻；
-     *  · 奇数翻（例如 mpv 仅发 1 下 click 或合成器合并）→ 补翻一次精准还原；
-     *  · 超过手势有效窗的陈年单击直接清零，不误翻。
-     */
     this.queuePause(async () => {
-      const fresh = this.gestureFlips > 0 && (nowDbl - this.gestureStartedAt <= gestureWindowMs + 100);
+      const refAt = this.lastGestureClickAt || this.gestureStartedAt;
+      const fresh = this.gestureFlips > 0 && (nowDbl - refAt <= gestureWindowMs + 80);
       const flips = fresh ? this.gestureFlips : 0;
       this.gestureFlips = 0;
       this.gestureStartedAt = 0;
+      this.lastGestureClickAt = 0;
       const needFlip = flips > 0 && (flips % 2) === 1;
       if (needFlip && this.active?.kind === 'mpv') {
         const r = await this.mpv.togglePause();

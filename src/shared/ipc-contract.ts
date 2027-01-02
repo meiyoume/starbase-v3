@@ -1144,6 +1144,10 @@ export interface QuarkEntry {
   readonly isVideo: boolean;
   /** 是否字幕 */
   readonly isSubtitle: boolean;
+  /** v5.1.3：夸克列表接口自带的预览封面 URL（零额外 API 请求） */
+  readonly thumbnail?: string;
+  /** v5.1.3：夸克列表接口自带的视频时长（秒） */
+  readonly durationSec?: number;
   /**
    * 分享条目的 `share_fid_token`（**只在分享列表里有**）。
    *
@@ -1170,6 +1174,10 @@ export interface ShareEpisode {
   readonly sizeBytes: number;
   /** 自然集数（解析不出来为 0） */
   readonly episode: number;
+  /** v5.1.3：视频预览封面（经本地缓存代理或直链，零额外夸克 API 请求） */
+  readonly thumbnail?: string;
+  /** v5.1.3：视频时长（秒） */
+  readonly durationSec?: number;
   /** 同目录匹配到的字幕（文件名，可能为空） */
   readonly subtitleName?: string;
   readonly subtitleFid?: string;

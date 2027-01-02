@@ -2527,12 +2527,13 @@ export class WatchPartyService {
         this.localHint = { positionSec: startPos, paused: false, speed, at: localNowMs() };
         this.emitEvent({ kind: 'sync-control', actorNick: actor, action: 'play', playback: firePb, message: `💕 ${actor} 开始了播放 (${fmtClockShort(startPos)})` });
         if (this.postReleaseAnchorTimer) clearTimeout(this.postReleaseAnchorTimer);
+        /* v5.1.3：屏障放行后 650ms 即补发真实出画锚点（提前 750ms 收敛），随后 2s 周期锚点持续稳锁 <400ms */
         this.postReleaseAnchorTimer = setTimeout(() => {
           this.postReleaseAnchorTimer = null;
           if (!this.isConnected() || this.barrier || this.lateJoining || this.awaitingBarrierMedia) return;
           if (!this.isAuthoritativeClockLeader()) return;
           this.sendAnchor(null);
-        }, 1_400);
+        }, 650);
         this.postReleaseAnchorTimer.unref?.();
       }, releaseDelay);
       this.barrierReleaseTimer.unref?.();

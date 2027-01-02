@@ -263,4 +263,39 @@ describe('v5.1.0 纯黑沉浸影院几何与片头片尾跳过逻辑', () => {
     const stageSrc = readFileSync(join(ROOT, 'src/main/stage/stage-coordinator.ts'), 'utf8');
     expect(stageSrc).toContain('placeMpvIfChanged(');
   });
+
+  it('v5.1.3：toEntry 与 buildEpisodes 透传夸克缩略图封面与时长（零额外 API 请求）', async () => {
+    const { toEntry } = await import('../src/main/quark/api');
+    const { buildEpisodes } = await import('../src/main/quark/share-parser');
+    const e = toEntry({
+      fid: 'f169',
+      file_name: '169.mkv',
+      file_type: 1,
+      size: 2_000_000_000,
+      preview_url: 'https://pds-file.quark.cn/thumb/169.jpg',
+      video_duration: 1250000,
+    });
+    expect(e?.thumbnail).toBe('https://pds-file.quark.cn/thumb/169.jpg');
+    expect(e?.durationSec).toBe(1250);
+    const eps = buildEpisodes([e!], []);
+    expect(eps[0]?.thumbnail).toBe('https://pds-file.quark.cn/thumb/169.jpg');
+    expect(eps[0]?.durationSec).toBe(1250);
+  });
+
+  it('v5.1.3：开播路径移除阻塞式 await ensureOwnerTag、收紧双击手势窗与吞点击窗、压紧一起看同步阈值', async () => {
+    const svcSrc = readFileSync(join(ROOT, 'src/main/quark/service.ts'), 'utf8');
+    const buildIdx = svcSrc.indexOf('private async buildOwnDriveResult(');
+    expect(buildIdx).toBeGreaterThan(-1);
+    expect(svcSrc.slice(buildIdx, buildIdx + 2400)).not.toContain('await this.ensureOwnerTag()');
+
+    const { CLICK_SWALLOW_MS } = await import('../src/shared/constants');
+    expect(CLICK_SWALLOW_MS).toBeLessThanOrEqual(300);
+
+    const { DriftController } = await import('../src/main/watch-party/drift-controller');
+    expect(DriftController.FAST_SYNC_SEEK_MS).toBeLessThanOrEqual(400);
+    expect(DriftController.FAST_SYNC_WINDOW_MS).toBeGreaterThanOrEqual(5_500);
+
+    const stageSrc = readFileSync(join(ROOT, 'src/main/stage/stage-coordinator.ts'), 'utf8');
+    expect(stageSrc).toContain('lastGestureClickAt');
+  });
 });

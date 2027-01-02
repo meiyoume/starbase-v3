@@ -18,6 +18,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes } from 'node:crypto';
 import {
   CACHE_CHUNK_BYTES,
+  LOOPBACK_HOSTS,
+  OFFLINE_ENV_KEY,
   QUARK_MAX_CONCURRENCY,
   QUARK_THROTTLED_CONCURRENCY,
   STREAM_BIND_HOST,
@@ -113,6 +115,8 @@ interface Session {
 export interface StreamProxyOptions {
   readonly fetchUpstream: UpstreamFetcher;
   readonly refreshUrl: UrlRefresher;
+  /** v5.1.3：为本地 /thumb 缩略图代理提供鉴权头（Referer/UA/Cookie），仅用于夸克白名单域名 */
+  readonly getThumbHeaders?: () => Record<string, string>;
   /** 缓存根目录（会话子目录建在它下面） */
   readonly cacheRoot: string;
   readonly maxCacheBytes: number;
@@ -166,6 +170,10 @@ export class StreamProxy {
   private upstreamRequests = 0;
   /** 预读任务（每个会话最多一组，seek 时整组取消） */
   private readonly prefetchers = new Map<string, AbortController>();
+  /** v5.1.3：夸克视频缩略图 LRU 内存缓存（上限 240 张，翻页/重开 0ms 零重复网络请求） */
+  private readonly thumbCache = new Map<string, { readonly body: Buffer; readonly contentType: string }>();
+  private static readonly THUMB_CACHE_MAX = 240;
+  private static readonly THUMB_MAX_BYTES = 512 * 1024;
 
   constructor(opts: StreamProxyOptions) {
     this.opts = opts;
@@ -357,6 +365,10 @@ export class StreamProxy {
 
     try {
       const url = req.url ?? '';
+      if (url.startsWith('/thumb?')) {
+        await this.handleThumb(url, res, ctl.signal);
+        return;
+      }
       const m = /^\/s\/([0-9a-f]{16,})\/(.+)$/.exec(url.split('?')[0] ?? '');
       if (!m || !m[1]) { this.fail(res, 404, '流地址无效'); return; }
       const token = m[1];
@@ -1009,6 +1021,89 @@ export class StreamProxy {
     if (!Number.isFinite(end) || end <= start) return null;
     if (total > 0 && end > total) end = total;
     return { start, end, openEnd };
+  }
+
+  /** v5.1.3：仅代理夸克/阿里云白名单域名的视频缩略图（带 240 张 LRU 内存缓存与离线红线） */
+  private async handleThumb(rawUrl: string, res: ServerResponse, signal: AbortSignal): Promise<void> {
+    let target = '';
+    try {
+      const sp = new URLSearchParams(rawUrl.slice(rawUrl.indexOf('?') + 1));
+      const b64 = sp.get('u') ?? '';
+      if (!b64 || b64.length > 2048) { this.fail(res, 400, 'bad thumb'); return; }
+      target = Buffer.from(b64, 'base64url').toString('utf8');
+    } catch {
+      this.fail(res, 400, 'bad thumb');
+      return;
+    }
+    let parsed: URL;
+    try { parsed = new URL(target); } catch { this.fail(res, 400, 'bad url'); return; }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      this.fail(res, 403, 'bad scheme');
+      return;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoop = LOOPBACK_HOSTS.includes(host);
+    if (process.env[OFFLINE_ENV_KEY] === '1' && !isLoop) {
+      this.fail(res, 403, 'offline');
+      return;
+    }
+    const allowed = isLoop || /(?:^|\.)(?:quark\.cn|uc\.cn|aliyuncs\.com|alicdn\.com|myqcloud\.com)$/i.test(host);
+    if (!allowed) {
+      this.fail(res, 403, 'host not allowed');
+      return;
+    }
+    const hit = this.thumbCache.get(target);
+    if (hit) {
+      res.writeHead(200, {
+        'Content-Type': hit.contentType,
+        'Content-Length': String(hit.body.length),
+        'Cache-Control': 'public, max-age=3600',
+      });
+      res.end(hit.body);
+      return;
+    }
+    const timeoutCtl = new AbortController();
+    const timer = setTimeout(() => timeoutCtl.abort(), 8_000);
+    const onAbort = (): void => timeoutCtl.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const extraHeaders = this.opts.getThumbHeaders?.() ?? {};
+      const up = await fetch(target, {
+        method: 'GET',
+        headers: {
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          ...extraHeaders,
+        },
+        signal: timeoutCtl.signal,
+      });
+      if (!up.ok) { this.fail(res, 404, 'thumb unavailable'); return; }
+      const ct = up.headers.get('content-type') || 'image/jpeg';
+      if (!/^image\//i.test(ct) && !/octet-stream/i.test(ct)) {
+        this.fail(res, 415, 'not image');
+        return;
+      }
+      const arr = Buffer.from(await up.arrayBuffer());
+      if (arr.length === 0 || arr.length > StreamProxy.THUMB_MAX_BYTES) {
+        this.fail(res, 413, 'thumb size invalid');
+        return;
+      }
+      if (this.thumbCache.size >= StreamProxy.THUMB_CACHE_MAX) {
+        const oldest = this.thumbCache.keys().next().value;
+        if (oldest !== undefined) this.thumbCache.delete(oldest);
+      }
+      this.thumbCache.set(target, { body: arr, contentType: /^image\//i.test(ct) ? ct : 'image/jpeg' });
+      res.writeHead(200, {
+        'Content-Type': /^image\//i.test(ct) ? ct : 'image/jpeg',
+        'Content-Length': String(arr.length),
+        'Cache-Control': 'public, max-age=3600',
+      });
+      res.end(arr);
+    } catch {
+      if (!res.headersSent) this.fail(res, 502, 'thumb fetch failed');
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   private fail(res: ServerResponse, code: number, msg: string): void {

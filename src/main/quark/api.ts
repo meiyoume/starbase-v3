@@ -1209,14 +1209,48 @@ export function toEntry(raw: unknown): QuarkEntry | null {
    */
   const tok = o['share_fid_token'] ?? o['shareFidToken'];
   const pdirRaw = String(o['pdir_fid'] ?? o['pdirFid'] ?? '').trim();
+  const extra = asObj(o['extra']);
+  const vinfo = asObj(o['video_info']);
+  const thumbRaw = pickHttpUrl(
+    o['preview_url'],
+    o['big_thumbnail'],
+    o['thumbnail'],
+    o['thumb'],
+    extra?.['preview_url'],
+    extra?.['big_thumbnail'],
+    extra?.['thumbnail'],
+    vinfo?.['thumbnail'],
+  );
+  const durSec = parseDurationSec(
+    o['video_duration'] ?? o['duration'] ?? extra?.['duration'] ?? vinfo?.['duration'],
+  );
   return {
     fid,
     ...(pdirRaw ? { pdirFid: pdirRaw } : {}),
     name, isDir, sizeBytes, modifiedAt,
     isVideo: !isDir && isVideoName(name),
     isSubtitle: !isDir && isSubtitleName(name),
+    ...(thumbRaw ? { thumbnail: thumbRaw } : {}),
+    ...(durSec > 0 ? { durationSec: durSec } : {}),
     ...(typeof tok === 'string' && tok ? { shareFidToken: tok } : {}),
   };
+}
+
+function pickHttpUrl(...cands: unknown[]): string {
+  for (const c of cands) {
+    if (typeof c === 'string') {
+      const s = c.trim();
+      if (/^https?:\/\//i.test(s)) return s;
+    }
+  }
+  return '';
+}
+
+function parseDurationSec(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  /* 夸克部分接口返回毫秒（如 1250400），超过 24 小时视为毫秒并换算为秒 */
+  return n > 86_400 ? Math.round(n / 1000) : Math.round(n);
 }
 
 function asObj(v: unknown): Record<string, unknown> | null {

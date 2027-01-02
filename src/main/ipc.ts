@@ -615,6 +615,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playShareFile', async (req) => {
     if (!quark) return noQuark();
     void ctx.ensureHud?.().catch(() => false);
+    if (!mpv.isReady()) void mpv.start().catch(() => { /* */ });
     log(`[play] 选集起播 → share=${req.shareId} pdir=${req.pdirFid} idx=${req.index}/${req.videos.length}`);
     const intent = req.resumeHistory ? 'history_resume' : 'episode_switch';
     return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint, { intent, episodeSwitch: intent === 'episode_switch' });
@@ -623,6 +624,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playShare', async (req) => {
     if (!quark) return noQuark();
     void ctx.ensureHud?.().catch(() => false);
+    if (!mpv.isReady()) void mpv.start().catch(() => { /* */ });
     log(`[play] 分享起播 → fast=${req.fast === true ? '是' : '否'}`);
     return runQuarkPlay('分享起播', () => quark.playShare(req.rawText, {
       fast: req.fast === true,
@@ -635,6 +637,7 @@ export function registerIpc(ctx: IpcContext): void {
   handle('quark:playFile', async (req) => {
     if (!quark) return noQuark();
     void ctx.ensureHud?.().catch(() => false);
+    if (!mpv.isReady()) void mpv.start().catch(() => { /* */ });
     const fid = typeof req === 'string' ? req : req?.fid;
     log(`[play] 点播网盘文件 → fid=${String(fid || '').slice(0, 10)}…`);
     return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(req), undefined, { intent: 'drive_play' });

@@ -71,12 +71,10 @@ export const DOUBLE_CLICK_COOLDOWN_MS = 420;
 /**
  * **双击后吞单击的时长**（ms）。
  *
- * mpv 一次物理双击实测会发三次事件：`MBTN_LEFT` → `MBTN_LEFT_DBL` → `MBTN_LEFT`。
- * 尾随的第三下如果被当成单击，320ms 后就会暂停播放 ——
- * 用户感知是"双击进全屏，然后视频自己停了"。这里只吞掉紧随其后的单击，
- * 不影响用户真实的再单击（人手间隔通常 > 500ms）。
+ * mpv 一次物理双击实测会发三次事件：`MBTN_LEFT` → `MBTN_LEFT_DBL` → `MBTN_LEFT`（尾随单击约 80~120ms 到达）。
+ * v5.1.3：700 → 280ms。既稳吞尾随的第三下，又绝不误吃用户全屏后 350ms 起的正常暂停/双击操作。
  */
-export const CLICK_SWALLOW_MS = 700;
+export const CLICK_SWALLOW_MS = 280;
 
 /**
  * **HUD 透明命中层的底透明度**。
