@@ -162,4 +162,48 @@ describe('v4.6.5 ③ download() 先走 CNB 直链', () => {
     expect(setupHit).toContain('?share=true');
     expect(hits.some((u) => u.includes('SHA256SUMS.txt') && u.includes('cnb.cool'))).toBe(true);
   });
+
+  it('v5.1.5：默认 releaseUrl 指向 CNB；即便检查回退到 GitHub，下载与跳转链接仍优先 CNB 国内源', async () => {
+    const { INITIAL_UPDATE_STATE } = await import('../src/main/updater/service');
+    expect(INITIAL_UPDATE_STATE.releaseUrl).toBe(CNB_RELEASES_PAGE);
+
+    const body = new TextEncoder().encode('z'.repeat(4096));
+    const hash = (await import('node:crypto')).createHash('sha256').update(Buffer.from(body)).digest('hex');
+    const hits: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      const u = String(url);
+      hits.push(u);
+      if (u === CNB_RELEASES_PAGE) return new Response('busy', { status: 503 });
+      if (u.includes('/releases/latest')) {
+        return new Response(JSON.stringify({
+          tag_name: 'v5.1.5',
+          name: '星幕影院 PC v5.1.5',
+          body: '- CNB 优先',
+          html_url: 'https://github.com/meiyoume/starbase-v3/releases/tag/v5.1.5',
+          assets: [
+            { name: 'Starbase-v5.1.5-Win-x64-Setup.exe', browser_download_url: 'https://github.com/meiyoume/starbase-v3/releases/download/v5.1.5/Starbase-v5.1.5-Win-x64-Setup.exe', size: body.length },
+            { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/meiyoume/starbase-v3/releases/download/v5.1.5/SHA256SUMS.txt', size: 120 },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('SHA256SUMS.txt')) {
+        return new Response(`${hash}  Starbase-v5.1.5-Win-x64-Setup.exe\n`, { status: 200 });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(body); c.close(); },
+      }), { status: 200, headers: { 'content-length': String(body.length) } });
+    }) as unknown as typeof fetch;
+
+    const svc = new UpdateService({ currentVersion: '5.1.4', updatesDir: '.tmp-test-cnb', offline: false, fetchImpl });
+    await svc.check();
+    expect(svc.getState().phase).toBe('available');
+    expect(svc.getState().releaseUrl).toBe(`${CNB_RELEASES_PAGE}/tag/v5.1.5`);
+
+    const dl = await svc.download();
+    expect(dl.ok).toBe(true);
+    const dlHits = hits.filter((u) => u.includes('Starbase-v5.1.5-Win-x64-Setup.exe'));
+    expect(dlHits[0]).toContain('cnb.cool/meiyoume/starbase-v3/-/releases/download/v5.1.5/');
+    const sumsHits = hits.filter((u) => u.includes('SHA256SUMS.txt'));
+    expect(sumsHits[0]).toContain('cnb.cool/meiyoume/starbase-v3/-/releases/download/v5.1.5/');
+  });
 });

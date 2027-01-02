@@ -121,13 +121,16 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
     }
   }, []);
 
-  /** 手动下载兜底：优先 CNB（国内直连更快），没解析到 CNB 链接再开 GitHub release 页 */
+  /** 手动下载兜底：一律优先 CNB 国内发布页，速度最快 */
   const openManual = useCallback(async () => {
-    const url = upd.releaseUrl
-      || 'https://cnb.cool/meiyoume/starbase-v3/-/releases';
+    const raw = (upd.releaseUrl || '').trim();
+    const cnbBase = 'https://cnb.cool/meiyoume/starbase-v3/-/releases';
+    const url = raw && raw.startsWith('https://cnb.cool/')
+      ? raw
+      : (upd.latestVersion ? `${cnbBase}/tag/v${upd.latestVersion.replace(/^v/i, '')}` : cnbBase);
     try { await bridge().invoke('app:openExternal', url); }
     catch { props.onToast('打开浏览器失败，地址：' + url, 'error'); }
-  }, [props, upd.releaseUrl]);
+  }, [props, upd.latestVersion, upd.releaseUrl]);
 
   /** 缓存占用每 2 秒刷一次（只在设置页打开时跑） */
   useEffect(() => {

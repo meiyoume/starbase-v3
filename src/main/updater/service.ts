@@ -138,7 +138,7 @@ export const INITIAL_UPDATE_STATE: UpdateState = {
   latestVersion: '',
   releaseTitle: '',
   releaseNotes: '',
-  releaseUrl: RELEASES_PAGE,
+  releaseUrl: CNB_RELEASES_PAGE,
   publishedAt: '',
   assetSize: 0,
   downloadedBytes: 0,
@@ -337,12 +337,14 @@ export function parseRelease(json: unknown): ReleaseInfo | null {
     }
   }
   /** 文件名里没版本号时退回 tag（去掉前缀 v） */
+  const rawTag = typeof r.tag_name === 'string' ? r.tag_name.trim() : '';
   if (!version) {
-    const tag = typeof r.tag_name === 'string' ? r.tag_name : '';
-    const m = /(\d+\.\d+\.\d+)/.exec(tag);
+    const m = /(\d+\.\d+\.\d+)/.exec(rawTag);
     version = m ? m[1]! : '';
   }
   if (!version) return null;
+  /** v5.1.5：即便检查回退到了 GitHub，也记录 CNB 对应 tag，保证下载与手动跳转一律优先走 CNB 国内源 */
+  const cnbTag = /^v?\d+\.\d+\.\d+/.test(rawTag) ? (rawTag.startsWith('v') ? rawTag : `v${rawTag}`) : `v${version}`;
   return {
     version,
     title: typeof r.name === 'string' ? r.name : '',
@@ -356,6 +358,7 @@ export function parseRelease(json: unknown): ReleaseInfo | null {
     setupApiUrl,
     sumsApiUrl,
     source: 'github',
+    cnbTag,
   };
 }
 
@@ -540,6 +543,10 @@ export class UpdateService {
 
   /** 把解析结果落到状态机（版本比较 + 推送 available/uptodate） */
   private applyRelease(info: ReleaseInfo, opts: { silent?: boolean }): Result<UpdateState> {
+    /** v5.1.5：对外展示与浏览器手动下载链接一律优先指向 CNB 国内发布页 */
+    const cnbPageUrl = info.source === 'cnb'
+      ? (info.pageUrl || CNB_RELEASES_PAGE)
+      : (info.cnbTag ? `${CNB_RELEASES_PAGE}/tag/${encodeURIComponent(info.cnbTag)}` : CNB_RELEASES_PAGE);
     const cmp = compareSemver(info.version, this.opts.currentVersion);
     if (cmp <= 0) {
       this.set({
@@ -547,7 +554,7 @@ export class UpdateService {
         latestVersion: info.version,
         releaseTitle: info.title,
         releaseNotes: '',
-        releaseUrl: info.pageUrl || RELEASES_PAGE,
+        releaseUrl: cnbPageUrl,
         publishedAt: info.publishedAt,
         assetSize: info.setupSize,
         message: '',
@@ -561,7 +568,7 @@ export class UpdateService {
       latestVersion: info.version,
       releaseTitle: info.title,
       releaseNotes: info.notes,
-      releaseUrl: info.pageUrl || RELEASES_PAGE,
+      releaseUrl: cnbPageUrl,
       publishedAt: info.publishedAt,
       assetSize: info.setupSize,
       totalBytes: info.setupSize,
