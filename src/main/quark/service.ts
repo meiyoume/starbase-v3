@@ -629,8 +629,9 @@ export class QuarkService {
       totalBytes: viaPlayApi ? 0 : link.sizeBytes,
       cacheDir: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
+      ...(viaPlayApi ? { gentleOnDemand: true } : {}),
     });
-    this.log(`[stream] 会话就绪 ${baseName} (${viaPlayApi ? '转码流，总长由上游探测' : link.sizeBytes + ' B'}) → ${sess.url}`);
+    this.log(`[stream] 会话就绪 ${baseName} (${viaPlayApi ? '转码流·按需温和，总长由上游探测' : link.sizeBytes + ' B'}) → ${sess.url}`);
     return { streamUrl: sess.url, streamToken: sess.token };
   }
 
@@ -2456,6 +2457,7 @@ export class QuarkService {
       totalBytes: next === 'original' ? originalSizeBytes : 0,
       cacheDir: this.cacheRoot,
       maxCacheBytes: this.maxCacheBytes,
+      ...(next !== 'original' ? { gentleOnDemand: true } : {}),
     });
     this.directUrls.set(latest.cloudFid, url);
     this.current = {

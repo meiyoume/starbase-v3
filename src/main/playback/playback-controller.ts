@@ -402,11 +402,13 @@ export class PlaybackController {
     /* v5.0.8：先立即推一次 HUD 快照，让按钮与勾选状态秒级反馈，不再卡到 seek 结束后才变 */
     this.pushHudSnapshot();
 
-    /* v5.1.6：去掉阻塞式 seek 等待（mpv.load 已设 start=+pos，下方仍有偏移兜底），切档提速至秒级；失败自动强制续签重试一次 */
+    /* v5.1.6/v5.1.9：去掉阻塞式 seek 等待；转码档使用 12s 温和预读，原画保持 30s */
+    const readaheadSecs = r.data.quality !== 'original' ? 12 : undefined;
     let loaded = await this.stage.play({
       url: r.data.streamUrl,
       ...(r.data.streamHeaders ? { headers: r.data.streamHeaders } : {}),
       ...(pos > 0.5 ? { startSec: pos } : {}),
+      ...(readaheadSecs ? { readaheadSecs } : {}),
     });
     if (!this.isSessionCurrent(sessionSeq)) {
       this.cleanupIfStopped(sessionSeq);
@@ -425,6 +427,7 @@ export class PlaybackController {
           url: r.data.streamUrl,
           ...(r.data.streamHeaders ? { headers: r.data.streamHeaders } : {}),
           ...(pos > 0.5 ? { startSec: pos } : {}),
+          ...(r.data.quality !== 'original' ? { readaheadSecs: 12 } : {}),
         });
         if (!this.isSessionCurrent(sessionSeq)) {
           this.cleanupIfStopped(sessionSeq);
@@ -582,11 +585,13 @@ export class PlaybackController {
 
     this.log(`[play] 交给 mpv：${prep.title}（第 ${prep.index + 1}/${prep.total} 集）${startSec > 0 ? ' seek=' + startSec.toFixed(1) + 's' : ''}`);
     this.resetWatchPartyTrack();
+    const isTranscodePlay = (this.quark?.playMeta()?.selectedQuality ?? 'original') !== 'original';
     const r = await this.stage.play({
       url: prep.streamUrl,
       title: prep.title,
       ...(prep.streamHeaders ? { headers: prep.streamHeaders } : {}),
       ...(startSec > 0 ? { startSec } : {}),
+      ...(isTranscodePlay ? { readaheadSecs: 12 } : {}),
     });
     const c2 = this.abortIfCancelled(sessionSeq);
     if (c2) return c2;

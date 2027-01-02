@@ -281,6 +281,27 @@ describe('流代理：并发上限（v3.3.0 为 4 路）', () => {
     await proxy.destroySession(token);
     await proxy.stop();
   });
+
+  it('v5.1.9 gentleOnDemand 温和按需转码会话严格单路拉流（并发峰值 ≤ 1）且字节无损', async () => {
+    const st = { inFlight: 0, maxInFlight: 0, calls: [] as { start: number; end: number; refresh: number }[], fail403Times: 0, always429: false, delayMs: 45 };
+    const proxy = new StreamProxy({
+      fetchUpstream: makeFetcher(st),
+      refreshUrl: async () => null,
+      cacheRoot,
+      maxCacheBytes: 32 * 1024 * 1024,
+    });
+    await proxy.start();
+    const { url, token } = proxy.createSession({
+      fid: 'g1', fileName: '172.mp4', totalBytes: TOTAL, cacheDir: cacheRoot, maxCacheBytes: 32 * 1024 * 1024, gentleOnDemand: true,
+    });
+    const r = await getRange(url, `bytes=0-${1024 * 1024 - 1}`);
+    expect(r.status).toBe(206);
+    expect(Buffer.compare(r.body, CONTENT.subarray(0, 1024 * 1024))).toBe(0);
+    await new Promise((res) => setTimeout(res, 120));
+    expect(st.maxInFlight).toBeLessThanOrEqual(1);
+    await proxy.destroySession(token);
+    await proxy.stop();
+  });
 });
 
 describe('流代理：签名过期与风控熔断', () => {

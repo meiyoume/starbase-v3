@@ -1220,6 +1220,8 @@ export class MpvEngine {
       await this.setProp('cache-pause', 'yes');
       if (opts.isLive) {
         await this.setProp('demuxer-readahead-secs', 20);
+      } else if (typeof opts.readaheadSecs === 'number' && opts.readaheadSecs > 0) {
+        await this.setProp('demuxer-readahead-secs', Math.round(opts.readaheadSecs));
       } else {
         await this.setProp('demuxer-readahead-secs', 30);
       }

@@ -208,6 +208,8 @@ export interface LoadOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly isLive?: boolean;
   readonly startSec?: number;
+  /** v5.1.9：覆盖 mpv 的 demuxer-readahead-secs（转码流用 12s 贴近夸克官方/安卓 ExoPlayer 温和节奏，原画仍用 30s） */
+  readonly readaheadSecs?: number;
   /**
    * **等续播 seek 真正落位再返回**（默认 `false`）。
    *

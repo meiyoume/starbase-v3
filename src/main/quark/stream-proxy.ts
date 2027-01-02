@@ -68,6 +68,8 @@ export interface StreamSessionInput {
   readonly totalBytes: number;
   readonly cacheDir: string;
   readonly maxCacheBytes: number;
+  /** v5.1.9：官方转码流温和按需模式（单路温和拉流 + 仅预读 8 MiB，贴近夸克官方/安卓 ExoPlayer 细水长流节奏） */
+  readonly gentleOnDemand?: boolean;
 }
 
 interface Session {
@@ -76,6 +78,8 @@ interface Session {
   readonly cache: RollingCache;
   /** 该会话专属 token（每个文件一个，切集换 token） */
   readonly token: string;
+  /** v5.1.9：官方转码流温和按需标志（原画保持完整 2 路滚动缓存） */
+  readonly gentleOnDemand: boolean;
   /** 正在飞的上游请求（用于 seek 时 abort） */
   inflight: AbortController[];
   /** 已吐出的字节 / 命中字节（统计用） */
@@ -234,6 +238,7 @@ export class StreamProxy {
       fileName: input.fileName,
       cache,
       token,
+      gentleOnDemand: input.gentleOnDemand === true,
       inflight: [],
       servedBytes: 0,
       hitBytes: 0,
@@ -741,7 +746,7 @@ export class StreamProxy {
         this.log('[stream] 直链已续签，续传中');
       }
 
-      const release = await this.acquire(signal, isPrefetch);
+      const release = await this.acquire(signal, isPrefetch, s.gentleOnDemand ? 1 : undefined);
       if (!release) return null;
       let r: UpstreamFetchResult;
       let streamedBytes = 0;
@@ -864,7 +869,9 @@ export class StreamProxy {
       }
 
       const windowBytes = STREAM_PREFETCH_CHUNKS * STREAM_PREFETCH_CHUNK_BYTES;
-      const maxAheadBytes = Math.max(windowBytes, Math.min(Math.floor(cap * 0.75), windowBytes * 2));
+      const maxAheadBytes = s.gentleOnDemand
+        ? 2 * STREAM_PREFETCH_CHUNK_BYTES
+        : Math.max(windowBytes, Math.min(Math.floor(cap * 0.75), windowBytes * 2));
       const limitEnd = Math.min(
         total > 0 ? total : Number.MAX_SAFE_INTEGER,
         phAligned + maxAheadBytes,
@@ -913,6 +920,9 @@ export class StreamProxy {
         try {
           if (item.end > s.cache.currentPlayhead()) {
             await this.prefetchOne(s, item.start, item.end, signal);
+            if (s.gentleOnDemand && !signal.aborted) {
+              await sleepAbortable(320, signal);
+            }
           }
         } finally {
           claimed.delete(item.start);
@@ -920,9 +930,10 @@ export class StreamProxy {
       }
     };
 
-    /* 固定开 QUARK_MAX_CONCURRENCY 条常驻流水线协程；实际并发严格由 acquire() 按 effectiveMax（4 / 2）统一闸控 */
+    /* 原画开 QUARK_MAX_CONCURRENCY 条流水线；转码温和按需模式仅开 1 条轻量预读协程 */
+    const workerCount = s.gentleOnDemand ? 1 : QUARK_MAX_CONCURRENCY;
     const workers: Promise<void>[] = [];
-    for (let i = 0; i < QUARK_MAX_CONCURRENCY; i++) {
+    for (let i = 0; i < workerCount; i++) {
       workers.push(worker());
     }
     await Promise.allSettled(workers);
@@ -958,14 +969,15 @@ export class StreamProxy {
     }
   }
 
-  /** 获取一个并发名额（上限随限流状态在 4 / 2 之间切换；pump 永远优先于后台预读） */
-  private async acquire(signal: AbortSignal, isPrefetch = false): Promise<(() => void) | null> {
+  /** 获取一个并发名额（上限随限流状态切换，并支持温和按需会话上限；pump 永远优先于后台预读） */
+  private async acquire(signal: AbortSignal, isPrefetch = false, maxCap?: number): Promise<(() => void) | null> {
     const q = isPrefetch ? this.prefetchWaiters : this.pumpWaiters;
     for (;;) {
       this.refreshThrottle();
       if (signal.aborted) return null;
       const yieldToPump = isPrefetch && this.pumpWaiters.length > 0;
-      if (this.active < this.effectiveMax && !yieldToPump) break;
+      const cap = maxCap !== undefined ? Math.min(this.effectiveMax, maxCap) : this.effectiveMax;
+      if (this.active < this.effectiveMax && this.active < cap && !yieldToPump) break;
       await new Promise<void>((resolve) => {
         let done = false;
         const finish = (): void => {
