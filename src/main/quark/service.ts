@@ -234,6 +234,10 @@ export class QuarkService {
   /** v5.0.3：直链续签单飞锁 + 短窗时间戳，杜绝 4 路并发 403/502 引发 4 倍续签风暴 */
   private readonly refreshInflight = new Map<string, Promise<string | null>>();
   private readonly lastRefreshedAt = new Map<string, number>();
+  /** v5.1.2：官方 file/v2/play 多档 HLS 地址 10 分钟内存缓存（对齐夸克 ApolloPreload，重开/回切 0ms 网络延迟） */
+  private readonly playUrlCache = new Map<string, { readonly at: number; readonly data: QuarkDirectLink }>();
+  private static readonly PLAY_URL_CACHE_TTL_MS = 10 * 60 * 1000;
+  private static readonly PLAY_URL_CACHE_MAX = 64;
 
   /**
    * **`file/download` 的 23018 记忆**。
@@ -492,6 +496,7 @@ export class QuarkService {
     this.driveShareInflight.clear();
     this.cacheDirFid = null;
     this.directUrls.clear();
+    this.playUrlCache.clear();
     this.transcodeUrlsByFidMap.clear();
     this.transcodeInflight.clear();
     this.downloadSizeLimitHit = false;
@@ -1034,8 +1039,22 @@ export class QuarkService {
   ): Promise<Result<{ readonly link: QuarkDirectLink; readonly viaPlayApi: boolean }>> {
     void knownSize;
     if (!this.preferOriginal) {
+      const cached = this.playUrlCache.get(fid);
+      if (cached && (Date.now() - cached.at) < QuarkService.PLAY_URL_CACHE_TTL_MS) {
+        const map = this.transcodeUrlsByFid(fid);
+        for (const s of cached.data.transcode ?? []) {
+          if (s.url) map.set(s.id, s.url);
+        }
+        this.log('[quark] 命中官方播放流缓存（0ms 网络延迟）：' + cached.data.url.slice(0, 80));
+        return ok({ link: cached.data, viaPlayApi: true });
+      }
       const playFirst = await this.api.getPlayUrl(fid);
       if (playFirst.ok) {
+        if (this.playUrlCache.size >= QuarkService.PLAY_URL_CACHE_MAX) {
+          const oldestKey = this.playUrlCache.keys().next().value;
+          if (oldestKey !== undefined) this.playUrlCache.delete(oldestKey);
+        }
+        this.playUrlCache.set(fid, { at: Date.now(), data: playFirst.data });
         const map = this.transcodeUrlsByFid(fid);
         for (const s of playFirst.data.transcode ?? []) {
           if (s.url) map.set(s.id, s.url);
@@ -1763,6 +1782,7 @@ export class QuarkService {
       // 若当前在播的是官方转码档，优先续签对应转码档，避免中途换回原画导致流编码突变崩溃
       if (cur && cur.cloudFid === fid && cur.selectedQuality !== 'original') {
         const wantId = cur.selectedQuality;
+        this.playUrlCache.delete(fid);
         const playRes = await this.api.getPlayUrl(fid);
         if (playRes.ok) {
           const streams = playRes.data.transcode ?? [];

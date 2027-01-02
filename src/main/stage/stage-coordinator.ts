@@ -159,6 +159,8 @@ export class StageCoordinator {
   /** 当前活跃的媒体引擎（互斥） */
   private active: MediaEngine | null = null;
   private mpvHwnd: bigint | null = null;
+  /** v5.1.2：记录上次成功摆位的 mpv 句柄与物理矩形，完全相同时跳过冗余 SetWindowPos（消灭 5~8 次连环抖动） */
+  private lastPlacedMpv: { hwnd: bigint; x: number; y: number; w: number; h: number } | null = null;
   /**
    * **已经配过视频窗样式的句柄**（v3.4.0）。
    *
@@ -713,6 +715,7 @@ export class StageCoordinator {
     /** 切引擎时旧的守卫必须立刻作废，否则它会继续摆一个已经不存在的窗口 */
     this.stopClaimGuard();
     this.mpvHwnd = null;
+    this.lastPlacedMpv = null;
     this.styledHwnd = null;
 
     if (kind === 'mpv') {
@@ -1333,7 +1336,7 @@ export class StageCoordinator {
       target = safe ? this.videoPhysicalOf(safe) : this.videoPhysical();
     }
     if (this.active?.kind === 'mpv' && this.mpvHwnd) {
-      const got = placeWindow(this.mpvHwnd, target);
+      const got = this.placeMpvIfChanged(this.mpvHwnd, target);
       if (got) this.log(`[stage] mpv → ${got.x},${got.y} ${got.width}x${got.height}`);
     }
     this.hud.place(target);
@@ -1525,6 +1528,7 @@ export class StageCoordinator {
     if (next === prev) return;
     if (next) {
       this.modalHidden = true;
+      this.lastPlacedMpv = null;
       try { this.hud.hideHard(); } catch { /* */ }
       if (this.mpvHwnd && this.active?.kind === 'mpv') {
         try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ }
@@ -1607,10 +1611,32 @@ export class StageCoordinator {
     }
   }
 
+  /** v5.1.2：若句柄与目标物理矩形完全一致且窗口已可见，跳过冗余 SetWindowPos，消除开播/切侧栏多轮抖动 */
+  private placeMpvIfChanged(hwnd: bigint, target: PhysicalRect, force = false): PhysicalRect | null {
+    const prev = this.lastPlacedMpv;
+    if (
+      !force
+      && prev
+      && prev.hwnd === hwnd
+      && prev.x === target.x
+      && prev.y === target.y
+      && prev.w === target.width
+      && prev.h === target.height
+      && isWindowVisible(hwnd)
+    ) {
+      return null;
+    }
+    const got = placeWindow(hwnd, target);
+    if (got) {
+      this.lastPlacedMpv = { hwnd, x: got.x, y: got.y, w: got.width, h: got.height };
+    }
+    return got;
+  }
+
   /** 同时摆 mpv 与 HUD（两者必须用同一个矩形，否则 HUD 菜单会对不上画面） */
   private placeHudAndMpv(target: PhysicalRect): void {
     if (this.mpvHwnd) {
-      const got = placeWindow(this.mpvHwnd, target);
+      const got = this.placeMpvIfChanged(this.mpvHwnd, target);
       if (got) this.log(`[stage] mpv → ${got.x},${got.y} ${got.width}x${got.height}`);
     }
     this.layoutHud();
@@ -1657,6 +1683,7 @@ export class StageCoordinator {
     const onMinimize = (): void => {
       try { this.hud.hideHard(); } catch { /* */ }
       if (this.mpvHwnd) { try { setWindowVisible(this.mpvHwnd, false); } catch { /* */ } }
+      this.lastPlacedMpv = null;
       this.mpvHiddenByMinimize = true;
     };
     /**
@@ -1819,6 +1846,7 @@ export class StageCoordinator {
     this.bumpEpoch();
     this.stopClaimGuard();
     this.mpvHwnd = null;
+    this.lastPlacedMpv = null;
     this.styledHwnd = null;
     this.pendingInitialGeometry = null;
   }
@@ -2865,6 +2893,7 @@ export class StageCoordinator {
   hideMpvWindowNow(reason: string): void {
     /* v5.0.3：先自增代次作废一切在途 applyLayerOrder 复核；若 mpvHwnd 尚未认领则按 PID 兜底查找并隐藏 */
     this.bumpEpoch();
+    this.lastPlacedMpv = null;
     const targets = new Set<bigint>();
     if (this.mpvHwnd) targets.add(this.mpvHwnd);
     const pid = this.mpv.getPid();

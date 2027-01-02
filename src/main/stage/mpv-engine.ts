@@ -1228,6 +1228,12 @@ export class MpvEngine {
       await this.setProp('volume', toMpvVolume(this.state.volume));
       await this.setProp('mute', this.state.muted);
 
+      /* v5.1.2：断点续播直接通过 mpv start 属性直达首帧，消灭 00:00 闪屏与 800ms 静置二跳 */
+      const wantStart = !!(opts.startSec && opts.startSec > 0);
+      try {
+        await this.setProp('start', wantStart ? `+${opts.startSec!.toFixed(2)}` : 'none');
+      } catch { /* 老 mpv 走下方 seekAfterLoaded 兜底 */ }
+
       const cmd: unknown[] = ['loadfile', url, 'replace'];
       await this.command(cmd);
       /**
@@ -1282,7 +1288,8 @@ export class MpvEngine {
          * 给到 20 秒，覆盖 4K + 慢 CDN 的最坏情况。
          */
         const budget = opts.awaitSeek ? 20000 : 8000;
-        const seek = this.seekAfterLoaded(opts.startSec, budget, seq);
+        const isHls = /\.m3u8(\?|$)/i.test(url);
+        const seek = this.seekAfterLoaded(opts.startSec, budget, seq, isHls);
         if (opts.awaitSeek) {
           const seekOk = await seek;
           if (seq === this.loadSeq) {
@@ -1317,19 +1324,8 @@ export class MpvEngine {
    *
    * @returns 是否能把播放头放到目标位置附近
    */
-  private async seekAfterLoaded(targetSec: number, timeoutMs: number, seq: number): Promise<boolean> {
+  private async seekAfterLoaded(targetSec: number, timeoutMs: number, seq: number, isHls = false): Promise<boolean> {
     const stale = (): boolean => seq !== this.loadSeq || this.disposed || !this.isReady();
-    /**
-     * ⚠ **超时预算只在"等容器就绪"这一段生效，seek 核对另有预算**。
-     *
-     * v3.4.0 真机事故：`awaitSeek`（换画质）把 8 秒预算全耗在
-     * `duration` 轮询上（4K 原盘换到转码流时容器解析本身就慢），
-     * 一进 `if (!ready) return false` 就直接放弃 —— 播头留在 0，
-     * 表现为「换档回到片头」（122.6s → 1.0s）。
-     *
-     * 现在：就绪等待用 `timeoutMs`，此后**再加**一段 seek 核对预算
-     * （2 轮 × 12 次 × 250ms = 6 秒），两段互不侵占。
-     */
     const readyDeadline = Date.now() + timeoutMs;
 
     /** ① 容器就绪 */
@@ -1341,12 +1337,21 @@ export class MpvEngine {
         if (stale()) return false;
         if (Number.isFinite(d) && d > 0) { ready = true; break; }
       } catch { /* 属性还没就绪 */ }
-      await sleep(120);
+      await sleep(100);
     }
     if (!ready || stale()) return false;
 
-    /** ② 索引静置（容器刚就绪时 demuxer 还在补索引，920MB 的 4K/HEVC 实测需要） */
-    await sleep(800);
+    /** ①-b 若前置 start=+sec 已直接落位在目标附近，0ms 立即返回（不再干等 800ms 或二次 seek） */
+    try {
+      const pos0 = Number(await this.getProp('time-pos'));
+      if (stale()) return false;
+      if (Number.isFinite(pos0) && Math.abs(pos0 - targetSec) <= 8) {
+        return true;
+      }
+    } catch { /* 继续兜底 */ }
+
+    /** ② 索引静置：HLS .m3u8 已有完整分片索引仅需 150ms，大 MKV 原盘保留 800ms */
+    await sleep(isHls ? 150 : 800);
     if (stale()) return false;
 
     /**
@@ -1406,7 +1411,13 @@ export class MpvEngine {
     this.titleCache = '';
     this.titleExplicit = false;
     this.state = { ...this.state, playing: false, ready: false, positionSec: 0, durationSec: 0, bufferedSec: 0, width: 0, height: 0, fileLoaded: false, pausedForCache: false, seeking: false };
+    try { await this.setProp('start', 'none'); } catch { /* */ }
     try { await this.command(['stop']); } catch { /* 已停 */ }
+  }
+
+  /** v5.1.2：同步返回已缓存轨道列表（供 HUD 菜单 0ms 弹出，零异步等待） */
+  getCachedTracks(): readonly MediaTrack[] {
+    return this.tracksCache;
   }
 
   /**

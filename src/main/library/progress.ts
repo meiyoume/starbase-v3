@@ -36,6 +36,8 @@ export interface NowPlaying {
   readonly episodeFid?: string;
   readonly pdirFid?: string;
   readonly pwdId?: string;
+  /** v5.1.2：断点续播目标秒数（前 4.5s 内拦截 <2.5s 假读数，防快速退出覆盖历史进度） */
+  readonly resumeTargetSec?: number;
 }
 
 export class ProgressTracker {
@@ -44,6 +46,7 @@ export class ProgressTracker {
   private readonly intervalMs: number;
   private readonly log: (line: string) => void;
   private current: (NowPlaying & { readonly id: string }) | null = null;
+  private beganAt = 0;
   private lastSavedAt = 0;
   private lastPaused: boolean | null = null;
   /** 缓存最近一次收到播放状态的实时位置/总长，确保 flush() 落盘最新位置而非 10s 前旧值 */
@@ -69,6 +72,7 @@ export class ProgressTracker {
       fid: np.fid, filePath: np.filePath, shareKey: np.shareKey,
     });
     this.current = { ...np, id };
+    this.beganAt = this.now();
     this.lastSavedAt = 0;
     this.lastPaused = null;
     this.lastSample = null;
@@ -139,6 +143,15 @@ export class ProgressTracker {
     /** 时长为 0 或进度为 0 时**不写**：那通常意味着还没起播成功，
      *  写进去会把用户已有的进度覆盖成 0。 */
     if (!(s.durationSec > 0) || !(s.positionSec > 0)) return false;
+    /* v5.1.2：断点续播起播前 4.5s 内若 mpv 短暂上报 <2.5s，拒绝覆盖用户原进度 */
+    if (
+      this.current.resumeTargetSec
+      && this.current.resumeTargetSec > 5
+      && s.positionSec < 2.5
+      && (this.now() - this.beganAt) < 4_500
+    ) {
+      return false;
+    }
     this.store.upsertHistory({
       id: this.current.id,
       title: this.current.title,

@@ -542,15 +542,17 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
   }, [scheduleRectSync]);
 
   /**
-   * 退出播放并回到来源页（0ms 同步递增令牌 + 切 UI，后台停播/清缓存/退全屏，彻底杜绝后台偷播）。
+   * 退出播放并回到来源页（0ms 同步递增令牌 + 立刻隐藏 mpv 保留热待命进程；仅直播态才调 live:stop，彻底消灭 1065ms 退出冻结与重复冷启 mpv）。
    */
   const exitPlaybackToOrigin = useCallback(async () => {
     const seq = playbackActions.bumpPlaySession();
     shareBrowserActions.close();
-    const origin = playbackStore.getState().playOrigin;
+    const st = playbackStore.getState();
+    const origin = st.playOrigin;
+    const wasLive = st.liveMeta !== null;
     const b = bridge();
     void b.invoke('stage:hideHud').catch(() => { /* */ });
-    void b.invoke('live:hideNow').catch(() => { /* */ });
+    if (wasLive) void b.invoke('live:hideNow').catch(() => { /* */ });
     playbackActions.clearPlaybackUi();
     if (origin === 'discover') {
       uiActions.setNav('discover');
@@ -560,11 +562,14 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
       uiActions.setNav('quark');
     }
     libraryActions.bumpLibrary();
+    /* v5.1.2：在 React 提交 useEffect 之前同步触发 mpv:stop（1ms 隐窗并保活热进程），仅直播态才调 live:stop */
     void (async () => {
-      try { await b.invoke('live:stop'); } catch { /* */ }
-      if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('mpv:stop'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
+      if (wasLive) {
+        try { await b.invoke('live:stop'); } catch { /* */ }
+        if (seq !== playbackActions.currentPlaySession()) return;
+      }
       try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }
@@ -575,18 +580,21 @@ export function usePlaybackActions(deps: PlaybackActionsDeps) {
   const goHomeFromPlayback = useCallback(() => {
     const seq = playbackActions.bumpPlaySession();
     shareBrowserActions.close();
+    const wasLive = playbackStore.getState().liveMeta !== null;
     const b = bridge();
     void b.invoke('stage:hideHud').catch(() => { /* */ });
-    void b.invoke('live:hideNow').catch(() => { /* */ });
+    if (wasLive) void b.invoke('live:hideNow').catch(() => { /* */ });
     playbackActions.clearPlaybackUi();
     clearDiscoverSnap();
     uiActions.bumpDiscoverReset();
     uiActions.setNav('discover');
     void (async () => {
-      try { await b.invoke('live:stop'); } catch { /* */ }
-      if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('mpv:stop'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
+      if (wasLive) {
+        try { await b.invoke('live:stop'); } catch { /* */ }
+        if (seq !== playbackActions.currentPlaySession()) return;
+      }
       try { await b.invoke('quark:cleanLocal'); } catch { /* */ }
       if (seq !== playbackActions.currentPlaySession()) return;
       try { await b.invoke('stage:setFullscreen', false); } catch { /* */ }

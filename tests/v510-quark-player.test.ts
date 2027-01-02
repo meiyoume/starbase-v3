@@ -186,19 +186,81 @@ describe('v5.1.0 纯黑沉浸影院几何与片头片尾跳过逻辑', () => {
     expect(src).toContain("setProp('af', af)");
   });
 
-  it('v5.1.1：顶栏拖拽区所有按钮强制 no-drag 100% 可点，且具备夸克 1:1 沉浸结构', () => {
+  it('v5.1.1 / v5.1.2：顶栏拖拽区所有按钮强制 no-drag 100% 可点，且具备夸克 1:1 沉浸结构', () => {
     const css = readFileSync(join(ROOT, 'src/renderer/styles.css'), 'utf8');
     expect(css).toContain('.app-drag button');
     expect(css).toContain('-webkit-app-region: no-drag');
     expect(css).toContain('.qk-tabs');
     expect(css).toContain('.qk-ep-card');
     expect(css).toContain('.qk-quality-stack');
+    expect(css).toContain('.qk-panel-fab');
     const stage = readFileSync(join(ROOT, 'src/renderer/app/PlayerStage.tsx'), 'utf8');
-    expect(stage).toContain('className="app-no-drag flex shrink-0 items-center gap-1"');
+    expect(stage).toContain('app-no-drag');
     expect(stage).toContain('data-role="stage-back-prev"');
     expect(stage).toContain('data-role="stage-back-home"');
     expect(stage).toContain('data-role="audio-preset-btn"');
     expect(stage).toContain('className="qk-tabs"');
     expect(stage).toContain('className="ch-card qk-ep-card"');
+  });
+
+  it('v5.1.2：v2/play 官方流 10 分钟内存缓存命中（重开同一视频 0ms 网络请求）', async () => {
+    const m = makeMockQuark({});
+    cleanups.push(m.cleanup);
+    const r1 = await m.svc.playOwnFile('fid-cache-169');
+    expect(r1.ok).toBe(true);
+    const r2 = await m.svc.playOwnFile('fid-cache-169');
+    expect(r2.ok).toBe(true);
+    expect((m.api['getPlayUrl'] as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+    await m.svc.logout();
+    const r3 = await m.svc.playOwnFile('fid-cache-169');
+    expect(r3.ok).toBe(true);
+    expect((m.api['getPlayUrl'] as ReturnType<typeof vi.fn>).mock.calls.length).toBe(2);
+  });
+
+  it('v5.1.2：退出点播先 mpv:stop 保留热待命进程，仅直播态才调 live:stop，杜绝 1s 退出冻结', () => {
+    const actions = readFileSync(join(ROOT, 'src/renderer/app/use-playback-actions.ts'), 'utf8');
+    const idx = actions.indexOf('const exitPlaybackToOrigin');
+    expect(idx).toBeGreaterThan(-1);
+    const block = actions.slice(idx, idx + 1200);
+    expect(block).toContain("await b.invoke('mpv:stop')");
+    expect(block).toContain('if (wasLive)');
+    expect(block.indexOf("b.invoke('mpv:stop')")).toBeLessThan(block.indexOf("b.invoke('live:stop')"));
+  });
+
+  it('v5.1.2：断点续播通过 mpv start 属性直达首帧且前 4.5s 拒绝 0.2s 覆写历史进度', async () => {
+    const { ProgressTracker } = await import('../src/main/library/progress');
+    const saved: Array<{ currentTime: number }> = [];
+    let nowMs = 10_000;
+    const tracker = new ProgressTracker({
+      store: {
+        upsertHistory: (x: { currentTime: number }) => { saved.push(x); return x as never; },
+        getHistory: () => null,
+      } as never,
+      now: () => nowMs,
+      intervalMs: 1_000,
+    });
+    tracker.begin({ title: '169.mkv', sourceType: 'quark', fid: 'f169', resumeTargetSec: 162 });
+    const wroteGlitch = tracker.onState({
+      playing: true, paused: false, positionSec: 0.2, durationSec: 1250,
+      volume: 100 as never, muted: false, speed: 1, width: 3840, height: 2160, ready: true,
+    });
+    expect(wroteGlitch).toBe(false);
+    expect(saved).toHaveLength(0);
+    nowMs += 2_000;
+    const wroteReal = tracker.onState({
+      playing: true, paused: false, positionSec: 164.5, durationSec: 1250,
+      volume: 100 as never, muted: false, speed: 1, width: 3840, height: 2160, ready: true,
+    });
+    expect(wroteReal).toBe(true);
+    expect(saved[0]?.currentTime).toBe(164.5);
+
+    const mpvSrc = readFileSync(join(ROOT, 'src/main/stage/mpv-engine.ts'), 'utf8');
+    expect(mpvSrc).toContain("await this.setProp('start'");
+    expect(mpvSrc).toContain('getCachedTracks()');
+
+    const ipcSrc = readFileSync(join(ROOT, 'src/main/ipc.ts'), 'utf8');
+    expect(ipcSrc).toContain('paint(playback.snapshot())');
+    const stageSrc = readFileSync(join(ROOT, 'src/main/stage/stage-coordinator.ts'), 'utf8');
+    expect(stageSrc).toContain('placeMpvIfChanged(');
   });
 });

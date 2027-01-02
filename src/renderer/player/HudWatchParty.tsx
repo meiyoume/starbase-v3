@@ -114,13 +114,16 @@ export function HudCenterStatus(props: { readonly state: PlaybackState | null })
     mode = 'buffer';
     label = '正在缓冲…';
   } else if (st && st.paused && !waiting) {
-    mode = 'pause';
     const pausedByOther = connected && party?.playback && party.playback.paused && (
       party.playback.updatedById
         ? party.playback.updatedById !== party.clientId
         : (!!party.playback.updatedBy && party.playback.updatedBy !== party.nick)
     );
-    label = pausedByOther ? '对方已暂停' : '已暂停';
+    /* v5.1.2：对齐夸克官方播放器，单人暂停保持画面纯净不压巨型贴纸；仅一起看对方暂停时展示提示与一键恢复 */
+    if (pausedByOther) {
+      mode = 'pause';
+      label = '对方已暂停';
+    }
   }
 
   const visible = mode !== null;

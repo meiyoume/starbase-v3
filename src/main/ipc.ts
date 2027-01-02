@@ -302,6 +302,8 @@ export function registerIpc(ctx: IpcContext): void {
   handle('stage:setModalOpen', (open: boolean) => { stage.setModalOpen(!!open); });
   handle('stage:setCinemaChrome', (on: boolean) => {
     stage.setCinemaChrome(!!on);
+    /* v5.1.2：进入沉浸影院壳时即并行预热 HudWindow（对齐夸克 PreCreatePlayerWindow，把 762ms 串行建窗隐藏在 v2/play 请求期间） */
+    if (on) void ctx.ensureHud?.().catch(() => false);
     try {
       mainWindow.setTitleBarOverlay(
         on
@@ -553,10 +555,16 @@ export function registerIpc(ctx: IpcContext): void {
       ctx.hud.send(evtName('state'), mpv.getState());
       ctx.hud.send(evtName('openMenu'), hudReq);
     };
-    void playback.snapshotHud().then(paint).catch(() => {
-      if (seq !== menuReqSeq || openMenuKind !== req.kind) return;
+    /* v5.1.2：同步快照 0ms 立即弹菜单（含已缓存轨道与画质档），后台再补刷最新轨道列表，彻底消除点倍速/画质卡顿 */
+    try {
+      paint(playback.snapshot());
+    } catch {
       ctx.hud.send(evtName('openMenu'), hudReq);
-    });
+    }
+    void playback.snapshotHud().then((fresh) => {
+      if (seq !== menuReqSeq || openMenuKind !== req.kind) return;
+      ctx.hud.send(evtName('snapshot'), fresh);
+    }).catch(() => { /* */ });
   });
 
   handle('ui:closeMenus', () => {
@@ -606,6 +614,7 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('quark:playShareFile', async (req) => {
     if (!quark) return noQuark();
+    void ctx.ensureHud?.().catch(() => false);
     log(`[play] 选集起播 → share=${req.shareId} pdir=${req.pdirFid} idx=${req.index}/${req.videos.length}`);
     const intent = req.resumeHistory ? 'history_resume' : 'episode_switch';
     return runQuarkPlay('选集起播', () => quark.playShareFile(req), req.titleHint, { intent, episodeSwitch: intent === 'episode_switch' });
@@ -613,6 +622,7 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('quark:playShare', async (req) => {
     if (!quark) return noQuark();
+    void ctx.ensureHud?.().catch(() => false);
     log(`[play] 分享起播 → fast=${req.fast === true ? '是' : '否'}`);
     return runQuarkPlay('分享起播', () => quark.playShare(req.rawText, {
       fast: req.fast === true,
@@ -624,6 +634,7 @@ export function registerIpc(ctx: IpcContext): void {
 
   handle('quark:playFile', async (req) => {
     if (!quark) return noQuark();
+    void ctx.ensureHud?.().catch(() => false);
     const fid = typeof req === 'string' ? req : req?.fid;
     log(`[play] 点播网盘文件 → fid=${String(fid || '').slice(0, 10)}…`);
     return runQuarkPlay('网盘直链准备', () => quark.playOwnFile(req), undefined, { intent: 'drive_play' });

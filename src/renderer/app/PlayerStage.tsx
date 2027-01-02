@@ -446,6 +446,16 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
    * 收藏 / 分享包名里拿到的 title 可能没走过那条路 —— 这里再兜一次。
    */
   const displayTitle = useMemo(() => decodeHtmlEntities(String(props.title || '')).trim(), [props.title]);
+  const currentEpisodeFile = useMemo(() => {
+    const idx = props.epIndex ?? 0;
+    const ep = episodes[idx];
+    return ep?.name ? ep.name.replace(/^.*[\\/]/, '').trim() : '';
+  }, [episodes, props.epIndex]);
+  const topbarTitle = currentEpisodeFile || shortTitle(displayTitle) || '未命名影片';
+  const currentFolderTitle = useMemo(() => {
+    const lastCrumb = railCrumbs.length > 0 ? railCrumbs[railCrumbs.length - 1]?.name : '';
+    return lastCrumb || shortTitle(displayTitle) || '当前列表';
+  }, [railCrumbs, displayTitle]);
 
   /* ============================================================
      v3.3.0：画质档位（真能切、看得见、有反馈）
@@ -720,13 +730,13 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
 
   return (
     <div className="flex h-full min-h-0 flex-col" style={{ background: '#000' }}>
-      {/* ================= 顶部操作栏（44px：1:1 夸克纯黑极简顶栏，左右按钮全显式 no-drag 100% 可点） ================= */}
+      {/* ================= 顶部操作栏（44px：1:1 夸克极简哑光黑顶栏，无厚重边框，左右按钮显式 no-drag 100% 可点） ================= */}
       <div
         className="pbar-top app-drag shrink-0"
         data-role="stage-topbar"
         style={props.fullscreen ? undefined : { paddingRight: 148 }}
       >
-        <div className="app-no-drag flex shrink-0 items-center gap-1">
+        <div className="app-no-drag flex shrink-0 items-center gap-0.5">
         <button
           className="pt-btn"
           data-role="stage-back-prev"
@@ -755,38 +765,36 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
         </div>
 
         <div
-          className="min-w-0 flex-1 truncate text-[13px] font-medium"
+          className="min-w-0 flex-1 truncate text-[13.5px] font-normal tracking-[0.01em]"
           style={{ color: '#e6eaf2' }}
-          title={displayTitle}
+          title={displayTitle ? `${displayTitle}${currentEpisodeFile && currentEpisodeFile !== displayTitle ? ` · ${currentEpisodeFile}` : ''}` : topbarTitle}
         >
-          {shortTitle(displayTitle) || '未命名影片'}
+          {currentEpisodeFile ? currentEpisodeFile : <>{shortTitle(displayTitle) || '未命名影片'}</>}
         </div>
 
-        {/* 右：一起看 → 清晰度/分辨率 → 截图 → 画中画 → 侧栏开关（全部 app-no-drag） */}
-        <div className="app-no-drag flex shrink-0 items-center gap-1">
+        {/* 右：1:1 夸克极简图标区（一起看 · 低调分辨率 · 截图 · 画中画 · 侧栏开关 · |） */}
+        <div className="app-no-drag flex shrink-0 items-center gap-1.5">
           <WatchPartyPill compact />
           {!ready ? (
             <span
-              className="hidden items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] sm:inline-flex"
+              className="hidden items-center gap-1.5 px-1.5 text-[11px] sm:inline-flex"
               style={{ color: '#8f98a8' }}
             >
               <span className="stage-spinner stage-spinner--sm" style={{ borderTopColor: '#ffffff' }} />
               缓冲中
             </span>
-          ) : (
+          ) : (state?.width ?? 0) > 0 ? (
             <span
-              className="hidden items-center gap-1.5 px-1.5 text-[11px] tabular-nums md:inline-flex"
-              style={{ color: '#7e8796' }}
+              className="hidden items-center gap-1.5 px-1 text-[10.5px] tabular-nums xl:inline-flex"
+              style={{ color: '#5c6473' }}
             >
-              <span style={{ color: '#c8d1e0', fontWeight: 500 }}>{curQualityLabel}</span>
-              {(state?.width ?? 0) > 0 ? (
-                <span>{state!.width}×{state!.height}</span>
-              ) : null}
+              <span>{curQualityLabel}</span>
+              <span>{state!.width}×{state!.height}</span>
               {episodes.length > 1 ? (
-                <span>第 {(props.epIndex ?? 0) + 1}/{episodes.length} 集</span>
+                <span>{(props.epIndex ?? 0) + 1}/{episodes.length}</span>
               ) : null}
             </span>
-          )}
+          ) : null}
 
           <button
             className="pt-btn pt-btn--icon"
@@ -795,8 +803,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             title="截屏保存并复制到剪贴板 (S)"
             onClick={() => void handleScreenshot()}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
               <path d="M4 7.5h3l1.8-2.3h6.4L17 7.5h3A1.5 1.5 0 0 1 21.5 9v9.5A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5V9A1.5 1.5 0 0 1 4 7.5z" />
               <circle cx="12" cy="13.5" r="3.4" />
             </svg>
@@ -809,8 +817,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             title={pipOn ? '退出画中画小窗' : '画中画置顶小窗'}
             onClick={() => void handleTogglePip()}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="4.5" width="18" height="15" rx="2.2" />
               <rect x="11.5" y="11" width="7" height="5.5" rx="1" fill="currentColor" stroke="none" />
             </svg>
@@ -822,8 +830,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
             title={panel !== 'none' ? '收起右侧栏' : '展开右侧栏'}
             onClick={() => props.onSetRightPanel(panel !== 'none' ? 'none' : (canEpisodes ? 'episodes' : 'settings'))}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="4.5" width="18" height="15" rx="2.2" />
               <path d="M15 4.5v15" />
             </svg>
@@ -969,33 +977,48 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M9 6l6 6-6 6" /></svg>
               </button>
             </div>
-            <div className="flex min-h-0 flex-1 flex-col">
-                <div className="flex items-center justify-between gap-2 px-3.5 pb-2 pt-3">
-                  <div className="min-w-0 truncate text-[12.5px] font-medium" style={{ color: '#9ca4b3' }}>
-                    <span className="mr-2 font-semibold text-[#edf0f5]">选集</span>
-                    <span className="tabular-nums">
-                      {!viewingOtherFolder && episodes.length > 0
-                        ? `第 ${(props.epIndex ?? 0) + 1}/${episodes.length} 集`
-                        : `共 ${railVideos.length} 集`}
-                    </span>
-                  </div>
-                  <div className="rail-seg shrink-0" role="group" aria-label="选集视图">
-                    <button
-                      type="button"
-                      className="rail-seg__btn"
-                      data-role="rail-view-grid"
-                      data-on={railViewMode === 'grid'}
-                      onClick={() => switchRailViewMode('grid')}
-                      title="网格视图"
-                    >网格</button>
-                    <button
-                      type="button"
-                      className="rail-seg__btn"
-                      data-role="rail-view-list"
-                      data-on={railViewMode === 'list'}
-                      onClick={() => switchRailViewMode('list')}
-                      title="列表视图"
-                    >列表</button>
+            <div className="relative flex min-h-0 flex-1 flex-col">
+                {/* 1:1 夸克选集头：上行「选集」，下行「[153-176] 文件夹名」+ 右侧「全部 / 视图切换」 */}
+                <div className="px-4 pb-2 pt-3.5">
+                  <div className="text-[14.5px] font-medium" style={{ color: '#f0f3f8' }}>选集</div>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1 truncate text-[12.5px]" style={{ color: '#8a919f' }} title={currentFolderTitle}>
+                      {currentFolderTitle}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {railCrumbs.length > 1 ? (
+                        <button
+                          type="button"
+                          className="qk-dir-trigger"
+                          title="切换目录 / 查看全部文件夹"
+                          onClick={() => {
+                            const root = railCrumbs[0];
+                            if (!root) return;
+                            void browseRailDir({ pdirFid: root.fid, crumbs: [root], noAutoUnwrap: true });
+                          }}
+                        >
+                          全部 ▾
+                        </button>
+                      ) : null}
+                      <div className="rail-seg shrink-0" role="group" aria-label="选集视图">
+                        <button
+                          type="button"
+                          className="rail-seg__btn"
+                          data-role="rail-view-list"
+                          data-on={railViewMode === 'list'}
+                          onClick={() => switchRailViewMode('list')}
+                          title="夸克卡片列表"
+                        >列表</button>
+                        <button
+                          type="button"
+                          className="rail-seg__btn"
+                          data-role="rail-view-grid"
+                          data-on={railViewMode === 'grid'}
+                          onClick={() => switchRailViewMode('grid')}
+                          title="紧凑网格视图"
+                        >网格</button>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -1169,7 +1192,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                               props.onSelectEpisode?.(i);
                             }}
                           >
-                            {/* 16:9 暗影小卡片槽（本地纯 CSS，0 额外网盘请求） */}
+                            {/* 1:1 夸克 96×54 16:9 暗影封面框（零网盘额外请求） */}
                             <span className="qk-ep-thumb">
                               {isPending ? (
                                 <span className="ch-spin" aria-hidden />
@@ -1179,19 +1202,14 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                               {epDur > 0 ? (
                                 <span className="qk-ep-thumb__dur">{fmt(epDur)}</span>
                               ) : null}
-                              {pct > 0 ? (
-                                <span className="qk-ep-thumb__prog">
-                                  <i style={{ width: `${Math.min(100, pct)}%` }} />
-                                </span>
-                              ) : null}
                             </span>
-                            {/* 右侧标题 + 蓝色播放声波 + 已观看百分比 */}
-                            <span className="min-w-0 flex-1 text-left">
+                            {/* 1:1 夸克右侧纵向对齐：上行文件名/蓝色声波，下行「已观看 XX%」 */}
+                            <span className="qk-ep-body min-w-0 flex-1 text-left">
                               <span className="flex items-center gap-1.5">
                                 {isCurrent && !isPending ? (
                                   <span className="rail-eq qk-ep-eq" aria-hidden><i /><i /><i /></span>
                                 ) : null}
-                                <span className="qk-ep-title min-w-0 flex-1 truncate">{epFmt.cleanName}</span>
+                                <span className="qk-ep-title min-w-0 flex-1 truncate">{e.name.replace(/^.*[\\/]/, '')}</span>
                                 {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}
                               </span>
                               <span className="qk-ep-meta block">
@@ -1204,6 +1222,24 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                     </div>
                   )}
                 </div>
+
+                {/* 1:1 夸克右下角悬浮定位当前集按钮 */}
+                {!viewingOtherFolder && episodes.length > 4 ? (
+                  <button
+                    type="button"
+                    className="qk-panel-fab"
+                    title="定位当前播放集"
+                    onClick={() => {
+                      const el = railListRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+                      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+                      <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+                    </svg>
+                  </button>
+                ) : null}
               </div>
           </aside>
         ) : null}
@@ -1314,8 +1350,8 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
           resetKey={`${props.title}:${props.epIndex ?? 0}`}
         />
 
-        <div className="flex items-center gap-0.5">
-          {/* 左：播放/暂停 + 下一集（1:1 夸克紧邻主控）+ 上一集 + ±10s */}
+        <div className="flex items-center gap-1">
+          {/* 左：1:1 夸克极简双键（仅播放/暂停 + 下一集；键盘 ←/→ 仍支持 ±10s） */}
           <button
             className="pbtn pbtn--main"
             title="播放/暂停 (空格)"
@@ -1325,59 +1361,50 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
               pausedUI.toggle();
               void bridge().invoke('mpv:togglePause');
             }}>
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
-              {pausedUI.value ? <path d="M7.5 4.8l12 7.2-12 7.2z" /> : <path d="M6.5 4.8h3.8v14.4H6.5zM13.7 4.8h3.8v14.4h-3.8z" />}
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+              {pausedUI.value ? <path d="M7.5 4.5l12.5 7.5-12.5 7.5z" /> : <path d="M6.5 4.5h3.8v15H6.5zM13.7 4.5h3.8v15h-3.8z" />}
             </svg>
           </button>
           {episodes.length > 1 && props.onSelectEpisode ? (
-            <>
-              <button
-                className="pbtn"
-                title="下一集"
-                data-role="next-episode-btn"
-                disabled={(props.epIndex ?? 0) >= episodes.length - 1 || props.epPending !== null}
-                onClick={() => {
-                  const idx = (props.epIndex ?? 0) + 1;
-                  if (idx < episodes.length) props.onSelectEpisode?.(idx);
-                }}
-              >
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2.2V6H16z" />
-                </svg>
-              </button>
-              <button
-                className="pbtn"
-                title="上一集"
-                data-role="prev-episode-btn"
-                disabled={(props.epIndex ?? 0) <= 0 || props.epPending !== null}
-                onClick={() => {
-                  const idx = (props.epIndex ?? 0) - 1;
-                  if (idx >= 0) props.onSelectEpisode?.(idx);
-                }}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
-                </svg>
-              </button>
-            </>
+            <button
+              className="pbtn"
+              title="下一集"
+              data-role="next-episode-btn"
+              style={{ width: 36, minWidth: 36, padding: 0, color: '#ffffff' }}
+              disabled={(props.epIndex ?? 0) >= episodes.length - 1 || props.epPending !== null}
+              onClick={() => {
+                const idx = (props.epIndex ?? 0) + 1;
+                if (idx < episodes.length) props.onSelectEpisode?.(idx);
+              }}
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M5.5 18.2l9.2-6.2-9.2-6.2v12.4zM16.2 5.8v12.4h2.3V5.8h-2.3z" />
+              </svg>
+            </button>
           ) : null}
-          <button className="pbtn" title="后退 10 秒 (←)" data-role="seek-back"
-            onClick={() => void bridge().invoke('mpv:seekBy', -10)}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+          <button
+            className="pbtn pbtn--subtle"
+            title="后退 10 秒 (←)"
+            data-role="seek-back"
+            onClick={() => void bridge().invoke('mpv:seekBy', -10)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M11 12a7 7 0 1 0 2.1-5" />
               <path d="M11 4.5V9h-4.5" />
             </svg>
-            <span style={{ fontSize: 10 }}>10</span>
           </button>
-          <button className="pbtn" title="前进 10 秒 (→)" data-role="seek-fwd"
-            onClick={() => void bridge().invoke('mpv:seekBy', 10)}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+          <button
+            className="pbtn pbtn--subtle"
+            title="前进 10 秒 (→)"
+            data-role="seek-fwd"
+            onClick={() => void bridge().invoke('mpv:seekBy', 10)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
               stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
               <path d="M13 12a7 7 0 1 1-2.1-5" />
               <path d="M13 4.5V9h4.5" />
             </svg>
-            <span style={{ fontSize: 10 }}>10</span>
           </button>
 
           <span className="mx-1 min-w-0 flex-1" />

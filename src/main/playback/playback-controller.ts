@@ -158,15 +158,20 @@ export class PlaybackController {
     return !!p && p.status === 'connected' && !!(p.barrier || p.lateJoining || p.awaitingBarrierMedia);
   }
 
-  /** 居中缓冲/暂停浮层是否显示（由 Stage 在窗口态与全屏都把 HUD 抬到 mpv 之上） */
+  /** 居中缓冲/暂停浮层是否显示（v5.1.2：单人暂停不压巨型贴纸，仅缓冲与一起看等待/对方暂停时浮出，消除点击延迟与画面遮挡） */
   syncCenterOverlay(s?: import('../../shared/types').PlaybackState): void {
     let st: import('../../shared/types').PlaybackState;
     try { st = s ?? this.mpv.getState(); } catch { return; }
     const party = this.watchParty?.getState();
-    const waiting = !!party && party.status === 'connected' && !!(party.barrier || party.lateJoining || party.awaitingBarrierMedia);
+    const connected = !!party && party.status === 'connected';
+    const waiting = connected && !!(party.barrier || party.lateJoining || party.awaitingBarrierMedia);
     const buffering = !!st.ready && (st.fileLoaded === false || st.pausedForCache === true);
-    const paused = !!st.ready && !buffering && !!st.paused && !waiting;
-    const active = !!st.ready && (waiting || buffering || paused);
+    const pausedByOther = connected && !!st.ready && !buffering && !!st.paused && !waiting && !!party.playback?.paused && (
+      party.playback.updatedById
+        ? party.playback.updatedById !== party.clientId
+        : (!!party.playback.updatedBy && party.playback.updatedBy !== party.nick)
+    );
+    const active = !!st.ready && (waiting || buffering || pausedByOther);
     try {
       (this.stage as unknown as { setCenterOverlayActive?: (a: boolean) => void }).setCenterOverlayActive?.(active);
     } catch { /* 单测替身 */ }
@@ -567,6 +572,7 @@ export class PlaybackController {
         sourceType,
         fid: prep.fid,
         shareKey: shareKeyForHistory ?? '',
+        ...(startSec > 5 ? { resumeTargetSec: startSec } : {}),
         ...epMeta,
       });
     } catch { /* */ }
@@ -1374,9 +1380,12 @@ export class PlaybackController {
     const title = displayTitleOf(meta?.title, this.mpv.getTitle());
     /** v4.6.6：全屏选集面板数据（直播/本地为空数组，HUD 自动隐藏按钮） */
     const eps = this.quark ? this.quark.hudEpisodes() : null;
+    const cachedTracks = typeof (this.mpv as unknown as { getCachedTracks?: () => readonly import('../../shared/types').MediaTrack[] }).getCachedTracks === 'function'
+      ? [...(this.mpv as unknown as { getCachedTracks: () => readonly import('../../shared/types').MediaTrack[] }).getCachedTracks()]
+      : [];
     return {
       state: st,
-      tracks: [],
+      tracks: cachedTracks,
       title,
       fullscreen: g.fullscreen,
       menuOpen: this.stage.getFullscreenState().menuOpen,
