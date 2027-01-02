@@ -569,6 +569,7 @@ export function Hud(): JSX.Element {
             bufferedRef={buffSecRef}
             playing={!!state?.playing}
             paused={!!state?.paused}
+            visible={visible && isFullscreen}
             speed={state?.speed ?? 1}
             timeRef={hudTimeRef}
             apiRef={hudProgressApiRef}
@@ -623,7 +624,14 @@ export function Hud(): JSX.Element {
                 {state?.muted || localVol === 0 ? <path d="M16 9.5l5 5M21 9.5l-5 5" /> : <><path d="M15.5 8.8a4.5 4.5 0 0 1 0 6.4" /><path d="M18.4 6.4a8.5 8.5 0 0 1 0 11.2" /></>}
               </svg>
             </button>
-            <input ref={hudVolRef} className="hud-vol" type="range" min={0} max={100} step={1} value={localVol} onChange={(e) => changeVodVolume(Number(e.target.value))} aria-label="音量" />
+            <input
+              ref={hudVolRef}
+              className="hud-vol"
+              style={{ '--vol-p': `${localVol}%` } as React.CSSProperties}
+              type="range" min={0} max={100} step={1} value={localVol}
+              onChange={(e) => changeVodVolume(Number(e.target.value))}
+              aria-label="音量"
+            />
 
             <button className="hud-btn" data-role="hud-speed-btn" data-on={menu === 'speed'} onClick={(e) => openMenu('speed', e.currentTarget)} title="倍速">{fmtSpeed(state?.speed ?? 1)}</button>
             <button className="hud-btn" data-role="hud-quality-btn" data-on={menu === 'quality'} onClick={(e) => openMenu('quality', e.currentTarget)} title={quarkQualityLabel ? `当前 ${quarkQualityLabel}（共 ${quarkQualityList.length} 档）` : '画质'}>{qualityBtnText}</button>

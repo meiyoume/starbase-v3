@@ -81,6 +81,7 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
   const trackW = useRef(0);
   const ratioRef = useRef(0);
   const buffRef = useRef(0);
+  const lastDomRef = useRef({ r: -1, b: -1, sec: -1 });
   const liveRatioRef = useRef(false);
   const lastPropRatio = useRef(-1);
 
@@ -89,19 +90,32 @@ export function ProgressBar(props: ProgressBarProps): JSX.Element {
     ? Math.min(1, Math.max(0, props.bufferedSec / dur))
     : 0;
 
-  /** 只碰 transform / text，不触发 React commit */
+  /** 只碰 transform / text，跳过亚像素级无变化写盘，降低渲染进程 CPU */
   const applyDom = useCallback((r: number, buff: number): void => {
-    const pr = playedRef.current;
-    if (pr) pr.style.transform = `scaleX(${r})`;
-    const br = bufferedRef.current;
-    if (br) {
-      const clampedBuff = Math.min(1, Math.max(0, buff));
-      br.style.transform = `scaleX(${Math.max(clampedBuff, r)})`;
-      br.style.opacity = clampedBuff > 0.001 ? '1' : '0';
+    const clampedBuff = Math.min(1, Math.max(0, buff));
+    const prev = lastDomRef.current;
+    const rChanged = Math.abs(r - prev.r) >= 0.00025;
+    const bChanged = Math.abs(clampedBuff - prev.b) >= 0.0005;
+    if (rChanged) {
+      prev.r = r;
+      const pr = playedRef.current;
+      if (pr) pr.style.transform = `scaleX(${r})`;
+      const kn = knobRef.current;
+      if (kn) kn.style.transform = `translate3d(${trackW.current * r}px,0,0)`;
+      const sec = Math.round(r * durRef.current);
+      if (sec !== prev.sec) {
+        prev.sec = sec;
+        if (hitRef.current) hitRef.current.setAttribute('aria-valuenow', String(sec));
+      }
     }
-    const kn = knobRef.current;
-    if (kn) kn.style.transform = `translate3d(${trackW.current * r}px,0,0)`;
-    if (hitRef.current) hitRef.current.setAttribute('aria-valuenow', String(Math.round(r * durRef.current)));
+    if (rChanged || bChanged) {
+      prev.b = clampedBuff;
+      const br = bufferedRef.current;
+      if (br) {
+        br.style.transform = `scaleX(${Math.max(clampedBuff, r)})`;
+        br.style.opacity = clampedBuff > 0.001 ? '1' : '0';
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -476,6 +490,7 @@ export function VolumeSlider(props: {
       type="range" min={0} max={100} step={1}
       value={local}
       className="pbar-vol"
+      style={{ '--vol-p': `${local}%` } as React.CSSProperties}
       aria-label="音量"
       data-role="volume-slider"
       onPointerDown={() => setDragging(true)}

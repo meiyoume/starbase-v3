@@ -77,7 +77,9 @@ describe('v4.2.0 ①：状态泵降频 + 渲染隔离', () => {
   it('进度面拆成独立组件（LiveProgressStrip）并由它自己订阅 evt:state', () => {
     const strip = codeOnly(read('src/renderer/app/LiveProgressStrip.tsx'));
     expect(strip).toContain("bridge().on('evt:state'");
-    expect(strip).toContain('requestAnimationFrame');
+    /** v5.1.4：用低功耗 10Hz 节流定时器 + 隐藏暂停替代 165Hz rAF 空转，CPU 占用更低 */
+    expect(strip).toContain('window.setInterval');
+    expect(strip).toContain('document.hidden');
     expect(strip).toContain('memo(');
     /** 外推必须有安全上限，否则暂停后进度会一直往前飘 */
     expect(strip).toContain('MAX_EXTRAPOLATE_MS');

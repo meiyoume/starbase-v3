@@ -298,4 +298,32 @@ describe('v5.1.0 纯黑沉浸影院几何与片头片尾跳过逻辑', () => {
     const stageSrc = readFileSync(join(ROOT, 'src/main/stage/stage-coordinator.ts'), 'utf8');
     expect(stageSrc).toContain('lastGestureClickAt');
   });
+
+  it('v5.1.4：窗口/全屏音量条与进度条 100% 视觉一致、修复选集高亮叠色、全屏 HUD 隐藏零轮询降 CPU', () => {
+    const stylesCss = readFileSync(join(ROOT, 'src/renderer/styles.css'), 'utf8');
+    const hudCss = readFileSync(join(ROOT, 'src/renderer/hud/hud.css'), 'utf8');
+    const hudTsx = readFileSync(join(ROOT, 'src/renderer/hud/Hud.tsx'), 'utf8');
+    const hudProg = readFileSync(join(ROOT, 'src/renderer/player/HudProgress.tsx'), 'utf8');
+    const pbar = readFileSync(join(ROOT, 'src/renderer/app/ProgressBar.tsx'), 'utf8');
+    const stageTsx = readFileSync(join(ROOT, 'src/renderer/app/PlayerStage.tsx'), 'utf8');
+
+    // 音量条双端统一纯白填充轨道（--vol-p）与 11px 白色滑块
+    expect(stylesCss).toContain('--vol-p');
+    expect(hudCss).toContain('--vol-p');
+    expect(pbar).toContain("'--vol-p'");
+    expect(hudTsx).toContain("'--vol-p'");
+
+    // 修复夸克选集激活态被通用蓝色高亮覆盖的优先级问题
+    expect(stylesCss).toContain(".cinema-drawer .ch-card.qk-ep-card[data-active='true']");
+    // 暂停态冻结均衡器跳动动画降低渲染 CPU
+    expect(stylesCss).toContain(".rail-eq[data-paused='true'] i");
+    expect(stageTsx).toContain('data-paused={!!state?.paused}');
+
+    // 全屏 HUD 进度条改为夸克纯白、统一过渡曲线，且 HUD 隐藏时不跑任何定时器（0 CPU）
+    expect(hudProg).not.toContain('#5b9cff');
+    expect(hudProg).toContain('props.visible === false');
+    expect(hudProg).not.toContain('requestAnimationFrame');
+    expect(hudTsx).toContain('visible={visible && isFullscreen}');
+    expect(hudCss).toContain('cubic-bezier(0.2, 0.85, 0.3, 1)');
+  });
 });

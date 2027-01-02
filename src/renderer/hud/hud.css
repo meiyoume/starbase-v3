@@ -12,13 +12,13 @@ body {
   user-select: none;
 }
 
-/* 顶部片名条 + 底部控制条：都是"局部"半透明，其余区域完全透明 */
+/* 顶部片名条 + 底部控制条：统一 160ms 丝滑曲线，与窗口态完全一致 */
 .hud-top,
 .hud-bottom {
   position: absolute;
   left: 0;
   right: 0;
-  transition: opacity 180ms ease, transform 180ms ease;
+  transition: opacity 160ms cubic-bezier(0.2, 0.85, 0.3, 1), transform 160ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
 
 .hud-top {
@@ -108,15 +108,38 @@ body {
   text-align: center;
 }
 
+/* 音量滑块：与窗口态 .pbar-vol 100% 像素级统一（84px / 4px 纯白填充细轨 / 11px 白点） */
 .hud-vol {
-  width: 88px;
+  width: 84px;
+  height: 4px;
+  flex: none;
+  -webkit-appearance: none;
+  appearance: none;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #ffffff var(--vol-p, 100%), rgba(255, 255, 255, .22) var(--vol-p, 100%));
   accent-color: #ffffff;
+  cursor: pointer;
+  opacity: .88;
+  transition: opacity 140ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
+.hud-vol:hover { opacity: 1; }
+.hud-vol::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
+  transition: transform 120ms cubic-bezier(0.2, 0.85, 0.3, 1);
+}
+.hud-vol:hover::-webkit-slider-thumb { transform: scale(1.16); }
 
-/* 菜单：贴在按钮上方浮出，绝不铺满整屏。
- * ⚠ 横向位置由 Hud.tsx 的 `menuStyle` 按 `anchorDip` 内联给（v3.6.0）；
- * 这里只留默认的 `right` 兜底（无锚点时）。
- * `bottom` 用底栏高度算出来（72 + 12 = 84），保证永远在控制条上方。 */
+/* 菜单：贴在按钮上方浮出，统一 140ms 轻柔淡入上浮动画 */
+@keyframes hud-menu-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .hud-menu {
   position: absolute;
   bottom: var(--hud-menu-bottom, 84px);
@@ -126,10 +149,11 @@ body {
   max-width: min(400px, calc(100vw - 24px));
   padding: 6px;
   border-radius: 12px;
-  background: rgba(20, 24, 31, .96);
+  background: rgba(17, 19, 24, .96);
   border: 1px solid rgba(255, 255, 255, .1);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
   box-sizing: border-box;
+  animation: hud-menu-in 140ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
 
 .hud-menu__item {

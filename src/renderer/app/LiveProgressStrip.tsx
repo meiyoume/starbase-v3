@@ -105,33 +105,29 @@ function _LiveProgressStrip(props: LiveProgressStripProps): JSX.Element {
     barApi.current?.setRatio(0);
   }, [props.resetKey]);
 
-  /* ---- rAF 平滑外推（只写 DOM，不 setState；悬停预览不再中断进度条外推避免回跳） ---- */
+  /* ---- 低功耗 10Hz 平滑推进（替代 165Hz rAF 空转，窗口不可见时自动停表，大幅降低渲染进程 CPU） ---- */
   useEffect(() => {
     if (props.paused || !props.playing) {
       paint(anchorPos.current, true);
       return;
     }
-    let raf = 0;
-    let alive = true;
     const step = (): void => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const c = cfg.current;
       const dt = performance.now() - anchorAt.current;
       /** 太久没锚点（mpv 卡住/暂停事件丢了）就停在锚点，不要无限外推 */
       const extra = dt > MAX_EXTRAPOLATE_MS ? 0 : (dt / 1000) * c.speed;
       paint(anchorPos.current + Math.max(0, extra));
     };
-    if (isSilentMode()) {
-      /** 静默验收：隐藏窗激活帧源后 rAF 以 165Hz 空转抢 GPU，改用 4Hz 定时刷新 */
-      const t = window.setInterval(step, 250);
-      return () => { window.clearInterval(t); };
-    }
-    const tick = (): void => {
-      if (!alive) return;
-      step();
-      raf = requestAnimationFrame(tick);
+    const intervalMs = isSilentMode() ? 250 : 100;
+    step();
+    const timer = window.setInterval(step, intervalMs);
+    const onVis = (): void => { if (!document.hidden) step(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
     };
-    raf = requestAnimationFrame(tick);
-    return () => { alive = false; cancelAnimationFrame(raf); };
   }, [props.paused, props.playing, props.speed, props.durationSec]);
 
   useEffect(() => {

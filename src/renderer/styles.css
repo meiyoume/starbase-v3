@@ -1119,11 +1119,10 @@ html[data-theme='dark'] .seg button[data-on='true'] { background: var(--bg-sunk)
   width: 580px; max-width: calc(100vw - 24px);
   background: var(--bg); border-radius: 24px; box-shadow: var(--shadow-lg);
   transform: translateX(calc(100% + 24px));
-  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.3, 1); z-index: 41;
-  will-change: transform;
+  transition: transform 180ms cubic-bezier(0.2, 0.85, 0.3, 1); z-index: 41;
   display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line);
 }
-.drawer[data-on='true'] { transform: none; }
+.drawer[data-on='true'] { transform: none; will-change: transform; }
 .dr-scroll { overflow: auto; flex: 1; }
 .dr-head {
   position: relative; padding: 28px 28px 24px;
@@ -1733,30 +1732,32 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
   background: rgba(255, 255, 255, .09);
 }
 
-/* 音量滑块：纯白极简细轨（84px，无刺眼亮蓝） */
+/* 音量滑块：1:1 窗口/全屏统一纯白填充细轨（84px，与 hud-vol 完全一致） */
 .pbar-vol {
   width: 84px;
-  height: 3px;
+  height: 4px;
   flex: none;
   -webkit-appearance: none;
   appearance: none;
   border-radius: 99px;
-  background: rgba(255, 255, 255, .24);
+  background: linear-gradient(90deg, #ffffff var(--vol-p, 100%), rgba(255, 255, 255, .22) var(--vol-p, 100%));
   accent-color: #ffffff;
   cursor: pointer;
-  opacity: .78;
-  transition: opacity 140ms ease;
+  opacity: .88;
+  transition: opacity 140ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
 .pbar-vol:hover { opacity: 1; }
 .pbar-vol::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 10px;
-  height: 10px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
   background: #ffffff;
   border: 0;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
+  transition: transform 120ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
+.pbar-vol:hover::-webkit-slider-thumb { transform: scale(1.16); }
 
 /* 增强按钮上的小蓝点（补帧 / 锐化开着时提示） */
 .pbtn-dot {
@@ -1998,6 +1999,9 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
 }
 .cinema-drawer .ch-card:hover { background: rgba(255, 255, 255, .1); color: #fff; }
 .cinema-drawer .ch-card[data-active='true'] { background: #3b6cf6; color: #fff; }
+/* v5.1.4：夸克选集卡片优先级高于通用 .ch-card，选中态保持哑光深灰底 + 亮蓝字（修复蓝底压蓝字） */
+.cinema-drawer .ch-card.qk-ep-card:hover { background: rgba(255, 255, 255, .055); color: #fff; }
+.cinema-drawer .ch-card.qk-ep-card[data-active='true'] { background: #1f222a; color: #fff; }
 .cinema-drawer .ch-index { color: #7d8798; }
 .cinema-drawer .ch-card[data-active='true'] .ch-index { color: rgba(255, 255, 255, .75); }
 /* 切集进行中：行内小转圈（v4.0.2），替代干等 5~8 秒 */
@@ -2253,6 +2257,9 @@ html[data-theme='dark'] .hr-art.local { background: var(--bg-sunk); }
 }
 .rail-eq i:nth-child(2) { animation-delay: .22s; height: 65%; }
 .rail-eq i:nth-child(3) { animation-delay: .44s; height: 80%; }
+.rail-eq[data-paused='true'] i {
+  animation-play-state: paused;
+}
 @keyframes rail-eq-bar {
   from { transform: scaleY(.35); }
   to { transform: scaleY(1); }

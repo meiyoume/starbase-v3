@@ -1217,7 +1217,7 @@ export function PlayerStage(props: PlayerStageProps): JSX.Element {
                             <span className="qk-ep-body min-w-0 flex-1 text-left">
                               <span className="flex items-center gap-1.5">
                                 {isCurrent && !isPending ? (
-                                  <span className="rail-eq qk-ep-eq" aria-hidden><i /><i /><i /></span>
+                                  <span className="rail-eq qk-ep-eq" data-paused={!!state?.paused} aria-hidden><i /><i /><i /></span>
                                 ) : null}
                                 <span className="qk-ep-title min-w-0 flex-1 truncate">{e.name.replace(/^.*[\\/]/, '')}</span>
                                 {e.subtitleName ? <span className="tag shrink-0">字幕</span> : null}

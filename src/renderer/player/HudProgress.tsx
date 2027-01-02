@@ -14,6 +14,8 @@ export interface HudProgressProps {
   readonly bufferedRef?: { current: number };
   readonly playing?: boolean;
   readonly paused?: boolean;
+  /** v5.1.4：HUD 隐藏时完全停表，全屏观影期 0 CPU 空转 */
+  readonly visible?: boolean;
   readonly speed?: number;
   readonly timeRef?: React.RefObject<HTMLSpanElement | null>;
   readonly apiRef?: React.MutableRefObject<{ sync: (sec: number) => void; setBuffered: (sec: number) => void } | null>;
@@ -145,26 +147,23 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
       };
     }
     setBuffered(props.bufferedRef?.current ?? props.bufferedSec ?? 0);
-    if (props.paused || !props.playing) {
-      sync(posRef.current, true);
+    if (props.paused || !props.playing || props.visible === false) {
+      if (props.visible !== false) sync(posRef.current, true);
       return () => { if (props.apiRef) props.apiRef.current = null; };
     }
-    let raf = 0;
-    let alive = true;
+    /* v5.1.4：全屏 HUD 可见期间使用 10Hz 低功耗定时（替代 165Hz rAF），隐藏即彻底停表 */
     const tick = (): void => {
-      if (!alive) return;
       const dt = performance.now() - atRef.current;
       const extra = dt > 1200 ? 0 : (dt / 1000) * (props.speed ?? 1);
       sync(posRef.current + Math.max(0, extra));
-      raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
+    tick();
+    const timer = window.setInterval(tick, 100);
     return () => {
-      alive = false;
-      cancelAnimationFrame(raf);
+      window.clearInterval(timer);
       if (props.apiRef) props.apiRef.current = null;
     };
-  }, [props.playing, props.paused, props.speed, props.bufferedSec, dur, applyDom, applyBufferDom, writeTime, props.apiRef, props.bufferedRef, posRef, atRef]);
+  }, [props.playing, props.paused, props.visible, props.speed, props.bufferedSec, dur, applyDom, applyBufferDom, writeTime, props.apiRef, props.bufferedRef, posRef, atRef]);
 
   useEffect(() => {
     if (drag !== null) applyDom(drag);
@@ -293,18 +292,18 @@ export function HudProgress(props: HudProgressProps): JSX.Element {
           style={{
             position: 'absolute', left: 0, width: '100%', borderRadius: 999,
             transform: `scaleX(${ratio})`, transformOrigin: 'left center',
-            height: thick ? 6 : 4, top: thick ? -1 : 0,
-            background: '#5b9cff', boxShadow: '0 0 10px rgba(91,156,255,.65)',
-            transition: 'height .15s, top .15s',
+            height: thick ? 5 : 3, top: thick ? -0.5 : 0.5,
+            background: '#ffffff',
+            transition: 'height 140ms cubic-bezier(0.2, 0.85, 0.3, 1), top 140ms cubic-bezier(0.2, 0.85, 0.3, 1)',
           }}
         />
         <div
           ref={knobRef}
           style={{
-            position: 'absolute', width: 12, height: 12, borderRadius: '50%',
-            left: -6, top: -4,
-            background: '#fff', boxShadow: '0 0 0 2px #5b9cff',
-            opacity: thick ? 1 : 0, transition: 'opacity .15s', pointerEvents: 'none',
+            position: 'absolute', width: 11, height: 11, borderRadius: '50%',
+            left: -5.5, top: -3.5,
+            background: '#fff', boxShadow: '0 0 0 2px rgba(255,255,255,.32)',
+            opacity: thick ? 1 : 0, transition: 'opacity 140ms cubic-bezier(0.2, 0.85, 0.3, 1)', pointerEvents: 'none',
           }}
         />
         <div
